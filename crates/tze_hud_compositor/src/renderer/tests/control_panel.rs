@@ -200,6 +200,7 @@ async fn secondary_panel_draws_at_its_scale_and_leaves_pairing_on_primary() {
         kind: crate::SystemCardKind::Pairing,
         title: "Pair an agent".into(),
         lines: vec!["482913".into()],
+        host: None,
     }));
 
     let render = |compositor: &mut Compositor,
@@ -477,6 +478,7 @@ async fn capture_leaves_the_closed_notice_out() {
         kind: crate::renderer::SystemCardKind::Pairing,
         title: "Pair an agent".into(),
         lines: vec!["482913".into()],
+        host: None,
     };
     assert!(compositor.set_closed_notice(None));
     compositor.set_system_card(Some(card));
