@@ -21,8 +21,8 @@ use tze_hud_scene::types::*;
 use super::Compositor;
 use super::draw_cmds::DragHandleEntry;
 use super::token_colors::{
-    resolve_jump_to_latest_tokens, resolve_scroll_indicator_tokens, resolve_tile_close_tokens,
-    tile_close_button_bounds,
+    canonical_number, resolve_jump_to_latest_tokens, resolve_scroll_indicator_tokens,
+    resolve_tile_close_tokens, tile_close_button_bounds,
 };
 use crate::pipeline::{RectVertex, rect_vertices};
 
@@ -92,10 +92,10 @@ impl Compositor {
             .unwrap_or_else(|| tze_hud_config::tokens::px_scale(&self.token_map));
         let font_px = self
             .token_map
-            .get("system_card.body.font_size_px")
-            .and_then(|s| s.trim_end_matches("px").parse::<f32>().ok())
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(14.0)
+            .get("type.body.m.size")
+            .and_then(|s| tze_hud_config::tokens::parse_numeric(s))
+            .filter(|n| *n > 0.0)
+            .unwrap_or_else(|| canonical_number("type.body.m.size"))
             * scale;
         let Some(tr) = self.text_rasterizer.as_mut() else {
             // A plate without its label is not an actionable menu.
