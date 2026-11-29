@@ -781,7 +781,12 @@ agents until one is paired.
   The card never takes keys: its hint line names the bound pairing chord, the
   keyboard route to Connect an agent. System-card content never enters the scene graph
   or MCP discovery/publication surfaces. Failed binds, interface removal
-  and gRPC-only changes do not refresh that card. The agent trades it for a key:
+  and gRPC-only changes do not refresh that card. Safe mode hides agent
+  content, not runtime chrome: the system card draws above the safe-mode dim,
+  and an open control panel, including the pairing chord's Connect card,
+  replaces the dim on its own display while the others dim. A shown pairing
+  code therefore stays readable while agents are paused. The agent trades the
+  code for a key:
 
   ```
   curl -s host:9090/pair -d '{"agent":"claude","code":"482913"}'

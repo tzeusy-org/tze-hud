@@ -4373,6 +4373,56 @@ mod tests {
         harness
     }
 
+    /// A safe-mode round trip leaves the alert banner and the notification
+    /// stack exactly where they were.
+    #[test]
+    fn safe_mode_round_trip_keeps_banner_and_card_geometry() {
+        use tze_hud_scene::{NotificationPayload, ZoneContent, types::ZoneRegistry};
+        let mut harness = approve_reject_notification_harness();
+        {
+            let mut scene = harness.scene();
+            let mut defaults = ZoneRegistry::with_defaults();
+            scene.register_zone(defaults.zones.remove("alert-banner").unwrap());
+            let banner = NotificationPayload {
+                progress: None,
+                text: "Banner".into(),
+                icon: String::new(),
+                urgency: 2,
+                ttl_ms: None,
+                title: "Alert".into(),
+                actions: Vec::new(),
+            };
+            let content = ZoneContent::Notification(banner);
+            let banner = scene.publish_to_zone("alert-banner", content, "agent", None, None, None);
+            banner.unwrap();
+        }
+        assert!(harness.tick());
+        let geometry = |harness: &HeadlessEventLoopHarness| {
+            (harness.scene().overlay.notification_geometry.iter())
+                .map(|card| (card.zone_name.clone(), card.bounds))
+                .collect::<Vec<_>>()
+        };
+        let before = geometry(&harness);
+        assert!(before.iter().any(|(zone, _)| zone == "alert-banner"));
+        let (shared, chrome) = (
+            &harness.app.state.shared_state,
+            &harness.app.state.chrome_state,
+        );
+        let (shared, chrome) = (Arc::clone(shared), Arc::clone(chrome));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(crate::shell::safe_mode::enter_safe_mode(
+            &shared, &chrome, None,
+        ));
+        assert!(harness.tick());
+        runtime.block_on(crate::shell::safe_mode::exit_safe_mode(
+            &shared, &chrome, None,
+        ));
+        assert!(harness.tick());
+        assert_eq!(geometry(&harness), before);
+    }
+
     fn take_action_ids(harness: &HeadlessEventLoopHarness) -> Vec<String> {
         let shared = harness.app.state.shared_state.blocking_lock();
         let mut scene = shared.scene.blocking_lock();
