@@ -5636,6 +5636,53 @@ mod tests {
         harness.drain();
     }
 
+    /// A click the reveal panel swallows still retires its native receipts.
+    /// Left queued, they were permanent debt: every later card press faulted
+    /// capture tracking and no action arrived.
+    #[test]
+    fn reveal_panel_click_keeps_later_card_presses_healthy() {
+        use super::super::lifecycle::ChromeCaptureTestScope;
+        use tze_hud_scene::graph::overlay::{
+            NotificationRevealField, NotificationRevealPanel, NotificationRevealTarget,
+        };
+        let mut harness = approve_reject_notification_harness();
+        let snapshot = {
+            let mut scene = harness.scene();
+            let publication_id = scene.overlay.notification_geometry[0].publication_id;
+            scene.overlay.notification_reveal_panel = Some(NotificationRevealPanel {
+                target: NotificationRevealTarget {
+                    publication_id,
+                    field: NotificationRevealField::Body,
+                },
+                bounds: Rect::new(20.0, 30.0, 200.0, 120.0),
+                bridge: Rect::new(0.0, 0.0, 0.0, 0.0),
+                max_scroll: 0.0,
+            });
+            crate::pipeline::HitTestSnapshot::from_scene(&scene)
+        };
+        let pipeline = &harness.app.state.pipeline;
+        pipeline.hit_test_snapshot.store(Arc::new(snapshot));
+        let window = winit::window::WindowId::dummy();
+        let native = ChromeCaptureTestScope::new(window);
+        let approve = harness.notification_action_center("approve").unwrap();
+        for point in [(50.0, 60.0), approve] {
+            (harness.app.state.cursor_x, harness.app.state.cursor_y) = point;
+            for down in [true, false] {
+                let receipt = native.begin(down);
+                harness.app.handle_mouse_button(
+                    winit::event::MouseButton::Left,
+                    down,
+                    window,
+                    None,
+                );
+                native.complete(receipt);
+                assert!(native.healthy(), "{point:?} down={down}");
+            }
+            harness.drain();
+        }
+        assert_eq!(take_action_ids(&harness), ["approve"]);
+    }
+
     #[test]
     fn notification_reveal_arms_only_for_cut_text_and_esc_suppresses_the_focused_field() {
         use std::time::{Duration, Instant};

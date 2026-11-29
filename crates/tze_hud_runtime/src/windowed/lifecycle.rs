@@ -2667,8 +2667,8 @@ impl WinitApp {
         }
     }
 
-    /// Route a delivered mouse edge through panel ownership and native chrome
-    /// authorization before ordinary scene input.
+    /// Route a delivered mouse edge through the reveal panel, panel ownership
+    /// and native chrome authorization before ordinary scene input.
     pub(super) fn handle_mouse_button(
         &mut self,
         button: winit::event::MouseButton,
@@ -2676,14 +2676,18 @@ impl WinitApp {
         window_id: winit::window::WindowId,
         secondary: Option<usize>,
     ) {
+        // The reveal panel swallows its own clicks.
+        let revealed = self.notification_reveal_panel_under_cursor().is_some()
+            && (pressed || !self.state.left_button_down);
         if button == winit::event::MouseButton::Left {
             // Every delivered left edge owes its native receipt, including
-            // panel-owned input. Leaving those receipts queued makes a later
-            // active notification edge indistinguishable from lost history.
+            // swallowed and panel-owned input. A receipt left queued stays
+            // debt: every later notification edge then reads as lost history.
             self.drain_chrome_capture_cancellation();
             let chrome_edge = ChromeAppEdge::begin(window_id, pressed);
             // The pairing card draws in the final pass, so it hits first.
             if self.system_card_button(button, pressed, secondary)
+                || revealed
                 || self.panel_left_button(pressed, secondary)
             {
                 return;
@@ -2692,6 +2696,7 @@ impl WinitApp {
                 self.handle_left_button(pressed, window_id, secondary);
             }
         } else if !self.system_card_button(button, pressed, secondary)
+            && !revealed
             && !self.panel_other_button(button, pressed, secondary)
             && button == winit::event::MouseButton::Right
             && !pressed

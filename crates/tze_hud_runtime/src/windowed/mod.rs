@@ -2560,11 +2560,6 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 if let Some(source) = wake_source {
                     self.state.wake.mark_main_work_pending(source);
                 }
-                if self.notification_reveal_panel_under_cursor().is_some()
-                    && (state == ElementState::Pressed || !self.state.left_button_down)
-                {
-                    return;
-                }
                 self.handle_mouse_button(
                     button,
                     state == ElementState::Pressed,
