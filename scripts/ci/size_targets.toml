@@ -64,7 +64,7 @@ markdown = 900
 
 # hud-h51u7.8.15 pairing card Copy and × (owner-merge hold): growth against
 # origin/main 0383c6b3 is render +195 rust / +158 rust_test and ui_and_shell
-# +456 rust / +383 rust_test. Same-target offsets (spec Q4) proved infeasible in
+# +456 rust / +392 rust_test. Same-target offsets (spec Q4) proved infeasible in
 # scope. A permanent allowance raises a ceiling, so each value pins its
 # effective ceiling at this landing's measured size; any later growth still fails.
 [[allowances]]
@@ -79,7 +79,7 @@ feature = "hud-h51u7.8.15"
 approval = "hud-h51u7.8.15 design SIGNED 2026-11-29 under owner delegation, Q4 fallback; owner must confirm before merge"
 target = "ui_and_shell"
 rust = 41064
-rust_test = 52466
+rust_test = 52475
 
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
