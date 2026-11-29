@@ -85,4 +85,3 @@ pub use pipeline::{
     HitTestSnapshot, INPUT_TO_NEXT_PRESENT_BUDGET_US, STAGE3_BUDGET_US, STAGE4_BUDGET_US,
     STAGE5_BUDGET_US,
 };
-pub use shell::chrome::{ChromeState, collect_diagnostic};

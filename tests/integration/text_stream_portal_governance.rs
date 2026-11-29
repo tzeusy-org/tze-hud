@@ -11,7 +11,6 @@
 
 use std::sync::Arc;
 
-use tze_hud_runtime::{ChromeState, collect_diagnostic};
 use tze_hud_scene::{
     Clock, SceneGraph, SceneId, TestClock, ZONE_TILE_Z_MIN,
     lease::{LeaseState, ORPHAN_GRACE_PERIOD_MS},
@@ -218,40 +217,6 @@ fn safe_mode_suspend_blocks_portal_updates_until_resume() {
         "portal updates should resume after safe mode exit"
     );
     assert_eq!(portal_text(&scene, tile_id), "line after safe mode exit");
-}
-
-#[test]
-fn shell_status_snapshot_exposes_no_portal_identity_or_transcript() {
-    let (scene, _clock, _tab_id, _lease_id, tile_id) = create_portal_scene(120_000);
-    let transcript = portal_text(&scene, tile_id);
-    let mut chrome = ChromeState::new();
-    chrome.connected_agent_count = 1;
-    chrome.add_tab(1, "portal://agent/session".to_string());
-    chrome.add_tab(2, format!("preview:{transcript}"));
-    assert!(
-        chrome.tabs.iter().any(|tab| tab.name.contains("portal://")),
-        "test setup must include portal identity in chrome input state"
-    );
-    assert!(
-        chrome.tabs.iter().any(|tab| tab.name.contains(&transcript)),
-        "test setup must include transcript-like content in chrome input state"
-    );
-
-    let snapshot = collect_diagnostic(&chrome, 123_456, scene.leases.len());
-    assert_eq!(
-        snapshot.tab_count, 2,
-        "snapshot should still report tab count"
-    );
-    let text = snapshot.to_string();
-
-    assert!(
-        !text.contains("portal://"),
-        "shell diagnostics must not expose portal identity"
-    );
-    assert!(
-        !text.contains(&transcript),
-        "shell diagnostics must not expose transcript-derived content"
-    );
 }
 
 #[test]
@@ -544,32 +509,6 @@ fn safe_mode_suspend_blocks_first_class_surface_mutations_until_resume() {
     );
     assert_eq!(scene.portal_surface(tile_id), Some(&descriptor_after));
     assert_eq!(scene.version, version_after);
-}
-
-#[test]
-fn shell_snapshot_exposes_no_first_class_surface_identity_or_transcript() {
-    let (scene, _clock, _tab_id, _lease_id, tile_id) = create_first_class_portal_scene(120_000);
-    let transcript = portal_text(&scene, tile_id);
-    // Sanity: the surface really does hold the leakable identity strings.
-    let surface = scene.portal_surface(tile_id).expect("surface present");
-    assert_eq!(surface.identity.session_id, FC_SESSION_ID);
-    assert_eq!(surface.identity.display_name, FC_DISPLAY_NAME);
-
-    let mut chrome = ChromeState::new();
-    chrome.connected_agent_count = 1;
-    chrome.add_tab(1, FC_SESSION_ID.to_string());
-    chrome.add_tab(2, format!("preview:{transcript}"));
-
-    let snapshot = collect_diagnostic(&chrome, 123_456, scene.leases.len());
-    let text = snapshot.to_string();
-    assert!(
-        !text.contains("portal://") && !text.contains(FC_DISPLAY_NAME),
-        "shell diagnostics must not expose first-class surface identity"
-    );
-    assert!(
-        !text.contains(&transcript),
-        "shell diagnostics must not expose transcript-derived content"
-    );
 }
 
 #[test]

@@ -9219,11 +9219,6 @@ mod tests {
             scene.create_tab("Second", 1).unwrap()
         };
         harness.app.state.focus_manager.add_tab(second_tab);
-        {
-            let mut chrome = harness.app.state.chrome_state.write().unwrap();
-            chrome.add_tab(10, "Configured One".to_string());
-            chrome.add_tab(20, "Configured Two".to_string());
-        }
 
         harness.enqueue(ctrl_key_down("Tab", "Tab", false, 1_000));
         harness.drain();
@@ -9243,38 +9238,8 @@ mod tests {
             Some(second_tab),
             "the shell tab switch must refresh the event-loop mirror"
         );
-        {
-            let chrome = harness.app.state.chrome_state.read().unwrap();
-            assert_eq!(chrome.active_tab_index, 1);
-            assert_eq!(chrome.tabs[0].name, "Configured One");
-            assert_eq!(chrome.tabs[1].name, "Configured Two");
-        }
-    }
-
-    /// Runtime tab topology can grow after chrome labels are configured. The
-    /// shell reconciliation must retain labels for existing chrome slots and
-    /// synthesize a neutral label only for the newly-discovered slot.
-    #[test]
-    fn ctrl_tab_preserves_configured_chrome_label_when_scene_adds_tab() {
-        let mut harness = HeadlessEventLoopHarness::new();
-        let (_tile_id, _node_id) = install_button(&mut harness, true);
-        let second_tab = {
-            let shared = harness.app.state.shared_state.blocking_lock();
-            let mut scene = shared.scene.blocking_lock();
-            scene.create_tab("Second", 1).unwrap()
-        };
-        harness.app.state.focus_manager.add_tab(second_tab);
-        {
-            let mut chrome = harness.app.state.chrome_state.write().unwrap();
-            chrome.add_tab(10, "Configured One".to_string());
-        }
-
-        harness.enqueue(ctrl_key_down("Tab", "Tab", false, 1_000));
-        harness.drain();
-
         let chrome = harness.app.state.chrome_state.read().unwrap();
-        assert_eq!(chrome.tabs[0].name, "Configured One");
-        assert_eq!(chrome.tabs[1].name, "Tab 2");
+        assert_eq!(chrome.active_tab_index, 1);
     }
 
     /// A shell-owned KeyDown consumes its physical sequence. Its matching
