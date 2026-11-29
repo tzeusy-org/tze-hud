@@ -68,6 +68,16 @@ markdown = 900
 # "Git / GitHub Workflow" in AGENTS.md gives the cutoff and review procedure.
 # Later comparisons keep the original entry as evidence and apply no credit.
 
+# hud-h51u7.8.14 pairing card token-boundary line breaks: measured against origin/main d55f1a8b.
+[[inflight_allowances]]
+feature = "hud-h51u7.8.14"
+approval = "hud-h51u7 T10 restyle, owner-directed 2026-10-05 (docs/scope.md T10); owner signoff finding hud-h51u7.8.6 filed as hud-h51u7.8.14"
+signed_at = "2026-10-05"
+decision = "hud-3n24e.32"
+target = "render"
+rust = 76
+rust_test = 91
+
 # hud-h51u7.8.3 pairing card and toast restyle: measured against origin/main 57b03716.
 [[inflight_allowances]]
 feature = "hud-h51u7.8.3"

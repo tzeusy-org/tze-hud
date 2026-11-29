@@ -110,6 +110,77 @@ impl TypeRole {
         buffer.shape_until_scroll(fonts, false);
         buffer.layout_runs().count().max(1) as f32 * self.line
     }
+    fn width(self, fonts: &mut FontSystem, text: &str) -> f32 {
+        crate::text::single_line_width(fonts, text, self.size, self.family, self.weight)
+    }
+}
+
+/// Byte offsets where a pairing address may start a new line: after a `/`
+/// (`http://` or a path step), before an IPv6 `[` and before the `:port`.
+/// Never inside the host, a bracketed address or the port digits.
+fn address_breaks(text: &str) -> Vec<usize> {
+    let mut breaks = Vec::new();
+    let mut bracketed = false;
+    let mut prev = None;
+    for (i, c) in text.char_indices() {
+        let port = c == ':' && !bracketed && !text[i + 1..].starts_with('/');
+        if (prev == Some('/') && c != '/') || c == '[' || port {
+            breaks.push(i);
+        }
+        bracketed = (bracketed || c == '[') && c != ']';
+        prev = Some(c);
+    }
+    breaks
+}
+
+/// Byte offsets after whitespace: prose breaks only between words, so a flag
+/// such as `--allow-remote` is never split at its hyphens.
+fn space_breaks(text: &str) -> Vec<usize> {
+    text.char_indices()
+        .zip(text.chars().skip(1))
+        .filter(|((_, c), next)| c.is_whitespace() && !next.is_whitespace())
+        .map(|((i, c), _)| i + c.len_utf8())
+        .collect()
+}
+
+/// Lay `text` out as explicit lines no wider than `width`, starting a line
+/// only at `breaks`. A segment too wide for any line shrinks the role rather
+/// than splitting, so the shared glyph-fallback wrap never fires here.
+fn break_lines(
+    fonts: &mut FontSystem,
+    mut role: TypeRole,
+    text: &str,
+    width: f32,
+    breaks: &[usize],
+) -> (TypeRole, String) {
+    // The whole card may later scale by one factor; keep a little slack so
+    // rounding at that size cannot re-wrap a line that fits exactly.
+    let width = width * 0.99;
+    let mut starts = vec![0];
+    starts.extend(breaks.iter().copied().filter(|&b| b > 0 && b < text.len()));
+    starts.push(text.len());
+    let segments: Vec<&str> = starts.windows(2).map(|w| &text[w[0]..w[1]]).collect();
+    let widest = segments
+        .iter()
+        .map(|s| role.width(fonts, s.trim_end()))
+        .fold(0.0, f32::max);
+    if widest > width {
+        let fit = width / widest;
+        role.size *= fit;
+        role.line *= fit;
+    }
+    let mut out = String::with_capacity(text.len() + segments.len());
+    let mut line_start = 0;
+    for segment in segments {
+        let candidate = format!("{}{segment}", &out[line_start..]);
+        if out.len() > line_start && role.width(fonts, candidate.trim_end()) > width {
+            out.truncate(out.trim_end().len());
+            out.push('\n');
+            line_start = out.len();
+        }
+        out.push_str(segment);
+    }
+    (role, out)
 }
 
 pub(super) fn system_card_layout(
@@ -278,6 +349,9 @@ pub(super) fn system_card_layout(
                         y += dp("space.system_card.row_gap");
                     }
                     first_row = false;
+                    let (value, text) =
+                        break_lines(fonts, value, text, value_width, &address_breaks(text));
+                    let text = text.as_str();
                     let row_h = meta.line.max(value.height(fonts, text, value_width));
                     texts.push(meta.item(
                         label,
@@ -306,9 +380,11 @@ pub(super) fn system_card_layout(
             }
             for warning in card.lines.iter().skip(3) {
                 y += gap;
-                let height = body.height(fonts, warning, inner);
+                let (body, warning) =
+                    break_lines(fonts, body, warning, inner, &space_breaks(warning));
+                let height = body.height(fonts, &warning, inner);
                 texts.push(body.item(
-                    warning,
+                    &warning,
                     PanelRect {
                         x: padding,
                         y,
@@ -482,6 +558,97 @@ mod tests {
             assert!(t.pixel_x >= bg.x && t.pixel_x + t.bounds_width <= bg.x + bg.w + 0.01);
             assert!(t.pixel_y >= bg.y && t.pixel_y + t.bounds_height <= bg.y + bg.h + 0.01);
         }
+    }
+    /// Visual rows exactly as the render path shapes this item
+    /// (`build_and_shape_buffer`: bounds width, shared wrap policy).
+    fn painted_rows(fonts: &mut FontSystem, item: &TextItem) -> Vec<String> {
+        let line = item.font_size_px * item.line_height_multiplier;
+        let mut buffer = Buffer::new(fonts, Metrics::new(item.font_size_px, line));
+        buffer.set_size(fonts, Some(item.bounds_width), Some(item.bounds_height));
+        buffer.set_wrap(fonts, crate::text::WRAPPED_TEXT_WRAP);
+        let family = match item.font_family {
+            FontFamily::SystemMonospace => Family::Monospace,
+            FontFamily::SystemSerif => Family::Serif,
+            FontFamily::SystemSansSerif => Family::SansSerif,
+        };
+        let attrs = Attrs::new()
+            .family(family)
+            .weight(Weight(item.font_weight.clamp(100, 900)));
+        buffer.set_text(fonts, &item.text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(fonts, false);
+        buffer
+            .layout_runs()
+            .filter_map(|run| {
+                let (first, last) = (run.glyphs.first()?, run.glyphs.last()?);
+                Some(run.text[first.start..last.end].trim_end().to_owned())
+            })
+            .collect()
+    }
+    #[test]
+    fn system_card_breaks_addresses_and_flags_only_between_tokens() {
+        const URL: &str = "http://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b57d]:9090/pair";
+        let warning = "Windows Firewall blocks remote agents: run tze_hud.exe \
+                       --allow-remote with the same --mcp-port/--grpc-port overrides as the HUD";
+        let mut fonts = crate::fonts::bundled_font_system();
+        for theme in ["tonal-glass", "classic", "blueprint"] {
+            let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::from([(
+                "theme".into(),
+                theme.into(),
+            )]));
+            let mut card = pairing();
+            card.lines[1] = URL.into();
+            card.lines.push(warning.into());
+            // Full HD, and a viewport small enough to scale the whole card.
+            for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (360.0, 300.0)] {
+                let result = system_card_layout(&tokens, &card, w, h, &mut fonts);
+                let mut rows_of = |prefix: &str| {
+                    let item = result.texts.iter().find(|t| t.text.starts_with(prefix));
+                    painted_rows(&mut fonts, item.expect(prefix))
+                };
+                let url_rows = rows_of("http://");
+                assert_eq!(url_rows.concat(), URL, "{theme} {w}x{h}: {url_rows:?}");
+                let host = "[fd7a:115c:a1e0:ab12:4843:cd96:6258:b57d]";
+                assert!(
+                    url_rows.iter().any(|r| r.contains(host))
+                        && url_rows.iter().any(|r| r.contains(":9090")),
+                    "{theme} {w}x{h}: host or port split across rows: {url_rows:?}"
+                );
+                let warning_rows = rows_of("Windows Firewall");
+                assert_eq!(warning_rows.join(" "), warning, "{theme} {w}x{h}");
+                for flag in ["--allow-remote", "--mcp-port/--grpc-port", "tze_hud.exe"] {
+                    assert!(
+                        warning_rows.iter().any(|r| r.contains(flag)),
+                        "{theme} {w}x{h}: {flag} split: {warning_rows:?}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn address_breaks_keep_host_and_port_whole() {
+        let segments = |text: &str| {
+            let mut bounds = vec![0];
+            bounds.extend(address_breaks(text));
+            bounds.push(text.len());
+            bounds
+                .windows(2)
+                .map(|w| text[w[0]..w[1]].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            segments("http://[fd7a:115c::b57d]:9090/pair"),
+            ["http://", "[fd7a:115c::b57d]", ":9090/", "pair"]
+        );
+        assert_eq!(
+            segments("http://hud.example.test:9090/pair"),
+            ["http://", "hud.example.test", ":9090/", "pair"]
+        );
+        assert_eq!(segments("hud-example"), ["hud-example"]);
+        assert_eq!(
+            space_breaks("run  --allow-remote now"),
+            [5, 20],
+            "breaks start words; hyphens are not breaks"
+        );
     }
     #[test]
     fn system_card_toast_anchors_bottom_centre() {
