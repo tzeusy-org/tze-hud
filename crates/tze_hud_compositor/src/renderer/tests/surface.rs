@@ -259,6 +259,7 @@ async fn test_system_card_drawn_above_safe_mode_overlay_and_content() {
         title: "Pair an agent".into(),
         lines: vec!["482913".into()],
         host: None,
+        ..Default::default()
     }));
 
     let build = compositor.build_windowed_frame(&mut scene, 800, 600);

@@ -541,8 +541,9 @@ For owner-only system chrome, `--system-card examples/render_artifacts/fixtures/
 (or `pairing-card-warning.json` / `system-toast.json`) uses the same production
 startup and windowed GPU capture, directly setting the compositor model without
 starting pairing or publishing through an agent surface. The JSON contains
-`kind` (`pairing` or `toast`), `title`, `lines` and optional `host`; pairing lines
-are code, pairing URL, validity and then an actual firewall warning. Use only
+`kind` (`pairing` or `toast`), `title`, `lines` and optional `host`, `hint` and
+`controls` (`[{"id": "code"|"mcp"|"close", "hovered", "pressed", "copied"}]`);
+pairing lines are code, MCP URL, validity and then an actual firewall warning. Use only
 synthetic codes and example addresses/hosts. This is offline authoring evidence,
 not owner acceptance.
 

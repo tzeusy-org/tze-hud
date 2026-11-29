@@ -1583,7 +1583,7 @@ pub(super) fn end_os_mouse_capture() {
     }
 }
 
-fn left_mouse_button_is_physically_down() -> Option<bool> {
+pub(super) fn left_mouse_button_is_physically_down() -> Option<bool> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -2682,13 +2682,17 @@ impl WinitApp {
             // active notification edge indistinguishable from lost history.
             self.drain_chrome_capture_cancellation();
             let chrome_edge = ChromeAppEdge::begin(window_id, pressed);
-            if self.panel_left_button(pressed, secondary) {
+            // The pairing card draws in the final pass, so it hits first.
+            if self.system_card_button(button, pressed, secondary)
+                || self.panel_left_button(pressed, secondary)
+            {
                 return;
             }
             if !chrome_edge.retired() {
                 self.handle_left_button(pressed, window_id, secondary);
             }
-        } else if !self.panel_other_button(button, pressed, secondary)
+        } else if !self.system_card_button(button, pressed, secondary)
+            && !self.panel_other_button(button, pressed, secondary)
             && button == winit::event::MouseButton::Right
             && !pressed
         {

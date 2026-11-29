@@ -95,7 +95,10 @@ pub use control_panel::{
     PanelPart, PanelRect, PanelSection, PanelSpan, PanelTone, estimate_control_panel_geometry,
 };
 pub use focus_ring::{FocusRingOwner, FocusRingOwnerHandle};
-pub use system_card::{SystemCardKind, SystemCardModel};
+pub use system_card::{
+    SystemCardControl, SystemCardControlState, SystemCardGeometry, SystemCardKind, SystemCardModel,
+    estimate_system_card_geometry,
+};
 pub use text_fit::TextFitMeasurer;
 
 /// Shared single-slot handle carrying the tile whose resize-grip affordance the

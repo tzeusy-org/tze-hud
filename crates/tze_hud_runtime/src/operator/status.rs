@@ -618,6 +618,8 @@ impl StatusSource {
             "cursor": surfaces.cursor,
             "link_feedback": surfaces.link_feedback,
             "clipboard_writes": crate::clipboard::writes(),
+            // The pairing card's drawn controls and copy feedback, never its text.
+            "system_card": self.pairing.as_ref().map_or(Value::Null, |p| p.card_status()),
             "cpu_pct_2s": cpu_pct_2s,
             "cpu_pct_avg": cpu_pct_avg,
             // Outcome of the last update attempt: null, or {ok, sha, error}.

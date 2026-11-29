@@ -2156,7 +2156,7 @@ mod tests {
             .frame_state(crate::pairing::PairClock::wall_us(rig.clock.as_ref()));
         assert_eq!(
             eager.model.as_ref().unwrap().lines[1],
-            format!("http://{}/pair", addrs[0])
+            format!("http://{}/mcp", addrs[0])
         );
 
         let body = r#"{"jsonrpc":"2.0","method":"tools/list","params":{},"id":1}"#;
@@ -2266,7 +2266,16 @@ mod tests {
             .card
             .frame_state(crate::pairing::PairClock::wall_us(rig.clock.as_ref()));
         let mut expected = before;
-        expected.model.as_mut().unwrap().lines[1] = format!("http://{late}/pair");
+        let model = expected.model.as_mut().unwrap();
+        model.lines[1] = format!("http://{late}/mcp");
+        // PC-6: the late bind also adds the MCP row's Copy.
+        let copy = tze_hud_compositor::SystemCardControlState {
+            control: tze_hud_compositor::SystemCardControl::Mcp,
+            hovered: false,
+            pressed: false,
+            copied: None,
+        };
+        model.controls.insert(1, copy);
         assert_eq!(after, expected);
         assert_eq!(
             rig.pairing.code().unwrap(),

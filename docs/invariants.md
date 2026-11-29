@@ -171,6 +171,8 @@ Copy activation resolves the exact live card and button, then writes after
 releasing scene guards. It preserves the card and its expiry, queues no
 publisher input, and updates only finite owner-local feedback. Link and copy
 actions do not give a card question priority.
+The pairing card's Copy and × are owner-local chrome on release: they never
+take focus, reach an agent or the scene, and × closes only the code it shows.
 Full-text reveal follows the painted ellipsis geometry. It preserves card
 and button bounds, exposes no text in admin geometry, and arms a single
 dwell deadline only for a hovered eligible field.

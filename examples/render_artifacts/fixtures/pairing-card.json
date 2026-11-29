@@ -1,6 +1,8 @@
 {
   "kind": "pairing",
   "title": "Pair an agent",
-  "lines": ["482913", "http://192.0.2.10:9090/pair", "valid for 5 minutes"],
-  "host": "hud-example"
+  "lines": ["482913", "http://192.0.2.10:9090/mcp", "valid for 5 minutes"],
+  "host": "hud-example",
+  "hint": "Ctrl+Shift+F10: Connect an agent from the keyboard",
+  "controls": [{"id": "code"}, {"id": "mcp"}, {"id": "close"}]
 }

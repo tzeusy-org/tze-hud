@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tze_hud_compositor::widget::{WidgetRenderPlan, rasterize_widget_render_plan};
-use tze_hud_compositor::{CapturedFrame, Compositor, FrameTarget, SystemCardKind, SystemCardModel};
+use tze_hud_compositor::{
+    CapturedFrame, Compositor, FrameTarget, SystemCardControl, SystemCardControlState,
+    SystemCardKind, SystemCardModel,
+};
 use tze_hud_config::loader::TzeHudConfig;
 use tze_hud_config::raw::{RawConfig, RawDesignTokens};
 use tze_hud_config::themes::{DEFAULT_THEME, selected_theme_name};
@@ -420,6 +423,24 @@ struct CardFixture {
     title: String,
     lines: Vec<String>,
     host: Option<String>,
+    /// The pairing chord hint line.
+    #[serde(default)]
+    hint: Option<String>,
+    /// Pairing controls to draw (`code`, `mcp`, `close`) and their state.
+    #[serde(default)]
+    controls: Vec<ControlFixture>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlFixture {
+    id: String,
+    #[serde(default)]
+    hovered: bool,
+    #[serde(default)]
+    pressed: bool,
+    #[serde(default)]
+    copied: Option<bool>,
 }
 
 async fn render_fixture(args: &Args, raw: &RawConfig) -> Result<(CapturedFrame, Value)> {
@@ -448,6 +469,29 @@ async fn render_fixture(args: &Args, raw: &RawConfig) -> Result<(CapturedFrame, 
                 title: card.title,
                 lines: card.lines,
                 host: card.host,
+                hint: card.hint,
+                controls: card
+                    .controls
+                    .into_iter()
+                    .map(|c| {
+                        let control = match c.id.as_str() {
+                            "code" => SystemCardControl::Code,
+                            "mcp" => SystemCardControl::Mcp,
+                            "close" => SystemCardControl::Close,
+                            _ => {
+                                return Err(error(
+                                    "system-card control must be code, mcp or close",
+                                ));
+                            }
+                        };
+                        Ok(SystemCardControlState {
+                            control,
+                            hovered: c.hovered,
+                            pressed: c.pressed,
+                            copied: c.copied,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
             }),
         )
     } else {

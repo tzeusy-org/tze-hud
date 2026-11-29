@@ -339,6 +339,7 @@ async fn system_card_emits_draw_cmds_only_while_set() {
         title: "Pair an agent".into(),
         lines: vec!["482913".into()],
         host: None,
+        ..Default::default()
     };
     let display_card = card.clone();
 

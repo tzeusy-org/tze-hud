@@ -205,6 +205,7 @@ mod portal;
 mod press_guard;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod shell_presence;
+mod system_card_input;
 mod wake;
 mod widgets;
 mod window_go_to;
@@ -333,6 +334,8 @@ struct WindowedRuntimeState {
     /// Runtime system card / toast slot. Runtime-owned and never in the scene
     /// graph, so agents cannot observe it; setting it wakes the render loop.
     system_card: crate::shell::system_card::SystemCardHandle,
+    /// Pointer input on the pairing card: its press and the pairing it closes.
+    system_card_input: system_card_input::CardInput,
     /// Frame rate cap and zone outlines, changed live by the control panel.
     live: Arc<crate::launch::LiveSettings>,
     /// The control panel (`None` without a network runtime).
@@ -2080,6 +2083,11 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                             {
                                 panel.set_geometry(visit, generation, || geometry.clone());
                             }
+                            if let Some(generation) = card_frame.generation {
+                                let drawn =
+                                    compositor.system_card_geometry(surf_w as f32, surf_h as f32);
+                                system_card_for_compositor.set_geometry(generation, drawn);
+                            }
                             // Hit-region refresh + hit-test snapshot are still
                             // computed under the lock, from the geometry we are
                             // about to present (build already populated the
@@ -2505,7 +2513,8 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 if own_window {
                     self.observe_dock_cursor((x, y), window_id);
                 }
-                if self.panel_pointer_moved(secondary) {
+                if self.system_card_pointer_moved(secondary) || self.panel_pointer_moved(secondary)
+                {
                     self.update_overlay_cursor_hittest();
                     return;
                 }
@@ -2525,6 +2534,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 // CursorLeft after the new one's CursorMoved.
                 if self.state.cursor_window.is_none_or(|id| id == window_id) {
                     self.state.cursor_left_window = true;
+                    self.system_card_pointer_left();
                     if own_window {
                         self.dock_cursor_left(window_id);
                     }
@@ -3053,7 +3063,9 @@ impl WindowedRuntime {
                 sha,
                 crate::operator::status::build_label(),
                 Arc::clone(&quit),
-                Box::new(move |title| card.set(toast_now(title))),
+                Box::new(move |title| {
+                    card.set(toast_now(title));
+                }),
                 busy.clone(),
             ))
         });
@@ -3364,6 +3376,9 @@ impl WindowedRuntime {
             for (role, status) in outcomes {
                 crate::operator::status::set_hotkey(role, status);
             }
+            // A first-run pairing card was shown before the chords bound:
+            // redraw it so its hint names the chord now registered.
+            system_card.repaint();
             if let Some(thread) = thread {
                 let _ = hotkey_thread.set(thread);
             }
@@ -3407,6 +3422,10 @@ impl WindowedRuntime {
             active_tab_mirror,
             chrome_state,
             system_card,
+            system_card_input: system_card_input::CardInput {
+                pairing: pairing.clone(),
+                ..Default::default()
+            },
             live,
             pending_input_latency,
             frame_ready_rx,

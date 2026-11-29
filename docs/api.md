@@ -768,11 +768,18 @@ agents until one is paired.
   preserving its code and original expiration. The owner-only card and update
   toasts use semantic surface/type/outline tokens and rounded SDF geometry.
   The code uses the monospace display role with tracked three-digit groups
-  (the underlying six-digit value is unchanged), with pairing URL and optional local
+  (the underlying six-digit value is unchanged), with the agent's MCP URL
+  (`http://<addr>/mcp`, or "this machine, port 9090" before any bind) and optional local
   host metadata below it; an actual blocked firewall verdict adds caution text.
   The complete message fits within the display, including at increased UI scale.
-  The standalone card has no input controls: regeneration and closing remain in
-  the existing Connect card. System-card content never enters the scene graph
+  The standalone card's Copy buttons (on the code and on a bound MCP URL) write
+  that exact text on release, without taking focus, and show "Copied" or
+  "Copy failed" for `notification.copy.feedback.ms`; its × closes pairing for the
+  shown code (that code then answers `PAIRING_CLOSED`; cooldown is untouched).
+  The whole card absorbs presses on the primary display; toasts stay
+  click-through. A release acts only on the control and card it was pressed on.
+  The card never takes keys: its hint line names the bound pairing chord, the
+  keyboard route to Connect an agent. System-card content never enters the scene graph
   or MCP discovery/publication surfaces. Failed binds, interface removal
   and gRPC-only changes do not refresh that card. The agent trades it for a key:
 
@@ -985,8 +992,13 @@ agents until one is paired.
   successful owner-pressed Go to switches and remains readable during scene
   contention. These diagnostics are admin-only;
   MCP/gRPC responses and their token budgets are unchanged.
-  `clipboard_writes` monotonically counts HUD clipboard attempts for pairing
-  codes, OUTPUT text and copy actions. The non-Windows stub counts too.
+  `clipboard_writes` monotonically counts HUD clipboard attempts for the
+  Connect prompt, the pairing card's Copy buttons, OUTPUT text and notification
+  copy actions. The non-Windows stub counts too. `system_card` is the pairing
+  card or toast showing (else null): `{kind, generation, rect, controls, hint}`,
+  where `controls` maps `code`/`mcp`/`close` to `{rect, feedback}` in primary
+  scene pixels (`feedback` is `copied`, `copy_failed` or null) and `hint` says
+  whether the chord line shows. It never carries the code or URL text.
   `/admin/status` `displays` lists the overlaid monitors, primary first:
   `{key, name, x, y, width, height, primary, zones, window_state}` in scene pixels (the primary's
   top-left is 0,0; others may be negative) and the zones configured onto each.
