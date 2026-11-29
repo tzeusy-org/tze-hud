@@ -882,25 +882,39 @@ fn overlay_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
 fn native_overlay_window_state(
     hwnd: windows::Win32::Foundation::HWND,
 ) -> crate::operator::status::OverlayWindowState {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongW, IsIconic, IsWindowVisible, WS_EX_TOPMOST,
+        GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongW, IsIconic, IsWindowVisible,
+        WS_EX_TOPMOST,
     };
-    let mut cloaked = 0u32;
-    // SAFETY: the caller holds the window alive; the output buffer is a DWORD.
-    unsafe {
-        let cloak_result = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-        crate::operator::status::OverlayWindowState {
-            visible: IsWindowVisible(hwnd).as_bool(),
-            iconic: IsIconic(hwnd).as_bool(),
-            topmost: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0,
-            cloaked: cloak_result.ok().map(|()| cloaked != 0),
+    // SAFETY: the caller holds the window alive; other HWNDs are only read,
+    // and a window destroyed mid-walk reads as invisible or ends the walk.
+    let topmost = |hwnd| unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    let cloaked = |hwnd| {
+        let mut cloaked = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
         }
+        .ok()
+        .map(|()| cloaked != 0)
+    };
+    // The style bit alone can stay set after the window left the topmost band.
+    let above = std::iter::successors(Some(hwnd), |&w| unsafe { GetWindow(w, GW_HWNDPREV) }.ok());
+    let below_normal = above.skip(1).take(4096).any(|w: HWND| {
+        unsafe { IsWindowVisible(w) }.as_bool() && !topmost(w) && cloaked(w) != Some(true)
+    });
+    crate::operator::status::OverlayWindowState {
+        visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        iconic: unsafe { IsIconic(hwnd) }.as_bool(),
+        topmost: topmost(hwnd),
+        below_normal,
+        cloaked: cloaked(hwnd),
     }
 }
 
@@ -2064,13 +2078,16 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
         POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
         UnregisterPowerSettingNotification,
     };
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW,
         GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, MSG, PBT_APMRESUMEAUTOMATIC,
         PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, PostQuitMessage,
         RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_DESTROY, WM_DISPLAYCHANGE,
-        WM_POWERBROADCAST, WNDCLASSW, WS_OVERLAPPED,
+        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_UNLOCK,
     };
     use windows::core::w;
 
@@ -2119,7 +2136,8 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
         } else {
             false
         };
-        if msg == WM_DISPLAYCHANGE || resumed || display_on {
+        let unlocked = msg == WM_WTSSESSION_CHANGE && wparam.0 as u32 == WTS_SESSION_UNLOCK;
+        if msg == WM_DISPLAYCHANGE || resumed || display_on || unlocked {
             if let Some(watch) = watch {
                 watch.dirty.store(true, Ordering::Release);
                 (watch.wake)();
@@ -2184,6 +2202,11 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             if let Err(error) = &power_notification {
                 tracing::warn!(%error, "console display power notifications unavailable");
             }
+            // SAFETY: as above; the registration ends with this window.
+            let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
+            if let Err(error) = &session {
+                tracing::warn!(%error, "session unlock notifications unavailable");
+            }
             let mut msg = MSG::default();
             // SAFETY: valid out-pointer; 0 (WM_QUIT) or -1 (error) ends the loop.
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -2197,6 +2220,10 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             if let Ok(notification) = power_notification {
                 // SAFETY: registration belongs to this thread and is no longer used.
                 let _ = unsafe { UnregisterPowerSettingNotification(notification) };
+            }
+            if session.is_ok() {
+                // SAFETY: as above.
+                let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
             }
         });
     if let Err(error) = spawned {
@@ -2905,20 +2932,25 @@ mod tests {
             visible: true,
             iconic: false,
             topmost: true,
+            below_normal: false,
             cloaked: Some(false),
         };
-        for (visible, iconic, topmost, cloaked, expected) in [
-            (true, false, true, Some(false), false),
-            (false, false, true, Some(false), true),
-            (true, true, true, Some(false), true),
-            (true, false, false, Some(false), true),
-            (true, false, true, Some(true), true),
-            (true, false, true, None, false),
+        // The topmost style alone does not keep the overlay above ordinary
+        // windows; losing that band also queues a reassertion.
+        for (visible, iconic, topmost, below_normal, cloaked, expected) in [
+            (true, false, true, false, Some(false), false),
+            (false, false, true, false, Some(false), true),
+            (true, true, true, false, Some(false), true),
+            (true, false, false, false, Some(false), true),
+            (true, false, true, true, Some(false), true),
+            (true, false, true, false, Some(true), true),
+            (true, false, true, false, None, false),
         ] {
             let state = OverlayWindowState {
                 visible,
                 iconic,
                 topmost,
+                below_normal,
                 cloaked,
             };
             assert_eq!(state.needs_reassert(), expected, "{state:?}");
@@ -2926,7 +2958,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(healthy).unwrap(),
             serde_json::json!({
-                "visible": true, "iconic": false, "topmost": true, "cloaked": false,
+                "visible": true, "iconic": false, "topmost": true, "below_normal": false,
+                "cloaked": false,
             })
         );
         let sentinel_monitor = spec("DISPLAY9", -32000, -32000);

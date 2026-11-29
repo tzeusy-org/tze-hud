@@ -1004,12 +1004,14 @@ agents until one is paired.
   top-left is 0,0; others may be negative) and the zones configured onto each.
   `key` is the `[displays."<key>"]` key (see Configuration); `name` is the OS
   display name.
-  On Windows, `window_state` samples `{visible, iconic, topmost, cloaked}` from
-  the live HWND (`cloaked: null` if DWM cannot report it); the whole object is
-  `null` outside Windows or when the window is unavailable. Status preserves the
+  On Windows, `window_state` samples `{visible, iconic, topmost, below_normal,
+  cloaked}` from the live HWND (`cloaked: null` if DWM cannot report it); the
+  whole object is `null` outside Windows or when the window is unavailable.
+  `topmost` is the style bit; `below_normal` is the actual z-order: a visible,
+  uncloaked window without that style sits above the overlay. Status preserves the
   observed state and queues a no-activate visibility/topmost reassertion on the
-  window thread when it drifts. Display changes, system resume and console
-  display power-on also trigger that check; there is no per-frame polling.
+  window thread when it drifts. Display changes, system resume, console display
+  power-on and session unlock also trigger that check; there is no polling.
   Shell cloaking can remain after reassertion and is still reported. Confirm
   visibility on a virtual desktop by looking at the physical display. DWM
   cloaking, present counters and compositor screenshots are diagnostic signals.
