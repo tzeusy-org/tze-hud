@@ -288,6 +288,27 @@ impl SystemCardHandle {
         self.local().geometry = geometry.map(|geometry| (generation, geometry));
     }
 
+    /// Redraw the card (its chord hint is read per frame).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))] // global chords are Windows-only
+    pub(crate) fn repaint(&self) {
+        if self
+            .slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            self.render_wake.notify();
+        }
+    }
+
+    /// The control rect drawn for `generation`, if any.
+    pub(crate) fn control_rect(&self, generation: u64, control: Control) -> Option<PanelRect> {
+        let local = self.local();
+        let (_, geometry) = local.geometry.as_ref().filter(|(g, _)| *g == generation)?;
+        let (_, rect) = geometry.controls.iter().find(|(c, _)| *c == control)?;
+        Some(*rect)
+    }
+
     /// A pairing card is up: raw motion must flip capture on over it.
     pub(crate) fn shows_pairing(&self) -> bool {
         let slot = self.slot.read().unwrap_or_else(|e| e.into_inner());
@@ -535,6 +556,14 @@ mod tests {
         handle.clear();
         assert_eq!(wakes.load(Ordering::SeqCst), 6);
         assert_eq!(handle.frame_state(0).model, None);
+        handle.repaint();
+        handle.set(pairing_card());
+        handle.repaint();
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            8,
+            "a chord hint repaint only over a card"
+        );
     }
 
     /// The copied text comes only from the code slot and the MCP URL: digits

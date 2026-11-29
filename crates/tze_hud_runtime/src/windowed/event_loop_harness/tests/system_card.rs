@@ -135,8 +135,9 @@ fn pairing_card_copy_writes_the_clipboard_and_shows_feedback() {
     }
 }
 
-/// PC-5, PC-6: a release off the pressed control or on a new generation
-/// does nothing; an in-place refresh (a late bind) keeps the press.
+/// PC-5, PC-6, PC-11: a release off the pressed control or on a new
+/// generation does nothing; an in-place refresh (a late bind, or a firewall
+/// warning that moves the control) keeps the press.
 #[test]
 fn pairing_card_release_acts_only_on_the_pressed_control_and_generation() {
     let mut rig = rig();
@@ -150,6 +151,19 @@ fn pairing_card_release_acts_only_on_the_pressed_control_and_generation() {
     rig.draw();
     assert!(rig.edge(mcp, false));
     assert_eq!(rig.copied(), ["http://127.0.0.2:9090/mcp"]);
+
+    assert!(rig.edge(code, true));
+    let warned = |c: &SystemCard| {
+        let warning = Some("Windows Firewall blocks remote agents. ".repeat(6));
+        Some(SystemCard {
+            warning,
+            ..c.clone()
+        })
+    };
+    assert!(rig.pairing.card.transform_current(warned));
+    assert_ne!(rig.at(Control::Code), code, "the taller card moved Copy");
+    assert!(rig.edge(code, false));
+    assert_eq!(rig.copied(), ["111111"]);
 
     assert!(rig.edge(code, true));
     for _ in 0..crate::pairing::MAX_BAD_ATTEMPTS {
@@ -189,6 +203,17 @@ fn pairing_card_absorbs_presses_over_the_panel_and_toasts_pass_through() {
         "a body press never reaches what is under it"
     );
     assert!(rig.harness.app.system_card_captures_cursor());
+    let right = |rig: &mut Rig, at: (f32, f32), down: bool| {
+        (
+            rig.harness.app.state.cursor_x,
+            rig.harness.app.state.cursor_y,
+        ) = at;
+        rig.harness
+            .app
+            .system_card_button(MouseButton::Right, down, None)
+    };
+    assert!(right(&mut rig, body, true) && right(&mut rig, (0.0, 0.0), false));
+    assert!(!right(&mut rig, (0.0, 0.0), true), "off the card it passes");
     let code = rig.at(Control::Code);
     let window = winit::window::WindowId::dummy();
     (

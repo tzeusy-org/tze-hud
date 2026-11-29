@@ -5,19 +5,24 @@
 
 use std::sync::Arc;
 
-use tze_hud_compositor::SystemCardControl;
+use tze_hud_compositor::{PanelRect, SystemCardControl};
 use winit::event::MouseButton;
 
 use super::WinitApp;
-use super::lifecycle::{begin_os_mouse_capture, end_os_mouse_capture};
+use super::lifecycle::{
+    begin_os_mouse_capture, end_os_mouse_capture, left_mouse_button_is_physically_down,
+};
 use crate::shell::system_card::CardHit;
 
 #[derive(Default)]
 pub(super) struct CardInput {
     /// What × closes (`None` without an MCP listener).
     pub(super) pairing: Option<Arc<crate::pairing::Pairing>>,
-    /// The left press that began on the card; its release is the card's.
-    pub(super) press: Option<CardHit>,
+    /// The left press that began on the card, with its control's rect then;
+    /// its release is the card's.
+    pub(super) press: Option<(CardHit, Option<PanelRect>)>,
+    /// Other buttons pressed on the card; their releases are absorbed too.
+    pub(super) other: Vec<MouseButton>,
 }
 
 impl WinitApp {
@@ -46,6 +51,15 @@ impl WinitApp {
     /// Track hover; true when the pointer is over the card (the scene and
     /// the panel must not see the move).
     pub(super) fn system_card_pointer_moved(&mut self, secondary: Option<usize>) -> bool {
+        // A release lost to the OS (UAC, Ctrl+Alt+Del) must not leave the
+        // card capturing the whole display.
+        if self.state.system_card_input.press.is_some()
+            && left_mouse_button_is_physically_down() == Some(false)
+        {
+            self.state.system_card_input.press = None;
+            self.state.system_card.set_pressed(None);
+            end_os_mouse_capture();
+        }
         let hit = self.system_card_hit(secondary);
         self.state
             .system_card
@@ -67,26 +81,41 @@ impl WinitApp {
     ) -> bool {
         let hit = self.system_card_hit(secondary);
         if button != MouseButton::Left {
-            return hit.is_some();
+            let other = &mut self.state.system_card_input.other;
+            let held = other.contains(&button);
+            other.retain(|b| *b != button);
+            if pressed && hit.is_some() {
+                other.push(button);
+            }
+            return hit.is_some() || held;
         }
         if pressed {
             let Some(hit) = hit else {
                 return false;
             };
-            self.state.system_card_input.press = Some(hit);
+            let rect = hit.target().and_then(|(generation, control)| {
+                self.state.system_card.control_rect(generation, control)
+            });
+            self.state.system_card_input.press = Some((hit, rect));
             self.state.system_card.set_pressed(hit.target());
             if let Some(window) = self.state.window.as_ref() {
                 begin_os_mouse_capture(window);
             }
             return true;
         }
-        let Some(press) = self.state.system_card_input.press.take() else {
+        let Some((press, rect)) = self.state.system_card_input.press.take() else {
             return false;
         };
         self.state.system_card.set_pressed(None);
         end_os_mouse_capture();
+        // An in-place refresh (a late firewall warning) may move the control
+        // under a held press: its rect at press time still counts.
+        let (x, y) = (self.state.cursor_x, self.state.cursor_y);
+        let same_card = hit.is_some_and(|h| h.generation == press.generation);
+        let on_control = hit == Some(press) || rect.is_some_and(|r| r.contains(x, y));
         if let Some((generation, control)) = press.target()
-            && hit == Some(press)
+            && same_card
+            && on_control
         {
             self.activate_system_card_control(generation, control);
         }

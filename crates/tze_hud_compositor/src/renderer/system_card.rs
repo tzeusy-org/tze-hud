@@ -464,7 +464,7 @@ pub(super) fn system_card_layout(
                     }
                     first_row = false;
                     let copy = control.filter(|c| has(*c));
-                    let trailing = copy.map_or(0.0, |_| button_w + dp("space.s"));
+                    let trailing = copy.map_or(0.0, |_| button_w + dp("space.s") * 2.0);
                     let value_width = (inner - key_width - trailing).max(f32::EPSILON);
                     let (value, text) =
                         break_lines(fonts, value, text, value_width, &address_breaks(text));

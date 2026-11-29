@@ -2434,8 +2434,27 @@ def open_pairing_card(run: Run) -> None:
     ))
 
 
+def unpair_by_hand(run: Run, agent: str) -> None:
+    """Drop `[agents.<agent>]` from the run's agents.toml (the HUD reloads hand edits)."""
+    path = run.config_dir / "agents.toml"
+    kept, skipping = [], False
+    for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+        if line.startswith("["):
+            skipping = line.strip() in {f"[agents.{agent}]", f'[agents."{agent}"]'}
+        if not skipping:
+            kept.append(line)
+    path.write_text("".join(kept), encoding="utf-8")
+
+
 def scenario_pairing_card_copy(run: Run) -> None:
     """hud-h51u7.8.15: pairing card Copy code / MCP URL and x close, no focus taken (informational)."""
+    try:
+        pairing_card_copy(run)
+    finally:
+        unpair_by_hand(run, "gesture-pair")
+
+
+def pairing_card_copy(run: Run) -> None:
     foreground = WIN.foreground_pid()
     open_pairing_card(run)
 

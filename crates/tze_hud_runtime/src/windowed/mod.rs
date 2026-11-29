@@ -3376,6 +3376,9 @@ impl WindowedRuntime {
             for (role, status) in outcomes {
                 crate::operator::status::set_hotkey(role, status);
             }
+            // A first-run pairing card was shown before the chords bound:
+            // redraw it so its hint names the chord now registered.
+            system_card.repaint();
             if let Some(thread) = thread {
                 let _ = hotkey_thread.set(thread);
             }
@@ -3421,7 +3424,7 @@ impl WindowedRuntime {
             system_card,
             system_card_input: system_card_input::CardInput {
                 pairing: pairing.clone(),
-                press: None,
+                ..Default::default()
             },
             live,
             pending_input_latency,

@@ -1583,7 +1583,7 @@ pub(super) fn end_os_mouse_capture() {
     }
 }
 
-fn left_mouse_button_is_physically_down() -> Option<bool> {
+pub(super) fn left_mouse_button_is_physically_down() -> Option<bool> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};

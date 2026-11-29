@@ -617,7 +617,7 @@ impl Pairing {
             .is_some_and(|o| o.digits == code.as_bytes());
         if open {
             state.open = None;
-            drop(state);
+            // Under the state lock, so a code issued meanwhile keeps its card.
             self.card
                 .clear_kind(tze_hud_compositor::SystemCardKind::Pairing);
             tracing::info!("pairing card closed");
