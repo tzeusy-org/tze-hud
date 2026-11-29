@@ -832,7 +832,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     },
     CanonicalToken {
         key: "safe_mode.banner.height_px",
-        description: "Top banner bar height while safe mode is active (px)",
+        description: "Top banner bar height while safe mode is active (dp)",
         default_value: "8",
     },
     // Notification action buttons (docs/api.md notification `actions`).
