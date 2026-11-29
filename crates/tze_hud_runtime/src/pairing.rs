@@ -333,33 +333,14 @@ pub(crate) struct Reach {
     pub firewall: Option<crate::firewall::TailnetInbound>,
 }
 
-/// The pairing card's lines: code, address, validity, and (only when Windows
-/// Firewall blocks the tailnet address) one warning.
-fn pairing_lines(
-    code: &str,
-    address: String,
-    firewall: Option<&crate::firewall::TailnetInbound>,
-) -> Vec<String> {
-    let mut lines = vec![
-        code.to_owned(),
-        address,
-        format!("valid for {} minutes", CODE_TTL.as_secs() / 60),
-    ];
-    set_firewall_warning(&mut lines, firewall);
-    lines
-}
-
-fn set_firewall_warning(
-    lines: &mut Vec<String>,
-    firewall: Option<&crate::firewall::TailnetInbound>,
-) {
-    lines.truncate(3);
-    if firewall.is_some_and(crate::firewall::TailnetInbound::is_blocked) {
-        lines.push(format!(
-            "Windows Firewall blocks remote agents: {}",
-            crate::firewall::FIX_HINT
-        ));
-    }
+/// The card's warning, only when Windows Firewall blocks the tailnet address.
+fn firewall_warning(firewall: Option<&crate::firewall::TailnetInbound>) -> Option<String> {
+    firewall
+        .is_some_and(crate::firewall::TailnetInbound::is_blocked)
+        .then(|| {
+            let fix = crate::firewall::FIX_HINT;
+            format!("Windows Firewall blocks remote agents: {fix}")
+        })
 }
 
 impl std::fmt::Debug for Pairing {
@@ -394,6 +375,11 @@ impl Pairing {
             endpoint_seen: Mutex::default(),
             local_ips: crate::net_addrs::local_ips,
         }
+    }
+
+    /// `/admin/status` `system_card` (no code or URL text).
+    pub(crate) fn card_status(&self) -> serde_json::Value {
+        self.card.status_json()
     }
 
     pub(crate) fn firewall(&self) -> Arc<crate::firewall::FirewallProbe> {
@@ -442,24 +428,18 @@ impl Pairing {
         if self.in_panel.load(Ordering::Acquire) {
             return;
         }
-        let (endpoint, address) = {
-            let binds = self.binds.lock().unwrap_or_else(|e| e.into_inner());
-            let endpoint = Self::endpoint(&binds);
-            let address = endpoint.map_or_else(
-                || "this machine, port 9090".to_owned(),
-                |a| format!("http://{a}/pair"),
-            );
-            (endpoint, address)
-        };
+        let endpoint = Self::endpoint(&self.binds.lock().unwrap_or_else(|e| e.into_inner()));
         let on_tailnet =
             endpoint.is_some_and(|a| !crate::net_addrs::tailnet_addrs(&[a.ip()]).is_empty());
         // Never wait on the firewall here: use a fresh cached answer, else show
         // the card now and add the warning when the background check finishes.
         let known = on_tailnet.then(|| self.firewall.cached()).flatten();
-        let card = SystemCard {
+        let mut card = SystemCard {
             kind: tze_hud_compositor::SystemCardKind::Pairing,
             title: "Pair an agent".to_owned(),
-            lines: pairing_lines(&issued.code, address.clone(), known.as_ref()),
+            code: issued.code.clone(),
+            mcp_url: endpoint.map(|a| format!("http://{a}/mcp")),
+            warning: firewall_warning(known.as_ref()),
             // Named local identity only, no discovery or lookup in the render loop.
             host: std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -470,8 +450,9 @@ impl Pairing {
             // adjusted within the 5 minutes. The text is a fixed validity, not
             // a countdown (a countdown would redraw every second).
             expires_at_wall_us: Some(self.clock.wall_us() + CODE_TTL.as_micros() as u64),
+            ..SystemCard::default()
         };
-        self.card.set(card.clone());
+        card.generation = self.card.set(card.clone());
         self.warn_in_background(card, issued.expires_at, on_tailnet, known.is_none());
     }
 
@@ -513,9 +494,10 @@ impl Pairing {
                 {
                     return None;
                 }
-                let mut warned = current.clone();
-                set_firewall_warning(&mut warned.lines, Some(&verdict));
-                Some(warned)
+                Some(SystemCard {
+                    warning: firewall_warning(Some(&verdict)),
+                    ..current.clone()
+                })
             });
         }
     }
@@ -539,14 +521,12 @@ impl Pairing {
         };
         let on_tailnet = !crate::net_addrs::tailnet_addrs(&[endpoint.ip()]).is_empty();
         let known = on_tailnet.then(|| self.firewall.cached()).flatten();
-        let address = format!("http://{endpoint}/pair");
         let mut refreshed = None;
         self.card.transform_current(|current| {
             if self.in_panel.load(Ordering::Acquire)
                 || state.current_at(self.clock.now()).as_ref() != Some(&issued)
                 || current.kind != tze_hud_compositor::SystemCardKind::Pairing
-                || current.lines.len() < 3
-                || current.lines[0] != issued.code
+                || current.code != issued.code
                 || current
                     .expires_at_wall_us
                     .is_none_or(|at| at <= self.clock.wall_us())
@@ -554,11 +534,11 @@ impl Pairing {
                 return None;
             }
             let mut new = current.clone();
-            new.lines[1] = address;
+            new.mcp_url = Some(format!("http://{endpoint}/mcp"));
             // Keep an in-flight warning for the same address. A new address
             // uses the same cached/background policy as initial presentation.
-            if new.lines[1] != current.lines[1] || known.is_some() || !on_tailnet {
-                set_firewall_warning(&mut new.lines, known.as_ref());
+            if new.mcp_url != current.mcp_url || known.is_some() || !on_tailnet {
+                new.warning = firewall_warning(known.as_ref());
             }
             if new == *current {
                 return None;
@@ -624,6 +604,25 @@ impl Pairing {
     /// The copied code stays valid and still cannot grant admin.
     pub(crate) fn leave_panel(&self) {
         self.in_panel.store(false, Ordering::Release);
+    }
+
+    /// The owner closed the card showing `code` (its ×): spend that code if
+    /// it is still the open one and clear the card. A newer code stays open,
+    /// and cooldown and regeneration counts never change.
+    pub(crate) fn close_if_current(&self, code: &str) -> bool {
+        let mut state = self.lock();
+        let open = state
+            .open
+            .as_ref()
+            .is_some_and(|o| o.digits == code.as_bytes());
+        if open {
+            state.open = None;
+            drop(state);
+            self.card
+                .clear_kind(tze_hud_compositor::SystemCardKind::Pairing);
+            tracing::info!("pairing card closed");
+        }
+        open
     }
 
     /// The code that can be redeemed now and how long it has left, or `Err`
@@ -1044,27 +1043,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn firewall_warning_line_only_when_blocked() {
+    fn firewall_warning_only_when_blocked() {
         use crate::firewall::{BlockReason, TailnetInbound};
-        let lines = |f: Option<&TailnetInbound>| pairing_lines("111111", "http://x/pair".into(), f);
         let blocked = TailnetInbound::Blocked {
             reason: BlockReason::NoAllowRule,
             rule: None,
         };
-        assert_eq!(lines(None).len(), 3);
+        let warned = firewall_warning(Some(&blocked)).unwrap();
+        for part in [
+            "Windows Firewall",
+            crate::firewall::FIX_HINT,
+            "--allow-remote",
+        ] {
+            assert!(warned.contains(part), "{part}");
+        }
         for quiet in [
             TailnetInbound::Allowed,
             TailnetInbound::NotApplicable,
             TailnetInbound::Unknown { error: "e".into() },
         ] {
-            assert_eq!(lines(Some(&quiet)).len(), 3, "{quiet:?}");
+            assert_eq!(firewall_warning(Some(&quiet)), None, "{quiet:?}");
         }
-        let warned = lines(Some(&blocked));
-        assert_eq!(warned.len(), 4);
-        assert!(warned[3].contains("Windows Firewall"));
-        assert!(warned[3].contains(crate::firewall::FIX_HINT));
-        assert!(warned[3].contains("--allow-remote"));
-        assert_eq!(warned[..3], lines(None)[..]);
+        assert_eq!(firewall_warning(None), None);
     }
 
     #[test]
@@ -1107,7 +1107,7 @@ pub(crate) mod tests {
             let refreshed = background.card.frame_state(background.clock.wall_us());
             assert_eq!(
                 refreshed.model.as_ref().unwrap().lines[1],
-                "http://100.100.1.3:9090/pair"
+                "http://100.100.1.3:9090/mcp"
             );
             assert_eq!(refreshed.model.as_ref().unwrap().lines.len(), 4);
             assert_eq!(refreshed.wake_at_wall_us, original.wake_at_wall_us);
@@ -1173,9 +1173,10 @@ pub(crate) mod tests {
                     rig.pairing.refresh_open_system_card();
                 }
                 "code" => rig.pairing.open(),
-                "toast" => rig
-                    .card
-                    .set(SystemCard::toast("Updated", rig.clock.wall_us())),
+                "toast" => {
+                    rig.card
+                        .set(SystemCard::toast("Updated", rig.clock.wall_us()));
+                }
                 "clear" => rig.card.clear(),
                 "wall-expiry" => {
                     rig.clock
@@ -1264,7 +1265,7 @@ pub(crate) mod tests {
         let (kind, lines) = card_lines(&rig).expect("card while pairing");
         assert_eq!(kind, SystemCardKind::Pairing);
         assert_eq!(lines[0], "111111");
-        assert_eq!(lines[1], "http://100.100.1.2:9090/pair");
+        assert_eq!(lines[1], "http://100.100.1.2:9090/mcp");
 
         let ok = rig.pairing.pair(&pair_body("claude", "111111", false));
         assert_eq!(ok.status, 200);
@@ -1548,7 +1549,7 @@ pub(crate) mod tests {
             .insert(0, "[::1]:9090".parse().unwrap());
         rig.pairing.refresh_open_system_card();
         assert_eq!(card_lines(&rig).unwrap().1[0], "222222");
-        assert_eq!(card_lines(&rig).unwrap().1[1], "http://[::1]:9090/pair");
+        assert_eq!(card_lines(&rig).unwrap().1[1], "http://[::1]:9090/mcp");
         for _ in 0..MAX_BAD_ATTEMPTS * 2 {
             rig.pairing.pair(&pair_body("claude", "000000", false));
         }
@@ -1566,6 +1567,40 @@ pub(crate) mod tests {
         assert!(card_lines(&rig).is_none());
         rig.pairing.open();
         assert_eq!(rig.pairing.code().unwrap().0, "444444");
+    }
+
+    /// PC-6, PC-10: the MCP Copy appears with a late bind; × closes only the
+    /// code it shows and never touches the cooldown counters.
+    #[test]
+    fn close_spends_only_the_shown_code_and_a_late_bind_adds_mcp_copy() {
+        use tze_hud_compositor::SystemCardControl as Control;
+        let rig = rig();
+        rig.pairing.binds.lock().unwrap().clear();
+        rig.pairing.open();
+        let generation = || {
+            rig.card
+                .frame_state(rig.clock.wall_us())
+                .generation
+                .unwrap()
+        };
+        assert_eq!(rig.card.copy_text(generation(), Control::Mcp), None);
+        *rig.pairing.binds.lock().unwrap() = vec!["100.100.1.2:9090".parse().unwrap()];
+        rig.pairing.refresh_open_system_card();
+        let url = rig.card.copy_text(generation(), Control::Mcp);
+        assert_eq!(url.as_deref(), Some("http://100.100.1.2:9090/mcp"));
+        rig.pairing.pair(&pair_body("claude", "000000", false));
+        let counters = |s: &PairingState| (s.regenerations, s.cooldown_until);
+        let before = counters(&rig.pairing.lock());
+        assert!(!rig.pairing.close_if_current("999999"), "another code");
+        assert!(rig.pairing.is_open());
+        assert!(rig.pairing.close_if_current("111111"));
+        assert!(card_lines(&rig).is_none() && !rig.pairing.is_open());
+        assert_eq!(counters(&rig.pairing.lock()), before);
+        let closed = rig.pairing.pair(&pair_body("claude", "111111", false));
+        assert_eq!(closed.status, 403);
+        assert!(String::from_utf8_lossy(&closed.body).contains("PAIRING_CLOSED"));
+        rig.pairing.open();
+        assert_eq!(rig.pairing.code().unwrap().0, "222222");
     }
 
     #[test]

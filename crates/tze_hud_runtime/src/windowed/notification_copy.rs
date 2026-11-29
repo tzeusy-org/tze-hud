@@ -1,4 +1,5 @@
-//! Owner-local clipboard writes for notification actions.
+//! Owner-local clipboard writes for notification actions (the pairing card's
+//! Copy shares the write and the feedback hold).
 
 use std::time::{Duration, Instant};
 
@@ -22,12 +23,7 @@ impl WinitApp {
         text: &str,
     ) {
         let succeeded = (self.state.notification_clipboard.write)(text).is_ok();
-        let hold = self
-            .state
-            .global_tokens
-            .get("notification.copy.feedback.ms")
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .unwrap_or(1200);
+        let hold = self.copy_feedback_hold_ms();
         self.state.copy_feedback = Some(CopyFeedback {
             result: NotificationCopyFeedback {
                 publication_id,
@@ -39,6 +35,15 @@ impl WinitApp {
         self.state
             .wake
             .mark_main_work_pending(RuntimeWakeupSource::SceneChange);
+    }
+
+    /// How long a copy's "Copied" / "Copy failed" label holds.
+    pub(super) fn copy_feedback_hold_ms(&self) -> u32 {
+        self.state
+            .global_tokens
+            .get("notification.copy.feedback.ms")
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(1200)
     }
 
     pub(super) fn settle_copy_feedback(&mut self, now: Instant) -> bool {

@@ -29,8 +29,9 @@ pub use renderer::{
     LocalComposerState, LocalComposerStateHandle, PanelBadge, PanelBody, PanelCaret, PanelChip,
     PanelConnect, PanelControl, PanelFocus, PanelHit, PanelHitTarget, PanelItem, PanelNotice,
     PanelPart, PanelRect, PanelSection, PanelSpan, PanelTone, ResizeGripHoverHandle,
-    SystemCardKind, SystemCardModel, TextFitMeasurer, TileCloseHoverHandle,
-    estimate_control_panel_geometry,
+    SystemCardControl, SystemCardControlState, SystemCardGeometry, SystemCardKind, SystemCardModel,
+    TextFitMeasurer, TileCloseHoverHandle, estimate_control_panel_geometry,
+    estimate_system_card_geometry,
 };
 pub use surface::{CompositorSurface, HeadlessSurface, SurfaceFactory, WindowSurface};
 pub use text::{TextItem, markdown_node_tail_cursor_color};

@@ -201,6 +201,7 @@ async fn secondary_panel_draws_at_its_scale_and_leaves_pairing_on_primary() {
         title: "Pair an agent".into(),
         lines: vec!["482913".into()],
         host: None,
+        ..Default::default()
     }));
 
     let render = |compositor: &mut Compositor,
@@ -237,6 +238,16 @@ async fn secondary_panel_draws_at_its_scale_and_leaves_pairing_on_primary() {
         render(&mut compositor, &open, &primary, &primary_surface),
         primary_pairing
     );
+    // The card still hits on the primary; under a primary panel it is not
+    // drawn, so it captures nothing (hit geometry = drawn geometry).
+    assert!(
+        compositor
+            .system_card_geometry(w as f32, h as f32)
+            .is_some()
+    );
+    compositor.set_control_panel(Some(panel()));
+    assert_eq!(compositor.system_card_geometry(w as f32, h as f32), None);
+    compositor.set_control_panel_on_display(Some(panel()), Some("DISPLAY3".into()));
     assert_ne!(
         render(&mut compositor, &open, &side, &side_surface),
         side_clear
@@ -479,6 +490,7 @@ async fn capture_leaves_the_closed_notice_out() {
         title: "Pair an agent".into(),
         lines: vec!["482913".into()],
         host: None,
+        ..Default::default()
     };
     assert!(compositor.set_closed_notice(None));
     compositor.set_system_card(Some(card));

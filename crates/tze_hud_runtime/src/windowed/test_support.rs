@@ -263,6 +263,7 @@ pub(super) fn make_windowed_keyboard_test_app(
         active_tab_mirror,
         chrome_state: Arc::new(std::sync::RwLock::new(crate::shell::ChromeState::new())),
         system_card: crate::shell::system_card::SystemCardHandle::default(),
+        system_card_input: Default::default(),
         live: Arc::new(crate::launch::LiveSettings::new(
             60,
             false,

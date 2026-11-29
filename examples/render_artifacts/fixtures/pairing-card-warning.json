@@ -1,6 +1,8 @@
 {
   "kind": "pairing",
   "title": "Pair an agent",
-  "lines": ["482913", "http://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b57d]:9090/pair", "valid for 5 minutes", "Windows Firewall blocks remote agents: run tze_hud.exe --allow-remote with the same --mcp-port/--grpc-port overrides as the HUD"],
-  "host": "hud-example"
+  "lines": ["482913", "http://[fd7a:115c:a1e0:ab12:4843:cd96:6258:b57d]:9090/mcp", "valid for 5 minutes", "Windows Firewall blocks remote agents: run tze_hud.exe --allow-remote with the same --mcp-port/--grpc-port overrides as the HUD"],
+  "host": "hud-example",
+  "hint": "Ctrl+Shift+F10: Connect an agent from the keyboard",
+  "controls": [{"id": "code", "copied": true}, {"id": "mcp", "hovered": true}, {"id": "close"}]
 }

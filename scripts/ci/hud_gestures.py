@@ -201,10 +201,14 @@ def resolve_target(status: dict, target: str) -> tuple[int, int]:
     """Centre of a reported portal pane, card control, or widget hover target.
 
     Card targets are `zone:<name>/<key>/<index|close|goto>`; widget targets are
-    `widget:<instance>/hover`. No geometry is inferred from pixels or layout.
+    `widget:<instance>/hover`; pairing-card targets are `system-card/<code|mcp|close>`.
+    No geometry is inferred from pixels or layout.
     """
     surface, _, pane = target.partition("/")
-    if surface.startswith("zone:"):
+    if surface == "system-card":
+        card = status.get("system_card") or {}
+        rect = ((card.get("controls") or {}).get(pane) or {}).get("rect")
+    elif surface.startswith("zone:"):
         key, sep, control = pane.rpartition("/")
         if not sep:
             key, control = pane, ""
@@ -2411,6 +2415,67 @@ def scenario_card_copy(run: Run) -> None:
         raise ScenarioFailed("copy queues no agent input", {"items": items})
 
 
+def pair_request(run: Run, code: str) -> tuple[int, dict]:
+    """POST /pair for a throwaway agent; the body and code are never logged."""
+    body = json.dumps({"agent": "gesture-pair", "code": code}).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{run.port}/pair", data=body, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read() or b"{}")
+
+
+def open_pairing_card(run: Run) -> None:
+    subprocess.run([str(run.exe), "--pair"], check=True, capture_output=True, timeout=20)
+    run.expect("the pairing card with its Copy and close controls", lambda st: (
+        (card := st.get("system_card")) and card["kind"] == "pairing"
+        and set(card.get("controls") or {}) >= {"code", "mcp", "close"}
+    ))
+
+
+def scenario_pairing_card_copy(run: Run) -> None:
+    """hud-h51u7.8.15: pairing card Copy code / MCP URL and x close, no focus taken (informational)."""
+    foreground = WIN.foreground_pid()
+    open_pairing_card(run)
+
+    def copy(control: str) -> str:
+        writes = run.status()["clipboard_writes"]
+        run.click(f"system-card/{control}")
+        run.expect(f"{control} copied, the card stays", lambda st: (
+            st["clipboard_writes"] == writes + 1
+            and (st.get("system_card") or {}).get("kind") == "pairing"
+            and st["system_card"]["controls"][control]["feedback"] == "copied"
+        ))
+        if WIN.foreground_pid() != foreground:
+            raise ScenarioFailed("Copy takes no focus", {"foreground_pid": WIN.foreground_pid()})
+        return WIN.clipboard_text() or ""
+
+    code = copy("code")  # held in memory only, never printed
+    if not re.fullmatch(r"[0-9]{6}", code):
+        raise ScenarioFailed("the clipboard holds six digits", {"length": len(code)})
+    mcp = copy("mcp")
+    status, reply = pair_request(run, code)
+    if status != 200 or reply.get("mcp") != mcp:
+        raise ScenarioFailed("the copied code pairs and the copied URL is its mcp",
+                             {"status": status, "mcp_matches": reply.get("mcp") == mcp})
+    run.step("ok copied code paired; copied MCP URL matched")
+
+    open_pairing_card(run)
+    code = copy("code")
+    run.click("system-card/close")
+    run.expect("x closes the card", lambda st: st.get("system_card") is None
+               or st["system_card"]["kind"] != "pairing")
+    status, reply = pair_request(run, code)
+    if status != 403 or reply.get("code") != "PAIRING_CLOSED":
+        raise ScenarioFailed("a closed code answers PAIRING_CLOSED", {"status": status, "code": reply.get("code")})
+    if WIN.foreground_pid() != foreground:
+        raise ScenarioFailed("x takes no focus", {"foreground_pid": WIN.foreground_pid()})
+    run.snapshot("pairing-card-copy.closed")
+    if items := run.inputs(wait_ms=250):
+        raise ScenarioFailed("the pairing card queues no agent input", {"items": items})
+
+
 def scenario_card_reply(run: Run) -> None:
     """R11.2 S1: the on-card reply field sends the typed line once."""
     key, action, text = "gesture-card-reply", "use-database", "use the staging DB"
@@ -3993,7 +4058,7 @@ def overlay_shell_desktop_probe(run: Run, card_key: str, original_editor: int, o
 
 # Windows only: they need Win32 foreground/edit-control access or global hotkeys.
 OVERLAY_SCENARIOS = ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell")
-TIER_W_ONLY = {*OVERLAY_SCENARIOS, "no-focus-steal", "safe-mode", "capture-exclusion"}
+TIER_W_ONLY = {*OVERLAY_SCENARIOS, "no-focus-steal", "safe-mode", "capture-exclusion", "pairing-card-copy"}
 
 SCENARIOS: dict[str, Callable[[Run], None]] = {
     "output-anchor": scenario_output_anchor,          # 1
@@ -4014,6 +4079,7 @@ SCENARIOS: dict[str, Callable[[Run], None]] = {
     "press-hold": scenario_press_hold,
     "card-link": scenario_card_link,
     "card-copy": scenario_card_copy,
+    "pairing-card-copy": scenario_pairing_card_copy,  # tier W, informational
     "card-reply": scenario_card_reply,
     "card-reveal": scenario_card_reveal,
     "stack-trim": scenario_stack_trim,

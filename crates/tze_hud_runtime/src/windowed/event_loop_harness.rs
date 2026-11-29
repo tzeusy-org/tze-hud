@@ -112,6 +112,7 @@ impl WindowedRuntimeState {
             active_tab_mirror,
             chrome_state: Arc::new(std::sync::RwLock::new(crate::shell::ChromeState::new())),
             system_card: crate::shell::system_card::SystemCardHandle::default(),
+            system_card_input: Default::default(),
             live: Arc::new(crate::launch::LiveSettings::new(
                 60,
                 false,
@@ -1556,6 +1557,7 @@ mod tests {
     mod press_guard;
     mod press_hold;
     mod question_displays;
+    mod system_card;
     use tze_hud_input::{KeyboardModifiers, RawCharacterEvent, RawKeyDownEvent, RawKeyUpEvent};
     use tze_hud_scene::MonoUs;
 

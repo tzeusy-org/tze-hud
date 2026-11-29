@@ -387,7 +387,8 @@ impl WinitApp {
             .state
             .control_panel
             .as_ref()
-            .is_some_and(|panel| panel.is_open());
+            .is_some_and(|panel| panel.is_open())
+            || self.state.system_card.shows_pairing();
         let overlay = self.state.effective_mode == WindowMode::Overlay;
         let passive = cfg!(target_os = "windows") && snapshot.dock_passive_column.is_some();
         wake::cursor_entry_armed(
@@ -469,6 +470,7 @@ impl WinitApp {
                 &self.state.hit_regions,
             ) || self.cursor_over_focused_portal_affordance()
                 || self.panel_captures_cursor()
+                || self.system_card_captures_cursor()
                 || self
                     .state
                     .pipeline
@@ -558,6 +560,7 @@ impl WinitApp {
         ) || self.state.left_button_down
             || self.cursor_over_focused_portal_affordance()
             || self.panel_captures_cursor()
+            || self.system_card_captures_cursor()
             || self
                 .state
                 .pipeline
@@ -670,15 +673,19 @@ impl WinitApp {
         pointer_over_portal_affordance(focused_portal, x, y, affordance_px, over_drag_handle)
     }
 
-    /// A primary press at `(x, y)` would act on a HUD control: the open panel
-    /// answers for its own area, the last frame's controls elsewhere.
+    /// A primary press at `(x, y)` would act on a HUD control: the pairing
+    /// card, then the open panel, answer for their own areas, the last
+    /// frame's controls elsewhere.
     fn pointer_over_pressable(&self, x: f32, y: f32) -> bool {
-        self.panel_pressable_at_cursor().unwrap_or_else(|| {
-            self.state
-                .pressable_regions
-                .iter()
-                .any(|r| r.contains(x, y))
-        })
+        let owned = self.system_card_pressable_at_cursor();
+        owned
+            .or_else(|| self.panel_pressable_at_cursor())
+            .unwrap_or_else(|| {
+                self.state
+                    .pressable_regions
+                    .iter()
+                    .any(|r| r.contains(x, y))
+            })
     }
 
     /// Update the OS cursor shape to reflect the portal resize/move affordance
