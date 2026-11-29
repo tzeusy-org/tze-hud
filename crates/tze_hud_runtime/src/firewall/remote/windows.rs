@@ -14,6 +14,7 @@ use ::windows::Win32::Storage::FileSystem::*;
 use ::windows::Win32::System::Com::*;
 use ::windows::Win32::System::Environment::ExpandEnvironmentStringsForUserW;
 use ::windows::Win32::System::Ole::*;
+use ::windows::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use ::windows::Win32::System::Threading::*;
 use ::windows::Win32::System::Variant::{VT_ARRAY, VT_BSTR, VT_DISPATCH, VT_EMPTY, VT_VARIANT};
 use ::windows::Win32::UI::Shell::*;
@@ -28,7 +29,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
 const MAX_FILE: u64 = 16 * 1024 * 1024;
-const ADMIN_ACL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+// Files only: inheritance flags would be meaningless on a file ACE.
+const ADMIN_ACL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 fn failure(context: &str, error: impl std::fmt::Display) -> String {
     format!("{context}: {error}")
@@ -652,22 +654,58 @@ impl Descriptor {
         }
     }
 }
-fn descriptor_text(descriptor: PSECURITY_DESCRIPTOR) -> Result<String, String> {
-    let mut text = PWSTR::null();
+/// Owner SID, DACL protection, then each ACE's type, flags, SID and mask: what
+/// decides access, independent of SDDL spelling. Windows stores an explicit
+/// ACE's generic rights mapped (`GRGX` reads back as `0x1200a9`), so map both.
+type AccessKey = (Vec<u8>, bool, Vec<(u8, u8, Vec<u8>, u32)>);
+fn access_key(descriptor: PSECURITY_DESCRIPTOR) -> Result<AccessKey, String> {
+    let fail = |e| failure("descriptor verification", e);
+    // SAFETY: each SID lives inside the descriptor, valid for this call.
+    let sid = |sid: PSID| unsafe {
+        std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize).to_vec()
+    };
+    let (mut owner, mut defaulted, mut present) = (PSID::default(), BOOL(0), BOOL(0));
+    let (mut control, mut revision, mut dacl) = (0, 0, std::ptr::null_mut());
     unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            SDDL_REVISION_1,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut text,
-            None,
-        )
+        GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted).map_err(fail)?;
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision).map_err(fail)?;
+        GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            .map_err(fail)?;
     }
-    .map_err(|e| failure("descriptor verification", e))?;
-    let _memory = LocalAllocation(text.0.cast());
-    unsafe { text.to_string() }.map_err(|e| failure("descriptor text", e))
+    // No owner, or a missing/NULL DACL (full access), is never the helper's.
+    if owner.0.is_null() || !present.as_bool() || dacl.is_null() {
+        return Ok((Vec::new(), false, Vec::new()));
+    }
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ.0,
+        GenericWrite: FILE_GENERIC_WRITE.0,
+        GenericExecute: FILE_GENERIC_EXECUTE.0,
+        GenericAll: FILE_ALL_ACCESS.0,
+    };
+    let mut aces = Vec::new();
+    for index in 0..unsafe { (*dacl).AceCount } {
+        let mut entry = std::ptr::null_mut();
+        unsafe { GetAce(dacl, index.into(), &mut entry) }.map_err(fail)?;
+        // SAFETY: GetAce returned an ACE inside the DACL. Allow and deny ACEs
+        // share ACCESS_ALLOWED_ACE's layout; other types keep only the header.
+        let header = unsafe { *entry.cast::<ACE_HEADER>() };
+        let (mut mask, mut trustee) = (0, Vec::new());
+        if matches!(
+            u32::from(header.AceType),
+            ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE
+        ) {
+            let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+            mask = unsafe { (*ace).Mask };
+            unsafe { MapGenericMask(&mut mask, &mapping) };
+            trustee = sid(PSID(
+                unsafe { std::ptr::addr_of_mut!((*ace).SidStart) }.cast(),
+            ));
+        }
+        aces.push((header.AceType, header.AceFlags, trustee, mask));
+    }
+    Ok((sid(owner), control & SE_DACL_PROTECTED.0 != 0, aces))
 }
-fn verify_file(file: &File, sddl: &str) -> Result<(), String> {
+fn verify_file(file: &File, path: &Path, sddl: &str) -> Result<(), String> {
     let handle = HANDLE(file.as_raw_handle());
     let mut attributes = FILE_ATTRIBUTE_TAG_INFO::default();
     unsafe {
@@ -698,13 +736,14 @@ fn verify_file(file: &File, sddl: &str) -> Result<(), String> {
     .ok()
     .map_err(|e| failure("protected file owner/DACL", e))?;
     let _memory = LocalAllocation(descriptor.0);
-    // Compare normalized native descriptors, including the protected DACL flag.
     // Foreign or edited ACLs are refused rather than repaired in place.
-    let normalized = |text: String| text.replace("D:PAI", "D:P").replace("D:PAR", "D:P");
-    if normalized(descriptor_text(descriptor)?)
-        != normalized(descriptor_text(Descriptor::new(sddl)?.pointer())?)
-    {
-        return Err("helper path has foreign owner/DACL; no policy changes".into());
+    if access_key(descriptor)? != access_key(Descriptor::new(sddl)?.pointer())? {
+        return Err(format!(
+            "{} has an owner or ACL this helper did not set; no policy changes. \
+             The helper never repairs it: as an administrator, rename it aside \
+             (keep any journal inside) and rerun; the helper recreates it",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -716,7 +755,7 @@ fn open_file(
     directory: bool,
     share: FILE_SHARE_MODE,
 ) -> Result<File, String> {
-    let path = path_wide(path)?;
+    let raw = path_wide(path)?;
     let descriptor = Descriptor::new(sddl)?;
     let attributes = descriptor.attributes();
     let flags = FILE_FLAG_OPEN_REPARSE_POINT
@@ -727,7 +766,7 @@ fn open_file(
         };
     let handle = unsafe {
         CreateFileW(
-            PCWSTR(path.as_ptr()),
+            PCWSTR(raw.as_ptr()),
             access | READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0,
             share,
             Some(&attributes),
@@ -739,7 +778,7 @@ fn open_file(
     .map_err(|e| failure("protected helper file", e))?;
     // SAFETY: CreateFileW returned one owned handle, now transferred to File.
     let file = unsafe { File::from_raw_handle(handle.0) };
-    verify_file(&file, sddl)?;
+    verify_file(&file, path, sddl)?;
     Ok(file)
 }
 struct Root {
@@ -780,30 +819,32 @@ fn protected_root(create: bool) -> Result<Root, String> {
     let mut directories = vec![base];
     for component in ["tze_hud", "firewall"] {
         path.push(component);
-        if create {
-            let raw = path_wide(&path)?;
-            let descriptor = Descriptor::new(DIRECTORY_ACL)?;
-            let attributes = descriptor.attributes();
-            if let Err(error) = unsafe { CreateDirectoryW(PCWSTR(raw.as_ptr()), Some(&attributes)) }
-            {
-                if error.code() != ::windows::core::HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) {
-                    return Err(failure("protected helper directory", error));
-                }
-            }
-        }
-        directories.push(open_file(
-            &path,
-            FILE_GENERIC_READ.0,
-            OPEN_EXISTING,
-            DIRECTORY_ACL,
-            true,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-        )?);
+        directories.push(protected_directory(&path, DIRECTORY_ACL, create)?);
     }
     Ok(Root {
         path,
         _directories: directories,
     })
+}
+fn protected_directory(path: &Path, sddl: &str, create: bool) -> Result<File, String> {
+    if create {
+        let raw = path_wide(path)?;
+        let descriptor = Descriptor::new(sddl)?;
+        let attributes = descriptor.attributes();
+        if let Err(error) = unsafe { CreateDirectoryW(PCWSTR(raw.as_ptr()), Some(&attributes)) } {
+            if error.code() != ::windows::core::HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) {
+                return Err(failure("protected helper directory", error));
+            }
+        }
+    }
+    open_file(
+        path,
+        FILE_GENERIC_READ.0,
+        OPEN_EXISTING,
+        sddl,
+        true,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
 }
 fn bounded_read(mut file: &File) -> Result<Vec<u8>, String> {
     if file
@@ -1581,7 +1622,7 @@ fn cleanup_orphan_results(root: &Root, current_nonce: &str) {
         if report.version != VERSION
             || report.request.nonce != nonce
             || report.request.validate().is_err()
-            || verify_file(&file, &result_acl(&report.original_sid)).is_err()
+            || verify_file(&file, &entry.path(), &result_acl(&report.original_sid)).is_err()
         {
             continue;
         }
@@ -1611,6 +1652,26 @@ fn cleanup_orphan_results(root: &Root, current_nonce: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_helper_directory_and_file_verify_their_own_acl() {
+        // Windows stores the directory's GRGX ACE as 0x1200a9, which the old
+        // text comparison refused on every fresh root. The runner's own SID
+        // stands in for BA so no elevation is needed.
+        let sid = token_sid(token(unsafe { GetCurrentProcess() }).unwrap().0).unwrap();
+        let owned = |template: &str| template.replace("BA", &sid);
+        let temp = std::env::temp_dir();
+        let path = temp.join(format!("tze_hud-acl-{}", nonce().unwrap()));
+        let dir = protected_directory(&path, &owned(DIRECTORY_ACL), true);
+        let written = (dir.as_ref().map_err(Clone::clone))
+            .and_then(|_| atomic_write(&path.join("j.json"), b"{}", &owned(ADMIN_ACL)));
+        drop(dir);
+        let _ = std::fs::remove_dir_all(&path);
+        assert_eq!(written, Ok(()));
+        // An inherited, unprotected ACL is refused, naming the path.
+        let foreign = protected_directory(&temp, &owned(DIRECTORY_ACL), false).unwrap_err();
+        assert!(foreign.contains(&temp.display().to_string()), "{foreign}");
+    }
 
     #[test]
     fn rule_backup_roundtrips_through_windows_com() {
