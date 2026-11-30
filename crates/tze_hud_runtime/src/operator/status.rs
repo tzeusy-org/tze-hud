@@ -225,6 +225,9 @@ pub(crate) struct OverlayWindowState {
     pub visible: bool,
     pub iconic: bool,
     pub topmost: bool,
+    /// A visible, uncloaked window without the topmost style precedes this
+    /// one in z-order: the overlay draws under ordinary windows.
+    pub below_normal: bool,
     /// `None` when DWM cannot report its state.
     pub cloaked: Option<bool>,
 }
@@ -232,7 +235,11 @@ pub(crate) struct OverlayWindowState {
 impl OverlayWindowState {
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn needs_reassert(self) -> bool {
-        !self.visible || self.iconic || !self.topmost || self.cloaked == Some(true)
+        !self.visible
+            || self.iconic
+            || !self.topmost
+            || self.below_normal
+            || self.cloaked == Some(true)
     }
 }
 

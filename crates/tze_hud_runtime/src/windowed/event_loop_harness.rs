@@ -4373,6 +4373,56 @@ mod tests {
         harness
     }
 
+    /// A safe-mode round trip leaves the alert banner and the notification
+    /// stack exactly where they were.
+    #[test]
+    fn safe_mode_round_trip_keeps_banner_and_card_geometry() {
+        use tze_hud_scene::{NotificationPayload, ZoneContent, types::ZoneRegistry};
+        let mut harness = approve_reject_notification_harness();
+        {
+            let mut scene = harness.scene();
+            let mut defaults = ZoneRegistry::with_defaults();
+            scene.register_zone(defaults.zones.remove("alert-banner").unwrap());
+            let banner = NotificationPayload {
+                progress: None,
+                text: "Banner".into(),
+                icon: String::new(),
+                urgency: 2,
+                ttl_ms: None,
+                title: "Alert".into(),
+                actions: Vec::new(),
+            };
+            let content = ZoneContent::Notification(banner);
+            let banner = scene.publish_to_zone("alert-banner", content, "agent", None, None, None);
+            banner.unwrap();
+        }
+        assert!(harness.tick());
+        let geometry = |harness: &HeadlessEventLoopHarness| {
+            (harness.scene().overlay.notification_geometry.iter())
+                .map(|card| (card.zone_name.clone(), card.bounds))
+                .collect::<Vec<_>>()
+        };
+        let before = geometry(&harness);
+        assert!(before.iter().any(|(zone, _)| zone == "alert-banner"));
+        let (shared, chrome) = (
+            &harness.app.state.shared_state,
+            &harness.app.state.chrome_state,
+        );
+        let (shared, chrome) = (Arc::clone(shared), Arc::clone(chrome));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(crate::shell::safe_mode::enter_safe_mode(
+            &shared, &chrome, None,
+        ));
+        assert!(harness.tick());
+        runtime.block_on(crate::shell::safe_mode::exit_safe_mode(
+            &shared, &chrome, None,
+        ));
+        assert!(harness.tick());
+        assert_eq!(geometry(&harness), before);
+    }
+
     fn take_action_ids(harness: &HeadlessEventLoopHarness) -> Vec<String> {
         let shared = harness.app.state.shared_state.blocking_lock();
         let mut scene = shared.scene.blocking_lock();
@@ -5634,6 +5684,53 @@ mod tests {
             native.complete(receipt);
         }
         harness.drain();
+    }
+
+    /// A click the reveal panel swallows still retires its native receipts.
+    /// Left queued, they were permanent debt: every later card press faulted
+    /// capture tracking and no action arrived.
+    #[test]
+    fn reveal_panel_click_keeps_later_card_presses_healthy() {
+        use super::super::lifecycle::ChromeCaptureTestScope;
+        use tze_hud_scene::graph::overlay::{
+            NotificationRevealField, NotificationRevealPanel, NotificationRevealTarget,
+        };
+        let mut harness = approve_reject_notification_harness();
+        let snapshot = {
+            let mut scene = harness.scene();
+            let publication_id = scene.overlay.notification_geometry[0].publication_id;
+            scene.overlay.notification_reveal_panel = Some(NotificationRevealPanel {
+                target: NotificationRevealTarget {
+                    publication_id,
+                    field: NotificationRevealField::Body,
+                },
+                bounds: Rect::new(20.0, 30.0, 200.0, 120.0),
+                bridge: Rect::new(0.0, 0.0, 0.0, 0.0),
+                max_scroll: 0.0,
+            });
+            crate::pipeline::HitTestSnapshot::from_scene(&scene)
+        };
+        let pipeline = &harness.app.state.pipeline;
+        pipeline.hit_test_snapshot.store(Arc::new(snapshot));
+        let window = winit::window::WindowId::dummy();
+        let native = ChromeCaptureTestScope::new(window);
+        let approve = harness.notification_action_center("approve").unwrap();
+        for point in [(50.0, 60.0), approve] {
+            (harness.app.state.cursor_x, harness.app.state.cursor_y) = point;
+            for down in [true, false] {
+                let receipt = native.begin(down);
+                harness.app.handle_mouse_button(
+                    winit::event::MouseButton::Left,
+                    down,
+                    window,
+                    None,
+                );
+                native.complete(receipt);
+                assert!(native.healthy(), "{point:?} down={down}");
+            }
+            harness.drain();
+        }
+        assert_eq!(take_action_ids(&harness), ["approve"]);
     }
 
     #[test]
@@ -9122,11 +9219,6 @@ mod tests {
             scene.create_tab("Second", 1).unwrap()
         };
         harness.app.state.focus_manager.add_tab(second_tab);
-        {
-            let mut chrome = harness.app.state.chrome_state.write().unwrap();
-            chrome.add_tab(10, "Configured One".to_string());
-            chrome.add_tab(20, "Configured Two".to_string());
-        }
 
         harness.enqueue(ctrl_key_down("Tab", "Tab", false, 1_000));
         harness.drain();
@@ -9146,38 +9238,8 @@ mod tests {
             Some(second_tab),
             "the shell tab switch must refresh the event-loop mirror"
         );
-        {
-            let chrome = harness.app.state.chrome_state.read().unwrap();
-            assert_eq!(chrome.active_tab_index, 1);
-            assert_eq!(chrome.tabs[0].name, "Configured One");
-            assert_eq!(chrome.tabs[1].name, "Configured Two");
-        }
-    }
-
-    /// Runtime tab topology can grow after chrome labels are configured. The
-    /// shell reconciliation must retain labels for existing chrome slots and
-    /// synthesize a neutral label only for the newly-discovered slot.
-    #[test]
-    fn ctrl_tab_preserves_configured_chrome_label_when_scene_adds_tab() {
-        let mut harness = HeadlessEventLoopHarness::new();
-        let (_tile_id, _node_id) = install_button(&mut harness, true);
-        let second_tab = {
-            let shared = harness.app.state.shared_state.blocking_lock();
-            let mut scene = shared.scene.blocking_lock();
-            scene.create_tab("Second", 1).unwrap()
-        };
-        harness.app.state.focus_manager.add_tab(second_tab);
-        {
-            let mut chrome = harness.app.state.chrome_state.write().unwrap();
-            chrome.add_tab(10, "Configured One".to_string());
-        }
-
-        harness.enqueue(ctrl_key_down("Tab", "Tab", false, 1_000));
-        harness.drain();
-
         let chrome = harness.app.state.chrome_state.read().unwrap();
-        assert_eq!(chrome.tabs[0].name, "Configured One");
-        assert_eq!(chrome.tabs[1].name, "Tab 2");
+        assert_eq!(chrome.active_tab_index, 1);
     }
 
     /// A shell-owned KeyDown consumes its physical sequence. Its matching

@@ -781,7 +781,12 @@ agents until one is paired.
   The card never takes keys: its hint line names the bound pairing chord, the
   keyboard route to Connect an agent. System-card content never enters the scene graph
   or MCP discovery/publication surfaces. Failed binds, interface removal
-  and gRPC-only changes do not refresh that card. The agent trades it for a key:
+  and gRPC-only changes do not refresh that card. Safe mode hides agent
+  content, not runtime chrome: the system card draws above the safe-mode dim,
+  and an open control panel, including the pairing chord's Connect card,
+  replaces the dim on its own display while the others dim. A shown pairing
+  code therefore stays readable while agents are paused. The agent trades the
+  code for a key:
 
   ```
   curl -s host:9090/pair -d '{"agent":"claude","code":"482913"}'
@@ -1004,12 +1009,14 @@ agents until one is paired.
   top-left is 0,0; others may be negative) and the zones configured onto each.
   `key` is the `[displays."<key>"]` key (see Configuration); `name` is the OS
   display name.
-  On Windows, `window_state` samples `{visible, iconic, topmost, cloaked}` from
-  the live HWND (`cloaked: null` if DWM cannot report it); the whole object is
-  `null` outside Windows or when the window is unavailable. Status preserves the
+  On Windows, `window_state` samples `{visible, iconic, topmost, below_normal,
+  cloaked}` from the live HWND (`cloaked: null` if DWM cannot report it); the
+  whole object is `null` outside Windows or when the window is unavailable.
+  `topmost` is the style bit; `below_normal` is the actual z-order: a visible,
+  uncloaked window without that style sits above the overlay. Status preserves the
   observed state and queues a no-activate visibility/topmost reassertion on the
-  window thread when it drifts. Display changes, system resume and console
-  display power-on also trigger that check; there is no per-frame polling.
+  window thread when it drifts. Display changes, system resume, console display
+  power-on and session unlock also trigger that check; there is no polling.
   Shell cloaking can remain after reassertion and is still reported. Confirm
   visibility on a virtual desktop by looking at the physical display. DWM
   cloaking, present counters and compositor screenshots are diagnostic signals.
@@ -1925,6 +1932,7 @@ color overrides still take precedence.
 | State | `state.hover.opacity`, `state.pressed.opacity`, `focus.ring.width`, `focus.ring.offset` |
 | Notification card | `color.notification.container[.low]`, `color.notification[.caution\|.error].outline`, `color.on_notification.{variant,caution,error}`, `opacity.notification`, `shape.notification`, `space.notification`, `type.notification.{title,body}.{size,line_height,weight}` |
 | Alert banner | `color.alert.container`, `color.alert.{caution,error}.container`, `color.alert.outline`, `color.on_alert[.variant\|.error]`, `color.severity.{info,warning,critical}` (the severity mark), `opacity.alert`, `shape.alert`, `space.alert.{margin,horizontal,vertical}`, `type.alert.{title,body}.{size,line_height,weight}` |
+| Safe mode | `safe_mode.overlay.color` (the full-display dim), `safe_mode.banner.color` and `safe_mode.banner.height_px` (the top bar, dp). A theme may set them; `[design_tokens]` cannot. Every built-in theme keeps the canonical dim and amber bar |
 | Gauge ring | `gauge.{width,height,edge.*,ring.*,caption.y,hover.delay_ms}`, `type.gauge.readout.size` (centred percent; family and weight follow `type.readout`) |
 | Progress card | `progress.{width,height,edge.*,content.x,text.y,label.width,track.*,readout.*,hover.delay_ms}`, `type.label.m`, `type.readout.family` |
 | Status pill | `status.{width,height,pill.*,edge.*,marker.*,name.x,text.*,separator.*,reason.*,tooltip.*,hover.*}`, `type.body.m`, `type.label.m` |

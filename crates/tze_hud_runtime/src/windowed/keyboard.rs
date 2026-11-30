@@ -410,29 +410,11 @@ impl WinitApp {
                 return ShellShortcutOutcome::Busy;
             }
         };
-        if chrome.tabs.len() != ordered_tabs.len() {
-            let mut existing_tabs = std::mem::take(&mut chrome.tabs).into_iter();
-            chrome.tabs = ordered_tabs
-                .iter()
-                .enumerate()
-                .map(|(index, (scene_id, ..))| {
-                    if let Some(mut tab) = existing_tabs.next() {
-                        tab.active = index == active_index;
-                        return tab;
-                    }
-                    let bytes = scene_id.as_uuid().as_bytes();
-                    ChromeTab {
-                        id: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                        name: format!("Tab {}", index + 1),
-                        active: index == active_index,
-                    }
-                })
-                .collect();
-        } else {
-            for (index, tab) in chrome.tabs.iter_mut().enumerate() {
-                tab.active = index == active_index;
-            }
-        }
+        chrome.tabs = (0..ordered_tabs.len())
+            .map(|index| ChromeTab {
+                active: index == active_index,
+            })
+            .collect();
         chrome.active_tab_index = active_index;
         let result = handle_shortcut(&mut chrome, shortcut);
         debug_assert!(result.consumed);

@@ -209,6 +209,13 @@ uninstalling, reverting the feature, or deleting/replacing its target path. Reve
 source code does not undo machine policy. No automatic startup/install/uninstall action
 consumes the journal.
 
+The helper creates `%ProgramData%\tze_hud` and its `firewall` subdirectory with its
+own protected ACL (Administrators owner; SYSTEM and Administrators full control;
+Users read) and refuses any path whose owner or ACL differs, naming that path. It
+never repairs a foreign ACL, for example a `%ProgramData%\tze_hud` created by a
+non-elevated process. As an administrator, rename the named directory aside (which
+keeps any journal in it) and rerun the command; the helper recreates it.
+
 A manual PowerShell equivalent for the new ALLOW only is:
 
 ```powershell
