@@ -636,6 +636,10 @@ class SendInput:
         vks = chord_vks(chord)
         self._send(f"key {chord}", [_vk_key(v) for v in vks] + [_vk_key(v, up=True) for v in reversed(vks)])
 
+    def key_state(self, key: str, down: bool) -> None:
+        vks = chord_vks(key)
+        self._send(f"key {'down' if down else 'up'} {key}", [_vk_key(v, up=not down) for v in vks])
+
     def type(self, text: str) -> None:
         """Keyboard-shaped typing: a virtual key per character, Shift when the layout needs it."""
         items: list[INPUT] = []
