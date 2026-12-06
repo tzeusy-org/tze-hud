@@ -388,6 +388,7 @@ impl InputProcessor {
         over: Option<SceneId>,
         scene: &mut SceneGraph,
         (x, y): (f32, f32),
+        shift: bool,
         now: std::time::Instant,
     ) -> portal_reading::ReadingOutcome {
         use tze_hud_scene::PortalPartKind::Transcript;
@@ -416,14 +417,14 @@ impl InputProcessor {
         let out = match (kind, over.zip(over_layout)) {
             (PointerEventKind::Down, Some((t, l))) => self
                 .output_reading
-                .pointer_down(t, l, scroll, p, now, at_tail),
+                .pointer_down(t, l, scroll, p, shift, now, at_tail),
             (PointerEventKind::Down, None) => portal_reading::ReadingOutcome {
                 cleared: self.output_reading.press_outside(),
                 ..Default::default()
             },
-            (PointerEventKind::Move, _) => {
-                self.output_reading.pointer_move(layout, scroll, p, at_tail)
-            }
+            (PointerEventKind::Move, _) => self
+                .output_reading
+                .pointer_move(layout, scroll, p, now, at_tail),
             (PointerEventKind::Up, _) => self.output_reading.pointer_up(layout, scroll, p, now),
         };
         if let Some(sel) = out.cleared {
@@ -436,6 +437,50 @@ impl InputProcessor {
         }
         self.sync_output_reading(scene);
         out
+    }
+
+    /// Advance an active OUTPUT edge-drag scroll by one step when due at `now`.
+    /// Returns whether scroll offset or drawn reading decoration changed.
+    pub fn tick_output_edge_scroll(
+        &mut self,
+        scene: &mut SceneGraph,
+        now: std::time::Instant,
+    ) -> bool {
+        let Some(tile) = self.output_reading.press_tile() else {
+            return false;
+        };
+        if !scene.tiles.contains_key(&tile) || scene.tile_id_hidden(tile) {
+            self.output_reading.cancel_press();
+            return self.sync_output_reading(scene);
+        }
+        let Some(layout) = self.portal_output_layout(tile).cloned() else {
+            self.output_reading.cancel_press();
+            return false;
+        };
+        let old_scroll = scene.tile_scroll_offset_local(tile).1;
+        let Some((_, delta_y)) = self
+            .output_reading
+            .due_edge_scroll(&layout, old_scroll, now)
+        else {
+            return false;
+        };
+        let scrolled = self
+            .process_scroll_for_tile(tile, 0.0, delta_y, scene)
+            .is_some();
+        let new_scroll = scene.tile_scroll_offset_local(tile).1;
+        let moved = scrolled && (new_scroll - old_scroll).abs() > f32::EPSILON;
+        let at_tail =
+            self.scroll_state.follow_tail_anchor(tile) == crate::scroll::FollowTailAnchor::AtTail;
+        let started = self
+            .output_reading
+            .finish_edge_scroll(&layout, new_scroll, moved, now, at_tail);
+        if started || self.output_reading.selection.is_some() {
+            // Keep follow-tail paused while a selection is active, even when
+            // dragging down reaches the bottom edge.
+            self.hold_output_for_selection(tile, scene);
+        }
+        let decor_changed = self.sync_output_reading(scene);
+        moved || decor_changed
     }
 
     /// Ctrl+C: the OUTPUT selection's plain text.

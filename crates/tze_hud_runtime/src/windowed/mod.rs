@@ -957,6 +957,7 @@ impl WinitApp {
         self.drain_pending_keyboard_events();
         // Retry pointer input that found the scene lock busy.
         let retained_pointer_changed = self.drain_retained_pointer_input();
+        let edge_scroll_changed = self.settle_output_edge_scroll(Instant::now());
         let link_feedback_changed = self.settle_link_feedback(Instant::now());
         let copy_feedback_changed = self.settle_copy_feedback(Instant::now());
         let reveal_changed = self.settle_notification_reveal(Instant::now());
@@ -977,6 +978,7 @@ impl WinitApp {
             || settled_drag
             || chrome_scene_changed
             || retained_pointer_changed
+            || edge_scroll_changed
             || link_feedback_changed
             || copy_feedback_changed
             || reveal_changed
@@ -1197,6 +1199,22 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
             ));
         }
         if let Some(at) = self.state.window_go_to.next_deadline() {
+            deadlines.push(Deadline::new(
+                at,
+                crate::idle_efficiency::RuntimeWakeupSource::AnimationDeadline,
+            ));
+        }
+        if !self
+            .state
+            .safe_mode_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .state
+                .control_panel
+                .as_ref()
+                .is_some_and(|panel| panel.is_open())
+            && let Some(at) = self.state.input_processor.output_reading.next_edge_scroll()
+        {
             deadlines.push(Deadline::new(
                 at,
                 crate::idle_efficiency::RuntimeWakeupSource::AnimationDeadline,

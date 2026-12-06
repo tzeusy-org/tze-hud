@@ -2805,6 +2805,7 @@ impl WinitApp {
                 self.state.answer_keyboard.focus = None;
                 self.state.answer_keyboard.return_key = None;
                 self.blur_notification_reply();
+                self.state.input_processor.output_reading.cancel_press();
                 self.cancel_chrome_feedback();
             }
         }
@@ -2845,6 +2846,7 @@ impl WinitApp {
     pub(super) fn drain_chrome_capture_cancellation(&mut self) {
         if native_chrome_take_cancel(self.state.press_window) {
             self.cancel_captured_zone_drag(self.state.press_window);
+            self.state.input_processor.output_reading.cancel_press();
             self.cancel_chrome_feedback();
         }
     }
@@ -2980,12 +2982,14 @@ impl WinitApp {
                 self.retain_pointer_button(
                     kind,
                     Instant::now(),
+                    self.state.modifiers.shift_key(),
                     self.pointer_notification_observation(),
                 );
             }
             return;
         }
-        self.process_pointer_event(kind, true, Instant::now(), None);
+        let shift = self.state.modifiers.shift_key();
+        self.process_pointer_event(kind, true, Instant::now(), shift, None);
     }
 
     /// Retain a press or release the scene lock could not take,
@@ -2996,6 +3000,7 @@ impl WinitApp {
         &mut self,
         kind: PointerEventKind,
         at: Instant,
+        shift: bool,
         notification: PointerNotificationObservation,
     ) {
         let event = RetainedPointerEvent::Button {
@@ -3004,6 +3009,7 @@ impl WinitApp {
             y: self.state.cursor_y,
             press_window: self.state.press_window,
             at,
+            shift,
             notification,
         };
         self.retain_pointer(event);
@@ -3051,6 +3057,7 @@ impl WinitApp {
         kind: PointerEventKind,
         retain: bool,
         at: Instant,
+        shift: bool,
         notification: Option<PointerNotificationObservation>,
     ) -> bool {
         let notification = (kind != PointerEventKind::Move)
@@ -3092,7 +3099,12 @@ impl WinitApp {
                     return true;
                 }
                 if retain {
-                    self.retain_pointer_button(kind, at, notification.expect("button observation"));
+                    self.retain_pointer_button(
+                        kind,
+                        at,
+                        shift,
+                        notification.expect("button observation"),
+                    );
                 }
                 return false;
             }
@@ -3418,6 +3430,7 @@ impl WinitApp {
                     over_output,
                     &mut scene,
                     (pointer_event.x, pointer_event.y),
+                    shift,
                     pointer_event.timestamp.unwrap_or_else(Instant::now),
                 );
                 take_text_focus |= reading.selection_started;
@@ -3896,9 +3909,56 @@ impl WinitApp {
         if let Some(kind) = retain_button
             && retain
         {
-            self.retain_pointer_button(kind, at, notification.expect("button observation"));
+            self.retain_pointer_button(kind, at, shift, notification.expect("button observation"));
         }
         reached
+    }
+
+    /// Advance a held OUTPUT edge-drag scroll by one step when its 50 ms
+    /// deadline arrives. Disarmed in safe mode, while the control panel is
+    /// open, on release/cancel, on re-entry and at transcript ends.
+    pub(super) fn settle_output_edge_scroll(&mut self, now: Instant) -> bool {
+        if self
+            .state
+            .safe_mode_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .state
+                .control_panel
+                .as_ref()
+                .is_some_and(|panel| panel.is_open())
+        {
+            self.state.input_processor.output_reading.cancel_press();
+            return false;
+        }
+        let Some(due) = self.state.input_processor.output_reading.next_edge_scroll() else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        let Ok(shared) = self.state.shared_state.try_lock() else {
+            self.schedule_shared_scene_availability_wake();
+            return false;
+        };
+        let Ok(mut scene) = shared.scene.try_lock() else {
+            self.schedule_shared_scene_availability_wake();
+            return false;
+        };
+        let changed = self
+            .state
+            .input_processor
+            .tick_output_edge_scroll(&mut scene, now);
+        drop(scene);
+        drop(shared);
+        if changed {
+            self.state
+                .surface_ui
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reading = self.reading_ui();
+        }
+        changed
     }
 
     /// Enqueue and process a local-first scroll event.
@@ -4042,6 +4102,7 @@ impl WinitApp {
                     y,
                     press_window,
                     at,
+                    shift,
                     notification,
                 } => {
                     let live = (
@@ -4057,8 +4118,14 @@ impl WinitApp {
                     // A release first moves to where it happened, so a
                     // press-drag whose moves were deferred still travels.
                     let reached = (kind != PointerEventKind::Up
-                        || self.process_pointer_event(PointerEventKind::Move, false, at, None))
-                        && self.process_pointer_event(kind, false, at, Some(notification));
+                        || self.process_pointer_event(
+                            PointerEventKind::Move,
+                            false,
+                            at,
+                            shift,
+                            None,
+                        ))
+                        && self.process_pointer_event(kind, false, at, shift, Some(notification));
                     (
                         self.state.cursor_x,
                         self.state.cursor_y,
@@ -4116,6 +4183,7 @@ pub(super) enum RetainedPointerEvent {
         y: f32,
         press_window: Option<winit::window::WindowId>,
         at: Instant,
+        shift: bool,
         notification: PointerNotificationObservation,
     },
     /// Wheel deltas that arrived behind a retained press or release,

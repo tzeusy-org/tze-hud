@@ -3245,6 +3245,309 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn portal_output_edge_drag_shift_click_granular_and_select_all() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        use tze_hud_input::portal_reading::EDGE_SCROLL_INTERVAL;
+        use tze_hud_portal::hub::{PortalKey, Publish};
+        use tze_hud_scene::clock::TestClock;
+        use winit::keyboard::ModifiersState;
+
+        let _gpu = crate::test_support::lock_headless_runtime().await;
+        let clock = Arc::new(TestClock::new(1_000));
+        let mut cfg = super::super::WindowedConfig::default();
+        cfg.window.width = 800;
+        cfg.window.height = 600;
+        let mut runtime = CaptureRenderHarness::boot(cfg, clock.clone()).await;
+        runtime.events.app.state.notification_link_opener.worker = Some(Arc::new(|_| Ok(())));
+        let portals = runtime
+            .events
+            .app
+            .state
+            .portal_projection_driver
+            .portal_handle();
+        let key = PortalKey::new("ops", "select");
+        let mut lines = vec!["Alpha [link](https://edge.example/x) beta gamma".to_string()];
+        for i in 1..60 {
+            lines.push(format!("Line {i:02} alpha beta gamma delta"));
+        }
+        let text = lines.join("\n");
+        portals
+            .hub
+            .lock()
+            .unwrap()
+            .publish(
+                &key,
+                Publish {
+                    text: Some(text),
+                    ..Default::default()
+                },
+                portals.clock.now_us(),
+            )
+            .expect("publish accepted");
+        runtime.settle(&clock);
+        let tile = *runtime.events.scene().tiles.keys().next().unwrap();
+        let layout = runtime
+            .events
+            .app
+            .state
+            .input_processor
+            .portal_output_layout(tile)
+            .expect("shaped OUTPUT")
+            .clone();
+        assert!(layout.height > layout.viewport.height, "scrollable OUTPUT");
+
+        let bounds = runtime.events.scene().tiles[&tile].bounds;
+        let vp_top = bounds.y + layout.viewport.y;
+        let vp_bottom = vp_top + layout.viewport.height;
+        let vp_left = bounds.x + layout.viewport.x + 20.0;
+        let pointer =
+            |runtime: &mut CaptureRenderHarness, (x, y): (f32, f32), kind: PointerEventKind| {
+                runtime.events.app.state.cursor_x = x;
+                runtime.events.app.state.cursor_y = y;
+                runtime.events.app.enqueue_pointer_event(kind);
+            };
+        let launches = |runtime: &CaptureRenderHarness| {
+            runtime
+                .events
+                .app
+                .state
+                .notification_link_opener
+                .launches
+                .load(Ordering::Relaxed)
+        };
+        let sel_chars = |runtime: &CaptureRenderHarness| {
+            let ip = &runtime.events.app.state.input_processor;
+            ip.portal_output_layout(tile)
+                .map_or(0, |l| ip.output_reading.selection_chars(tile, l))
+        };
+
+        // Idle: no drag tick armed.
+        assert_eq!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll(),
+            None
+        );
+
+        // R8.1: press near bottom of OUTPUT, drag above top -> edge tick arms,
+        // advances scroll & grows selection on each 50 ms step, stops on re-entry.
+        let scroll_before = runtime.events.scene().tile_scroll_offset_local(tile).1;
+        assert!(scroll_before > 0.0, "starts at tail");
+        pointer(
+            &mut runtime,
+            (vp_left + 40.0, vp_bottom - 12.0),
+            PointerEventKind::Down,
+        );
+        pointer(
+            &mut runtime,
+            (vp_left, vp_top - layout.line_height * 0.5),
+            PointerEventKind::Move,
+        );
+        let due = runtime
+            .events
+            .app
+            .state
+            .input_processor
+            .output_reading
+            .next_edge_scroll()
+            .expect("edge tick armed while held outside OUTPUT");
+        let chars_before = sel_chars(&runtime);
+        let mut tick_now = due;
+        for _ in 0..4 {
+            assert!(runtime.events.app.settle_output_edge_scroll(tick_now));
+            tick_now += EDGE_SCROLL_INTERVAL;
+        }
+        let scroll_after = runtime.events.scene().tile_scroll_offset_local(tile).1;
+        assert!(scroll_after < scroll_before, "OUTPUT scrolled up");
+        assert!(sel_chars(&runtime) > chars_before, "selection grew");
+
+        // Re-entry disarms immediately; release keeps selection.
+        pointer(
+            &mut runtime,
+            (vp_left, vp_top + 20.0),
+            PointerEventKind::Move,
+        );
+        assert_eq!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll(),
+            None
+        );
+        // Drag outside again, then safe mode cancels the drag tick.
+        pointer(
+            &mut runtime,
+            (vp_left, vp_top - layout.line_height),
+            PointerEventKind::Move,
+        );
+        assert!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll()
+                .is_some()
+        );
+        runtime
+            .events
+            .app
+            .state
+            .safe_mode_atomic
+            .store(true, Ordering::Release);
+        assert!(
+            !runtime
+                .events
+                .app
+                .settle_output_edge_scroll(Instant::now() + Duration::from_secs(1))
+        );
+        assert_eq!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll(),
+            None,
+            "safe mode cancels the drag tick"
+        );
+        runtime
+            .events
+            .app
+            .state
+            .safe_mode_atomic
+            .store(false, Ordering::Release);
+
+        // External focus loss also cancels an active edge drag.
+        pointer(
+            &mut runtime,
+            (vp_left + 70.0, vp_bottom - 12.0),
+            PointerEventKind::Down,
+        );
+        pointer(
+            &mut runtime,
+            (vp_left, vp_top - layout.line_height),
+            PointerEventKind::Move,
+        );
+        assert!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll()
+                .is_some()
+        );
+        runtime
+            .events
+            .app
+            .handle_window_focus_with_foreground(None, false, false);
+        assert_eq!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll(),
+            None,
+            "external focus loss cancels edge drag"
+        );
+        runtime.events.press_named_key("Escape");
+        assert_eq!(sel_chars(&runtime), 0);
+
+        // R8.2: plain click at top, wheel down, Shift+click extends; Shift+click on link does not open.
+        {
+            let mut scene = runtime.events.scene();
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .scroll_tile_to_top(tile, &mut scene);
+        }
+        let link = &layout.reading.links[0];
+        let link_rect = layout.range_rects(link.start, link.end)[0];
+        let link_pt = (
+            bounds.x + layout.viewport.x + link_rect.x + link_rect.width / 2.0,
+            bounds.y + layout.viewport.y + link_rect.y + link_rect.height / 2.0,
+        );
+        // Click line 1, Shift+click the link on line 0 -> extends backwards, link_launches unchanged.
+        let line1_pt = (vp_left + 20.0, vp_top + layout.line_height * 1.5);
+        std::thread::sleep(Duration::from_millis(550));
+        runtime.events.click(line1_pt.0, line1_pt.1);
+        assert_eq!(sel_chars(&runtime), 0);
+        runtime.events.app.state.modifiers = ModifiersState::SHIFT;
+        runtime.events.click(link_pt.0, link_pt.1);
+        runtime.events.app.state.modifiers = ModifiersState::empty();
+        assert!(
+            sel_chars(&runtime) > 0,
+            "Shift+click extended from prior press"
+        );
+        assert_eq!(launches(&runtime), 0, "Shift+click on link opens nothing");
+
+        // Portal removal disarms edge drag and clears selection.
+        pointer(
+            &mut runtime,
+            (vp_left + 40.0, vp_bottom - 12.0),
+            PointerEventKind::Down,
+        );
+        pointer(
+            &mut runtime,
+            (
+                vp_left,
+                vp_top + layout.viewport.height + layout.line_height,
+            ),
+            PointerEventKind::Move,
+        );
+        assert!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll()
+                .is_some()
+        );
+        portals.hub.lock().unwrap().clear(&key).expect("clear");
+        runtime.settle(&clock);
+        assert_eq!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .next_edge_scroll(),
+            None,
+            "portal removal disarms edge drag"
+        );
+        assert!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .selection
+                .is_none(),
+            "portal removal clears selection"
+        );
+    }
+
+    #[tokio::test]
     async fn dock_terminal_pose_stays_owed_after_failed_submit_and_capture() {
         use crate::operator::screenshot::capture_channel;
         use tze_hud_scene::clock::TestClock;

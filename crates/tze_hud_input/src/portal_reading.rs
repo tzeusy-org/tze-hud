@@ -26,6 +26,59 @@ const DEFAULT_DRAG_THRESHOLD_PX: f32 = 4.0;
 const DEFAULT_MULTI_CLICK: Duration = Duration::from_millis(500);
 /// The card rate limit: one launch per link per two seconds.
 const LINK_REPEAT: Duration = Duration::from_secs(2);
+/// Cadence of edge-drag auto-scroll ticks while held outside OUTPUT.
+pub const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Signed lines to scroll for one edge-drag tick (`0` inside the viewport).
+/// Negative scrolls up (pointer above top), positive scrolls down (pointer
+/// below bottom): `1 + floor(distance / line_height)`, capped at the
+/// viewport's line count.
+pub fn edge_scroll_lines(viewport: Rect, line_height: f32, y: f32) -> i32 {
+    let lh = line_height.max(1.0);
+    let (sign, dist) = if y < viewport.y {
+        (-1, viewport.y - y)
+    } else if y > viewport.y + viewport.height {
+        (1, y - (viewport.y + viewport.height))
+    } else {
+        return 0;
+    };
+    if !dist.is_finite() {
+        return 0;
+    }
+    let cap = (viewport.height / lh).floor().max(1.0);
+    let lines = (1.0 + (dist / lh).floor()).min(cap) as i32;
+    sign * lines
+}
+
+fn edge_scroll_step_lines(layout: &PortalDocumentLayout, scroll_y: f32, y: f32) -> i32 {
+    let lines = edge_scroll_lines(layout.viewport, layout.line_height, y);
+    let max_scroll = (layout.height - layout.viewport.height).max(0.0);
+    if (lines < 0 && scroll_y > 0.0) || (lines > 0 && scroll_y < max_scroll) {
+        lines
+    } else {
+        0
+    }
+}
+
+fn remap_byte(
+    old: &PortalDocumentLayout,
+    new: &PortalDocumentLayout,
+    byte: usize,
+) -> Option<usize> {
+    let text = old.content.as_ref();
+    if byte > text.len() || !text.is_char_boundary(byte) {
+        return None;
+    }
+    if let Some(ch) = text[byte..].chars().next() {
+        old.remap_range(new, (byte, byte + ch.len_utf8()))
+            .map(|(s, _)| s)
+    } else if let Some(ch) = text[..byte].chars().next_back() {
+        old.remap_range(new, (byte - ch.len_utf8(), byte))
+            .map(|(_, e)| e)
+    } else {
+        None
+    }
+}
 
 /// What lies under the pointer in OUTPUT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,10 +129,13 @@ impl Selection {
 struct Press {
     tile: SceneId,
     origin: (f32, f32),
+    last_pos: (f32, f32),
     byte: usize,
     target: ReadingTarget,
     clicks: u8,
+    shift: bool,
     dragging: bool,
+    edge_tick_at: Option<Instant>,
 }
 
 /// Outcome of a pointer event, for the caller's focus and repaint decisions.
@@ -101,6 +157,7 @@ pub struct OutputReading {
     pub focus: Option<(SceneId, ReadingStop)>,
     hover: Option<(SceneId, ReadingTarget, (f32, f32))>,
     press: Option<Press>,
+    last_anchor: Option<(SceneId, usize)>,
     last_click: Option<(Instant, (f32, f32), SceneId, u8)>,
     launched: HashMap<(SceneId, Arc<str>), Instant>,
     copied: Option<(SceneId, usize)>,
@@ -115,6 +172,7 @@ impl Default for OutputReading {
             focus: None,
             hover: None,
             press: None,
+            last_anchor: None,
             last_click: None,
             launched: HashMap::new(),
             copied: None,
@@ -290,12 +348,14 @@ impl OutputReading {
     }
 
     /// Primary press inside OUTPUT. `None` target (outside) ends nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn pointer_down(
         &mut self,
         tile: SceneId,
         layout: &PortalDocumentLayout,
         scroll_y: f32,
         p: (f32, f32),
+        shift: bool,
         now: Instant,
         at_tail: bool,
     ) -> ReadingOutcome {
@@ -303,6 +363,64 @@ impl OutputReading {
             return ReadingOutcome::default();
         };
         self.pointer_hover(Some(tile), Some(layout), scroll_y, p);
+        let mut out = ReadingOutcome {
+            handled: true,
+            ..Default::default()
+        };
+        if matches!(target, ReadingTarget::CopyButton(_)) {
+            self.press = Some(Press {
+                tile,
+                origin: p,
+                last_pos: p,
+                byte: 0,
+                target,
+                clicks: 1,
+                shift: false,
+                dragging: false,
+                edge_tick_at: None,
+            });
+            return out;
+        }
+        let (dx, dy) = doc_point(layout, scroll_y, p).unwrap_or_default();
+        let byte = layout.byte_at(dx, dy);
+        // Shift+click extends from the active selection's anchor, or from the
+        // last plain press in this OUTPUT; with neither, it acts as a plain click.
+        let shift_anchor = shift
+            .then(|| {
+                self.selection
+                    .filter(|s| s.tile == tile)
+                    .map(|s| s.anchor)
+                    .or_else(|| self.last_anchor.filter(|(t, _)| *t == tile).map(|(_, b)| b))
+            })
+            .flatten();
+        if let Some(anchor) = shift_anchor {
+            let old = self.selection.take();
+            let had = old.is_some();
+            let resume_tail = old.map_or(at_tail, |s| s.resume_tail);
+            self.press = Some(Press {
+                tile,
+                origin: p,
+                last_pos: p,
+                byte: anchor,
+                target,
+                clicks: 1,
+                shift: true,
+                dragging: false,
+                edge_tick_at: None,
+            });
+            if byte != anchor {
+                self.selection = Some(Selection {
+                    tile,
+                    anchor,
+                    head: byte,
+                    resume_tail,
+                });
+                out.selection_started = !had;
+            } else {
+                out.cleared = old;
+            }
+            return out;
+        }
         let clicks = match self.last_click {
             Some((t, at, last_tile, n))
                 if last_tile == tile
@@ -315,23 +433,17 @@ impl OutputReading {
             _ => 1,
         };
         self.last_click = Some((now, p, tile, clicks));
-        let (dx, dy) = doc_point(layout, scroll_y, p).unwrap_or_default();
-        let byte = layout.byte_at(dx, dy);
         self.press = Some(Press {
             tile,
             origin: p,
+            last_pos: p,
             byte,
             target,
             clicks,
+            shift: false,
             dragging: false,
+            edge_tick_at: None,
         });
-        let mut out = ReadingOutcome {
-            handled: true,
-            ..Default::default()
-        };
-        if matches!(target, ReadingTarget::CopyButton(_)) {
-            return out;
-        }
         let old = self.selection.take();
         let had = old.is_some();
         let resume_tail = old.map_or(at_tail, |s| s.resume_tail);
@@ -349,7 +461,12 @@ impl OutputReading {
                     resume_tail,
                 });
                 out.selection_started = !had;
+                self.last_anchor = Some((tile, s));
+            } else {
+                self.last_anchor = Some((tile, byte));
             }
+        } else {
+            self.last_anchor = Some((tile, byte));
         }
         if self.selection.is_none() {
             out.cleared = old;
@@ -370,6 +487,57 @@ impl OutputReading {
         self.press.map(|p| p.tile)
     }
 
+    /// Next scheduled edge-drag scroll tick, `None` when idle or inside OUTPUT.
+    pub fn next_edge_scroll(&self) -> Option<Instant> {
+        self.press.and_then(|p| p.edge_tick_at)
+    }
+
+    /// Cancel an in-progress press (capture loss, safe mode, external focus
+    /// loss), stopping any edge scroll while keeping the selection made so far.
+    pub fn cancel_press(&mut self) {
+        self.press = None;
+    }
+
+    fn update_drag_selection(
+        &mut self,
+        press: &Press,
+        layout: &PortalDocumentLayout,
+        scroll_y: f32,
+        p: (f32, f32),
+        at_tail: bool,
+    ) -> bool {
+        let v = layout.viewport;
+        let x = (p.0 - v.x).clamp(0.0, v.width);
+        let y = (p.1 - v.y).clamp(0.0, v.height) + scroll_y;
+        let head = layout.byte_at(x, y);
+        let had = self.selection.is_some();
+        let resume_tail = self.selection.map_or(at_tail, |s| s.resume_tail);
+        self.selection = (head != press.byte).then_some(Selection {
+            tile: press.tile,
+            anchor: press.byte,
+            head,
+            resume_tail,
+        });
+        !had && self.selection.is_some()
+    }
+
+    fn sync_edge_tick(
+        press: &mut Press,
+        layout: Option<&PortalDocumentLayout>,
+        scroll_y: f32,
+        now: Instant,
+    ) {
+        let can_scroll = press.dragging
+            && layout.is_some_and(|l| edge_scroll_step_lines(l, scroll_y, press.last_pos.1) != 0);
+        if can_scroll {
+            if press.edge_tick_at.is_none() {
+                press.edge_tick_at = Some(now + EDGE_SCROLL_INTERVAL);
+            }
+        } else {
+            press.edge_tick_at = None;
+        }
+    }
+
     /// Pointer motion while pressed; past the drag threshold a press selects
     /// (and a link press no longer opens). Returns whether it was handled.
     pub fn pointer_move(
@@ -377,11 +545,13 @@ impl OutputReading {
         layout: Option<&PortalDocumentLayout>,
         scroll_y: f32,
         p: (f32, f32),
+        now: Instant,
         at_tail: bool,
     ) -> ReadingOutcome {
         let Some(mut press) = self.press else {
             return ReadingOutcome::default();
         };
+        press.last_pos = p;
         let mut out = ReadingOutcome {
             handled: true,
             ..Default::default()
@@ -390,29 +560,62 @@ impl OutputReading {
             && ((press.origin.0 - p.0).abs() > self.drag_threshold_px
                 || (press.origin.1 - p.1).abs() > self.drag_threshold_px)
             && !matches!(press.target, ReadingTarget::CopyButton(_))
-            && press.clicks == 1
+            && (press.clicks == 1 || press.shift)
         {
             press.dragging = true;
         }
         if press.dragging
             && let Some(layout) = layout
         {
-            let v = layout.viewport;
-            let x = (p.0 - v.x).clamp(0.0, v.width);
-            let y = (p.1 - v.y).clamp(0.0, v.height) + scroll_y;
-            let head = layout.byte_at(x, y);
-            let had = self.selection.is_some();
-            let resume_tail = self.selection.map_or(at_tail, |s| s.resume_tail);
-            self.selection = (head != press.byte).then_some(Selection {
-                tile: press.tile,
-                anchor: press.byte,
-                head,
-                resume_tail,
-            });
-            out.selection_started = !had && self.selection.is_some();
+            out.selection_started =
+                self.update_drag_selection(&press, layout, scroll_y, p, at_tail);
         }
+        Self::sync_edge_tick(&mut press, layout, scroll_y, now);
         self.press = Some(press);
         out
+    }
+
+    /// If an edge-drag scroll tick is due at `now`, return `(tile, delta_y)`
+    /// for the caller to scroll. Disarms when no longer outside or at an end.
+    pub fn due_edge_scroll(
+        &mut self,
+        layout: &PortalDocumentLayout,
+        scroll_y: f32,
+        now: Instant,
+    ) -> Option<(SceneId, f32)> {
+        let press = self.press.as_mut()?;
+        let due = press.edge_tick_at?;
+        if now < due {
+            return None;
+        }
+        let lines = edge_scroll_step_lines(layout, scroll_y, press.last_pos.1);
+        if lines == 0 {
+            press.edge_tick_at = None;
+            return None;
+        }
+        Some((press.tile, lines as f32 * layout.line_height.max(1.0)))
+    }
+
+    /// Finish one edge-drag scroll step after applying the scroll: update the
+    /// selection head to the new scroll offset and either schedule the next
+    /// 50 ms step or disarm at the transcript boundary. Returns `selection_started`.
+    pub fn finish_edge_scroll(
+        &mut self,
+        layout: &PortalDocumentLayout,
+        new_scroll_y: f32,
+        moved: bool,
+        now: Instant,
+        at_tail: bool,
+    ) -> bool {
+        let Some(mut press) = self.press else {
+            return false;
+        };
+        let started =
+            self.update_drag_selection(&press, layout, new_scroll_y, press.last_pos, at_tail);
+        let more = moved && edge_scroll_step_lines(layout, new_scroll_y, press.last_pos.1) != 0;
+        press.edge_tick_at = more.then_some(now + EDGE_SCROLL_INTERVAL);
+        self.press = Some(press);
+        started
     }
 
     /// Primary release: a link opens on the first release of a press that
@@ -436,7 +639,7 @@ impl OutputReading {
         };
         let released = target_at(layout, scroll_y, p);
         match press.target {
-            ReadingTarget::Link(i) if !press.dragging && press.clicks == 1 => {
+            ReadingTarget::Link(i) if !press.dragging && !press.shift && press.clicks == 1 => {
                 out.effect = self.open(press.tile, layout, i, now);
             }
             ReadingTarget::CopyButton(i) if released == Some(press.target) => {
@@ -565,10 +768,26 @@ impl OutputReading {
             if self.copied.is_some_and(|c| c.0 == tile) {
                 self.copied = None;
             }
+            if let Some((t, anchor)) = self.last_anchor.filter(|a| a.0 == tile) {
+                self.last_anchor = remap_byte(old, new, anchor).map(|b| (t, b));
+            }
+            if let Some(mut press) = self
+                .press
+                .filter(|p| p.tile == tile && !matches!(p.target, ReadingTarget::CopyButton(_)))
+            {
+                if let Some(byte) = remap_byte(old, new, press.byte) {
+                    press.byte = byte;
+                    self.press = Some(press);
+                } else {
+                    self.press = None;
+                }
+            }
         }
         let sel = self.selection.filter(|s| s.tile == tile)?;
+        let backwards = sel.head < sel.anchor;
         match old.remap_range(new, sel.range()) {
-            Some((anchor, head)) => {
+            Some((s, e)) => {
+                let (anchor, head) = if backwards { (e, s) } else { (s, e) };
                 self.selection = Some(Selection {
                     anchor,
                     head,
@@ -618,6 +837,9 @@ impl OutputReading {
         }
         if self.press.is_some_and(|p| !live(p.tile)) {
             self.press = None;
+        }
+        if self.last_anchor.is_some_and(|a| !live(a.0)) {
+            self.last_anchor = None;
         }
         if self.copied.is_some_and(|c| !live(c.0)) {
             self.copied = None;
@@ -775,7 +997,7 @@ mod tests {
         p: (f32, f32),
         now: Instant,
     ) -> ReadingOutcome {
-        r.pointer_down(t, l, 0.0, p, now, true);
+        r.pointer_down(t, l, 0.0, p, false, now, true);
         r.pointer_up(Some(l), 0.0, p, now)
     }
 
@@ -787,9 +1009,9 @@ mod tests {
             doc(),
             Instant::now(),
         );
-        let down = r.pointer_down(t, &l, 0.0, LINK, now, true);
+        let down = r.pointer_down(t, &l, 0.0, LINK, false, now, true);
         assert_eq!(down.effect, None, "nothing opens on press");
-        r.pointer_move(Some(&l), 0.0, (LINK.0 + 3.0, LINK.1 + 3.0), true);
+        r.pointer_move(Some(&l), 0.0, (LINK.0 + 3.0, LINK.1 + 3.0), now, true);
         let up = r.pointer_up(Some(&l), 0.0, (LINK.0 + 3.0, LINK.1 + 3.0), now);
         assert_eq!(
             up.effect,
@@ -809,8 +1031,8 @@ mod tests {
             doc(),
             Instant::now(),
         );
-        r.pointer_down(t, &l, 0.0, LINK, now, true);
-        let moved = r.pointer_move(Some(&l), 0.0, (LINK.0 + 30.0, LINK.1), true);
+        r.pointer_down(t, &l, 0.0, LINK, false, now, true);
+        let moved = r.pointer_move(Some(&l), 0.0, (LINK.0 + 30.0, LINK.1), now, true);
         assert!(moved.selection_started);
         assert_eq!(
             r.pointer_up(Some(&l), 0.0, (LINK.0 + 30.0, LINK.1), now)
@@ -863,11 +1085,27 @@ mod tests {
         );
         let word = (25.0, 25.0); // "line two" → "line"
         click(&mut r, t, &l, word, now);
-        let d = r.pointer_down(t, &l, 0.0, word, now + Duration::from_millis(100), true);
+        let d = r.pointer_down(
+            t,
+            &l,
+            0.0,
+            word,
+            false,
+            now + Duration::from_millis(100),
+            true,
+        );
         assert!(d.selection_started);
         assert_eq!(r.selected_text(t, &l).as_deref(), Some("line"));
         r.pointer_up(Some(&l), 0.0, word, now);
-        r.pointer_down(t, &l, 0.0, word, now + Duration::from_millis(200), true);
+        r.pointer_down(
+            t,
+            &l,
+            0.0,
+            word,
+            false,
+            now + Duration::from_millis(200),
+            true,
+        );
         assert_eq!(
             r.selected_text(t, &l).as_deref(),
             Some("see docs here\nline two\nline three")
@@ -882,8 +1120,8 @@ mod tests {
             doc(),
             Instant::now(),
         );
-        r.pointer_down(t, &l, 0.0, (0.0, 5.0), now, true);
-        r.pointer_move(Some(&l), 0.0, (40.0, 45.0), true);
+        r.pointer_down(t, &l, 0.0, (0.0, 5.0), false, now, true);
+        r.pointer_move(Some(&l), 0.0, (40.0, 45.0), now, true);
         r.pointer_up(Some(&l), 0.0, (40.0, 45.0), now);
         assert_eq!(
             r.copy(t, &l),
@@ -900,8 +1138,8 @@ mod tests {
             doc(),
             Instant::now(),
         );
-        r.pointer_down(t, &l, 0.0, (2.0, 25.0), now, true);
-        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), true);
+        r.pointer_down(t, &l, 0.0, (2.0, 25.0), false, now, true);
+        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), now, true);
         let appended = layout("see docs here\nline two\nline three\n\nls -la\nmore");
         assert_eq!(r.remap(t, &l, &appended), None);
         assert_eq!(r.selected_text(t, &appended).as_deref(), Some("line two"));
@@ -922,8 +1160,8 @@ mod tests {
             doc(),
             Instant::now(),
         );
-        r.pointer_down(t, &l, 0.0, (2.0, 25.0), now, false);
-        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), false);
+        r.pointer_down(t, &l, 0.0, (2.0, 25.0), false, now, false);
+        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), now, false);
         assert!(r.tab(t, &l, 0.0, false, true));
         assert_eq!(
             r.escape(),
@@ -936,8 +1174,8 @@ mod tests {
         );
         assert_eq!(r.escape(), Some(None), "then the focused stop");
         assert_eq!(r.escape(), None, "nothing left: the outer Esc proceeds");
-        r.pointer_down(t, &l, 0.0, (2.0, 25.0), now, false);
-        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), false);
+        r.pointer_down(t, &l, 0.0, (2.0, 25.0), false, now, false);
+        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), now, false);
         assert!(
             r.retain(|id| id != t).is_some(),
             "cleared/reclaimed/hidden tile"
@@ -954,8 +1192,8 @@ mod tests {
             doc(),
             Instant::now(),
         );
-        r.pointer_down(t, &l, 0.0, (2.0, 25.0), now, true);
-        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), true);
+        r.pointer_down(t, &l, 0.0, (2.0, 25.0), false, now, true);
+        r.pointer_move(Some(&l), 0.0, (82.0, 25.0), now, true);
         r.pointer_up(Some(&l), 0.0, (82.0, 25.0), now);
         assert!(r.tab(t, &l, 0.0, false, true));
         let cleared = r.press_outside().expect("the selection clears");
@@ -1173,5 +1411,222 @@ mod tests {
         assert_eq!(r.link_hint(t, &l).as_deref(), Some("example.com"));
         r.pointer_hover(Some(t), Some(&l), 0.0, (5.0, 25.0));
         assert_eq!(r.link_hint(t, &l), None);
+    }
+
+    #[test]
+    fn edge_scroll_formula_and_injected_clock_stepping() {
+        let vp = Rect::new(0.0, 0.0, 400.0, 200.0); // 10 lines at 20 px
+        assert_eq!(edge_scroll_lines(vp, 20.0, 0.0), 0);
+        assert_eq!(edge_scroll_lines(vp, 20.0, 100.0), 0);
+        assert_eq!(edge_scroll_lines(vp, 20.0, 200.0), 0);
+        assert_eq!(edge_scroll_lines(vp, 20.0, -10.0), -1, "0.5 lines above");
+        assert_eq!(edge_scroll_lines(vp, 20.0, -50.0), -3, "2.5 lines above");
+        assert_eq!(
+            edge_scroll_lines(vp, 20.0, -1000.0),
+            -10,
+            "capped at viewport lines"
+        );
+        assert_eq!(edge_scroll_lines(vp, 20.0, 210.0), 1, "0.5 lines below");
+        assert_eq!(edge_scroll_lines(vp, 20.0, 250.0), 3, "2.5 lines below");
+        assert_eq!(edge_scroll_lines(vp, 20.0, 9000.0), 10, "capped below too");
+
+        // R8.1 S1-S4 over a 200-line transcript on an injected clock.
+        let text: String = (0..200)
+            .map(|i| format!("row {i:03} body"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let l = layout(&text);
+        let max_scroll = l.height - l.viewport.height;
+        let (mut r, t) = (OutputReading::default(), SceneId::new());
+        let mut now = Instant::now();
+        let mut scroll_y = max_scroll; // tail: rows 190..199 visible
+
+        // Press in the last visible line (row 199), drag 0.5 lines above top.
+        r.pointer_down(t, &l, scroll_y, (40.0, 190.0), false, now, true);
+        r.pointer_move(Some(&l), scroll_y, (0.0, -10.0), now, true);
+        assert_eq!(r.next_edge_scroll(), Some(now + EDGE_SCROLL_INTERVAL));
+        assert_eq!(
+            r.due_edge_scroll(&l, scroll_y, now + Duration::from_millis(49)),
+            None
+        );
+
+        let step =
+            |r: &mut OutputReading, l: &PortalDocumentLayout, scroll_y: &mut f32, now: Instant| {
+                let Some((_, dy)) = r.due_edge_scroll(l, *scroll_y, now) else {
+                    return false;
+                };
+                let prev = *scroll_y;
+                *scroll_y = (*scroll_y + dy).clamp(0.0, l.height - l.viewport.height);
+                r.finish_edge_scroll(
+                    l,
+                    *scroll_y,
+                    (*scroll_y - prev).abs() > f32::EPSILON,
+                    now,
+                    false,
+                );
+                true
+            };
+        for _ in 0..10 {
+            now += EDGE_SCROLL_INTERVAL;
+            assert!(step(&mut r, &l, &mut scroll_y, now));
+        }
+        assert_eq!(max_scroll - scroll_y, 10.0 * 20.0, "10 lines in 10 steps");
+        let after_10 = r.selected_text(t, &l).expect("selected");
+        assert!(after_10.starts_with("row 180 body"));
+        assert!(after_10.ends_with("row "));
+
+        // Hold 2.5 lines above top for 10 steps -> 30 more lines.
+        let before_30 = scroll_y;
+        r.pointer_move(Some(&l), scroll_y, (0.0, -50.0), now, false);
+        for _ in 0..10 {
+            now += EDGE_SCROLL_INTERVAL;
+            assert!(step(&mut r, &l, &mut scroll_y, now));
+        }
+        assert_eq!(
+            before_30 - scroll_y,
+            30.0 * 20.0,
+            "30 lines at 2.5 lines above"
+        );
+
+        // R8.1 S3: an append during the drag keeps the selection on the same text.
+        let grown = layout(&format!("{text}\nrow 200 appended"));
+        let before_append = r.selected_text(t, &l).unwrap();
+        assert_eq!(r.remap(t, &l, &grown), None);
+        assert_eq!(
+            r.selected_text(t, &grown).as_deref(),
+            Some(before_append.as_str())
+        );
+
+        // R8.1 S2: moving back inside disarms immediately.
+        r.pointer_move(Some(&grown), scroll_y, (40.0, 20.0), now, false);
+        assert_eq!(r.next_edge_scroll(), None);
+
+        // Drag far above until transcript start -> disarms automatically at 0.
+        r.pointer_move(Some(&grown), scroll_y, (0.0, -500.0), now, false);
+        assert!(r.next_edge_scroll().is_some());
+        for _ in 0..30 {
+            if r.next_edge_scroll().is_none() {
+                break;
+            }
+            now += EDGE_SCROLL_INTERVAL;
+            step(&mut r, &grown, &mut scroll_y, now);
+        }
+        assert_eq!(scroll_y, 0.0, "reached transcript start");
+        assert_eq!(r.next_edge_scroll(), None, "disarmed at start");
+
+        // R8.1 S4: release outside the HUD keeps the selection and stops scrolling.
+        let kept = r.selected_text(t, &grown).unwrap();
+        assert!(kept.starts_with("row 000 body"));
+        r.pointer_up(Some(&grown), scroll_y, (-50.0, -500.0), now);
+        assert_eq!(r.next_edge_scroll(), None);
+        assert_eq!(r.selected_text(t, &grown).as_deref(), Some(kept.as_str()));
+    }
+
+    #[test]
+    fn shift_click_extends_backwards_across_scroll_and_never_opens_links() {
+        let (mut r, t, l, now) = (
+            OutputReading::default(),
+            SceneId::new(),
+            doc(),
+            Instant::now(),
+        );
+        // R8.2 S5: with no prior press in this OUTPUT, Shift+click acts as a plain click.
+        let down = r.pointer_down(t, &l, 0.0, LINK, true, now, true);
+        assert!(!down.selection_started);
+        assert!(r.pointer_up(Some(&l), 0.0, LINK, now).effect.is_some());
+        assert!(r.selection.is_none());
+
+        // R8.2 S1: word selected -> Shift+click below runs from word start to clicked pos.
+        let t1 = now + Duration::from_secs(3);
+        let word = (25.0, 25.0); // "line" in "line two" (bytes 14..18)
+        click(&mut r, t, &l, word, t1);
+        r.pointer_down(
+            t,
+            &l,
+            0.0,
+            word,
+            false,
+            t1 + Duration::from_millis(100),
+            true,
+        );
+        r.pointer_up(Some(&l), 0.0, word, t1 + Duration::from_millis(100));
+        assert_eq!(r.selected_text(t, &l).as_deref(), Some("line"));
+        r.pointer_down(
+            t,
+            &l,
+            0.0,
+            (42.0, 45.0),
+            true,
+            t1 + Duration::from_millis(300),
+            true,
+        );
+        r.pointer_up(Some(&l), 0.0, (42.0, 45.0), t1 + Duration::from_millis(300));
+        assert_eq!(r.selected_text(t, &l).as_deref(), Some("line two\nline"));
+
+        // R8.2 S4 + S3: Shift+click before anchor runs backwards (anchor stays) and
+        // Shift+click on a link extends without opening it.
+        let s3 = r.pointer_down(
+            t,
+            &l,
+            0.0,
+            LINK,
+            true,
+            t1 + Duration::from_millis(400),
+            true,
+        );
+        assert!(s3.handled);
+        let up = r.pointer_up(Some(&l), 0.0, LINK, t1 + Duration::from_millis(400));
+        assert_eq!(up.effect, None, "Shift+click on link does not open it");
+        assert_eq!(r.selected_text(t, &l).as_deref(), Some("cs here\n"));
+        assert_eq!(
+            r.selection.unwrap().anchor,
+            14,
+            "anchor stayed at word start"
+        );
+
+        // Shift+drag extends continuously from the same anchor.
+        let t2 = t1 + Duration::from_secs(1);
+        r.pointer_down(t, &l, 0.0, (22.0, 45.0), true, t2, true);
+        r.pointer_move(Some(&l), 0.0, (82.0, 45.0), t2, true);
+        r.pointer_up(Some(&l), 0.0, (82.0, 45.0), t2);
+        assert_eq!(
+            r.selected_text(t, &l).as_deref(),
+            Some("line two\nline thr")
+        );
+
+        // R8.2 S2: plain click at A (no selection), scroll + append/trim, Shift+click at B.
+        let tall_text: String = (0..30)
+            .map(|i| format!("ln{i:02} content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tall = layout(&tall_text);
+        let t3 = t2 + Duration::from_secs(1);
+        click(&mut r, t, &tall, (2.0, 25.0), t3); // row 1 ("ln01...") at scroll 0
+        assert!(r.selection.is_none());
+        // Survives append and head trim (trim row 0 -> row 1 becomes byte 0).
+        let appended = layout(&format!("{tall_text}\nln30 more"));
+        r.remap(t, &tall, &appended);
+        let trimmed = layout(&appended.content[13..]); // drop "ln00 content\n"
+        r.remap(t, &appended, &trimmed);
+        // Wheel scroll down 200 px, then Shift+click row 12 (visible y = 45 at scroll 200).
+        let shift_down = r.pointer_down(
+            t,
+            &trimmed,
+            200.0,
+            (42.0, 45.0),
+            true,
+            t3 + Duration::from_secs(1),
+            false,
+        );
+        assert!(shift_down.selection_started);
+        r.pointer_up(
+            Some(&trimmed),
+            200.0,
+            (42.0, 45.0),
+            t3 + Duration::from_secs(1),
+        );
+        let span = r.selected_text(t, &trimmed).unwrap();
+        assert!(span.starts_with("ln01 content\n"));
+        assert!(span.ends_with("ln13"));
     }
 }
