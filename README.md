@@ -78,8 +78,9 @@ any port binds.
 through each lifecycle stage in one or two calls, narrates every stage in
 `zone:subtitle`, and prints the model-visible tokens each MCP call costs
 (compare `docs/api.md` "Token budgets"). Run the app with
-`app/tze_hud_app/config/production.toml` (it has the zones and the
-`main-gauge`/`main-progress` widgets), pair an agent, and hand its PSK over by
+`app/tze_hud_app/config/production.toml` (it has the zones, the owner-placed
+`main-gauge`/`main-status` widgets, and the `dock:progress-bar`/`dock:countdown`
+dock surfaces), pair an agent, and hand its PSK over by
 environment or file. A PSK is never printed.
 
 ```bash

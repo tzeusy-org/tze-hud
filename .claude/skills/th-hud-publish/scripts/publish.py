@@ -40,8 +40,8 @@ def parse_content(raw: str) -> Any:
 
 
 def publish_arguments(message: dict[str, Any]) -> dict[str, Any]:
-    """Accept wire arguments and the zone/widget names used by capture fixtures."""
-    targets = {"zone", "widget", "surface"}
+    """Accept wire arguments and the zone/widget/dock names used by capture fixtures."""
+    targets = {"zone", "widget", "dock", "surface"}
     allowed = targets | {"content", "params", "ttl_ms", "delay_ms", "key", "wait_ms"}
     if set(message) - allowed:
         raise ValueError(
@@ -49,20 +49,20 @@ def publish_arguments(message: dict[str, Any]) -> dict[str, Any]:
         )
     supplied = targets & message.keys()
     if len(supplied) != 1:
-        raise ValueError("supply exactly one of zone, widget or surface")
+        raise ValueError("supply exactly one of zone, widget, dock or surface")
     target = supplied.pop()
     name = message[target]
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"{target} must be a non-empty string")
     surface = name if target == "surface" else f"{target}:{name}"
     if (
-        not surface.startswith(("zone:", "widget:"))
+        not surface.startswith(("zone:", "widget:", "dock:"))
         or not surface.split(":", 1)[1].strip()
     ):
         raise ValueError(
-            "surface must be zone:<name> or widget:<name>; use hud-projection for portals"
+            "surface must be zone:<name>, widget:<name> or dock:<type>; use hud-projection for portals"
         )
-    widget = surface.startswith("widget:")
+    widget = surface.startswith(("widget:", "dock:"))
     payload = "params" if widget else "content"
     if payload not in message or message[payload] is None or message[payload] == "":
         raise ValueError(f"{surface} requires {payload}")
@@ -83,8 +83,11 @@ def publish_arguments(message: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("wait_ms requires a zone notification with actions")
     if message.get("delay_ms", 0) > 300000:
         raise ValueError("delay_ms must be at most 300000")
-    if "key" in message and not isinstance(message["key"], str):
-        raise ValueError("key must be a string")
+    if "key" in message:
+        if surface.startswith("dock:"):
+            raise ValueError("one dock widget per type per session; no key")
+        if not isinstance(message["key"], str):
+            raise ValueError("key must be a string")
     arguments = {
         "surface": surface,
         **{k: v for k, v in message.items() if k not in targets},
@@ -158,15 +161,15 @@ def main(argv: list[str] | None = None) -> int:
         epilog="""Examples (after --list-surfaces; only use an allocated widget):
   --zone notification-area --content '{"body":"Passed"}' --key session:tests --ttl-ms 10000
   --zone notification-area --clear --key session:tests
-  --surface widget:main-progress --params '{"progress":0.5}' --ttl-ms 10000
-  --surface widget:main-progress --hold --ttl-ms 10000
+  --surface dock:progress-bar --params '{"progress":0.5}' --ttl-ms 10000
+  --surface dock:progress-bar --hold --ttl-ms 10000
   --input --wait-ms 55000
   --input --ack <handled-id>   (repeat --ack for more ids; never auto-ACK)
   --messages-file batch.json
 
 Batch: [{"zone":"notification-area","content":{"body":"Passed"},"key":"session:tests","ttl_ms":10000},
-        {"surface":"widget:main-progress","params":{"progress":0.5},"ttl_ms":10000}]
-Batch fixtures may use a zone or widget name in place of surface. Each batch
+        {"surface":"dock:progress-bar","params":{"progress":0.5},"ttl_ms":10000}]
+Batch fixtures may use a zone, widget or dock name in place of surface. Each batch
 entry is an independent call. Inspect the receipts before any manual retry.
 """,
     )
@@ -194,7 +197,7 @@ entry is an independent call. Inspect the receipts before any manual retry.
     )
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--zone", help="Zone name (alias for --surface zone:<name>)")
-    target.add_argument("--surface", help="zone:<name> or widget:<name>")
+    target.add_argument("--surface", help="zone:<name>, widget:<name> or dock:<type>")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--content", help="Zone text or JSON object")
     operation.add_argument("--params", help="Widget JSON parameter object")
@@ -271,10 +274,10 @@ entry is an independent call. Inspect the receipts before any manual retry.
     if args.cleanup_on_exit and not (inline or args.messages_file is not None):
         parser.error("--cleanup-on-exit requires a publish")
     if surface and (
-        not surface.startswith(("zone:", "widget:"))
+        not surface.startswith(("zone:", "widget:", "dock:"))
         or not surface.split(":", 1)[1].strip()
     ):
-        parser.error("target must be zone:<name> or widget:<name>")
+        parser.error("target must be zone:<name>, widget:<name> or dock:<type>")
     if args.clear and args.key and not surface.startswith("zone:"):
         parser.error("nonempty clear keys require a notification zone")
 
@@ -306,7 +309,7 @@ entry is an independent call. Inspect the receipts before any manual retry.
         if args.cleanup_on_exit:
             cleanup = {
                 msg["surface"]: False for msg in messages
-                if msg["surface"].startswith("widget:")
+                if msg["surface"].startswith(("widget:", "dock:"))
             }
         if args.cleanup_on_exit and not cleanup:
             raise ValueError("--cleanup-on-exit requires at least one widget publish")

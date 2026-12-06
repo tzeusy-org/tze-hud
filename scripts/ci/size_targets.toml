@@ -367,3 +367,29 @@ decision = "hud-3n24e.32"
 target = "ui_and_shell"
 rust = 41
 rust_test = 34
+
+# hud-ljhku.10.2 production widget dock: measured growth against origin/main 11ebfb78.
+[[inflight_allowances]]
+feature = "hud-ljhku.10.2"
+approval = "hud-ljhku.10 design field, owner-signed 2026-11-10 (funnel-10-dock-spec = A, funnel-10-dock-production-config = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "app"
+rust_test = 3
+
+[[inflight_allowances]]
+feature = "hud-ljhku.10.2"
+approval = "hud-ljhku.10 design field, owner-signed 2026-11-10 (funnel-10-dock-spec = A, funnel-10-dock-production-config = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "integration"
+rust_test = 7
+
+[[inflight_allowances]]
+feature = "hud-ljhku.10.2"
+approval = "hud-ljhku.10 design field, owner-signed 2026-11-10 (funnel-10-dock-spec = A, funnel-10-dock-production-config = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "client_skills"
+python = 6
+markdown = 7

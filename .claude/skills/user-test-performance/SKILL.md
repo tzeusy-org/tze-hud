@@ -112,13 +112,13 @@ If uncertain, start with one fast MCP run (`--count 20`) and one fast gRPC run (
 
 ## Quick Commands
 
-### 1) MCP widget: 100 publishes as fast as possible
+### 1) MCP dock widget: 100 publishes as fast as possible
 
 ```bash
 python3 .claude/skills/user-test-performance/scripts/mcp_publish_perf.py \
   --target-id user-test-windows-tailnet \
   --mode widget \
-  --widget-name main-progress \
+  --widget-name dock:progress-bar \
   --count 100 \
   --concurrency 1 \
   --transition-ms 0
@@ -135,7 +135,9 @@ python3 .claude/skills/user-test-performance/scripts/mcp_publish_perf.py \
   --duration-ms 5000
 ```
 
-### 3) gRPC widget stream (Rust — canonical): 1000 burst publishes
+### 3) gRPC widget stream (Rust — canonical, requires `app/tze_hud_app/config/benchmark.toml`): 1000 burst publishes
+
+The widget dock is MCP-only, so `production.toml` has no gRPC progress bar; launch the target with `app/tze_hud_app/config/benchmark.toml` (which declares `main-progress`) for all gRPC `main-progress` runs below.
 
 ```bash
 cargo run --release -p widget_publish_load_harness -- \

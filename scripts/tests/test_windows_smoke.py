@@ -691,12 +691,12 @@ def test_zone_display_selects_the_screenshot_index_of_the_hosting_display(subtes
 
 def test_widget_list_is_exact_when_owned_and_only_needs_used_widgets_when_borrowed():
     ws.check_widget_list(list(ws.PACKAGED_WIDGETS), borrowed=False)
-    # An older owner config without main-countdown, plus a custom widget.
-    older = ["widget:main-gauge", "widget:main-progress", "widget:main-status", "widget:owner-clock"]
+    # An older owner config without dock:countdown, plus a custom widget.
+    older = ["dock:progress-bar", "widget:main-gauge", "widget:main-status", "widget:owner-clock"]
     ws.check_widget_list(older, borrowed=True)
-    with pytest.raises(AssertionError, match="main-countdown"):
+    with pytest.raises(AssertionError, match="dock:countdown"):
         ws.check_widget_list(older, borrowed=False)
-    with pytest.raises(AssertionError, match=r"smoke needs \['widget:main-progress'\]"):
+    with pytest.raises(AssertionError, match=r"smoke needs \['dock:progress-bar'\]"):
         ws.check_widget_list(["widget:main-gauge"], borrowed=True)
     assert set(ws.SMOKE_WIDGETS) <= set(ws.PACKAGED_WIDGETS)
 
@@ -739,7 +739,8 @@ def test_borrowed_url_routes_only_authorized_publications_and_own_cleanup(monkey
                            / "app/tze_hud_app/config/production.toml").read_text())
     entries = [{"s": "zone:subtitle", "accepts": "text"},
                *[{"s": "widget:" + widget["instance_id"]}
-                 for tab in config["tabs"] for widget in tab.get("widgets", [])]]
+                 for tab in config["tabs"] for widget in tab.get("widgets", [])],
+               *[{"s": "dock:" + kind} for kind in config.get("dock", {}).get("accepts", [])]]
     key = "synthetic-live-smoke-key"
     monkeypatch.setattr(hud_env, "load_psk", lambda selected: key if selected == "http://paired:9090/mcp" else pytest.fail("wrong pairing"))
 
@@ -810,7 +811,7 @@ def test_borrowed_url_routes_only_authorized_publications_and_own_cleanup(monkey
 
     # An owner config that predates a packaged widget the smoke never publishes to.
     packaged = list(entries)
-    entries[:] = [entry for entry in entries if entry["s"] != "widget:main-countdown"]
+    entries[:] = [entry for entry in entries if entry["s"] != "dock:countdown"]
     assert len(entries) == len(packaged) - 1
     assert ws.main(["--url", "http://paired:9090/mcp"]) == 0 and not held
     entries[:] = packaged

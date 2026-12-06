@@ -102,6 +102,21 @@ def wire(monkeypatch):
             {"surface": "widget:allocated", "ttl_ms": 10000},
         ),
         (
+            ["--surface", "dock:progress-bar", "--params", '{"progress":0.5}', "--ttl-ms", "10000"],
+            "hud_publish",
+            {"surface": "dock:progress-bar", "params": {"progress": 0.5}, "ttl_ms": 10000},
+        ),
+        (
+            ["--surface", "dock:progress-bar", "--hold", "--ttl-ms", "10000"],
+            "hud_hold",
+            {"surface": "dock:progress-bar", "ttl_ms": 10000},
+        ),
+        (
+            ["--surface", "dock:progress-bar", "--clear"],
+            "hud_clear",
+            {"surface": "dock:progress-bar"},
+        ),
+        (
             ["--zone", "notification-area", "--content", '{"body":"Ship?","actions":[{"label":"Yes","callback_id":"yes"}]}', "--wait-ms", "55000"],
             "hud_publish",
             {"surface":"zone:notification-area", "content":{"body":"Ship?","actions":[{"label":"Yes","callback_id":"yes"}]}, "wait_ms":55000},
@@ -240,6 +255,7 @@ def test_invalid_later_batch_item_prevents_all_network_work(wire, tmp_path):
         ["--input", "--max-items", "0"],
         ["--list-surfaces", "--ack", "unowned"],
         ["--surface", "widget:allocated", "--clear", "--key", "unsupported"],
+        ["--surface", "dock:progress-bar", "--clear", "--key", "unsupported"],
     ],
 )
 def test_incompatible_flags_never_reach_network(wire, flags):
@@ -261,6 +277,8 @@ def test_incompatible_flags_never_reach_network(wire, flags):
         ["--zone", "subtitle", "--params", "{}"],
         ["--zone", "notification-area", "--content", '{"body":"No actions"}', "--wait-ms", "0"],
         ["--surface", "widget:allocated", "--params", "{}", "--wait-ms", "0"],
+        ["--surface", "dock:progress-bar", "--params", '{"progress":0.5}', "--key", "nope"],
+        ["--surface", "dock:progress-bar", "--params", '{"progress":0.5}', "--delay-ms", "1"],
     ],
 )
 def test_invalid_payload_never_reaches_network(wire, flags):

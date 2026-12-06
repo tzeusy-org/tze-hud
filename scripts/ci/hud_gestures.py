@@ -491,23 +491,33 @@ class MouseReceiptCapture:
         return evidence
 
 
+PRODUCTION_DOCK = '[dock]\naccepts = ["progress-bar", "countdown"]\n'
+
+
+def _replace_production_dock(config: str, dock_table: str, witness: str) -> str:
+    if config.count(PRODUCTION_DOCK) != 1 or len(re.findall(r"^\s*\[dock\]", config, re.M)) != 1:
+        raise Refused(f"unexpected source configuration for the {witness} witness")
+    return config.replace(PRODUCTION_DOCK, dock_table, 1)
+
+
 def dock_tooltip_config(config: str) -> str:
-    """Set distinct pixel colors and enable only the dock in this scratch copy."""
+    """Set distinct pixel colors and narrow the dock in this scratch copy."""
     marker = "[design_tokens]\n"
-    if config.count(marker) != 1 or re.search(r"^\s*\[dock\]", config, re.M):
+    if config.count(marker) != 1:
         raise Refused("unexpected source configuration for the dock witness")
     tokens = ('"color.surface.container.high" = "#FFD000"\n'
               '"color.on_surface" = "#101830"\n'
               '"opacity.surface" = "1"\n')
-    return config.replace(marker, marker + tokens, 1) + '\n[dock]\naccepts = ["countdown"]\nmax_rows = 2\n'
+    narrowed = _replace_production_dock(config, '[dock]\naccepts = ["countdown"]\nmax_rows = 2\n', "dock")
+    return narrowed.replace(marker, marker + tokens, 1)
 
 
 def dock_progress_config(config: str) -> str:
-    """Enable only the dock and leave the shipped theme and artwork intact."""
+    """Narrow the dock and leave the shipped theme and artwork intact."""
     stock_theme = '[design_tokens]\ntheme = "tonal-glass"\n'
-    if config.count(stock_theme) != 1 or re.search(r"^\s*\[dock\]", config, re.M):
+    if config.count(stock_theme) != 1:
         raise Refused("unexpected source configuration for the progress witness")
-    return config + '\n[dock]\naccepts = ["progress-bar"]\nmax_rows = 2\n'
+    return _replace_production_dock(config, '[dock]\naccepts = ["progress-bar"]\nmax_rows = 2\n', "progress")
 
 
 @dataclass

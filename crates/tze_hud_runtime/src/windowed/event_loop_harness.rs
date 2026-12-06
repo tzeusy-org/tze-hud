@@ -706,6 +706,21 @@ impl HeadlessEventLoopHarness {
         );
     }
 
+    /// Publish a single primary display and commit its dock projection immediately.
+    pub async fn apply_primary_display(&mut self, width: u32, height: u32) {
+        self.set_display_topology(vec![(
+            tze_hud_compositor::DisplayRect {
+                name: "PRIMARY".into(),
+                rect: tze_hud_scene::Rect::new(0.0, 0.0, width as f32, height as f32),
+                primary: true,
+            },
+            "PRIMARY".into(),
+        )]);
+        if let Some(appearance) = &self.app.state.appearance {
+            appearance.apply_display_report().await;
+        }
+    }
+
     fn set_display_topology_with_scales(
         &mut self,
         monitors: Vec<(tze_hud_compositor::DisplayRect, String, f64)>,

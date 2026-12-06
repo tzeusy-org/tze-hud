@@ -84,9 +84,12 @@ status entry, notification stream or portal.
   surfaces first and verify their actual presentation. The current status bar
   rendered as an intrusive slab in owner dogfooding (2026-11-04; tracked under
   `hud-h51u7.4.4`); do not use it by default until its compact presentation is
-  accepted. Use brief milestone notifications meanwhile. Use an existing widget
-  only when its typed params fit and it is allocated to this work; do not
-  commandeer a shared widget.
+  accepted. Use brief milestone notifications meanwhile. Use your session's
+  dock widget (`dock:progress-bar`, `dock:countdown`) for standing per-session
+  progress or countdowns — each MCP session gets its own row automatically,
+  released on clean exit or after the dock idle cap. Use an owner-placed
+  `widget:` only when its typed params fit and it is allocated to this work;
+  never commandeer an owner-placed widget.
 - **Attention and decisions:** prefer a short notification for an actionable
   blocker, meaningful completion, or an actual owner choice. Use a concise
   question with explicit action labels, such as Yes / No / Later, within the

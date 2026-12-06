@@ -3,7 +3,9 @@
 Benchmark widget Publish throughput over one gRPC bidirectional Session stream.
 
 This script measures stream-level performance (send phase and end-to-end
-completion). Per-request RTT is not reported.
+completion). Per-request RTT is not reported. Because the widget dock is
+MCP-only, production.toml has no progress bar over gRPC; run this script
+against app/tze_hud_app/config/benchmark.toml (which declares main-progress).
 """
 
 from __future__ import annotations
@@ -388,7 +390,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--psk-env", help="Read the PSK from this environment variable instead of the paired file")
     parser.add_argument("--agent-id", default="user-test-performance-agent", help="Session agent_id (must be a paired agent in agents.toml with a matching allow)")
 
-    parser.add_argument("--widget-name", default="main-progress", help="Widget instance name")
+    parser.add_argument("--widget-name", default="main-progress", help="Widget instance name (use app/tze_hud_app/config/benchmark.toml for main-progress; production.toml has no gRPC progress bar)")
     parser.add_argument("--count", type=int, default=100, help="Publish count")
     parser.add_argument("--duration-ms", type=int, default=0, help="Target total send duration")
     parser.add_argument("--transition-ms", type=int, default=0, help="Widget transition duration")

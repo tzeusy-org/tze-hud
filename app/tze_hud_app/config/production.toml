@@ -13,14 +13,17 @@
 #   tze_hud --window-mode overlay
 #   tze_hud --config /path/to/tze_hud.toml --window-mode overlay
 #
-# Widget instance names (MCP surfaces widget:<name>):
+# Widget instance names (MCP/gRPC surfaces widget:<name>):
 #   widget:main-gauge      → gauge widget (level, label, readout, severity)
-#   widget:main-progress   → progress-bar widget (progress, label, severity)
 #   widget:main-status     → status-indicator widget (status, label, reason)
 #
+# Per-session dock widgets (MCP-only surfaces dock:<type>):
+#   dock:progress-bar      → progress-bar widget (progress, label, severity)
+#   dock:countdown         → countdown widget (ends_in_ms, label, severity)
+#
 # See widget semantics in .claude/skills/user-test/SKILL.md:
-# a widget surface addresses a widget *instance* (not a type). The instance name is
-# the instance_id declared below — not the widget_type name.
+# a widget surface addresses an owner-placed *instance* (instance_id below),
+# while a dock surface gives each MCP session its own row-placed instance.
 
 # Runtime profile selection (required by loader schema).
 # Keep this aligned with crates/tze_hud_config::loader validation:
@@ -89,21 +92,6 @@ y_pct      = 0.4541667
 width_pct  = 0.05
 height_pct = 0.0916667
 
-# ── Progress-bar widget instance ──────────────────────────────────────────────
-# MCP widget_name: "main-progress"
-# Owner info fill: initial_params = { fill_color = [138, 180, 255, 255] }; severity warning/error always use tokens.
-# Parameters: progress (f32 0–1), label (string), severity (enum)
-# Position: bottom centre, above the subtitle zone. 320x50 -> 480x75 at 4K.
-[[tabs.widgets]]
-widget_type = "progress-bar"
-instance_id  = "main-progress"
-
-[tabs.widgets.geometry]
-x_pct      = 0.4375
-y_pct      = 0.83
-width_pct  = 0.125
-height_pct = 0.0347222
-
 # ── Status-indicator widget instance ─────────────────────────────────────────
 # MCP widget_name: "main-status"
 # Parameters: status (enum), label (string), reason (string)
@@ -120,20 +108,19 @@ y_pct      = 0.02
 width_pct  = 0.125
 height_pct = 0.0861111
 
-# ── Countdown widget instance ─────────────────────────────────────────────────
-# Model parameters: ends_in_ms (integer deadline<=24h), label, severity.
-# Starts counting on presentation; stays at 0:00 until clear/expiry. No idle
-# countdown wake until published. Elapsed, KPI and stepper are bundles only.
-# Left of the progress card, clear of the subtitle zone; 360x124 logical px.
-[[tabs.widgets]]
-widget_type = "countdown"
-instance_id = "main-countdown"
-
-[tabs.widgets.geometry]
-x_pct = 0.26
-y_pct = 0.78
-width_pct = 0.140625
-height_pct = 0.0861111
+# ── Per-session widget dock ───────────────────────────────────────────────────
+# MCP-only surfaces dock:<type>: one instance per accepted type per MCP session,
+# placed by the runtime in one row per session headed by its folder caption
+# (starting at x 5%, y 12%, clear of main-gauge). Replaces owner-placed
+# main-progress and main-countdown singletons one-for-one; gauge and
+# status-indicator stay owner-placed above, and elapsed/KPI/stepper remain
+# built-in bundles available for owner configuration.
+# Each session's instances leave on clean exit or after auto_clear_ms
+# (default 900000 = 15 min, editable in the control panel's Layout card;
+# no "Never"). max_rows defaults to 16 (1-32). Resident gRPC clients have no
+# dock surface and publish only to owner-placed widget instances.
+[dock]
+accepts = ["progress-bar", "countdown"]
 
 # ── Agents ────────────────────────────────────────────────────────────────────
 # Agents are not configured here. Pairing adds each agent's PSK SHA-256 and

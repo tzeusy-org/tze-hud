@@ -24,7 +24,7 @@ pub const SUBTITLE: &str = "zone:subtitle";
 
 pub const NOTIFICATION: &str = "zone:notification-area";
 pub const GAUGE: &str = "widget:main-gauge";
-pub const PROGRESS: &str = "widget:main-progress";
+pub const PROGRESS: &str = "dock:progress-bar";
 
 /// What to run in place of a portal stage.
 pub const PORTAL_INSTRUCTIONS: &str = "Portal: not simulated here. In a Claude Code session, run the hud-projection skill \

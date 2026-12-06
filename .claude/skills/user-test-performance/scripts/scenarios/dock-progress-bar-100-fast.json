@@ -1,9 +1,9 @@
 {
-  "benchmark_name": "widget-main-progress-100-fast",
+  "benchmark_name": "dock-progress-bar-100-fast",
   "target_id": "user-test-windows-tailnet",
   "transport": "mcp_http",
   "mode": "widget",
-  "widget_name": "main-progress",
+  "widget_name": "dock:progress-bar",
   "count": 100,
   "concurrency": 1,
   "duration_ms": 0,

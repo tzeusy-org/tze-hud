@@ -492,7 +492,7 @@ def run_checks(smoke: Smoke) -> None:
     assert text_zones, f"hud_surfaces lists no text zone: {surfaces}"
     print(f"ok  hud_surfaces lists {len(surfaces)} surfaces")
 
-    widgets = sorted(s["s"] for s in surfaces if s["s"].startswith("widget:"))
+    widgets = sorted(s["s"] for s in surfaces if s["s"].startswith(("widget:", "dock:")))
     check_widget_list(widgets, borrowed=isinstance(smoke, BorrowedSmoke))
     gauge = smoke.ok("hud_publish", {"surface": "widget:main-gauge", "params": {"level": 0.5, "label": "CI"}})
     assert gauge.get("ok") is True, f"hud_publish widget:main-gauge: {gauge}"
@@ -521,9 +521,9 @@ def run_checks(smoke: Smoke) -> None:
     print("ok  unknown zone -> ZONE_NOT_FOUND with hint")
 
 
-PACKAGED_WIDGETS = ["widget:main-countdown", "widget:main-gauge", "widget:main-progress", "widget:main-status"]
+PACKAGED_WIDGETS = ["dock:countdown", "dock:progress-bar", "widget:main-gauge", "widget:main-status"]
 # The widgets this smoke publishes to (run_checks and check_widget).
-SMOKE_WIDGETS = ["widget:main-gauge", "widget:main-progress"]
+SMOKE_WIDGETS = ["dock:progress-bar", "widget:main-gauge"]
 
 
 def check_widget_list(widgets: list[str], *, borrowed: bool) -> None:
@@ -570,7 +570,7 @@ def surfaces_of(smoke: Smoke) -> list[dict]:
 
 def check_widget(smoke: Smoke) -> None:
     """Typed widget params publish, are held, and a TTL'd publish expires on its own."""
-    gauge, progress = "widget:main-gauge", "widget:main-progress"
+    gauge, progress = "widget:main-gauge", "dock:progress-bar"
     assert smoke.ok("hud_publish", {"surface": gauge, "params": {"level": 0.7, "label": "CI"}}).get("ok") is True
     assert is_held(surfaces_of(smoke), gauge), f"{gauge} not held after publish"
     smoke.ok("hud_clear", {"surface": gauge})

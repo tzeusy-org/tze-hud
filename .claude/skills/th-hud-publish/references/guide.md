@@ -29,8 +29,13 @@ updates or end-to-end Windows validation.
 3. Follow [repository instructions](../../../../AGENTS.md) and owner presentation
    constraints. Current owner dogfooding rejects the status bar's large slab
    and default portal presentation; prefer
-   finite milestone notifications until those surfaces are accepted. Use a widget
-   only when allocated to this work and its discovered params fit.
+   finite milestone notifications until those surfaces are accepted. Use your
+   session's `dock:<type>` widget (e.g., `dock:progress-bar`, `dock:countdown`)
+   for standing progress or countdowns — each MCP session gets its own row,
+   survives notification stack trims, and clears on exit or after the dock idle
+   cap. A card's `progress` belongs to a message the human should notice now
+   and leaves with that card. Use an owner-placed `widget:` only when allocated
+   to this work and its discovered params fit; never commandeer a shared one.
 4. Set a finite, appropriate `ttl_ms`; let owned content expire or clear only
    your keyed notification. Avoid heartbeat updates and repeated empty polling.
 
@@ -67,8 +72,12 @@ unreachable or rejects the call, continue in chat and report the limitation once
   and slot, including fresh content/expiry. Missing or empty keys append. Keys
   are exact, case-sensitive UTF-8, at most 256 bytes. This replacement contract
   is specific to notifications; other surfaces retain their own merge policies.
-- For a long job, publish `"progress":0.4` inside notification content and
-  republish the same key as it advances. Use a number from 0 through 1.
+- For a long job, publish `dock:progress-bar` for this session's standing
+  progress bar (one per type per session, no `key`, no `delay_ms`, capped by
+  `[dock] auto_clear_ms`, released on exit). Use `"progress":0.4` inside
+  notification content when progress belongs to a message the human should
+  notice now (a question or announcement) and republish the same key as it
+  advances. Use a number from 0 through 1.
 - For a short command or ID, add a local button such as
   `{"label":"Copy command","copy":"cargo test -p example"}`. Copy text is
   limited to 2048 UTF-8 bytes without NUL. The card stays and the button
