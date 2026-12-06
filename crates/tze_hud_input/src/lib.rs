@@ -440,29 +440,32 @@ impl InputProcessor {
     }
 
     /// Advance an active OUTPUT edge-drag scroll by one step when due at `now`.
-    /// Returns whether scroll offset or drawn reading decoration changed.
+    /// Reports whether scroll/decor changed and whether a selection first started.
     pub fn tick_output_edge_scroll(
         &mut self,
         scene: &mut SceneGraph,
         now: std::time::Instant,
-    ) -> bool {
+    ) -> portal_reading::EdgeScrollTick {
         let Some(tile) = self.output_reading.press_tile() else {
-            return false;
+            return Default::default();
         };
         if !scene.tiles.contains_key(&tile) || scene.tile_id_hidden(tile) {
             self.output_reading.cancel_press();
-            return self.sync_output_reading(scene);
+            return portal_reading::EdgeScrollTick {
+                changed: self.sync_output_reading(scene),
+                selection_started: false,
+            };
         }
         let Some(layout) = self.portal_output_layout(tile).cloned() else {
             self.output_reading.cancel_press();
-            return false;
+            return Default::default();
         };
         let old_scroll = scene.tile_scroll_offset_local(tile).1;
         let Some((_, delta_y)) = self
             .output_reading
             .due_edge_scroll(&layout, old_scroll, now)
         else {
-            return false;
+            return Default::default();
         };
         let scrolled = self
             .process_scroll_for_tile(tile, 0.0, delta_y, scene)
@@ -480,7 +483,10 @@ impl InputProcessor {
             self.hold_output_for_selection(tile, scene);
         }
         let decor_changed = self.sync_output_reading(scene);
-        moved || decor_changed
+        portal_reading::EdgeScrollTick {
+            changed: moved || decor_changed,
+            selection_started: started,
+        }
     }
 
     /// Ctrl+C: the OUTPUT selection's plain text.

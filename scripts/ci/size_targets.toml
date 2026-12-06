@@ -413,5 +413,5 @@ approval = "hud-ohgc9.8 design field, owner-signed 2026-11-20 (funnel-r3-8-selec
 signed_at = "2026-11-20"
 decision = "hud-3n24e.32"
 target = "ui_and_shell"
-rust = 424
-rust_test = 742
+rust = 468
+rust_test = 804

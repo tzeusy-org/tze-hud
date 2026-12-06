@@ -151,6 +151,15 @@ pub struct ReadingOutcome {
     pub effect: Option<ReadingEffect>,
 }
 
+/// Outcome of one edge-drag auto-scroll step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EdgeScrollTick {
+    /// Scroll offset or drawn reading decoration changed.
+    pub changed: bool,
+    /// A selection now exists that did not before (take keyboard focus).
+    pub selection_started: bool,
+}
+
 /// All OUTPUT reading state for one runtime.
 #[derive(Debug)]
 pub struct OutputReading {
@@ -1572,6 +1581,23 @@ mod tests {
         r.pointer_up(Some(&grown), scroll_y, (-50.0, -500.0), now);
         assert_eq!(r.next_edge_scroll(), None);
         assert_eq!(r.selected_text(t, &grown).as_deref(), Some(kept.as_str()));
+
+        // Pressing at byte 0 of the first visible row and dragging straight up
+        // leaves selection empty on move, then starts it on the first tick.
+        r.escape();
+        scroll_y = 200.0; // row 10 at top of viewport
+        now += Duration::from_secs(1);
+        r.pointer_down(t, &grown, scroll_y, (0.0, 2.0), false, now, false);
+        let moved = r.pointer_move(Some(&grown), scroll_y, (0.0, -10.0), now, false);
+        assert!(!moved.selection_started && r.selection.is_none());
+        now += EDGE_SCROLL_INTERVAL;
+        let (_, dy) = r.due_edge_scroll(&grown, scroll_y, now).expect("due");
+        scroll_y = (scroll_y + dy).clamp(0.0, grown.height - grown.viewport.height);
+        assert!(
+            r.finish_edge_scroll(&grown, scroll_y, true, now, false),
+            "first edge-scroll tick reports selection_started"
+        );
+        assert!(r.selection.is_some());
     }
 
     #[test]

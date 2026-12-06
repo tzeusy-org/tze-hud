@@ -3467,6 +3467,51 @@ mod tests {
         runtime.events.press_named_key("Escape");
         assert_eq!(sel_chars(&runtime), 0);
 
+        // Press at byte 0 of the first visible row of a scrolled-back transcript
+        // and drag straight up: pointer_move leaves selection empty, and the
+        // first edge-scroll tick creates the selection and acquires text focus.
+        let top_left = (bounds.x + layout.viewport.x + 1.0, vp_top + 2.0);
+        runtime.events.app.state.press_window = Some(winit::window::WindowId::dummy());
+        runtime.events.app.state.keyboard_window = Some(0);
+        std::thread::sleep(Duration::from_millis(550));
+        pointer(&mut runtime, top_left, PointerEventKind::Down);
+        pointer(
+            &mut runtime,
+            (top_left.0, vp_top - layout.line_height * 0.5),
+            PointerEventKind::Move,
+        );
+        assert_eq!(sel_chars(&runtime), 0, "move straight up has zero span yet");
+        assert_eq!(
+            runtime.events.app.state.keyboard_window,
+            Some(0),
+            "focus not taken before a selection exists"
+        );
+        let first_tick = runtime
+            .events
+            .app
+            .state
+            .input_processor
+            .output_reading
+            .next_edge_scroll()
+            .expect("edge tick armed for byte-0 upward drag");
+        assert!(runtime.events.app.settle_output_edge_scroll(first_tick));
+        assert!(
+            sel_chars(&runtime) > 0,
+            "first edge-scroll tick starts the selection"
+        );
+        assert_eq!(
+            runtime.events.app.state.keyboard_window, None,
+            "take_overlay_text_focus ran when the edge-scroll tick started selection"
+        );
+        pointer(
+            &mut runtime,
+            (top_left.0, vp_top - layout.line_height * 0.5),
+            PointerEventKind::Up,
+        );
+        runtime.events.app.state.press_window = None;
+        runtime.events.press_named_key("Escape");
+        assert_eq!(sel_chars(&runtime), 0);
+
         // R8.2: plain click at top, wheel down, Shift+click extends; Shift+click on link does not open.
         {
             let mut scene = runtime.events.scene();

@@ -1599,6 +1599,25 @@ pub(super) fn left_mouse_button_is_physically_down() -> Option<bool> {
     }
 }
 
+/// Physical Shift state across processes: an unfocused `WS_EX_NOACTIVATE`
+/// Windows overlay does not receive `ModifiersChanged` when Shift was pressed
+/// while another app owned keyboard focus.
+pub(super) fn shift_key_is_physically_down() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+
+        // SAFETY: GetAsyncKeyState reads the current global key state.
+        let state = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) };
+        Some((state & 0x8000u16 as i16) != 0)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 pub(super) fn read_windows_clipboard_text() -> Option<String> {
     crate::clipboard::read_text().ok().flatten()
 }
@@ -2973,6 +2992,8 @@ impl WinitApp {
     pub(super) fn enqueue_pointer_event(&mut self, kind: PointerEventKind) {
         // A press or release behind retained ones waits its turn:
         // replaying them in order is what keeps a click a click.
+        let shift =
+            self.state.modifiers.shift_key() || shift_key_is_physically_down().unwrap_or(false);
         if !self.state.pending_pointer_buttons.is_empty() {
             if kind == PointerEventKind::Move {
                 // Hover follows once the buttons ahead of it have replayed.
@@ -2982,13 +3003,12 @@ impl WinitApp {
                 self.retain_pointer_button(
                     kind,
                     Instant::now(),
-                    self.state.modifiers.shift_key(),
+                    shift,
                     self.pointer_notification_observation(),
                 );
             }
             return;
         }
-        let shift = self.state.modifiers.shift_key();
         self.process_pointer_event(kind, true, Instant::now(), shift, None);
     }
 
@@ -3808,20 +3828,7 @@ impl WinitApp {
 
         // The accepted input is committed and both scene/state guards are gone.
         if take_text_focus {
-            self.blur_notification_reply();
-            if let Some(window) = self.state.press_window {
-                let secondary = super::displays::secondary_index(&self.state.secondaries, window);
-                self.select_text_input_window(secondary);
-            }
-            let window = self
-                .state
-                .window
-                .iter()
-                .chain(self.state.secondaries.iter().map(|display| &display.window))
-                .find(|window| Some(window.id()) == self.state.press_window);
-            if let Some(window) = window {
-                focus_window_for_text_input(window);
-            }
+            self.take_overlay_text_focus();
         }
         for outcome in pending_notification_outcomes {
             let foreground = notification.and_then(|observed| observed.foreground);
@@ -3914,6 +3921,25 @@ impl WinitApp {
         reached
     }
 
+    /// Acquire overlay keyboard focus for a newly started text/selection edit
+    /// after releasing scene and shared-state guards.
+    fn take_overlay_text_focus(&mut self) {
+        self.blur_notification_reply();
+        if let Some(window) = self.state.press_window {
+            let secondary = super::displays::secondary_index(&self.state.secondaries, window);
+            self.select_text_input_window(secondary);
+        }
+        let window = self
+            .state
+            .window
+            .iter()
+            .chain(self.state.secondaries.iter().map(|display| &display.window))
+            .find(|window| Some(window.id()) == self.state.press_window);
+        if let Some(window) = window {
+            focus_window_for_text_input(window);
+        }
+    }
+
     /// Advance a held OUTPUT edge-drag scroll by one step when its 50 ms
     /// deadline arrives. Disarmed in safe mode, while the control panel is
     /// open, on release/cancel, on re-entry and at transcript ends.
@@ -3945,20 +3971,23 @@ impl WinitApp {
             self.schedule_shared_scene_availability_wake();
             return false;
         };
-        let changed = self
+        let tick = self
             .state
             .input_processor
             .tick_output_edge_scroll(&mut scene, now);
         drop(scene);
         drop(shared);
-        if changed {
+        if tick.selection_started {
+            self.take_overlay_text_focus();
+        }
+        if tick.changed {
             self.state
                 .surface_ui
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .reading = self.reading_ui();
         }
-        changed
+        tick.changed
     }
 
     /// Enqueue and process a local-first scroll event.

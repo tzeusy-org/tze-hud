@@ -2891,14 +2891,16 @@ def scenario_portal_reading(run: Run) -> None:
     # hud-ohgc9.8: replace with a single transcript unit longer than one viewport
     # to check edge-drag scroll, double-click word drag, click-wheel-Shift+click
     # span, and Ctrl+A full copy without turn separators.
-    extra_lines = [f"Line {i:02d} {words}" for i in range(6, 76)]
+    extra_lines = [f"Line {i:03d} words words" for i in range(6, 126)]
     run.publish(s, key="reading", content=content + "\n" + "\n".join(extra_lines), ttl_ms=0)
     run.expect("long transcript settles at the tail",
                on(s, lambda p: p["output"]["at_tail"]
-                  and (p["output"]["last_visible_line"] or "").startswith("Line 75")))
+                  and (p["output"]["last_visible_line"] or "").startswith("Line 125")))
     run.settle()
     before_first = run.portal(s)["output"]["first_visible_line"]
-    above_y = max(2, out["y"] - pitch)
+    # Hold half a line above the top edge (~20 lines/s over ~100 scrollable
+    # lines) so slow CI VMs cannot reach line 0 before the growth check samples.
+    above_y = max(2, out["y"] - max(2, pitch // 2))
     try:
         run.drag((x, out["y"] + out["h"] - pitch), (x, above_y), release=False)
         moved = run.expect("edge drag scrolls OUTPUT up and selects (R8.1 S1)",
