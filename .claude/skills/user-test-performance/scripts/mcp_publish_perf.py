@@ -3,8 +3,8 @@
 Benchmark MCP publish performance for widgets and zones.
 
 Examples:
-  # 100 widget publishes as fast as possible
-  mcp_publish_perf.py --mode widget --widget-name main-progress --count 100
+  # 100 dock widget publishes as fast as possible
+  mcp_publish_perf.py --mode widget --widget-name dock:progress-bar --count 100
 
   # 100 zone publishes paced over 5 seconds
   mcp_publish_perf.py --mode zone --zone-name subtitle --count 100 --duration-ms 5000
@@ -66,8 +66,9 @@ def build_widget_params(i: int, count: int, args: argparse.Namespace) -> tuple[s
     pct = int(round(value * 100.0))
     label = args.label_template.format(i=i, count=count, value=value, pct=pct)
 
+    surface = args.widget_name if ":" in args.widget_name else f"widget:{args.widget_name}"
     params: dict[str, Any] = {
-        "surface": f"widget:{args.widget_name}",
+        "surface": surface,
         "params": {
             "progress": value,
             "label": label,
@@ -217,7 +218,7 @@ def main() -> int:
     parser.add_argument("--ttl-us", type=int, default=60_000_000, help="TTL in microseconds")
     parser.add_argument("--preflight", action="store_true", help="Call hud_surfaces before benchmark")
 
-    parser.add_argument("--widget-name", default="main-progress", help="Widget instance name")
+    parser.add_argument("--widget-name", default="dock:progress-bar", help="Widget surface or instance name (bare names map to widget:<name>)")
     parser.add_argument("--instance-id", default="", help="Optional widget instance_id override")
     parser.add_argument("--transition-ms", type=int, default=0, help="Widget transition duration")
     parser.add_argument("--start-value", type=float, default=0.01, help="Start value for progress")

@@ -62,7 +62,7 @@ selection, pairing files, and the stdio adapter.
 
    ```bash
    python3 "$PUBLISH" --zone subtitle --content "Checking the dev HUD" --ttl-ms 60000
-   python3 "$PUBLISH" --surface widget:main-progress --params '{"progress":0.5}' --ttl-ms 60000
+   python3 "$PUBLISH" --surface dock:progress-bar --params '{"progress":0.5}' --ttl-ms 60000
    ```
 
    The same command accepts a mixed `--messages-file`. Check every receipt and
