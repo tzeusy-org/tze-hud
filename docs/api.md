@@ -848,7 +848,10 @@ agents until one is paired.
   return at once (`hud_input` with its deadline reply, a `wait_ms` publish
   with `"gone":"cleared"`). A crashed client sends nothing; its content
   follows the ordinary TTL and portal idle rules. An unknown or ended id gets
-  a bare `404` before anything runs; the client re-initializes. An agent
+  a bare `404` before anything runs; the client re-initializes. The paired
+  stdio adapter never sends a tool call without a session: when `initialize`
+  returns no `Mcp-Session-Id`, it re-initializes before each tool call or hook
+  card and refuses the call until one is returned. An agent
   holds at most 64 sessions; opening another releases the least-recently-
   called one, preferring one with nothing held, as on `DELETE`. Session
   start and end are logged, and `/admin/status` `sessions` lists each primary
