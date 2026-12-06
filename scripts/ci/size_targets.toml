@@ -81,6 +81,17 @@ target = "ui_and_shell"
 rust = 41064
 rust_test = 52475
 
+# hud-ywji8.1 unscoped adapter re-scoping: measured growth against origin/main
+# 11ebfb78 is client_skills +41 python (<= +45) and +1 markdown (<= +4).
+# A permanent allowance raises a ceiling, so each value pins its effective
+# ceiling at this landing's measured size; any later growth still fails.
+[[allowances]]
+feature = "hud-ywji8.1"
+approval = "hud-ywji8.1 design owner-signed 2026-11-30T00:52:17Z, questionnaire item funnel-2026-11-29-sign-ywji8-1 = A (G6 grants client_skills python <= +45, markdown <= +4)"
+target = "client_skills"
+python = 5858
+markdown = 536
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

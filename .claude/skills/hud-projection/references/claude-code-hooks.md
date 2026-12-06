@@ -209,7 +209,8 @@ Leave `ttl_ms` out to use the HUD's configured answer window.
 An `answer` includes the zero-based action `index`. Other outcomes are
 `dismissed`, `expired`, `cancelled`, `superseded`, and `error`. A caller that
 disconnects before an answer requests one keyed clear. The caller owns its
-terminal fallback and timeout.
+terminal fallback and timeout. Hook cards fall back to the terminal until the
+adapter holds a session scope.
 
 The adapter publishes under a sibling scope with the primary session's
 caption and reads only the sibling's input while a card is live. Model

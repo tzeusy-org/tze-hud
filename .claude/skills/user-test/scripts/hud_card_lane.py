@@ -115,7 +115,7 @@ class CardLane:
             return
         parent = self.adapter.session
         if parent is None:
-            if self.pending and self.adapter.had_session:
+            if self.pending and (self.adapter.had_session or self.adapter.unscoped):
                 self.adapter.reinitialize(deadline=min(self.pending_deadlines()))
             return
         if self.clears:

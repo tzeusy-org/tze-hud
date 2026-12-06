@@ -18,9 +18,14 @@ with a 1 s deadline, even with calls in flight, releasing the session. A 404
 (the HUD restarted or released the session) re-initializes once, single-flight
 across concurrent calls and replaying the client's initialize, and retries
 each refused call once; the client never sees a second initialize result.
-A stopping adapter never re-initializes, and once a session has existed
-no call goes out without one: after a failed re-initialize the next call
-waits on a fresh one. The live session id is also kept in
+A stopping adapter never re-initializes. If initialize returns no
+`Mcp-Session-Id` (a scope-less HUD build), the adapter stays unscoped:
+`tools/list` and `ping` still run, hook state stays in memory (stale
+deliveries discarded), and each `tools/call`, each hook card, and the
+first hook event at least 30 s after the previous attempt re-initializes
+single-flight; `tools/call` is refused until a session is returned.
+Once a session has existed no call goes out without one: after a failed
+re-initialize the next call waits on a fresh one. The live session id is also kept in
 `~/.config/tze-hud/sessions/<client-pid>.json` (mode 0600, removed on a
 clean stop) so a helper the client starts, such as portal_client.py's
 background waiter, joins this session instead of running unscoped.
@@ -57,6 +62,10 @@ END_SECONDS = 1.0
 LABEL_META_KEY = "tze-hud/label"
 REINIT_ID = "tze-hud-reinitialize"
 SESSION_HEADER = "Mcp-Session-Id"
+NO_SCOPES = "HUD build has no session scopes; ask the owner to update the HUD, then retry"
+SESSION_ENDED = "HUD session ended; reconnect the tze-hud MCP server"
+HOOK_RESCOPE_SECONDS = 30.0
+UNSCOPED_METHODS = ("tools/list", "ping")
 KILL_SECONDS = 1.0
 OUTPUT_STALL_SECONDS = 5.0
 MAX_WORKERS = 4
@@ -171,6 +180,8 @@ def worker(parent: int, deadline: float) -> int:
         )
     # Parent owns stdout; this pipe carries one bounded private result only.
     envelope = {"response": result}
+    if failed:
+        envelope["failed"] = True
     if not failed and opened is not None and re_session(opened):
         envelope["session"] = opened
     sys.stdout.buffer.write(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
@@ -201,6 +212,8 @@ class Adapter:
     ending = None
     owner = None  # The client process whose helpers may join this session.
     had_session = False  # Once true, no call ever goes out unscoped.
+    unscoped = False  # True after initialize returned a result without Mcp-Session-Id.
+    last_rescope = None
 
     def __init__(self, endpoint):
         self.endpoint = endpoint
@@ -261,20 +274,26 @@ class Adapter:
         except BlockingIOError:
             return
         if event is not None and event.get("op") == "card":
-            if self.initialized and self.had_session:
+            if self.initialized and (self.had_session or self.unscoped):
                 self.peers[peer] = None
                 self.cards.offer(event, peer, deadline)
             else:
                 self.reply_card(peer, {"end": "error"}, terminal=True)
             return
         self.close_peer(peer)
-        if event is None or not self.initialized or not self.had_session:
+        if event is None or not self.initialized or not (self.had_session or self.unscoped):
             return
         if (event["event"] == "SessionEnd" and not event["clear"]
                 and event["session"] == self.presence.session):
             self.stop = True
             return
         self.presence.event(event)
+        if self.unscoped:
+            self.presence.pending.clear()
+            if (not self.reinitializing
+                    and (self.last_rescope is None
+                         or time.monotonic() - self.last_rescope >= HOOK_RESCOPE_SECONDS)):
+                self.reinitialize(presence=True)
 
     def reply_card(self, peer, reply, *, terminal=False):
         if peer not in self.peers:
@@ -399,10 +418,11 @@ class Adapter:
             self.retry.append((request, deadline if deadline is not None else time.monotonic() + REQUEST_SECONDS,
                                retried))
             return
-        if (self.had_session and self.session is None and not internal and card is None
-                and method != "initialize" and not self.stop):
-            # A failed re-initialize left no session: never fall back to the
-            # agent's unscoped caller; queue behind a fresh one.
+        if (self.session is None and not internal and card is None and method != "initialize"
+                and not self.stop and (self.had_session
+                                       or (self.unscoped and self.initialized and method not in UNSCOPED_METHODS))):
+            # Never send an ownership-bearing call (or anything after a session
+            # existed) unscoped; queue behind a fresh single-flight initialize.
             self.retry.append((request, deadline if deadline is not None else time.monotonic() + REQUEST_SECONDS,
                                retried))
             self.reinitialize()
@@ -478,6 +498,7 @@ class Adapter:
         if self.reinitializing or self.stop:
             return
         self.reinitializing = True
+        self.last_rescope = time.monotonic()
         request = dict(self.init_request or {"jsonrpc": "2.0", "method": "initialize", "params": {}})
         request["id"] = REINIT_ID
         if deadline is None:
@@ -486,7 +507,7 @@ class Adapter:
         if not any(t.internal and not t.cancelled for t in self.tasks):
             self.reinitialized(False)
 
-    def reinitialized(self, ok):
+    def reinitialized(self, ok, error=None):
         self.reinitializing = False
         if ok:
             self.presence.resend_state()
@@ -496,8 +517,13 @@ class Adapter:
         for request, deadline, retried in waiting:
             if ok and not retried and not self.stop:
                 self.admit(request, deadline, retried=True)
+            elif not ok and self.unscoped and not self.stop and request["method"] in UNSCOPED_METHODS:
+                self.admit(request, deadline, retried=retried)
             elif "id" in request:
-                self.queue(failure(request["id"], "HUD session ended; reconnect the tze-hud MCP server"))
+                if isinstance(error, dict):
+                    self.queue({"jsonrpc": "2.0", "id": request["id"], "error": error})
+                else:
+                    self.queue(failure(request["id"], error or "HUD connection failed"))
 
     def set_session(self, session):
         """Adopt `session` and record it privately for helpers the client
@@ -505,7 +531,9 @@ class Adapter:
         if self.session is not None and session != self.session:
             self.cards.reset()
         self.session = session
-        self.had_session = self.had_session or session is not None
+        if session is not None:
+            self.had_session = True
+            self.unscoped = False
         if self.owner is None:
             return
         try:
@@ -569,6 +597,7 @@ class Adapter:
 
     def result(self, task):
         opened = None
+        worker_failed = False
         try:
             envelope = json.loads(task.output, parse_constant=invalid_number)
             json.dumps(envelope, allow_nan=False)
@@ -590,7 +619,7 @@ class Adapter:
                     return
                 if task.retried or self.stop:
                     if "id" in task.request:
-                        self.queue(failure(task.request["id"], "HUD session ended; reconnect the tze-hud MCP server"))
+                        self.queue(failure(task.request["id"], SESSION_ENDED))
                     return
                 if task.session != self.session and self.session is not None:
                     # Refused on the old session after a re-initialize: retry now.
@@ -602,12 +631,14 @@ class Adapter:
                 return
             response = envelope.get("response")
             opened = envelope.get("session")
+            worker_failed = envelope.get("failed") is True
             if "id" in task.request:
                 if not isinstance(response, dict) or response.get("jsonrpc") != "2.0" or not valid_id(response.get("id")) or response.get("id") != task.request["id"]:
                     raise ValueError("invalid worker response")
             elif response is not None:
                 raise ValueError("invalid worker notification response")
         except (TypeError, ValueError, UnicodeError):
+            worker_failed = True
             message = "HUD connection failed"
             if task.request["method"] == "initialize":
                 message = (INITIALIZE_TIMEOUT if task.process.returncode == -signal.SIGALRM
@@ -620,11 +651,17 @@ class Adapter:
         if task.internal:
             if task.cancelled:
                 return  # Its failure was reported when it was abandoned.
-            result = response.get("result") if isinstance(response, dict) else None
-            ok = isinstance(result, dict) and isinstance(opened, str) and not task.cancelled
-            if ok:
-                self.set_session(opened)
-            self.reinitialized(ok)
+            result = response.get("result") if not worker_failed and isinstance(response, dict) else None
+            if isinstance(result, dict):
+                if isinstance(opened, str):
+                    self.set_session(opened)
+                    self.reinitialized(True)
+                else:
+                    self.reinitialized(False, NO_SCOPES)
+                return
+            rpc_error = response.get("error") if not worker_failed and isinstance(response, dict) else None
+            self.reinitialized(False, (SESSION_ENDED if self.had_session else rpc_error)
+                               if isinstance(rpc_error, dict) else None)
             return
         if task.presence is not None:
             if not task.cancelled and task.session == self.session and not self.stop:
@@ -639,11 +676,15 @@ class Adapter:
         if task.cancelled:
             return
         method = task.request["method"]
-        if method == "initialize" and isinstance(opened, str):
-            self.set_session(opened)
         if method == "initialize":
             self.initializing = False
             result = response.get("result") if isinstance(response, dict) else None
+            if isinstance(result, dict):
+                if isinstance(opened, str):
+                    self.set_session(opened)
+                else:
+                    self.unscoped = True
+                    self.last_rescope = time.monotonic()
             revision = result.get("protocolVersion") if isinstance(result, dict) else None
             if isinstance(revision, str) and re_protocol(revision):
                 self.protocol = revision
@@ -766,7 +807,7 @@ class Adapter:
                         if not data:
                             self.unregister(task.process.stdout)
                         if len(task.output) > MAX_RESPONSE:
-                            if task.card is None and "id" in task.request and not task.cancelled:
+                            if not task.internal and task.card is None and "id" in task.request and not task.cancelled:
                                 self.queue(failure(task.request["id"]))
                             self.abort([task], card_failure=True)
         finally:

@@ -43,6 +43,7 @@ class FakeHud(BaseHTTPRequestHandler):
     card_encoded_gate = None
     card_inspect_gate = None
     card_delayed_clears = None
+    no_session = False
 
     def do_DELETE(self):
         session = self.headers.get("Mcp-Session-Id")
@@ -131,16 +132,20 @@ class FakeHud(BaseHTTPRequestHandler):
             if method == "initialize":
                 result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "fake-upstream", "version": "fixture"},
                           "capabilities": {"tools": {"listChanged": False}}, "instructions": "upstream sentinel"}
-                with self.condition:
-                    parent = body.get("params", {}).get("_meta", {}).get("tze.hud/parent")
-                    if parent is not None and (parent not in self.sessions or self.card_refusal == "link"):
-                        return self.reply(200, {"jsonrpc":"2.0", "id":request_id,
-                                                "error":{"code":-32602,"message":"invalid parent"}})
-                    type(self).opened += 1
-                    headers["Mcp-Session-Id"] = f"session-{type(self).opened}"
-                    self.sessions.add(headers["Mcp-Session-Id"])
-                    if parent is not None:
-                        self.parents[headers["Mcp-Session-Id"]] = parent
+                if mode == "rpc-error":
+                    return self.reply(200, {"jsonrpc": "2.0", "id": request_id,
+                                            "error": {"code": -32001, "message": "sessions unavailable"}})
+                if not self.no_session:
+                    with self.condition:
+                        parent = body.get("params", {}).get("_meta", {}).get("tze.hud/parent")
+                        if parent is not None and (parent not in self.sessions or self.card_refusal == "link"):
+                            return self.reply(200, {"jsonrpc":"2.0", "id":request_id,
+                                                    "error":{"code":-32602,"message":"invalid parent"}})
+                        type(self).opened += 1
+                        headers["Mcp-Session-Id"] = f"session-{type(self).opened}"
+                        self.sessions.add(headers["Mcp-Session-Id"])
+                        if parent is not None:
+                            self.parents[headers["Mcp-Session-Id"]] = parent
             elif method == "tools/list":
                 result = {"tools": [{"name": name, "description": "upstream sentinel", "inputSchema": {"type": "object"}}
                                     for name in ["hud_surfaces", "hud_publish", "hud_hold", "hud_clear", "hud_input"]]}
@@ -235,6 +240,7 @@ def hud(tmp_path):
     FakeHud.parents, FakeHud.card_slots, FakeHud.card_refusal = {}, {}, False
     FakeHud.card_encoded_gate, FakeHud.card_delayed_clears = None, None
     FakeHud.card_inspect_gate = None
+    FakeHud.no_session = False
     FakeHud.release = threading.Event()
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHud)
     # Teardown is fixture housekeeping, not part of an adapter deadline.
@@ -285,7 +291,7 @@ def child_live(pid, identity):
 class AdapterProcess:
     """One real shipped entry or private same-loop injection, isolated fake HOME."""
     def __init__(self, home, *, host=None, config=".mcp.json", short=None, stall=None,
-                 runtime=None, mirror=False):
+                 runtime=None, mirror=False, hook_rescope=None):
         project = SCRIPTS.parents[3]
         self.home = home
         self.short = short
@@ -304,8 +310,12 @@ class AdapterProcess:
             self.env["HUD_HOST"] = host
         entry = json.loads((project / config).read_text())["mcpServers"]["tze-hud"]
         command = [entry["command"], *entry["args"]]
-        if short is not None or stall is not None:
-            inject = {"OUTPUT_STALL_SECONDS": stall} if stall is not None else {}
+        if short is not None or stall is not None or hook_rescope is not None:
+            inject = {}
+            if stall is not None:
+                inject["OUTPUT_STALL_SECONDS"] = stall
+            if hook_rescope is not None:
+                inject["HOOK_RESCOPE_SECONDS"] = hook_rescope
             code_lines = [
                 "import os,runpy,sys",
                 "m=runpy.run_path(sys.argv[1],run_name='adapter_fixture')",
@@ -2030,7 +2040,7 @@ def test_a_failed_reinitialize_never_leaves_the_adapter_unscoped(hud):
         FakeHud.modes["tze-hud-reinitialize"] = "hold"  # ...and is slow to answer
         adapter.send("ping", "lost")
         response = adapter.receive(timeout=6)
-        assert response["id"] == "lost" and response["error"]["message"].startswith("HUD session ended")
+        assert response["id"] == "lost" and response["error"]["message"] == "HUD connection failed"
         del FakeHud.modes["tze-hud-reinitialize"]
         FakeHud.release.set()
         adapter.send("ping", "later")
@@ -2166,3 +2176,262 @@ def test_a_loose_sessions_directory_is_made_private(hud):
         adapter.ready()
         assert directory.stat().st_mode & 0o777 == 0o700
         assert (directory / f"{os.getpid()}.json").exists()
+
+
+NO_SCOPES = "HUD build has no session scopes; ask the owner to update the HUD, then retry"
+
+
+def test_unscoped_adapter_refuses_tool_calls_single_flight_and_stays_idle(hud):
+    """R1.1 S1-S3: on a scope-less HUD, initialize and tools/list succeed unchanged,
+    idle sends nothing, tools/call is refused with one single-flight internal
+    initialize and never reaches the HUD, and a queued tools/list still runs."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.no_session = True
+    FakeHud.inputs[None] = []
+    record = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
+    with AdapterProcess(home) as adapter:
+        init = adapter.ready()
+        assert init["result"]["instructions"] == "upstream sentinel"
+        assert not record.exists()
+        adapter.send("tools/list", "list-1")
+        listed = adapter.receive()
+        assert [t["name"] for t in listed["result"]["tools"]] == [
+            "hud_surfaces", "hud_publish", "hud_hold", "hud_clear", "hud_input",
+        ]
+        # R1.1 S3: idle sends nothing.
+        count_idle = len(FakeHud.requests)
+        time.sleep(0.15)
+        assert len(FakeHud.requests) == count_idle
+
+        # R1.1 S1: tools/call attempts one internal initialize and refuses without sending tools/call.
+        adapter.send("tools/call", "c0", {"name": "hud_surfaces", "arguments": {}})
+        refused = adapter.receive()
+        assert refused == {"jsonrpc": "2.0", "id": "c0", "error": {"code": -32603, "message": NO_SCOPES}}
+        assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
+
+        # R1.1 S2: four concurrent calls share one internal initialize; queued tools/list still runs.
+        inits_before = sum(r["body"]["method"] == "initialize" for r in FakeHud.requests)
+        FakeHud.modes["tze-hud-reinitialize"] = "hold"
+        for n in range(4):
+            adapter.send("tools/call", f"c-{n}", {"name": "hud_surfaces", "arguments": {}})
+        wait_request("tze-hud-reinitialize")
+        adapter.send("tools/list", "list-queued")
+        FakeHud.release.set()
+        replies = {r["id"]: r for r in (adapter.receive() for _ in range(5))}
+        for n in range(4):
+            assert replies[f"c-{n}"] == {"jsonrpc": "2.0", "id": f"c-{n}",
+                                         "error": {"code": -32603, "message": NO_SCOPES}}
+        assert len(replies["list-queued"]["result"]["tools"]) == 5
+        assert sum(r["body"]["method"] == "initialize" for r in FakeHud.requests) == inits_before + 1
+        assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
+        assert not record.exists()
+
+
+def test_unscoped_adapter_scopes_on_next_tool_call_and_helper_joins(hud):
+    """R1.2 S1/S5, R1.3 S4/S5: an in-flight tools/list finishes while the next
+    tools/call opens one labelled scope, writes the session record, and sends no
+    extra initialize on later calls; helpers stay unscoped before and join after."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.no_session = True
+    FakeHud.inputs[None] = []
+    record = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
+    env = {**os.environ, "HOME": str(home), "HUD_HOST": host}
+    with AdapterProcess(home) as adapter:
+        adapter.ready()
+        # R1.3 S4/S5: helper finds no record while unscoped and acts as an ordinary client.
+        before = subprocess.run([sys.executable, str(PORTAL_CLIENT), "poll", "--wait-ms", "0"],
+                                capture_output=True, text=True, env=env, timeout=10)
+        assert before.returncode == 3, before.stderr
+        unscoped_polls = [r for r in FakeHud.requests if r["body"].get("params", {}).get("name") == "hud_input"]
+        assert unscoped_polls and all(r["session"] is None for r in unscoped_polls)
+
+        # R1.2 S5: tools/list in flight when HUD updates and tools/call triggers scoping.
+        FakeHud.modes["list-flight"] = "hold"
+        adapter.send("tools/list", "list-flight")
+        wait_request("list-flight")
+        FakeHud.no_session = False
+        inits_before = sum(r["body"]["method"] == "initialize" for r in FakeHud.requests)
+        FakeHud.inputs["session-1"] = [{"id": "in-1", "s": "zone:notification-area", "text": "ok"}]
+        adapter.send("tools/call", "scoped-1", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+        wait_request("scoped-1")
+        FakeHud.release.set()
+        replies = {r["id"]: r for r in (adapter.receive() for _ in range(2))}
+        assert len(replies["list-flight"]["result"]["tools"]) == 5
+        assert json.loads(replies["scoped-1"]["result"]["content"][0]["text"]) == {
+            "items": [{"id": "in-1", "s": "zone:notification-area", "text": "ok"}],
+        }
+        assert not adapter.buffer, "internal initialize never forwarded to client"
+        inits = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"]
+        assert len(inits) == inits_before + 1
+        assert inits[-1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert json.loads(record.read_text())["session"] == "session-1"
+
+        # Scoped HUD sees no extra initialize on later calls.
+        adapter.send("tools/call", "scoped-2", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+        assert adapter.receive()["id"] == "scoped-2"
+        assert sum(r["body"]["method"] == "initialize" for r in FakeHud.requests) == inits_before + 1
+
+        # R1.3 S5: new helper joins session-1; an ordinary unscoped client does not see session-1 input.
+        after = subprocess.run([sys.executable, str(PORTAL_CLIENT), "poll", "--wait-ms", "0"],
+                               capture_output=True, text=True, env={**os.environ, "HOME": str(home)}, timeout=10)
+        assert after.returncode == 0 and json.loads(after.stdout.splitlines()[0])["id"] == "in-1"
+        other_home = home / "other"
+        other_home.mkdir()
+        pair(host, other_home)
+        ordinary = subprocess.run([sys.executable, str(PORTAL_CLIENT), "poll", "--wait-ms", "0"],
+                                  capture_output=True, text=True,
+                                  env={**os.environ, "HOME": str(other_home), "HUD_HOST": host}, timeout=10)
+        assert ordinary.returncode == 3 and ordinary.stdout.strip() == ""
+
+
+def test_unscoped_adapter_down_hud_and_rpc_error_outcomes(hud):
+    """R1.2 S4 & G4: a down HUD returns 'HUD connection failed' with no reconnect
+    advice; an unscoped JSON-RPC error from initialize is returned unchanged while
+    a post-404 JSON-RPC error keeps 'HUD session ended...'."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.no_session = True
+    with AdapterProcess(home) as adapter:
+        adapter.ready()
+        FakeHud.modes["tze-hud-reinitialize"] = "drop"
+        adapter.send("tools/call", "down-1", {"name": "hud_surfaces", "arguments": {}})
+        down = adapter.receive()
+        assert down == {"jsonrpc": "2.0", "id": "down-1",
+                        "error": {"code": -32603, "message": "HUD connection failed"}}
+        assert "reconnect" not in down["error"]["message"].lower()
+
+        FakeHud.modes["tze-hud-reinitialize"] = "rpc-error"
+        adapter.send("tools/call", "rpc-1", {"name": "hud_surfaces", "arguments": {}})
+        rpc = adapter.receive()
+        assert rpc == {"jsonrpc": "2.0", "id": "rpc-1",
+                       "error": {"code": -32001, "message": "sessions unavailable"}}
+        assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
+
+        del FakeHud.modes["tze-hud-reinitialize"]
+        FakeHud.no_session = False
+        adapter.send("tools/call", "ok-1", {"name": "hud_surfaces", "arguments": {}})
+        assert adapter.receive()["id"] == "ok-1"
+
+        # Post-404 JSON-RPC error from initialize keeps "HUD session ended; reconnect ...".
+        FakeHud.sessions.clear()
+        FakeHud.modes["tze-hud-reinitialize"] = "rpc-error"
+        adapter.send("ping", "post-404-rpc")
+        ended = adapter.receive()
+        assert ended["id"] == "post-404-rpc"
+        assert ended["error"]["message"] == "HUD session ended; reconnect the tze-hud MCP server"
+
+
+def test_unscoped_hook_card_rescopes_and_opens_sibling(hud):
+    """R1.2 S2: a hook card while unscoped triggers re-initialize, ends error on a
+    scope-less HUD, and once scoped opens the linked sibling and shows the card."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.no_session = True
+    with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            inits_before = sum(r["body"]["method"] == "initialize" for r in FakeHud.requests)
+            with card_peer(adapter) as peer:
+                assert receive_card(peer) == {"end": "error"}
+            assert sum(r["body"]["method"] == "initialize" for r in FakeHud.requests) == inits_before + 1
+            assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
+
+            FakeHud.no_session = False
+            with card_peer(adapter) as peer:
+                assert receive_card(peer)["ok"] is True
+                sibling, card = wait_card()
+                primary = FakeHud.parents[sibling]
+                assert primary == "session-1" and sibling != primary
+                deliver_card_action(sibling, "question", "ans-1", card["content"]["actions"][0]["callback_id"])
+                assert receive_card(peer) == {"end": "answer", "index": 0}
+
+
+def test_unscoped_hook_events_rescope_after_30s_with_current_state_and_no_stale_mirror(hud, monkeypatch):
+    """R1.2 S3: hook events while unscoped keep current presence in memory, discard
+    stale mirror deliveries, do nothing before 30 s, and re-scope on the first
+    event at or after 30 s."""
+    # Exact 30.0 s boundary with fake clock.
+    with monkeypatch.context() as patch:
+        module, client, exits, clock = reinit_adapter(patch)
+        client.had_session = False
+        client.unscoped = True
+        client.session = None
+        client.last_rescope = 100.0
+        client.presence = module["SessionPresence"](True)
+        client.peers = {}
+        client.close_peer = lambda peer: None
+
+        def feed(event):
+            patch.setattr(module["hud_hook_socket"], "receive_event", lambda peer, allow_card=True: event)
+            client.peers["p"] = 999.0
+            client.hook_ready("p")
+
+        clock[0] = 110.0
+        feed({"event": "UserPromptSubmit", "session": "cc", "prompt": "p1"})
+        clock[0] = 129.9
+        feed({"event": "Stop", "session": "cc", "prompt": "p1", "content": "stale final reply"})
+        assert client.presence.state == ("done", None)
+        assert client.presence.pending == {} and not client.tasks and not client.reinitializing
+
+        clock[0] = 130.0
+        feed({"event": "UserPromptSubmit", "session": "cc", "prompt": "p2"})
+        assert client.reinitializing and len(client.tasks) == 1 and client.tasks[0].internal
+        assert client.presence.pending == {}
+        reinit = client.tasks[0]
+        reinit.output = bytearray(json.dumps({"response": {"jsonrpc": "2.0", "id": module["REINIT_ID"], "result": {}},
+                                              "session": "session-1"}).encode())
+        exits[reinit.process.pid] = 0
+        assert client.reap() and client.session == "session-1" and client.had_session and not client.unscoped
+        assert list(client.presence.pending) == ["state"]
+        assert client.presence.pending["state"].params == {"state": "working"}
+
+    # Real subprocess end-to-end with mirror=True and shortened hook-rescope interval.
+    host, home = hud
+    pair(host, home)
+    FakeHud.no_session = True
+    with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime, mirror=True, hook_rescope=0.2) as adapter:
+            adapter.ready()
+            before = len(FakeHud.requests)
+            hook_event(adapter, "UserPromptSubmit", prompt_id=PROMPT)
+            hook_event(adapter, "Stop", prompt_id=PROMPT, last_assistant_message="stale reply")
+            assert len(FakeHud.requests) == before
+            FakeHud.no_session = False
+            time.sleep(0.25)
+            hook_event(adapter, "UserPromptSubmit", prompt_id="11111111-2222-3333-4444-555555555555")
+            sent = wait_state("working", "session-1")
+            assert sent["session"] == "session-1"
+            assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
+
+
+def test_two_unscoped_adapters_scope_independently_and_isolate_input(hud):
+    """R1.3 S3: two adapters crossing an update scope independently with labels,
+    and A's input never appears in B's hud_input before or after."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.no_session = True
+    with AdapterProcess(home, host=host) as first, AdapterProcess(home, host=host) as second:
+        first.ready()
+        second.ready()
+        first.send("tools/call", "a-before", {"name": "hud_publish", "arguments": {}})
+        second.send("tools/call", "b-before", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+        assert first.receive()["error"]["message"] == NO_SCOPES
+        assert second.receive()["error"]["message"] == NO_SCOPES
+        assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
+
+        FakeHud.no_session = False
+        FakeHud.inputs["session-1"] = [{"id": "a-1", "s": "zone:notification-area", "action": "yes"}]
+        FakeHud.inputs["session-2"] = []
+        first.send("tools/call", "a-after", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+        a_reply = first.receive()
+        second.send("tools/call", "b-after", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+        b_reply = second.receive()
+        assert json.loads(a_reply["result"]["content"][0]["text"]) == {
+            "items": [{"id": "a-1", "s": "zone:notification-area", "action": "yes"}],
+        }
+        assert json.loads(b_reply["result"]["content"][0]["text"]) == {"items": []}
+        sessions = {r["body"].get("id"): r["session"] for r in FakeHud.requests
+                    if r["body"].get("id") in ("a-after", "b-after")}
+        assert sessions == {"a-after": "session-1", "b-after": "session-2"}
