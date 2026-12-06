@@ -31,7 +31,7 @@ const NOTIFICATION: &str = "zone:notification-area";
 const SUBTITLE: &str = "zone:subtitle";
 
 // docs/api.md "Token budgets" (model-visible tokens). Discover is the
-// production.toml scene: 6 zones plus four widget instances (<=250 tokens).
+// production.toml scene: 6 zones, 2 widget instances, 2 dock surfaces (<=250 tokens).
 const DISCOVER_BUDGET: usize = 250;
 // Existing live-state allowance stays 40 tokens over the measured unheld
 // scene (formerly 210+40=250, now 245+40=285). Only the new countdown
@@ -662,14 +662,17 @@ fn input_items(reply: &Reply) -> &Vec<Value> {
 /// Production model discovery and rejections must be useful within one call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poc_widget_discovery_and_errors_are_self_sufficient() {
-    // Measure the previous production instance set through the same public
-    // handler, preserving every other config field and the actual serializer.
+    // Measure the prior 4-widget config (no [dock]) through the same public handler.
     let mut prior_config = runtime_config();
     let mut prior: toml::Value = PRODUCTION_CONFIG.parse().unwrap();
-    prior["tabs"][0]["widgets"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|widget| widget["widget_type"].as_str() != Some("countdown"));
+    prior.as_table_mut().unwrap().remove("dock");
+    let prior_widgets = prior["tabs"][0]["widgets"].as_array_mut().unwrap();
+    for entry in [
+        "widget_type = 'progress-bar'\ninstance_id = 'main-progress'\ngeometry = { x_pct = 0.4375, y_pct = 0.83, width_pct = 0.125, height_pct = 0.0347222 }",
+        "widget_type = 'countdown'\ninstance_id = 'main-countdown'\ngeometry = { x_pct = 0.26, y_pct = 0.78, width_pct = 0.140625, height_pct = 0.0861111 }",
+    ] {
+        prior_widgets.push(toml::from_str(entry).unwrap());
+    }
     prior_config.config_toml = Some(toml::to_string(&prior).unwrap());
     let mut previous = Poc::boot_from(prior_config, None).await;
     let old_discovery = previous.call("hud_surfaces", json!({})).await;
@@ -677,18 +680,29 @@ async fn poc_widget_discovery_and_errors_are_self_sufficient() {
         "production_discovery_old={}",
         json!({"model_tokens":old_discovery.model_tokens,"model_bytes":old_discovery.model_bytes,"wire_tokens":old_discovery.wire_tokens,"wire_bytes":old_discovery.wire_bytes,"body":old_discovery.body})
     );
-    assert_eq!(old_discovery.model_tokens, 210);
+    assert_eq!(
+        (old_discovery.model_tokens, old_discovery.model_bytes),
+        (245, 882)
+    );
     drop(previous);
     let mut poc = Poc::boot().await;
+    poc.hud.apply_primary_display(1920, 1080).await;
     let discovery = poc.call("hud_surfaces", json!({})).await;
-    let mut retained = discovery.body.clone();
-    retained["surfaces"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|surface| surface["s"] != "widget:main-countdown");
+    let strip = |body: &Value, names: &[&str]| {
+        let mut copy = body.clone();
+        copy["surfaces"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| !names.contains(&s["s"].as_str().unwrap_or("")));
+        copy
+    };
     assert_eq!(
-        retained, old_discovery.body,
-        "all prior model parameters and occupancy hints survive"
+        strip(&discovery.body, &["dock:progress-bar", "dock:countdown"]),
+        strip(
+            &old_discovery.body,
+            &["widget:main-progress", "widget:main-countdown"]
+        ),
+        "all retained zones and owner-placed widget params survive unchanged"
     );
     assert!(
         discovery.model_tokens <= DISCOVER_BUDGET,
@@ -701,23 +715,24 @@ async fn poc_widget_discovery_and_errors_are_self_sufficient() {
         json!({"model_tokens":discovery.model_tokens,"model_bytes":discovery.model_bytes,"wire_tokens":discovery.wire_tokens,"wire_bytes":discovery.wire_bytes,"body":discovery.body})
     );
     let surfaces = discovery.body["surfaces"].as_array().unwrap();
-    let widget = |name: &str| surfaces.iter().find(|s| s["s"] == name).unwrap();
+    let surface = |name: &str| surfaces.iter().find(|s| s["s"] == name).unwrap();
     assert_eq!(
-        widget("widget:main-countdown")["params"]["ends_in_ms"],
+        surface("dock:countdown")["params"]["ends_in_ms"],
         "deadline<=24h"
     );
-    assert_eq!(
+    let names_with = |prefix: &str| -> Vec<&str> {
         surfaces
             .iter()
-            .filter(|surface| surface["s"]
-                .as_str()
-                .is_some_and(|name| name.starts_with("widget:")))
-            .count(),
-        4
+            .filter_map(|s| s["s"].as_str())
+            .filter(|n| n.starts_with(prefix))
+            .collect()
+    };
+    assert_eq!(
+        names_with("widget:"),
+        ["widget:main-gauge", "widget:main-status"]
     );
-    assert!(surfaces.iter().all(|surface| {
-        !["widget:kpi", "widget:stepper"].contains(&surface["s"].as_str().unwrap())
-    }));
+    assert_eq!(names_with("dock:"), ["dock:progress-bar", "dock:countdown"]);
+    assert!(surfaces.iter().all(|s| s["s"] != "zone:dock"));
     for surface in surfaces {
         if let Some(params) = surface["params"].as_object() {
             for hidden in ["fill_color", "theme", "tooltip_visible"] {
@@ -729,15 +744,15 @@ async fn poc_widget_discovery_and_errors_are_self_sufficient() {
         }
     }
     assert_eq!(
-        widget("widget:main-progress")["params"]["severity"],
+        surface("dock:progress-bar")["params"]["severity"],
         "enum info|warning|error"
     );
     assert_eq!(
-        widget("widget:main-progress")["params"]["label"],
+        surface("dock:progress-bar")["params"]["label"],
         "string<=32"
     );
     assert_eq!(
-        widget("widget:main-status")["params"]["reason"],
+        surface("widget:main-status")["params"]["reason"],
         "string<=160"
     );
     for (surface, params, hint) in [
@@ -752,7 +767,7 @@ async fn poc_widget_discovery_and_errors_are_self_sufficient() {
             "owner-set",
         ),
         (
-            "widget:main-progress",
+            "dock:progress-bar",
             json!({"progress":0.8,"tooltip_visible":1}),
             "runtime-set",
         ),
@@ -764,25 +779,17 @@ async fn poc_widget_discovery_and_errors_are_self_sufficient() {
             "info|warning|error",
         ),
         (
-            "widget:main-progress",
+            "dock:progress-bar",
             json!({"severity":3}),
             "info|warning|error",
         ),
         ("widget:main-status", json!({"reason":false}), "160"),
+        ("dock:countdown", json!({"ends_in_ms":-1}), "hud_surfaces"),
+        ("dock:countdown", json!({"ends_in_ms":1.5}), "hud_surfaces"),
         (
-            "widget:main-countdown",
-            json!({"ends_in_ms":-1}),
-            "deadline<=24h",
-        ),
-        (
-            "widget:main-countdown",
-            json!({"ends_in_ms":1.5}),
-            "deadline<=24h",
-        ),
-        (
-            "widget:main-countdown",
+            "dock:countdown",
             json!({"ends_in_ms":86400001}),
-            "deadline<=24h",
+            "hud_surfaces",
         ),
     ] {
         let error = poc

@@ -61,7 +61,7 @@ class DockTooltipWitnessTests(unittest.TestCase):
         self.assertEqual(g.OVERLAY_SCENARIOS, ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell"))
         original = g.CONFIG.read_text(encoding="utf-8")
         scratch = tomllib.loads(g.dock_tooltip_config(original))
-        self.assertNotIn("dock", tomllib.loads(original))
+        self.assertEqual(tomllib.loads(original)["dock"], {"accepts": ["progress-bar", "countdown"]})
         self.assertEqual(scratch["dock"], {"accepts": ["countdown"], "max_rows": 2})
         self.assertEqual(scratch["design_tokens"]["opacity.surface"], "1")
         self.assertEqual(scratch["design_tokens"]["color.surface.container.high"], "#FFD000")
@@ -276,10 +276,11 @@ class DockProgressWitnessTests(unittest.TestCase):
     def test_config_preserves_the_shipped_theme_and_other_tables(self) -> None:
         original = g.CONFIG.read_text(encoding="utf-8")
         changed = g.dock_progress_config(original)
-        self.assertTrue(changed.startswith(original))
         scratch = tomllib.loads(changed)
+        shipped = tomllib.loads(original)
         self.assertEqual(scratch.pop("dock"), {"accepts": ["progress-bar"], "max_rows": 2})
-        self.assertEqual(scratch, tomllib.loads(original))
+        self.assertEqual(shipped.pop("dock"), {"accepts": ["progress-bar", "countdown"]})
+        self.assertEqual(scratch, shipped)
         self.assertNotIn(g.DOCK_PROGRESS_SCENARIO, g.SCENARIOS)
         with self.assertRaises(g.Refused):
             g.dock_progress_config(changed)

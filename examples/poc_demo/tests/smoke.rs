@@ -13,7 +13,7 @@ use tze_hud_scene::SystemClock;
 const PSK: &str = "poc-demo-test-psk";
 
 async fn boot() -> HeadlessEventLoopHarness {
-    HeadlessEventLoopHarness::with_network(
+    let mut hud = HeadlessEventLoopHarness::with_network(
         WindowedConfig {
             agents: tze_hud_config::agents_file::AgentsFile::default()
                 .with_agent("demo", PSK, &["*"])
@@ -35,7 +35,9 @@ async fn boot() -> HeadlessEventLoopHarness {
         Arc::new(SystemClock::new()),
     )
     .await
-    .expect("boot the runtime from production.toml")
+    .expect("boot the runtime from production.toml");
+    hud.apply_primary_display(1920, 1080).await;
+    hud
 }
 
 fn target(hud: &HeadlessEventLoopHarness, human_wait: Duration) -> Target {

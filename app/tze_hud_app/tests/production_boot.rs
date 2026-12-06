@@ -61,22 +61,18 @@ async fn production_config_boots_with_builtin_widget_bundles() {
     };
     let scene = scene_handle.lock().await;
 
-    // Config declares four concrete widget instances on the Main tab. If startup
-    // fell back to defaults, these instances are absent.
-    for instance in [
-        "main-gauge",
-        "main-progress",
-        "main-status",
-        "main-countdown",
-    ] {
+    // Config declares two owner-placed widget instances and docks progress-bar and countdown.
+    for instance in ["main-gauge", "main-status"] {
         assert!(
             scene.widget_registry.instances.contains_key(instance),
             "expected widget instance `{instance}` from canonical app config; startup likely fell back"
         );
     }
-
-    // The corresponding widget types must also be loaded.
-    assert_eq!(scene.widget_registry.instances.len(), 4);
+    assert_eq!(scene.widget_registry.instances.len(), 2);
+    assert_eq!(
+        scene.dock_types().map(|(n, _)| n).collect::<Vec<_>>(),
+        ["progress-bar", "countdown"]
+    );
     assert!(
         !scene
             .widget_registry
@@ -130,11 +126,18 @@ async fn production_config_boots_with_builtin_widget_bundles() {
     // Use the registered production widgets and the real scene publication path.
     {
         let mut scene = scene_handle.lock().await;
-        for (instance, parameter) in [("main-gauge", "level"), ("main-progress", "progress")] {
+        for (instance, parameter, value) in [
+            ("main-gauge", "level", WidgetParameterValue::F32(0.25)),
+            (
+                "main-status",
+                "status",
+                WidgetParameterValue::Enum("online".into()),
+            ),
+        ] {
             scene
                 .publish_to_widget_for_lease(
                     instance,
-                    HashMap::from([(parameter.to_string(), WidgetParameterValue::F32(0.25))]),
+                    HashMap::from([(parameter.to_string(), value)]),
                     "raster-telemetry-fixture",
                     None,
                     0,
@@ -147,7 +150,7 @@ async fn production_config_boots_with_builtin_widget_bundles() {
     let first = runtime.render_frame().await;
     let mut first_names = first.widget_rasterized.clone();
     first_names.sort();
-    assert_eq!(first_names, ["main-gauge", "main-progress"]);
+    assert_eq!(first_names, ["main-gauge", "main-status"]);
 
     // Changing only the gauge must preserve that exact same-frame observation.
     {
