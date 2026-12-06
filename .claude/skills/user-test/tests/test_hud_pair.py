@@ -2213,10 +2213,17 @@ def test_unscoped_adapter_refuses_tool_calls_single_flight_and_stays_idle(hud):
         # R1.1 S2: four concurrent calls share one internal initialize; queued tools/list still runs.
         inits_before = sum(r["body"]["method"] == "initialize" for r in FakeHud.requests)
         FakeHud.modes["tze-hud-reinitialize"] = "hold"
-        for n in range(4):
-            adapter.send("tools/call", f"c-{n}", {"name": "hud_surfaces", "arguments": {}})
+        # Send all five frames in one write (< PIPE_BUF) so frames() queues all four
+        # tools/call and tools/list into self.retry before the worker receives its job.
+        batch = b"\n".join(
+            json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}).encode()
+            for req_id, method, params in [
+                *[(f"c-{n}", "tools/call", {"name": "hud_surfaces", "arguments": {}}) for n in range(4)],
+                ("list-queued", "tools/list", {}),
+            ]
+        )
+        adapter.send("", raw=batch)
         wait_request("tze-hud-reinitialize")
-        adapter.send("tools/list", "list-queued")
         FakeHud.release.set()
         replies = {r["id"]: r for r in (adapter.receive() for _ in range(5))}
         for n in range(4):
@@ -2392,17 +2399,24 @@ def test_unscoped_hook_events_rescope_after_30s_with_current_state_and_no_stale_
     pair(host, home)
     FakeHud.no_session = True
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
-        with AdapterProcess(home, host=host, runtime=runtime, mirror=True, hook_rescope=0.2) as adapter:
+        with AdapterProcess(home, host=host, runtime=runtime, mirror=True, hook_rescope=1.5) as adapter:
             adapter.ready()
-            before = len(FakeHud.requests)
+            ready_at = time.monotonic()
+            inits_before = sum(r["body"]["method"] == "initialize" for r in FakeHud.requests)
             hook_event(adapter, "UserPromptSubmit", prompt_id=PROMPT)
             hook_event(adapter, "Stop", prompt_id=PROMPT, last_assistant_message="stale reply")
-            assert len(FakeHud.requests) == before
+            # Synchronize with the adapter event loop before checking pre-window behavior.
+            adapter.send("ping", "sync-pre")
+            assert adapter.receive() == {"jsonrpc": "2.0", "id": "sync-pre", "result": {}}
+            assert sum(r["body"]["method"] == "initialize" for r in FakeHud.requests) == inits_before
+            assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
             FakeHud.no_session = False
-            time.sleep(0.25)
+            time.sleep(max(0.0, ready_at + 1.6 - time.monotonic()))
             hook_event(adapter, "UserPromptSubmit", prompt_id="11111111-2222-3333-4444-555555555555")
             sent = wait_state("working", "session-1")
             assert sent["session"] == "session-1"
+            adapter.send("ping", "sync-post")
+            assert adapter.receive() == {"jsonrpc": "2.0", "id": "sync-post", "result": {}}
             assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
 
 
