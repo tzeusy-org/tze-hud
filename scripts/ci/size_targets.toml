@@ -404,3 +404,14 @@ decision = "hud-3n24e.32"
 target = "client_skills"
 python = 6
 markdown = 7
+
+# hud-ohgc9.8 portal text selection (drag past edge, Shift+click, word/paragraph drag, Ctrl+A):
+# measured growth against origin/main 15a27397.
+[[inflight_allowances]]
+feature = "hud-ohgc9.8"
+approval = "hud-ohgc9.8 design field, owner-signed 2026-11-20 (funnel-r3-8-selection-spec = A)"
+signed_at = "2026-11-20"
+decision = "hud-3n24e.32"
+target = "ui_and_shell"
+rust = 468
+rust_test = 804

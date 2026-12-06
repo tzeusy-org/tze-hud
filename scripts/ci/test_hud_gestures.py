@@ -772,7 +772,8 @@ class GuardTests(unittest.TestCase):
         injector = g.XTest(":91", refuse)
         with mock.patch.object(g.subprocess, "run") as run:
             for act in (lambda: injector.move_abs(1, 2), lambda: injector.click(), lambda: injector.key("Tab"),
-                        lambda: injector.type("x"), lambda: injector.button(True)):
+                        lambda: injector.key_state("shift", True), lambda: injector.type("x"),
+                        lambda: injector.button(True)):
                 with self.assertRaises(g.Refused):
                     act()
             run.assert_not_called()
@@ -1329,7 +1330,7 @@ class WindowsGuardTests(unittest.TestCase):
         injector = native.SendInput(lambda: g.check_owned_windows(**{**WIN_OWNED, "foreground_pid": 9}))
         actions = (lambda: injector.move_abs(1, 2), lambda: injector.move_relative(3, 4),
                    lambda: injector.click(), lambda: injector.click(3), lambda: injector.button(True), lambda: injector.key("Tab"),
-                   lambda: injector.type_unicode("x"))
+                   lambda: injector.key_state("shift", True), lambda: injector.type_unicode("x"))
         for action in actions:
             with self.assertRaises(g.Refused):
                 action()

@@ -435,16 +435,23 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   link and an arrow elsewhere. A link opens on release when the pointer
   moved within the system drag threshold (`SM_CXDRAG`/`SM_CYDRAG`; 4 px off
   Windows), through the same browser handoff as card links, once
-  per 2 s per link; a double-click opens it once and selects nothing, and a
-  press-drag on a link selects instead. While the pressed link is hovered or
+  per 2 s per link; a double-click opens it once and selects nothing; a
+  press-drag on a link selects instead, and Shift+click on a link extends the
+  selection without opening it. While the pressed link is hovered or
   focused, its hint pill shows the card links' press feedback ("Opening…",
   then "Opened" or "Couldn't open") in place of the host; "Opened" means
-  Windows accepted the request, not that the page loaded. Dragging selects text (double-click a
-  word, triple-click a paragraph); the selection keeps its bytes across
-  appends and head trims (it clears once its text is trimmed or rewritten)
-  and stops follow-tail until it is cleared. Ctrl+C copies the selection as
-  plain text (CRLF line breaks on Windows); Esc or any press outside OUTPUT
-  clears it, and hovering a fenced code block
+  Windows accepted the request, not that the page loaded. Dragging selects text
+  (double-click a word, triple-click a paragraph; dragging from a double- or
+  triple-click extends by whole words or paragraphs on either side while keeping
+  the original unit; holding a selecting drag above or below OUTPUT scrolls
+  every 50 ms by `1 + floor(distance / line height)` lines capped at the
+  viewport line count, stopping on re-entry, release or transcript end;
+  Shift+click or Shift+drag extends from the selection anchor or last plain
+  press in that OUTPUT without opening links); the selection keeps its bytes
+  across appends and head trims (it clears once its text is trimmed or
+  rewritten) and stops follow-tail until it is cleared. Ctrl+C copies the
+  selection as plain text (CRLF line breaks on Windows); Esc or any press
+  outside OUTPUT clears it, and hovering a fenced code block
   shows a Copy button that copies the block. Tab from a focused composer moves
   through visible links and Copy buttons (Enter/Space activates, Shift+Tab off
   the first returns to the composer); the focused stop survives new output
@@ -452,13 +459,14 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   the HUD holds the keyboard for a portal, the caret is not in its composer,
   and an OUTPUT selection exists, a link or Copy stop is focused, or the
   portal tile is focused. An OUTPUT selection takes reading focus from the
-  caret, so Home and End scroll OUTPUT until the selection is cleared. With
-  reading focus, Home scrolls OUTPUT to its first retained line, End to the
-  tail (as jump-to-latest does), and PageDown/Space and PageUp/Shift+Space
-  page down and up by one keyboard page. Space on a focused link or Copy stop
-  still activates it, paging keeps the focused stop or selection, and a key
-  that moves nothing draws no frame. With the caret in the composer these
-  remain text keys. With only the portal tile focused, PageUp/PageDown also
+  caret, so Home, End and Ctrl+A act on OUTPUT until the selection is cleared.
+  With reading focus, Ctrl+A selects all retained OUTPUT of that portal, Home
+  scrolls OUTPUT to its first retained line, End to the tail (as jump-to-latest
+  does), and PageDown/Space and PageUp/Shift+Space page down and up by one
+  keyboard page. Space on a focused link or Copy stop still activates it,
+  paging keeps the focused stop or selection, and a key that moves nothing
+  draws no frame. With the caret in the composer these remain text keys
+  (including Ctrl+A on the draft). With only the portal tile focused, PageUp/PageDown also
   still deliver the tile's existing ScrollUp/ScrollDown command; otherwise
   none of this reaches the agent: no `hud_input` item, no MCP or gRPC change.
 - Omitted zone `ttl_ms` uses 60000, except a notification with actions uses

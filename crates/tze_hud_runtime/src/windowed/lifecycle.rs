@@ -1599,6 +1599,25 @@ pub(super) fn left_mouse_button_is_physically_down() -> Option<bool> {
     }
 }
 
+/// Physical Shift state across processes: an unfocused `WS_EX_NOACTIVATE`
+/// Windows overlay does not receive `ModifiersChanged` when Shift was pressed
+/// while another app owned keyboard focus.
+pub(super) fn shift_key_is_physically_down() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+
+        // SAFETY: GetAsyncKeyState reads the current global key state.
+        let state = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) };
+        Some((state & 0x8000u16 as i16) != 0)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 pub(super) fn read_windows_clipboard_text() -> Option<String> {
     crate::clipboard::read_text().ok().flatten()
 }
@@ -2805,6 +2824,7 @@ impl WinitApp {
                 self.state.answer_keyboard.focus = None;
                 self.state.answer_keyboard.return_key = None;
                 self.blur_notification_reply();
+                self.state.input_processor.output_reading.cancel_press();
                 self.cancel_chrome_feedback();
             }
         }
@@ -2845,6 +2865,7 @@ impl WinitApp {
     pub(super) fn drain_chrome_capture_cancellation(&mut self) {
         if native_chrome_take_cancel(self.state.press_window) {
             self.cancel_captured_zone_drag(self.state.press_window);
+            self.state.input_processor.output_reading.cancel_press();
             self.cancel_chrome_feedback();
         }
     }
@@ -2971,6 +2992,8 @@ impl WinitApp {
     pub(super) fn enqueue_pointer_event(&mut self, kind: PointerEventKind) {
         // A press or release behind retained ones waits its turn:
         // replaying them in order is what keeps a click a click.
+        let shift =
+            self.state.modifiers.shift_key() || shift_key_is_physically_down().unwrap_or(false);
         if !self.state.pending_pointer_buttons.is_empty() {
             if kind == PointerEventKind::Move {
                 // Hover follows once the buttons ahead of it have replayed.
@@ -2980,12 +3003,13 @@ impl WinitApp {
                 self.retain_pointer_button(
                     kind,
                     Instant::now(),
+                    shift,
                     self.pointer_notification_observation(),
                 );
             }
             return;
         }
-        self.process_pointer_event(kind, true, Instant::now(), None);
+        self.process_pointer_event(kind, true, Instant::now(), shift, None);
     }
 
     /// Retain a press or release the scene lock could not take,
@@ -2996,6 +3020,7 @@ impl WinitApp {
         &mut self,
         kind: PointerEventKind,
         at: Instant,
+        shift: bool,
         notification: PointerNotificationObservation,
     ) {
         let event = RetainedPointerEvent::Button {
@@ -3004,6 +3029,7 @@ impl WinitApp {
             y: self.state.cursor_y,
             press_window: self.state.press_window,
             at,
+            shift,
             notification,
         };
         self.retain_pointer(event);
@@ -3051,6 +3077,7 @@ impl WinitApp {
         kind: PointerEventKind,
         retain: bool,
         at: Instant,
+        shift: bool,
         notification: Option<PointerNotificationObservation>,
     ) -> bool {
         let notification = (kind != PointerEventKind::Move)
@@ -3092,7 +3119,12 @@ impl WinitApp {
                     return true;
                 }
                 if retain {
-                    self.retain_pointer_button(kind, at, notification.expect("button observation"));
+                    self.retain_pointer_button(
+                        kind,
+                        at,
+                        shift,
+                        notification.expect("button observation"),
+                    );
                 }
                 return false;
             }
@@ -3418,6 +3450,7 @@ impl WinitApp {
                     over_output,
                     &mut scene,
                     (pointer_event.x, pointer_event.y),
+                    shift,
                     pointer_event.timestamp.unwrap_or_else(Instant::now),
                 );
                 take_text_focus |= reading.selection_started;
@@ -3795,20 +3828,7 @@ impl WinitApp {
 
         // The accepted input is committed and both scene/state guards are gone.
         if take_text_focus {
-            self.blur_notification_reply();
-            if let Some(window) = self.state.press_window {
-                let secondary = super::displays::secondary_index(&self.state.secondaries, window);
-                self.select_text_input_window(secondary);
-            }
-            let window = self
-                .state
-                .window
-                .iter()
-                .chain(self.state.secondaries.iter().map(|display| &display.window))
-                .find(|window| Some(window.id()) == self.state.press_window);
-            if let Some(window) = window {
-                focus_window_for_text_input(window);
-            }
+            self.take_overlay_text_focus();
         }
         for outcome in pending_notification_outcomes {
             let foreground = notification.and_then(|observed| observed.foreground);
@@ -3896,9 +3916,78 @@ impl WinitApp {
         if let Some(kind) = retain_button
             && retain
         {
-            self.retain_pointer_button(kind, at, notification.expect("button observation"));
+            self.retain_pointer_button(kind, at, shift, notification.expect("button observation"));
         }
         reached
+    }
+
+    /// Acquire overlay keyboard focus for a newly started text/selection edit
+    /// after releasing scene and shared-state guards.
+    fn take_overlay_text_focus(&mut self) {
+        self.blur_notification_reply();
+        if let Some(window) = self.state.press_window {
+            let secondary = super::displays::secondary_index(&self.state.secondaries, window);
+            self.select_text_input_window(secondary);
+        }
+        let window = self
+            .state
+            .window
+            .iter()
+            .chain(self.state.secondaries.iter().map(|display| &display.window))
+            .find(|window| Some(window.id()) == self.state.press_window);
+        if let Some(window) = window {
+            focus_window_for_text_input(window);
+        }
+    }
+
+    /// Advance a held OUTPUT edge-drag scroll by one step when its 50 ms
+    /// deadline arrives. Disarmed in safe mode, while the control panel is
+    /// open, on release/cancel, on re-entry and at transcript ends.
+    pub(super) fn settle_output_edge_scroll(&mut self, now: Instant) -> bool {
+        if self
+            .state
+            .safe_mode_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .state
+                .control_panel
+                .as_ref()
+                .is_some_and(|panel| panel.is_open())
+        {
+            self.state.input_processor.output_reading.cancel_press();
+            return false;
+        }
+        let Some(due) = self.state.input_processor.output_reading.next_edge_scroll() else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        let Ok(shared) = self.state.shared_state.try_lock() else {
+            self.schedule_shared_scene_availability_wake();
+            return false;
+        };
+        let Ok(mut scene) = shared.scene.try_lock() else {
+            self.schedule_shared_scene_availability_wake();
+            return false;
+        };
+        let tick = self
+            .state
+            .input_processor
+            .tick_output_edge_scroll(&mut scene, now);
+        drop(scene);
+        drop(shared);
+        if tick.selection_started {
+            self.take_overlay_text_focus();
+        }
+        if tick.changed {
+            self.state
+                .surface_ui
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reading = self.reading_ui();
+        }
+        tick.changed
     }
 
     /// Enqueue and process a local-first scroll event.
@@ -4042,6 +4131,7 @@ impl WinitApp {
                     y,
                     press_window,
                     at,
+                    shift,
                     notification,
                 } => {
                     let live = (
@@ -4057,8 +4147,14 @@ impl WinitApp {
                     // A release first moves to where it happened, so a
                     // press-drag whose moves were deferred still travels.
                     let reached = (kind != PointerEventKind::Up
-                        || self.process_pointer_event(PointerEventKind::Move, false, at, None))
-                        && self.process_pointer_event(kind, false, at, Some(notification));
+                        || self.process_pointer_event(
+                            PointerEventKind::Move,
+                            false,
+                            at,
+                            shift,
+                            None,
+                        ))
+                        && self.process_pointer_event(kind, false, at, shift, Some(notification));
                     (
                         self.state.cursor_x,
                         self.state.cursor_y,
@@ -4116,6 +4212,7 @@ pub(super) enum RetainedPointerEvent {
         y: f32,
         press_window: Option<winit::window::WindowId>,
         at: Instant,
+        shift: bool,
         notification: PointerNotificationObservation,
     },
     /// Wheel deltas that arrived behind a retained press or release,

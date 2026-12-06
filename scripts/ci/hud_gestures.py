@@ -281,6 +281,10 @@ class XTest:
     def key(self, chord: str) -> None:
         self._run("key", "--delay", 30, chord)
 
+    def key_state(self, key: str, down: bool) -> None:
+        sym = "Shift_L" if key.lower() == "shift" else key
+        self._run("keydown" if down else "keyup", sym)
+
     def type(self, text: str) -> None:
         self._run("type", "--delay", 30, text)
 
@@ -1027,6 +1031,18 @@ class Run:
         if release:
             self.inj.button(False)
         self.step(f"drag {start} -> {end}{'' if release else ' (held)'}")
+
+    def shift_click(self, point: tuple[int, int]) -> None:
+        self.mark()
+        self.glide(*point)
+        self.inj.key_state("shift", True)
+        try:
+            time.sleep(0.03)
+            self.inj.click()
+            time.sleep(0.03)
+        finally:
+            self.inj.key_state("shift", False)
+        self.step(f"shift+click {point}")
 
     def type(self, text: str) -> None:
         self.mark()
@@ -2804,7 +2820,7 @@ def scenario_portal_reading(run: Run) -> None:
     content = (f"[alpha {words}](https://a.example.invalid/)\n"
                f"[bravo {words}](https://b.example.invalid/)\n"
                f"Line three {words}\nLine four {words}\nLine five {words}")
-    run.publish(s, content=content, ttl_ms=0)
+    run.publish(s, key="reading", content=content, ttl_ms=0)
     run.expect(f"{s} shows its text", on(s, lambda p: p["output"]["at_tail"]
                                          and (p["output"]["last_visible_line"] or "").startswith("Line five")))
     run.settle()
@@ -2871,6 +2887,119 @@ def scenario_portal_reading(run: Run) -> None:
                   and p["selection_chars"] == chars))
     run.key("Escape")
     run.expect("selection cleared", on(s, lambda p: p["selection_chars"] == 0))
+
+    # hud-ohgc9.8: replace with a single transcript unit longer than one viewport
+    # to check edge-drag scroll, double-click word drag, click-wheel-Shift+click
+    # span, and Ctrl+A full copy without turn separators.
+    extra_lines = [f"Line {i:03d} words words" for i in range(6, 126)]
+    run.publish(s, key="reading", content=content + "\n" + "\n".join(extra_lines), ttl_ms=0)
+    run.expect("long transcript settles at the tail",
+               on(s, lambda p: p["output"]["at_tail"]
+                  and (p["output"]["last_visible_line"] or "").startswith("Line 125")))
+    run.settle()
+    before_first = run.portal(s)["output"]["first_visible_line"]
+    # Hold half a line above the top edge (~20 lines/s over ~100 scrollable
+    # lines) so slow CI VMs cannot reach line 0 before the growth check samples.
+    above_y = max(2, out["y"] - max(2, pitch // 2))
+    try:
+        run.drag((x, out["y"] + out["h"] - pitch), (x, above_y), release=False)
+        moved = run.expect("edge drag scrolls OUTPUT up and selects (R8.1 S1)",
+                           on(s, lambda p: p["output"]["first_visible_line"] != before_first
+                              and p["selection_chars"] > 0))
+        chars_mid = portal_entry(moved, s)["selection_chars"]
+        run.expect("holding above the edge keeps growing the selection",
+                   on(s, lambda p: p["selection_chars"] > chars_mid))
+    finally:
+        run.inj.button(False)
+    run.step("edge drag release")
+    run.settle()
+    held = run.portal(s)
+    held_first, held_chars = held["output"]["first_visible_line"], held["selection_chars"]
+    run.observe_for("release stops edge scroll and keeps selection (R8.1 S2/S4)",
+                    on(s, lambda p: p["output"]["first_visible_line"] == held_first
+                       and p["selection_chars"] == held_chars), 0.25)
+    # Clear the edge-drag selection first (it began at tail, so clearing resumes
+    # tail), then Home returns to alpha while the portal tile holds reading focus.
+    run.key("Escape")
+    run.expect("edge-drag selection cleared", on(s, lambda p: p["selection_chars"] == 0))
+    run.key("Home")
+    run.expect("Home returns to alpha after edge drag",
+               on(s, lambda p: (p["output"]["first_visible_line"] or "").startswith("alpha")))
+
+    # R8.3 S1: double-click drag on "Line three words words words words" selects whole words.
+    line3 = f"Line three {words}"
+    whole_word_spans = {
+        len(line3[m.start():n.end()])
+        for m in re.finditer(r"\w+", line3)
+        for n in re.finditer(r"\w+", line3)
+        if n.start() > m.start()
+    }
+    time.sleep(0.7)
+    run.glide(x, text_y)
+    run.inj.click()
+    time.sleep(0.05)
+    try:
+        run.inj.button(True)
+        word_hit = run.expect("double-click selects one word",
+                              on(s, lambda p: p["selection_chars"] in {len("Line"), len("three"), len("words")}))
+        word_len = portal_entry(word_hit, s)["selection_chars"]
+        for i in range(1, 9):
+            run.inj.move_abs(x + 140 * i // 8, text_y)
+            time.sleep(0.015)
+    finally:
+        run.inj.button(False)
+    run.step("double-click word drag")
+    run.expect("double-click drag extends by whole words (R8.3 S1)",
+               on(s, lambda p: p["selection_chars"] > word_len and p["selection_chars"] in whole_word_spans))
+    run.key("Escape")
+    run.expect("word-drag selection cleared", on(s, lambda p: p["selection_chars"] == 0))
+
+    # R8.2 S2-S4: plain click at top, wheel down past it, Shift+click selects across unseen text;
+    # Shift+click backwards on a link extends without opening the link.
+    time.sleep(0.7)
+    run.glide(x, text_y)
+    run.click()
+    run.expect("plain click leaves no selection", on(s, lambda p: p["selection_chars"] == 0))
+    run.wheel(f"{s}/output", -8)
+    run.expect("wheel moved past Line three",
+               on(s, lambda p: not (p["output"]["first_visible_line"] or "").startswith(("alpha", "bravo", "Line three"))))
+    run.shift_click((x, out["y"] + out["h"] - pitch))
+    span_st = run.expect("click-wheel-Shift+click selects across off-screen lines (R8.2 S2)",
+                         on(s, lambda p: p["selection_chars"] > 300))
+    span_chars = portal_entry(span_st, s)["selection_chars"]
+    run.key("Home")
+    run.expect("Home returns to alpha with Shift+click selection kept",
+               on(s, lambda p: (p["output"]["first_visible_line"] or "").startswith("alpha")
+                  and p["selection_chars"] == span_chars))
+    run.shift_click((x, a))
+    run.expect("Shift+click on link extends backwards without opening (R8.2 S3/S4)",
+               lambda st: st["link_launches"] == launches
+               and 0 < portal_entry(st, s)["selection_chars"] < span_chars)
+
+    # R8.4 S1: Ctrl+A selects all retained OUTPUT; Ctrl+C copies it verbatim.
+    expected_full_text = "\n".join([
+        f"alpha {words}", f"bravo {words}",
+        f"Line three {words}", f"Line four {words}", f"Line five {words}",
+        *extra_lines,
+    ])
+    expected_full_len = len(expected_full_text)
+    run.expect("writing caret settled before Ctrl+A",
+               on(s, lambda p: p["output"]["writing_caret"] is False))
+    writes_all = run.status()["clipboard_writes"]
+    run.key("ctrl+a")
+    run.expect("Ctrl+A selects all retained OUTPUT (R8.4 S1)",
+               on(s, lambda p: p["selection_chars"] == expected_full_len))
+    run.key("ctrl+c")
+    run.expect("Ctrl+C writes full retained OUTPUT",
+               lambda st: st["clipboard_writes"] == writes_all + 1
+               and portal_entry(st, s)["selection_chars"] == expected_full_len)
+    if WINDOWS:
+        full_clip = (WIN.clipboard_text() or "").replace("\r\n", "\n")
+        if full_clip != expected_full_text:
+            raise ScenarioFailed("Ctrl+A + Ctrl+C clipboard holds full retained OUTPUT",
+                                 {"got_len": len(full_clip), "expected_len": expected_full_len})
+    run.key("Escape")
+    run.expect("select-all cleared before link clicks", on(s, lambda p: p["selection_chars"] == 0))
 
     # Real link handoffs follow the other portal input. A browser can take
     # the foreground after the handoff has returned.
