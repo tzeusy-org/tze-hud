@@ -1244,6 +1244,7 @@ impl WinitApp {
     ) -> Result<bool, ()> {
         let m = &raw.modifiers;
         let copy = m.ctrl && !m.alt && !m.meta && raw.key_code == "KeyC";
+        let select_all = m.ctrl && !m.alt && !m.meta && !m.shift && raw.key_code == "KeyA";
         let escape = is_escape_key(&raw.key, &raw.key_code) && !m.ctrl && !m.alt && !m.meta;
         let tab = is_bare_tab_chord(&raw.key, m);
         let activate = !m.ctrl && !m.alt && !m.meta && is_activation_key(&raw.key, &raw.key_code);
@@ -1282,6 +1283,7 @@ impl WinitApp {
             .zip(reading_tile)
             .filter(|_| held.is_some() || keyboard_page_scroll_delta(raw).is_none());
         let relevant = (copy && reader.selection.is_some())
+            || (select_all && reading_tile.is_some())
             || (escape && (reader.selection.is_some() || focused.is_some()))
             || (tab && (focused.is_some() || (entry.is_some() && !m.shift)))
             || focused.is_some()
@@ -1296,6 +1298,9 @@ impl WinitApp {
             let ip = &mut self.state.input_processor;
             if copy && ip.output_reading.selection.is_some() {
                 effect = ip.output_copy();
+                true
+            } else if let (true, Some(tile)) = (select_all, reading_tile) {
+                ip.output_select_all(tile, &mut scene);
                 true
             } else if escape {
                 ip.output_escape(&mut scene)

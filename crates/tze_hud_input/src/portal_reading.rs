@@ -131,6 +131,7 @@ struct Press {
     origin: (f32, f32),
     last_pos: (f32, f32),
     byte: usize,
+    unit: Option<(usize, usize)>,
     target: ReadingTarget,
     clicks: u8,
     shift: bool,
@@ -373,6 +374,7 @@ impl OutputReading {
                 origin: p,
                 last_pos: p,
                 byte: 0,
+                unit: None,
                 target,
                 clicks: 1,
                 shift: false,
@@ -402,6 +404,7 @@ impl OutputReading {
                 origin: p,
                 last_pos: p,
                 byte: anchor,
+                unit: None,
                 target,
                 clicks: 1,
                 shift: true,
@@ -433,11 +436,19 @@ impl OutputReading {
             _ => 1,
         };
         self.last_click = Some((now, p, tile, clicks));
+        let unit = (!matches!(target, ReadingTarget::Link(_)) && clicks >= 2).then(|| {
+            if clicks == 2 {
+                layout.word_at(byte)
+            } else {
+                layout.paragraph_at(byte)
+            }
+        });
         self.press = Some(Press {
             tile,
             origin: p,
             last_pos: p,
             byte,
+            unit,
             target,
             clicks,
             shift: false,
@@ -447,12 +458,7 @@ impl OutputReading {
         let old = self.selection.take();
         let had = old.is_some();
         let resume_tail = old.map_or(at_tail, |s| s.resume_tail);
-        if !matches!(target, ReadingTarget::Link(_)) && clicks >= 2 {
-            let (s, e) = if clicks == 2 {
-                layout.word_at(byte)
-            } else {
-                layout.paragraph_at(byte)
-            };
+        if let Some((s, e)) = unit {
             if s < e {
                 self.selection = Some(Selection {
                     tile,
@@ -509,12 +515,29 @@ impl OutputReading {
         let v = layout.viewport;
         let x = (p.0 - v.x).clamp(0.0, v.width);
         let y = (p.1 - v.y).clamp(0.0, v.height) + scroll_y;
-        let head = layout.byte_at(x, y);
+        let at_byte = layout.byte_at(x, y);
+        let (anchor, head) = match press.unit {
+            Some((us, ue)) => {
+                let (ts, te) = if press.clicks == 2 {
+                    layout.word_at(at_byte)
+                } else {
+                    layout.paragraph_at(at_byte)
+                };
+                if ts < us {
+                    (ue, ts)
+                } else if te > ue {
+                    (us, te)
+                } else {
+                    (us, ue)
+                }
+            }
+            None => (press.byte, at_byte),
+        };
         let had = self.selection.is_some();
         let resume_tail = self.selection.map_or(at_tail, |s| s.resume_tail);
-        self.selection = (head != press.byte).then_some(Selection {
+        self.selection = (head != anchor).then_some(Selection {
             tile: press.tile,
-            anchor: press.byte,
+            anchor,
             head,
             resume_tail,
         });
@@ -560,7 +583,7 @@ impl OutputReading {
             && ((press.origin.0 - p.0).abs() > self.drag_threshold_px
                 || (press.origin.1 - p.1).abs() > self.drag_threshold_px)
             && !matches!(press.target, ReadingTarget::CopyButton(_))
-            && (press.clicks == 1 || press.shift)
+            && (press.clicks == 1 || press.shift || !matches!(press.target, ReadingTarget::Link(_)))
         {
             press.dragging = true;
         }
@@ -673,6 +696,28 @@ impl OutputReading {
         self.selected_text(tile, layout).map(ReadingEffect::Copy)
     }
 
+    /// Ctrl+A: select all retained OUTPUT of `tile`. Returns whether a new
+    /// selection started (so the caller can hold follow-tail).
+    pub fn select_all(
+        &mut self,
+        tile: SceneId,
+        layout: &PortalDocumentLayout,
+        at_tail: bool,
+    ) -> bool {
+        if layout.content.is_empty() {
+            return false;
+        }
+        let had = self.selection.is_some();
+        let resume_tail = self.selection.map_or(at_tail, |s| s.resume_tail);
+        self.selection = Some(Selection {
+            tile,
+            anchor: 0,
+            head: layout.content.len(),
+            resume_tail,
+        });
+        !had
+    }
+
     /// Esc, innermost first: the selection, then a reading stop. Returns the
     /// cleared selection (its `resume_tail`) or `None` when nothing cleared.
     pub fn escape(&mut self) -> Option<Option<Selection>> {
@@ -775,8 +820,15 @@ impl OutputReading {
                 .press
                 .filter(|p| p.tile == tile && !matches!(p.target, ReadingTarget::CopyButton(_)))
             {
-                if let Some(byte) = remap_byte(old, new, press.byte) {
+                let remapped_byte = remap_byte(old, new, press.byte);
+                let remapped_unit = match press.unit {
+                    Some((us, ue)) if us < ue => old.remap_range(new, (us, ue)).map(Some),
+                    Some((us, _)) => remap_byte(old, new, us).map(|b| Some((b, b))),
+                    None => Some(None),
+                };
+                if let (Some(byte), Some(unit)) = (remapped_byte, remapped_unit) {
                     press.byte = byte;
+                    press.unit = unit;
                     self.press = Some(press);
                 } else {
                     self.press = None;
@@ -1628,5 +1680,117 @@ mod tests {
         let span = r.selected_text(t, &trimmed).unwrap();
         assert!(span.starts_with("ln01 content\n"));
         assert!(span.ends_with("ln13"));
+    }
+
+    #[test]
+    fn word_and_paragraph_drag_and_select_all() {
+        let mut l = layout("one two three four\nsecond line\n\nnext para here\nstill next");
+        l.reading.links = vec![PortalLink {
+            start: 0,
+            end: 3,
+            href: "https://example.com/one".into(),
+        }]
+        .into();
+        let (mut r, t, now) = (OutputReading::default(), SceneId::new(), Instant::now());
+
+        // R8.3 S1: double-click "two" (x=55) and drag right onto "four" (x=155) ->
+        // three whole words ("two three four"); drag back left onto "one" (x=15) ->
+        // whole words to the left keeping "two" ("one two").
+        let two = (55.0, 5.0);
+        click(&mut r, t, &l, two, now);
+        r.pointer_down(
+            t,
+            &l,
+            0.0,
+            two,
+            false,
+            now + Duration::from_millis(100),
+            true,
+        );
+        assert_eq!(r.selected_text(t, &l).as_deref(), Some("two"));
+        r.pointer_move(
+            Some(&l),
+            0.0,
+            (155.0, 5.0),
+            now + Duration::from_millis(120),
+            true,
+        );
+        assert_eq!(r.selected_text(t, &l).as_deref(), Some("two three four"));
+        r.pointer_move(
+            Some(&l),
+            0.0,
+            (15.0, 5.0),
+            now + Duration::from_millis(140),
+            true,
+        );
+        assert_eq!(r.selected_text(t, &l).as_deref(), Some("one two"));
+        r.pointer_up(Some(&l), 0.0, (15.0, 5.0), now + Duration::from_millis(150));
+
+        // R8.3 S2: triple-click first paragraph and drag into the second -> both whole paragraphs.
+        let t2 = now + Duration::from_secs(1);
+        click(&mut r, t, &l, two, t2);
+        click(&mut r, t, &l, two, t2 + Duration::from_millis(100));
+        r.pointer_down(
+            t,
+            &l,
+            0.0,
+            two,
+            false,
+            t2 + Duration::from_millis(200),
+            true,
+        );
+        assert_eq!(
+            r.selected_text(t, &l).as_deref(),
+            Some("one two three four\nsecond line")
+        );
+        r.pointer_move(
+            Some(&l),
+            0.0,
+            (35.0, 65.0),
+            t2 + Duration::from_millis(220),
+            true,
+        );
+        assert_eq!(r.selected_text(t, &l).as_deref(), Some(l.content.as_ref()));
+        r.pointer_up(Some(&l), 0.0, (35.0, 65.0), t2 + Duration::from_millis(240));
+
+        // R8.3 S3: double-click drag starting on a link opens once on first release and selects nothing.
+        let t3 = t2 + Duration::from_secs(3);
+        let on_link = (15.0, 5.0);
+        assert!(click(&mut r, t, &l, on_link, t3).effect.is_some());
+        r.pointer_down(
+            t,
+            &l,
+            0.0,
+            on_link,
+            false,
+            t3 + Duration::from_millis(100),
+            true,
+        );
+        r.pointer_move(
+            Some(&l),
+            0.0,
+            (120.0, 5.0),
+            t3 + Duration::from_millis(120),
+            true,
+        );
+        assert_eq!(
+            r.pointer_up(Some(&l), 0.0, (120.0, 5.0), t3 + Duration::from_millis(130))
+                .effect,
+            None
+        );
+        assert!(r.selection.is_none(), "multi-click on link selects nothing");
+
+        // R8.4: select_all covers all retained OUTPUT; empty layout is a no-op; retain clears.
+        let empty = layout("");
+        assert!(!r.select_all(t, &empty, true));
+        assert!(r.selection.is_none());
+        assert!(r.select_all(t, &l, true));
+        assert_eq!(r.selection_chars(t, &l), l.content.chars().count());
+        assert_eq!(
+            r.copy(t, &l),
+            Some(ReadingEffect::Copy(l.content.to_string()))
+        );
+        assert!(r.retain(|id| id != t).is_some());
+        assert!(r.selection.is_none());
     }
 }

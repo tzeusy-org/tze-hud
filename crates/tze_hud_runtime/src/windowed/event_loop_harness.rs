@@ -3497,6 +3497,100 @@ mod tests {
         );
         assert_eq!(launches(&runtime), 0, "Shift+click on link opens nothing");
 
+        // R8.3 S1: double-click "alpha" on line 1 and drag onto "gamma" -> 3 whole words.
+        let ctrl_key = |runtime: &mut CaptureRenderHarness, key_code: &str, key: &str| {
+            let ctrl = tze_hud_input::KeyboardModifiers {
+                ctrl: true,
+                ..tze_hud_input::KeyboardModifiers::NONE
+            };
+            let timestamp_mono_us = MonoUs(super::super::nanoseconds_since_start() / 1_000);
+            runtime
+                .events
+                .app
+                .dispatch_key_down_event(&RawKeyDownEvent {
+                    key_code: key_code.into(),
+                    key: key.into(),
+                    modifiers: ctrl,
+                    repeat: false,
+                    timestamp_mono_us,
+                });
+            runtime.events.app.dispatch_key_up_event(&RawKeyUpEvent {
+                key_code: key_code.into(),
+                key: key.into(),
+                modifiers: ctrl,
+                timestamp_mono_us,
+            });
+        };
+        let byte_pt = |start: usize, end: usize| {
+            let r = layout.range_rects(start, end)[0];
+            (
+                bounds.x + layout.viewport.x + r.x + r.width / 2.0,
+                bounds.y + layout.viewport.y + r.y + r.height / 2.0,
+            )
+        };
+        let line1_start = layout.content.find("Line 01 alpha beta gamma").unwrap();
+        let alpha_pt = byte_pt(line1_start + 8, line1_start + 13);
+        let gamma_pt = byte_pt(line1_start + 19, line1_start + 24);
+        std::thread::sleep(Duration::from_millis(550));
+        runtime.events.click(alpha_pt.0, alpha_pt.1);
+        pointer(&mut runtime, alpha_pt, PointerEventKind::Down);
+        pointer(&mut runtime, gamma_pt, PointerEventKind::Move);
+        pointer(&mut runtime, gamma_pt, PointerEventKind::Up);
+        assert_eq!(
+            runtime
+                .events
+                .app
+                .state
+                .input_processor
+                .output_reading
+                .selected_text(tile, &layout)
+                .as_deref(),
+            Some("alpha beta gamma"),
+            "double-click drag selects whole words"
+        );
+
+        // R8.4 S1: Ctrl+A with word selection, then Ctrl+C writes full retained OUTPUT.
+        let full_chars = layout.content.chars().count();
+        ctrl_key(&mut runtime, "KeyA", "a");
+        assert_eq!(sel_chars(&runtime), full_chars);
+        ctrl_key(&mut runtime, "KeyC", "c");
+        assert_eq!(
+            crate::clipboard::LAST_TEXT
+                .with(|t| t.borrow().clone())
+                .as_deref(),
+            Some(layout.content.as_ref())
+        );
+
+        // R8.4 S2: with caret in composer, Ctrl+A selects composer draft, not OUTPUT.
+        let (cx, cy) = runtime.events.composer_center().expect("composer");
+        runtime.events.click(cx, cy);
+        assert_eq!(sel_chars(&runtime), 0);
+        runtime.events.type_text("draft reply");
+        ctrl_key(&mut runtime, "KeyA", "a");
+        assert_eq!(sel_chars(&runtime), 0, "OUTPUT stays unselected");
+        ctrl_key(&mut runtime, "KeyC", "c");
+        assert_eq!(
+            crate::clipboard::LAST_TEXT
+                .with(|t| t.borrow().clone())
+                .as_deref(),
+            Some("draft reply"),
+            "composer Ctrl+A selected the draft"
+        );
+
+        // R8.4 S1 via focused link stop (Tab from composer) and via portal tile focus.
+        runtime.events.press_named_key("Tab");
+        ctrl_key(&mut runtime, "KeyA", "a");
+        assert_eq!(sel_chars(&runtime), full_chars, "Ctrl+A from link stop");
+        runtime.events.press_named_key("Escape");
+        runtime.events.press_named_key("Escape");
+        assert_eq!(sel_chars(&runtime), 0);
+        // Plain click in OUTPUT transfers focus to the portal tile (blurs composer).
+        std::thread::sleep(Duration::from_millis(550));
+        runtime.events.click(line1_pt.0, line1_pt.1);
+        assert_eq!(sel_chars(&runtime), 0);
+        ctrl_key(&mut runtime, "KeyA", "a");
+        assert_eq!(sel_chars(&runtime), full_chars, "Ctrl+A from tile focus");
+
         // Portal removal disarms edge drag and clears selection.
         pointer(
             &mut runtime,

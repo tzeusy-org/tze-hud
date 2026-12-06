@@ -490,6 +490,20 @@ impl InputProcessor {
             .copy(sel.tile, self.portal_output_layout(sel.tile)?)
     }
 
+    /// Ctrl+A: select all retained OUTPUT of `tile`.
+    pub fn output_select_all(&mut self, tile: SceneId, scene: &mut SceneGraph) -> bool {
+        let Some(layout) = self.portal_output_layout(tile).cloned() else {
+            return false;
+        };
+        let at_tail =
+            self.scroll_state.follow_tail_anchor(tile) == crate::scroll::FollowTailAnchor::AtTail;
+        if self.output_reading.select_all(tile, &layout, at_tail) {
+            self.hold_output_for_selection(tile, scene);
+        }
+        self.sync_output_reading(scene);
+        self.output_reading.selection.is_some()
+    }
+
     /// Esc on OUTPUT reading state, innermost first; `false` when nothing
     /// cleared (the outer Esc proceeds).
     pub fn output_escape(&mut self, scene: &mut SceneGraph) -> bool {
