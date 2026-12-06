@@ -365,8 +365,9 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   `severity`), `elapsed` (`started_ms_ago`, `label<=24`, `severity`: the
   countdown's card, counting up), and `stepper` (integer `step` 0..12,
   integer `total` 1..12, `state=active|blocked|done`, `label<=24`). Production
-  config instantiates only `main-countdown` from these additions; elapsed, KPI
-  and stepper are available for owner configuration. A fractional count is rejected; a step above total
+  config exposes `countdown` alongside `progress-bar` in `[dock]` instead of
+  declaring an owner-placed `main-countdown` instance; elapsed, KPI and stepper
+  are available for owner configuration. A fractional count is rejected; a step above total
   fills every dot; the current dot uses primary/caution/success for active/blocked/done.
 
   `deadline` appears in discovery as `deadline<=24h`. Send integer relative
@@ -640,8 +641,12 @@ With a `[dock]` table in the config ([Configuration](#configuration)), each
 session can show its own widgets in a runtime-owned column: one row per
 session, at most one instance of each accepted type per row, addressed as
 `dock:<type>` for each type in `[dock] accepts`. Without the table there is
-no dock and no `dock:` entry. `production.toml` has no `[dock]` table yet, so
-production discovery is unchanged.
+no dock and no `dock:` entry. `app/tze_hud_app/config/production.toml` enables
+`[dock] accepts = ["progress-bar", "countdown"]`, replacing the owner-placed
+`main-progress` and `main-countdown` singletons one-for-one while keeping
+`main-gauge` and `main-status`. Because the dock is MCP-only, resident gRPC
+clients have no production progress bar (or countdown) unless the owner
+declares a widget instance in config.
 
 - **Identity.** An instance is (agent, session, type). A session's first
   `hud_publish` to `dock:<type>` creates its instance; later publishes update
@@ -1112,7 +1117,10 @@ unknown PSK) is a JSON-RPC error.
 
 There is one bidirectional `Session` stream
 (`crates/tze_hud_protocol/proto/session.proto`), and its message set is cut
-down to the lifecycle.
+down to the lifecycle. The widget dock is MCP-only, so resident gRPC clients
+have no production progress bar (or countdown); gRPC publishes only to
+owner-placed `widget:` instances declared in config (such as `main-gauge` and
+`main-status` in `production.toml`, or `main-progress` in `benchmark.toml`).
 
 | Client → server | Server → client |
 |---|---|
@@ -2116,7 +2124,7 @@ distinguishes arguments from responses and partial configuration examples.
 | Four label-only options ask-and-wait (`notification_choice_labels`) | — | 117 | 65 | ≤ 85 |
 | Widget publish | ~168 | 73 | 22 | ≤ 80 |
 | Portal: attach+publish+hold, poll, ack, clear | ~575 over 5 round trips | 343 over 4 | 137 over 4 | ≤ 250 |
-| Discover (unheld `production.toml`: 6 zones, 4 widget instances) | n/a | 321 | 245 | ≤ 250 |
+| Discover (unheld `production.toml`: 6 zones, 2 widget instances, 2 dock surfaces) | n/a | 320 | 244 | ≤ 250 |
 | Error | up to ~212 | 101 | 45 | ≤ 60 |
 
 All rows use canonical flow version 4 and `tiktoken-rs` 0.12.0
@@ -2129,8 +2137,11 @@ flow bytes or ceilings. The owner-approved progress and copy baseline measures
 Naming the dock surface in `tools/list` ("Zone/widget/dock from
 hud_surfaces", "Widget/dock: typed params") moves it to the approved 2,826
 model-visible bytes and 655 tokens (2,928 wire bytes and 692 wire tokens). The
-other canonical flows keep identical bytes, and production discovery is
-unchanged because `production.toml` has no `[dock]` table.
+other canonical flows keep identical bytes. Adopting `[dock] accepts =
+["progress-bar", "countdown"]` in `production.toml` in place of `main-progress`
+and `main-countdown` moves fresh unheld production discovery from 882 to 872
+model-visible bytes and 245 to 244 tokens (wire 1,171 to 1,161 bytes and 321 to
+320 tokens), within the 250-token ceiling (pending owner acceptance at review).
 
 - `notification_choice` publishes Ship/Hold/Skip/Open, activates Skip through
   `SceneGraph::activate_notification` (the shared pointer/keyboard producer),
