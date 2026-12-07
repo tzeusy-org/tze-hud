@@ -207,6 +207,7 @@ mod press_guard;
 pub(crate) mod shell_presence;
 mod system_card_input;
 mod wake;
+mod widget_drag;
 mod widgets;
 mod window_go_to;
 mod window_match;

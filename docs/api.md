@@ -1066,6 +1066,8 @@ agents until one is paired.
   A widget entry has `s` (`widget:<instance>`), its snapped drawn `rect`,
   `display`, `hover_target` (the runtime's declared trigger rect, or `null`)
   and `tooltip_visible` (the current runtime parameter is at least 0.5).
+  Non-dock owner-placed widgets also include their drawn `handle` and
+  `resize_grip` rects when emitted (admin-only; never in agent discovery).
   A dock instance's entry also has `session` (its row's caption, or `null`
   when unscoped or unlabeled). With a `[dock]` table, top-level `dock` is
   `{rows, capacity, overflow, scale}`: live widget rows, rows the column can
@@ -1776,7 +1778,23 @@ in the config file or the launch arguments and restart), and the version.
 
 The Layout card shows, per widget, its box as percentages of the display
 ("4%, 8% · 18×12%": x, y, width×height) and how long its content stays up.
-Widgets draw no drag handle; this box is how the owner places them.
+Visible owner-placed `[[tabs.widgets]]` instances also reveal a hover-only move
+handle (the same 32×4 dp rounded pill inside a 12 dp hit row, `space.s` above
+the widget, clamped to the display) and a hover-only corner resize grip in the
+corner facing the display centre (same dot mark and diagonal resize cursor as
+`pip`; frozen to that corner for the whole drag). Dragging the move handle
+repositions the widget within its current display; dragging the corner resize
+grip scales it uniformly with the opposite corner pinned, clamped to the
+display and at least 48 dp per side (a widget already smaller may keep its size
+or grow, never shrink further). Both update the live box immediately
+(converting through the active UI zoom so the stored 100% layout matches the
+drawn box) and save into the widget's `[[tabs.widgets]]` entry on release using
+the same comment-preserving config writer as the Layout card; when saving fails
+or no config file is active, the moved or resized box lasts the session and the
+runtime logs why. The widget body outside the handle and corner grip stays
+click-through and retains `tooltip_visible` hover; per-session dock rows
+(`dock:*`) have no individual handles and move with the `dock` zone. Agents
+still cannot move or resize widgets and receive no reposition events.
 Move handles for draggable tiles, portal frames and primary zones are hidden
 until the pointer enters the element or its handle. They draw a 32×4 dp rounded
 pill in the theme's `color.on_surface.variant` role at `opacity.drag.hover`;

@@ -28,7 +28,7 @@ impl Deadline {
 
 /// What a cursor-entry check may observe changing; any difference between two
 /// checks is a hover/capture transition that deserves a full turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CursorEntrySignature {
     /// The overlay should capture (cursor over a region or portal affordance).
     pub(super) capture: bool,

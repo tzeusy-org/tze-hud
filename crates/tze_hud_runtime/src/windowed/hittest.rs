@@ -483,17 +483,32 @@ impl WinitApp {
             .flatten()
     }
 
+    pub(super) fn active_drag_hover(&self) -> Option<SceneId> {
+        self.state
+            .input_processor
+            .drag_states
+            .values()
+            .find(|d| d.phase == tze_hud_input::DragPhase::Activated)
+            .map(|d| d.element_id)
+            .or_else(|| self.drag_handle_hover_target())
+    }
+
     /// Local move-pill target, even when the element body is click-through.
     pub(super) fn drag_handle_hover_target(&self) -> Option<SceneId> {
-        (!self.state.cursor_left_window && !self.is_safe_mode_active())
-            .then(|| {
-                self.state
-                    .pipeline
-                    .hit_test_snapshot
-                    .load()
-                    .drag_handle_hover_target(self.state.cursor_x, self.state.cursor_y)
-            })
-            .flatten()
+        if self.state.cursor_left_window || self.is_safe_mode_active() {
+            return None;
+        }
+        let prev = self
+            .state
+            .drag_handle_hover_state
+            .lock()
+            .ok()
+            .and_then(|s| *s);
+        self.state
+            .pipeline
+            .hit_test_snapshot
+            .load()
+            .drag_handle_hover_target_with_active(self.state.cursor_x, self.state.cursor_y, prev)
     }
 
     /// Lock-free view of what the cursor currently hovers or would capture.
@@ -501,11 +516,7 @@ impl WinitApp {
         if self.is_safe_mode_active() {
             return CursorEntrySignature {
                 capture: self.panel_captures_cursor() || self.system_card_captures_cursor(),
-                grip: None,
-                close_target: None,
-                drag_handle: None,
-                widget_regions: 0,
-                notification_reveal: None,
+                ..Default::default()
             };
         }
         let (x, y) = (self.state.cursor_x, self.state.cursor_y);
@@ -718,15 +729,16 @@ impl WinitApp {
     /// capture stay in lockstep over every handle.
     fn cursor_over_focused_portal_affordance(&self) -> bool {
         let focused_portal = self.focused_portal_rect();
-        let x = self.state.cursor_x;
-        let y = self.state.cursor_y;
+        let (x, y) = (self.state.cursor_x, self.state.cursor_y);
         let affordance_px = self.resize_affordance_px();
         let over_drag_handle = self
             .state
             .pipeline
             .hit_test_snapshot
             .load()
-            .hit_test_drag_handle(x, y);
+            .active_drag_handles(x, y, self.active_drag_hover())
+            .next()
+            .is_some();
         pointer_over_portal_affordance(focused_portal, x, y, affordance_px, over_drag_handle)
     }
 
@@ -780,12 +792,13 @@ impl WinitApp {
                 .drag_states
                 .values()
                 .any(|s| s.phase == tze_hud_input::DragPhase::Activated);
+            let active = self.active_drag_hover();
             let mut desired = portal_hover_cursor(
                 x,
                 y,
                 focused_portal,
                 self.resize_affordance_px(),
-                snapshot.hit_test_drag_handle(x, y),
+                snapshot.active_drag_handles(x, y, active).next().is_some(),
                 active_edge,
                 drag_active,
             );
@@ -799,7 +812,10 @@ impl WinitApp {
             if let Some(corner) = resizing {
                 desired = PortalCursor::for_grip_corner(corner);
             } else if matches!(desired, PortalCursor::Grab | PortalCursor::Default) {
-                if let Some(cursor) = snapshot.resize_grip_cursor(x, y) {
+                if let Some(cursor) = snapshot
+                    .active_drag_handles(x, y, active)
+                    .find_map(|h| h.resize_cursor)
+                {
                     desired = cursor;
                 } else if self.pointer_over_pressable(x, y) {
                     desired = PortalCursor::Pointer;
@@ -2137,45 +2153,34 @@ mod tests {
     #[test]
     fn safe_mode_passes_through_scene_surfaces_and_cancels_active_drag() {
         use super::super::test_support::make_windowed_keyboard_test_app;
-        use tze_hud_input::{FocusManager, InputProcessor};
-        use tze_hud_scene::types::ZoneInteractionKind as Kind;
+        use std::sync::atomic::Ordering;
+        use tze_hud_input::{DeviceDragState, DragPhase, FocusManager, InputProcessor};
+        use tze_hud_scene::types::{DragHandleElementKind as KindE, ZoneInteractionKind as Kind};
 
         let (mut scene, tile, _, _) = scene_with_drag_handle_tile(100.0, 100.0, 300.0, 200.0);
-        scene.overlay.zone_hit_regions.push(control(
+        let dismiss = control(
             Kind::DismissTile { tile_id: tile },
             Rect::new(250.0, 100.0, 24.0, 24.0),
             tile,
-        ));
+        );
+        scene.overlay.zone_hit_regions.push(dismiss);
         scene.set_drag_active(tile);
-        let snapshot = crate::pipeline::HitTestSnapshot::from_scene(&scene);
+        let snap = crate::pipeline::HitTestSnapshot::from_scene(&scene);
         let mut app =
             make_windowed_keyboard_test_app(scene, FocusManager::new(), InputProcessor::new());
         app.state.effective_mode = WindowMode::Overlay;
-        app.state
-            .pipeline
-            .hit_test_snapshot
-            .store(Arc::new(snapshot));
+        app.state.pipeline.hit_test_snapshot.store(Arc::new(snap));
         app.refresh_widget_hover_tracking();
-        app.state.left_button_down = true;
-        app.state.reading_cursor = Some(PortalCursor::Text);
-        let mut drag = tze_hud_input::DeviceDragState::new(
-            "drag".into(),
-            tile,
-            tze_hud_scene::DragHandleElementKind::Tile,
-            240.0,
-            95.0,
-            250,
-            true,
-        );
-        drag.phase = tze_hud_input::DragPhase::Activated;
+        (app.state.left_button_down, app.state.reading_cursor) = (true, Some(PortalCursor::Text));
+        let mut drag =
+            DeviceDragState::new("drag".into(), tile, KindE::Tile, 240.0, 95.0, 250, true);
+        drag.phase = DragPhase::Activated;
         app.state.input_processor.drag_states.insert(0, drag);
         (app.state.cursor_x, app.state.cursor_y) = (250.0, 105.0);
         app.update_overlay_cursor_hittest();
         assert!(app.state.overlay_capturing);
 
-        app.state
-            .safe_mode_atomic
-            .store(true, std::sync::atomic::Ordering::Release);
+        app.state.safe_mode_atomic.store(true, Ordering::Release);
         app.sync_safe_mode_interaction();
         assert!(!app.state.left_button_down && app.state.input_processor.drag_states.is_empty());
         assert!(
@@ -2189,15 +2194,7 @@ mod tests {
         let sig = app.cursor_entry_signature();
         (app.state.cursor_x, app.state.cursor_y) = (1800.0, 900.0);
         assert!(!sig.capture && app.cursor_entry_signature() == sig);
-        assert!(
-            !app.state
-                .shared_state
-                .try_lock()
-                .unwrap()
-                .scene
-                .try_lock()
-                .unwrap()
-                .is_drag_active(tile)
-        );
+        let st = app.state.shared_state.try_lock().unwrap();
+        assert!(!st.scene.try_lock().unwrap().is_drag_active(tile));
     }
 }

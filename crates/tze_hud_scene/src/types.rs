@@ -2176,6 +2176,7 @@ pub enum ZoneInteractionKind {
 pub enum DragHandleElementKind {
     Tile,
     Zone,
+    Widget,
 }
 
 /// A runtime-managed interactive region derived from zone content layout.
@@ -2259,9 +2260,8 @@ pub struct DragHandleHitRegion {
     /// chrome-priority precedence.
     #[serde(default)]
     pub is_header_band: bool,
-    /// For the pip zone's resize grip, the element corner it sits in, as
-    /// `(left, top)`; `None` for a move handle. Dragging the grip resizes the
-    /// zone with its aspect ratio pinned and the opposite corner fixed.
+    /// For a pip zone or widget resize grip, the corner it sits in as
+    /// `(left, top)`; `None` for a move handle (aspect-locked resize).
     #[serde(default)]
     pub resize_grip: Option<(bool, bool)>,
 }

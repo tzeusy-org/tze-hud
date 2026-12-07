@@ -9,10 +9,10 @@
 //! - `drag_handle_bounds` — compute the drag-handle rect for an element given
 //!   its bounds and the configured `DragHandleStyle`.
 //! - `collect_drag_handle_entries` — build the full `Vec<DragHandleEntry>` for
-//!   the current frame covering tiles and zones (widgets get none).
+//!   the current frame covering owner-placed widgets, tiles, and zones.
 //! - `drag_highlight_cmds` — SDF border commands for the active-drag highlight.
 //! - `drag_pill_cmds` — hover-only SDF move pills.
-//! - `append_drag_handle_vertices` — pip resize dots.
+//! - `append_drag_handle_vertices` — resize dots and widget hover hairlines.
 
 use tze_hud_scene::graph::SceneGraph;
 use tze_hud_scene::types::*;
@@ -146,6 +146,71 @@ impl Compositor {
         let style = DragHandleStyle::resolve(&self.token_map);
         let scale = tze_hud_config::tokens::px_scale(&self.token_map);
         let mut entries: Vec<DragHandleEntry> = Vec::new();
+
+        // Owner-placed widgets are emitted first (paint order) so reverse-order
+        // hover traversal gives overlapping tiles and notification cards priority.
+        if scene.widgets_shown()
+            && let Some(active_tab) = scene.active_tab
+        {
+            let mut widget_names: Vec<_> = scene
+                .widget_registry
+                .instances
+                .iter()
+                .filter(|(name, w)| {
+                    !scene.is_dock_widget(name)
+                        && w.tab_id == active_tab
+                        && scene
+                            .widget_registry
+                            .active_publishes
+                            .get(*name)
+                            .is_some_and(|p| !p.is_empty())
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            widget_names.sort_unstable();
+            for name in widget_names {
+                let w = &scene.widget_registry.instances[name];
+                let Some(policy) = scene.widget_registry.drawn_geometry(w) else {
+                    continue;
+                };
+                let (x, y, bw, bh) = Self::resolve_zone_geometry(&policy, sw, sh);
+                if bw <= 0.0 || bh <= 0.0 {
+                    continue;
+                }
+                let widget_bounds = Rect::new(x, y, bw, bh);
+                let id_hex = Self::scene_id_hex(w.id);
+                let corner = scene
+                    .is_drag_active(w.id)
+                    .then(|| {
+                        scene
+                            .overlay
+                            .drag_handle_hit_regions
+                            .iter()
+                            .filter(|r| r.element_id == w.id)
+                            .find_map(|r| r.resize_grip)
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| rect_corner_toward(widget_bounds, sw * 0.5, sh * 0.5));
+                entries.push(DragHandleEntry {
+                    element_id: w.id,
+                    element_kind: DragHandleElementKind::Widget,
+                    bounds: Self::resize_grip_bounds(widget_bounds, corner, &style),
+                    element_bounds: widget_bounds,
+                    interaction_id: format!("{RESIZE_GRIP_PREFIX}{id_hex}"),
+                    is_header_band: false,
+                    resize_grip: Some(corner),
+                });
+                entries.push(DragHandleEntry {
+                    element_id: w.id,
+                    element_kind: DragHandleElementKind::Widget,
+                    bounds: Self::drag_handle_bounds(widget_bounds, &style, sw, sh),
+                    element_bounds: widget_bounds,
+                    interaction_id: format!("drag-handle:{id_hex}"),
+                    is_header_band: false,
+                    resize_grip: None,
+                });
+            }
+        }
 
         // Portal frame tiles get a full-width HEADER BAND drag handle instead of
         // the small centered grip — the whole top strip drags like a Windows
@@ -297,9 +362,6 @@ impl Compositor {
             }
         }
 
-        // Widgets get no handle: widget geometry is set from the control
-        // panel's Layout card, and a drawn handle that cannot drag is a dead
-        // affordance.
         entries
     }
 
@@ -408,7 +470,8 @@ impl Compositor {
             .collect()
     }
 
-    /// The pip's existing resize dot mark is independent of the move pill.
+    /// Resize dot marks (always shown on `pip`, hover-revealed with a 1 px
+    /// bounding hairline on owner-placed widgets).
     pub(super) fn append_drag_handle_vertices(
         &self,
         scene: &SceneGraph,
@@ -417,6 +480,8 @@ impl Compositor {
         sw: f32,
         sh: f32,
     ) {
+        let style = DragHandleStyle::resolve(&self.token_map);
+        let tokens = resolve_resize_grip_tokens(&self.token_map);
         for entry in handles {
             let Some(corner) = entry.resize_grip else {
                 continue;
@@ -427,14 +492,29 @@ impl Compositor {
                 .get(&entry.interaction_id)
                 .copied()
                 .unwrap_or_default();
-            let tokens = resolve_resize_grip_tokens(&self.token_map);
+            let active = local.hovered || local.pressed || scene.is_drag_active(entry.element_id);
+            if entry.element_kind == DragHandleElementKind::Widget {
+                if !active && self.drag_handle_hover != Some(entry.element_id) {
+                    continue;
+                }
+                let mut line_color = style.color;
+                line_color.a *= style.hover_opacity;
+                let line = self.gpu_color_raw(line_color.to_array());
+                let b = entry.element_bounds;
+                for (rx, ry, rw, rh) in [
+                    (b.x, b.y, b.width, 1.0),
+                    (b.x, (b.y + b.height - 1.0).max(b.y), b.width, 1.0),
+                    (b.x, b.y, 1.0, b.height),
+                    ((b.x + b.width - 1.0).max(b.x), b.y, 1.0, b.height),
+                ] {
+                    vertices.extend_from_slice(&rect_vertices(rx, ry, rw, rh, sw, sh, line));
+                }
+            }
             let side = tokens
                 .size_px
                 .min(entry.bounds.width)
                 .min(entry.bounds.height);
-            let color = self.gpu_color_raw(tokens.mark_color(
-                local.hovered || local.pressed || scene.is_drag_active(entry.element_id),
-            ));
+            let color = self.gpu_color_raw(tokens.mark_color(active));
             for dot in Self::resize_grip_dot_rects(entry.bounds, side, corner) {
                 if dot.width > 0.0 {
                     vertices.extend_from_slice(&rect_vertices(

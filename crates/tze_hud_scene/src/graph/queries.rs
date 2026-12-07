@@ -318,37 +318,41 @@ impl SceneGraph {
     /// # Performance
     /// Pure geometry — no GPU involvement.  Target: < 100 µs for 50 tiles.
     pub fn hit_test(&self, x: f32, y: f32) -> HitResult {
+        let drag_hit = |r: &DragHandleHitRegion| HitResult::ZoneInteraction {
+            zone_name: "__chrome_drag_handle__".into(),
+            published_at_wall_us: 0,
+            publisher_namespace: "runtime".into(),
+            interaction_id: r.interaction_id.clone(),
+            kind: ZoneInteractionKind::DragHandle {
+                element_id: r.element_id,
+                element_kind: r.element_kind,
+                is_header_band: r.is_header_band,
+            },
+        };
+        let drags = &self.overlay.drag_handle_hit_regions;
+        let hits_drag = |r: &&DragHandleHitRegion, widget: bool| {
+            (r.element_kind == DragHandleElementKind::Widget) == widget
+                && r.hit_region.accepts_pointer
+                && r.bounds.contains_point(x, y)
+        };
         // ── Chrome drag-handle hit regions (global, chrome-priority) ────────
-        for region in &self.overlay.drag_handle_hit_regions {
-            if region.hit_region.accepts_pointer && region.bounds.contains_point(x, y) {
-                // Header-band handles span the whole top strip of a
-                // portal frame and legitimately overlap interactive controls
-                // (minimize, reply). Windows-titlebar semantics: a control on the
-                // band wins; the band drags only empty header space. A band
-                // yields to its runtime close or header-contained pointer node,
-                // letting the normal tile/node walk below return that control.
-                // Legacy grips keep their original chrome-priority (they never
-                // overlap controls), so this only affects band handles.
-                if region.is_header_band
-                    && (self.overlay.zone_hit_regions.iter().any(|control| {
-                        matches!(control.kind, ZoneInteractionKind::DismissTile { tile_id }
-                            if region.element_kind == DragHandleElementKind::Tile && tile_id == region.element_id)
-                            && control.bounds.contains_point(x, y)
-                    }) || self.header_band_yields_to_node(region, x, y))
-                {
-                    break;
-                }
-                return HitResult::ZoneInteraction {
-                    zone_name: "__chrome_drag_handle__".to_string(),
-                    published_at_wall_us: 0,
-                    publisher_namespace: "runtime".to_string(),
-                    interaction_id: region.interaction_id.clone(),
-                    kind: ZoneInteractionKind::DragHandle {
-                        element_id: region.element_id,
-                        element_kind: region.element_kind,
-                        is_header_band: region.is_header_band,
-                    },
-                };
+        if let Some(region) = drags.iter().find(|r| hits_drag(r, false)) {
+            // Header-band handles span the whole top strip of a
+            // portal frame and legitimately overlap interactive controls
+            // (minimize, reply). Windows-titlebar semantics: a control on the
+            // band wins; the band drags only empty header space. A band
+            // yields to its runtime close or header-contained pointer node,
+            // letting the normal tile/node walk below return that control.
+            // Legacy grips keep their original chrome-priority (they never
+            // overlap controls), so this only affects band handles.
+            let yields = region.is_header_band
+                && (self.overlay.zone_hit_regions.iter().any(|control| {
+                    matches!(control.kind, ZoneInteractionKind::DismissTile { tile_id }
+                        if region.element_kind == DragHandleElementKind::Tile && tile_id == region.element_id)
+                        && control.bounds.contains_point(x, y)
+                }) || self.header_band_yields_to_node(region, x, y));
+            if !yields {
+                return drag_hit(region);
             }
         }
 
@@ -357,14 +361,14 @@ impl SceneGraph {
         // notification slots). They are populated by the compositor each frame and
         // do not require agent-owned tiles or an active tab. Check them first so
         // they are always available regardless of active_tab state.
-        for region in &self.overlay.zone_hit_regions {
-            if region.bounds.contains_point(x, y) {
+        for r in &self.overlay.zone_hit_regions {
+            if r.bounds.contains_point(x, y) {
                 return HitResult::ZoneInteraction {
-                    zone_name: region.zone_name.clone(),
-                    published_at_wall_us: region.published_at_wall_us,
-                    publisher_namespace: region.publisher_namespace.clone(),
-                    interaction_id: region.interaction_id.clone(),
-                    kind: region.kind.clone(),
+                    zone_name: r.zone_name.clone(),
+                    published_at_wall_us: r.published_at_wall_us,
+                    publisher_namespace: r.publisher_namespace.clone(),
+                    interaction_id: r.interaction_id.clone(),
+                    kind: r.kind.clone(),
                 };
             }
         }
@@ -375,61 +379,55 @@ impl SceneGraph {
 
         // Gather all agent tiles on the active tab that cover the point.
         // Runtime chrome is not a tile; it is hit-tested above.
-        let mut content_tiles: Vec<&Tile> = self
-            .tiles
-            .values()
-            .filter(|t| t.tab_id == active && t.bounds.contains_point(x, y))
-            .filter(|t| self.tile_shown(t))
-            .collect();
-
         // ── Tiles, z-order descending; ties go to the later claim ─────────
         // (SceneIds are UUIDv7, so id order is claim order.)
-        content_tiles.sort_by(|a, b| b.z_order.cmp(&a.z_order).then(b.id.cmp(&a.id)));
-        for tile in &content_tiles {
-            if tile.input_mode == InputMode::Passthrough {
-                continue; // Skip passthrough tiles per spec.
-            }
+        if let Some(tile) = self
+            .tiles
+            .values()
+            .filter(|t| {
+                t.tab_id == active
+                    && t.input_mode != InputMode::Passthrough
+                    && t.bounds.contains_point(x, y)
+                    && self.tile_shown(t)
+            })
+            .max_by_key(|t| (t.z_order, t.id))
+        {
             // Displayed (smoothed/lagged) offset during an in-flight scroll
             // animation; authoritative offset otherwise.
             let (scroll_x, scroll_y) = self.effective_tile_scroll_offset_local(tile.id);
-            let local_x = x - tile.bounds.x;
-            let local_y = y - tile.bounds.y;
-            let coordinates = TileHitTestCoordinates {
-                local_x,
-                local_y,
+            let coords = TileHitTestCoordinates {
+                local_x: x - tile.bounds.x,
+                local_y: y - tile.bounds.y,
                 scroll_x,
                 scroll_y,
             };
 
             // ── Within the tile — reverse tree order ─────────────────────
-            if let Some(root_id) = tile.root_node {
-                if let Some(node_id) = self.hit_test_tile_node(root_id, tile.id, coordinates) {
-                    // Retrieve interaction_id from the node (it must be HitRegionNode).
-                    let interaction_id = self
-                        .nodes
-                        .get(&node_id)
-                        .and_then(|n| {
-                            if let NodeData::HitRegion(hr) = &n.data {
-                                Some(hr.interaction_id.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or_default();
-                    return HitResult::NodeHit {
-                        tile_id: tile.id,
-                        node_id,
-                        interaction_id,
-                    };
-                }
+            if let Some(node_id) = tile
+                .root_node
+                .and_then(|r| self.hit_test_tile_node(r, tile.id, coords))
+            {
+                // Retrieve interaction_id from the node (it must be HitRegionNode).
+                let interaction_id = match self.nodes.get(&node_id).map(|n| &n.data) {
+                    Some(NodeData::HitRegion(hr)) => hr.interaction_id.clone(),
+                    _ => String::new(),
+                };
+                return HitResult::NodeHit {
+                    tile_id: tile.id,
+                    node_id,
+                    interaction_id,
+                };
             }
 
             // Tile absorbed the point but no HitRegionNode matched.
             return HitResult::TileHit { tile_id: tile.id };
         }
 
-        // Only passthrough tiles covered the point, or no tiles at all.
-        HitResult::Passthrough
+        // Widget move handles and corner grips sit below cards and tiles.
+        drags
+            .iter()
+            .find(|r| hits_drag(r, true))
+            .map_or(HitResult::Passthrough, drag_hit)
     }
 
     /// Update `HitRegionLocalState` for the given point.

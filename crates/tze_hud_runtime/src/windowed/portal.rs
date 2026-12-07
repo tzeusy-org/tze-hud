@@ -7,12 +7,14 @@ use tze_hud_scene::{HitResult, Rect, SceneGraph, SceneId};
 
 use super::WinitApp;
 use super::lifecycle::{INTERACTION_LOCK_BUDGET, spin_acquire};
+use super::widget_drag::aspect_locked_resize;
 
 /// Captured definition identity; a zone is a slot, never an agent tile.
 #[derive(Clone, Debug)]
 pub(super) enum DragTarget {
     Tile(SceneId),
     Zone(String),
+    Widget(String),
 }
 
 impl DragTarget {
@@ -26,6 +28,9 @@ impl DragTarget {
             DragHandleElementKind::Zone if scene.zones_shown() => {
                 scene.zone_by_id(id).map(|z| Self::Zone(z.name.clone()))
             }
+            DragHandleElementKind::Widget => {
+                super::widget_drag::capture(scene, id).map(Self::Widget)
+            }
             _ => None,
         }
     }
@@ -33,6 +38,7 @@ impl DragTarget {
     fn bounds(&self, scene: &SceneGraph, id: SceneId, sw: f32, sh: f32) -> Option<Rect> {
         let zone = match self {
             Self::Tile(_) => return scene.tiles.get(&id).map(|t| t.bounds),
+            Self::Widget(name) => return super::widget_drag::bounds(scene, name, id, sw, sh),
             Self::Zone(name) => scene.zone_registry.zones.get(name).filter(|z| z.id == id)?,
         };
         let (x, y, w, h) =
@@ -78,6 +84,7 @@ impl PrimaryDragGesture {
                         .get(name)
                         .is_some_and(|zone| zone.id == self.element_id)
             }
+            DragTarget::Widget(name) => super::widget_drag::is_live(scene, name, self.element_id),
         }
     }
 }
@@ -179,6 +186,7 @@ impl PortalProjectionDrain {
 pub(super) enum DragRelease {
     Tile(DragReleasedData),
     Zone,
+    Widget(super::widget_drag::WidgetDragRelease),
 }
 
 pub(super) struct DragReleasedData {
@@ -230,53 +238,6 @@ pub(super) struct PortalResizePointerOutcome {
 pub(super) fn zone_resize_min(tokens: &std::collections::HashMap<String, String>) -> (f32, f32) {
     let part = tze_hud_config::resolve_portal_tokens(tokens);
     (part.window_min_width_px, part.window_min_height_px)
-}
-
-/// `start` scaled uniformly as its `grip` corner (`(left, top)`) moves by
-/// `(dx, dy)`: the opposite corner stays put, the width/height ratio is kept,
-/// and the box stays on screen and at least `min` (or its start size, if
-/// smaller).
-fn aspect_locked_resize(
-    start: Rect,
-    (grip_left, grip_top): (bool, bool),
-    (dx, dy): (f32, f32),
-    (min_w, min_h): (f32, f32),
-    (display_w, display_h): (f32, f32),
-) -> Rect {
-    if start.width <= 0.0 || start.height <= 0.0 {
-        return start;
-    }
-    let right = start.x + start.width;
-    let bottom = start.y + start.height;
-    // Average the two axes' scale so a diagonal drag tracks the pointer and
-    // a mostly-horizontal or mostly-vertical one still resizes.
-    let scale_x = if grip_left { -dx } else { dx } / start.width + 1.0;
-    let scale_y = if grip_top { -dy } else { dy } / start.height + 1.0;
-    let room_w = if grip_left {
-        right
-    } else {
-        display_w - start.x
-    };
-    let room_h = if grip_top {
-        bottom
-    } else {
-        display_h - start.y
-    };
-    let max_scale = (room_w / start.width)
-        .min(room_h / start.height)
-        .max(f32::EPSILON);
-    let min_scale = (min_w / start.width)
-        .max(min_h / start.height)
-        .min(1.0)
-        .min(max_scale);
-    let s = ((scale_x + scale_y) * 0.5).clamp(min_scale, max_scale);
-    let (w, h) = (start.width * s, start.height * s);
-    Rect::new(
-        if grip_left { right - w } else { start.x },
-        if grip_top { bottom - h } else { start.y },
-        w,
-        h,
-    )
 }
 
 /// A drag on the pip's resize grip runs through the same recognizer (so it
@@ -420,6 +381,20 @@ pub(super) fn apply_drag_handle_pointer_event(
         display_height,
         false,
     );
+
+    if let Some(DragTarget::Widget(name)) = &target {
+        return super::widget_drag::apply_outcome(
+            input_processor,
+            scene,
+            name,
+            pointer_event,
+            outcome,
+            grip,
+            element_bounds,
+            (display_width, display_height),
+            resize_min,
+        );
+    }
 
     if let (Some(DragTarget::Zone(_)), Some((start, corner, press_x, press_y))) = (&target, grip) {
         if matches!(
@@ -1432,8 +1407,10 @@ impl WinitApp {
     /// Called after all scene locks are released to avoid holding locks during
     /// disk I/O (element store atomic write + fsync).
     pub(super) fn persist_drag_release(&mut self, released: DragRelease) {
-        let DragRelease::Tile(released) = released else {
-            return;
+        let released = match released {
+            DragRelease::Tile(released) => released,
+            DragRelease::Widget(released) => return self.persist_widget_drag_release(released),
+            DragRelease::Zone => return,
         };
         use tze_hud_scene::element_store::ElementType;
 
