@@ -92,6 +92,16 @@ target = "client_skills"
 python = 5864
 markdown = 543
 
+# hud-ywji8.7 scope-wide portal pending_input: measured growth against
+# origin/main 7a94a5a1 is api +188 rust_test (<= +190 cap; api rust +16 fits
+# under the 10,500 ceiling). A permanent allowance raises a ceiling, so this
+# pins effective == landed_current (7,000 + 12,192 = 19,192); later growth fails.
+[[allowances]]
+feature = "hud-ywji8.7"
+approval = "hud-ywji8.7 spec owner-signed 2026-12-07T16:48Z (Choice A, packet tze-hud-2026-12-07-specs; G6 grants api rust_test <= +190, pinned <= 12,194 against 7a94a5a1)"
+target = "api"
+rust_test = 12192
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

@@ -52,18 +52,18 @@ zones and widgets (`docs/api.md`):
 - `ttl_ms` on publish holds the portal in that same call, just like `hud_hold`
   (0 = until clear). `delay_ms` is not valid for portals.
 - Publish returns `reattached` (true after runtime reclaim) and `pending_input`
-  (queued replies); poll `hud_input` to collect them. It adds `unread:N` when
-  the viewer had not yet reached N output units before this publish (also on
-  the `hud_surfaces` portal entry). Check it before raising a separate
-  notification: unread output means the viewer has not caught up yet.
+  (all unacked scope input `hud_input` would return: portal replies plus card
+  answers, dismisses, and displaced receipts); poll `hud_input` to collect.
+  It adds `unread:N` for unreached output units before this publish (also on
+  `hud_surfaces`); check it before notifying — unread means viewer is behind.
 - `hud_input` returns input from every surface this session holds, oldest
   first, including notification action presses. Each MCP session is its own
   owner: other sessions on the same pairing never see your replies, and your
   portal header shows your folder name until you set `display_name`.
   Unacked items are redelivered, so ack each one once handled; the ack rides
   on your next poll.
-- `hud_surfaces` lists your attached portals with `state` and
-  `pending_input`.
+- `hud_surfaces` lists your attached portals with `state` and per-portal
+  `pending_input` (that portal's own queued replies only).
 - A portal you stop calling degrades after 30 s and is reclaimed 30 s later,
   transcript included. Publishing or polling keeps it; for quiet stretches
   include `ttl_ms` in publish or call

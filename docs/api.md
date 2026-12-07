@@ -72,9 +72,11 @@ notification stacks present unanswered questions first, newest-first within
 the question and other-card groups, so a retained question stays reachable
 during a burst. Answered cards, expired cards and cards with only link or copy
 actions have no question priority. Alert banners keep their severity ordering.
-A portal entry carries
-`unread:N` when the viewer has N output units it has not yet scrolled to; it
-is omitted at zero. Check it before re-notifying. `busy:true` appears only
+A portal entry carries `pending_input:N` for that portal's own queued replies
+(omitted at zero; unlike portal `hud_publish`, it stays per-portal so multiple
+portals in one scope do not double-count) and `unread:N` when the viewer has N
+output units it has not yet scrolled to (also omitted at zero). Check `unread`
+before re-notifying. `busy:true` appears only
 when another agent currently occupies a single-occupant zone.
 MCP accepts lists omit `static_image`: resource upload is on gRPC. Strings with
 an explicit positive byte limit appear as `string<=N`; others as `string`. Numeric discovery hints use JSON `number` with the
@@ -494,7 +496,11 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   publish until cleared just like an immediate one.
 - Returns `{"ok":true,"expires_in_ms":8000}` when a TTL is set. Portal
   publishes also return `reattached` (true when this call replaces a
-  runtime-reclaimed portal) and `pending_input` (queued replies). First attach,
+  runtime-reclaimed portal) and `pending_input` (all unacked items `hud_input`
+  would return for the caller's scope: queued replies across all live portals in
+  scope plus unclaimed or delivered-unacked notification callbacks, typed
+  replies, human-`×` dismisses, and displaced receipts, excluding answers
+  claimed by an armed `wait_ms`). First attach,
   live update, and attach after explicit clear report false. A portal publish
   adds `unread:N` when N output units the viewer had not reached existed
   before this publish; it is omitted at zero. The response

@@ -68,22 +68,9 @@ pub struct SceneGraph {
     /// deserialization.
     #[serde(skip, default = "default_clock")]
     clock: Arc<dyn Clock>,
-    /// Process-unique identity of THIS in-memory `SceneGraph` object, distinct
-    /// from [`Self::version`].
-    ///
-    /// `version` is a per-instance mutation counter that restarts at 0 for
-    /// every new `SceneGraph` — it is NOT a reliable "have I already seen this
-    /// exact scene" signal across different instances, because two unrelated
-    /// `SceneGraph`s can easily reach the identical `version` number (e.g. the
-    /// same setup sequence run twice). A long-lived `Compositor` that gets
-    /// handed a DIFFERENT `SceneGraph` (a fresh instance, not just a mutation of
-    /// the one it already saw) needs a signal that changes on EVERY new
-    /// instance regardless of its `version` value, so a stale "already primed"
-    /// guard (e.g. `Compositor::markdown_cache_scene_version`) cannot silently
-    /// skip priming for the new instance forever. Skipped during serialization
-    /// (a deserialized/replayed graph is a distinct live instance, not a
-    /// continuation of whatever produced the snapshot) — restored via a fresh
-    /// process-unique id on deserialize, same as a freshly constructed graph.
+    /// Process-unique identity of this `SceneGraph` instance, distinct from
+    /// [`Self::version`] (which restarts at 0 per instance). Ensures compositor
+    /// cache-priming guards detect a fresh or deserialized graph instance.
     #[serde(skip, default = "next_scene_instance_id")]
     pub instance_id: u64,
     /// All tabs, keyed by ID.
@@ -447,6 +434,16 @@ impl SceneGraph {
             .or_default()
             .push(action);
         notifier
+    }
+
+    /// Count queued notification events for `namespace` not claimed by an armed `wait_ms`.
+    pub fn pending_action_count(&self, namespace: &str) -> usize {
+        self.pending_actions.get(namespace).map_or(0, |actions| {
+            actions
+                .iter()
+                .filter(|action| !self.notification_answer_is_claimed(action))
+                .count()
+        })
     }
 
     /// Remove and return the queued action presses for `namespace`, oldest first.
