@@ -76,6 +76,7 @@ def spawn_hook(payload, *, env, args=()):
     )
     proc.stdin.write(json.dumps(payload).encode("utf-8"))
     proc.stdin.close()
+    proc.stdin = None
     return proc
 
 
