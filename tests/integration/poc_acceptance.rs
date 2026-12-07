@@ -3553,4 +3553,218 @@ mod dock_adapter {
         }
         assert!(cleanup.is_none(), "adapter cleanup failed: {cleanup:?}");
     }
+
+    /// R10.9 S1/S2 & R10.10 S1/S2 (Roster 2b PoC): under default `roster = "collapsed"`,
+    /// two stdio sessions start folded; one publishes a waiting question -> roster expands
+    /// with that row amber; hovering and pressing `×` removes its card and row while leaving
+    /// the other session untouched; the closed adapter's next call transparently re-inits
+    /// after 404 and appends at the end.
+    #[test]
+    fn poc_dock_roster_close_reinit_and_collapsed_expand() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sess_a: Option<Adapter> = None;
+        let mut sess_b: Option<Adapter> = None;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async {
+                let config = WindowedConfig {
+                    config_toml: Some(
+                        "[dock]\naccepts = ['progress-bar', 'countdown']\n\n[[tabs]]\nname = 'Main'\n"
+                            .into(),
+                    ),
+                    agents: tze_hud_config::AgentsFile::default()
+                        .with_agent("claude", CLAUDE_PSK, &["*", "admin"])
+                        .directory()
+                        .unwrap()
+                        .shared(),
+                    ..WindowedConfig::default()
+                };
+                let mut poc = Poc::boot_from(config, None).await;
+                poc.hud.set_display_topology(vec![(
+                    tze_hud_compositor::DisplayRect {
+                        name: "DOCK-ROSTER".into(),
+                        rect: tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                        primary: true,
+                    },
+                    "DOCK-ROSTER".into(),
+                )]);
+                timeout(IO_WAIT, async {
+                    poc.open_panel().await;
+                    poc.click("appearance.subtitle_backdrop").await;
+                    loop {
+                        poc.hud.tick();
+                        if status(&poc).await["dock"]["capacity"]
+                            .as_u64()
+                            .is_some_and(|n| n >= 2)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(POLL).await;
+                    }
+                    poc.hud.press_chord(tze_hud_scene::config::ChordRole::Panel);
+                    poc.wait_for("panel closes", |hud| !hud.control_panel_open())
+                        .await;
+                })
+                .await
+                .expect("commit dock capacity");
+
+                let addr = poc.hud.mcp_addr();
+                sess_a = Some(Adapter::spawn(addr, "alpha-repo"));
+                sess_b = Some(Adapter::spawn(addr, "beta-repo"));
+                sess_a.as_mut().unwrap().initialize().await;
+                sess_b.as_mut().unwrap().initialize().await;
+                poc.hud.tick();
+
+                let collapsed = status(&poc).await;
+                assert_eq!(collapsed["dock"]["roster"]["expanded"], false);
+                assert_eq!(collapsed["dock"]["roster"]["summary"], "2 sessions");
+
+                let publish_q = |id| {
+                    json!({
+                        "name": "hud_publish",
+                        "arguments": {
+                            "surface": "zone:notification-area",
+                            "key": format!("q-{id}"),
+                            "content": {
+                                "body": "Approve?",
+                                "actions": [{"label": "Yes", "callback_id": "yes"}]
+                            }
+                        }
+                    })
+                };
+                let r = sess_a
+                    .as_mut()
+                    .unwrap()
+                    .rpc(2, "tools/call", publish_q(1))
+                    .await;
+                assert_ne!(r["isError"], true, "{r}");
+                let r_b = sess_b
+                    .as_mut()
+                    .unwrap()
+                    .rpc(
+                        2,
+                        "tools/call",
+                        json!({
+                            "name": "hud_publish",
+                            "arguments": {
+                                "surface": "zone:notification-area",
+                                "key": "b-info",
+                                "content": {"body": "B alive"}
+                            }
+                        }),
+                    )
+                    .await;
+                assert_ne!(r_b["isError"], true, "{r_b}");
+                poc.hud.tick();
+
+                let expanded = status(&poc).await;
+                assert_eq!(expanded["dock"]["roster"]["expanded"], true);
+                let rows = expanded["dock"]["roster"]["rows"].as_array().unwrap();
+                let row_a = rows.iter().find(|r| r["session"] == "alpha-repo").unwrap();
+                assert_eq!(row_a["marks"], json!(["waiting"]));
+                let a_rect = &row_a["rect"];
+                let hover_x = a_rect["x"].as_f64().unwrap() as f32 + 10.0;
+                let hover_y = a_rect["y"].as_f64().unwrap() as f32
+                    + a_rect["h"].as_f64().unwrap() as f32 * 0.5;
+                poc.hud.move_pointer(hover_x, hover_y);
+                poc.hud.tick();
+
+                let hovered = status(&poc).await;
+                let close_rect = &hovered["dock"]["roster"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["session"] == "alpha-repo")
+                    .unwrap()["close_rect"];
+                assert!(
+                    close_rect.is_object(),
+                    "hover must reveal close_rect: {hovered}"
+                );
+                let cx = close_rect["x"].as_f64().unwrap() as f32
+                    + close_rect["w"].as_f64().unwrap() as f32 * 0.5;
+                let cy = close_rect["y"].as_f64().unwrap() as f32
+                    + close_rect["h"].as_f64().unwrap() as f32 * 0.5;
+                poc.hud.move_pointer(cx, cy);
+                poc.hud.tick();
+                poc.hud.click(cx, cy);
+
+                let after_close = timeout(Duration::from_secs(1), async {
+                    loop {
+                        poc.hud.tick();
+                        let st = status(&poc).await;
+                        let rows = st["dock"]["roster"]["rows"].as_array().unwrap();
+                        if rows.iter().all(|r| r["session"] != "alpha-repo") {
+                            break st;
+                        }
+                        tokio::time::sleep(POLL).await;
+                    }
+                })
+                .await
+                .expect("× closes alpha-repo within 1 s");
+                assert!(
+                    after_close["dock"]["roster"]["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["session"] == "beta-repo")
+                );
+                assert!(
+                    after_close["notifications"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|n| n["key"] != "q-1")
+                );
+                assert!(
+                    after_close["notifications"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|n| n["key"] == "b-info")
+                );
+
+                // R10.9 S2: closed adapter calls again -> 404 -> transparent re-init -> served
+                // and new row appends at the end (after beta-repo).
+                let reinit = sess_a
+                    .as_mut()
+                    .unwrap()
+                    .rpc(3, "tools/call", publish_q(2))
+                    .await;
+                assert_ne!(
+                    reinit["isError"], true,
+                    "re-init call must succeed: {reinit}"
+                );
+                poc.hud.tick();
+                let after_reinit = status(&poc).await;
+                let names: Vec<_> = after_reinit["dock"]["roster"]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|r| r["session"].as_str())
+                    .collect();
+                assert_eq!(names, vec!["beta-repo", "alpha-repo"]);
+
+                drop(sess_a.as_mut().unwrap().child.stdin.take());
+                drop(sess_b.as_mut().unwrap().child.stdin.take());
+                assert!(sess_a.as_mut().unwrap().wait().await.unwrap().success());
+                assert!(sess_b.as_mut().unwrap().wait().await.unwrap().success());
+            });
+        }));
+        let cleanup = runtime.block_on(async {
+            let mut first = None;
+            for adapter in [&mut sess_a, &mut sess_b].into_iter().flatten() {
+                if let Err(err) = adapter.kill_and_reap().await {
+                    first.get_or_insert(err);
+                }
+            }
+            first
+        });
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+        assert!(cleanup.is_none(), "adapter cleanup failed: {cleanup:?}");
+    }
 }

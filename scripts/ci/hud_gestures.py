@@ -2302,10 +2302,29 @@ def scenario_dock_roster(run: Run) -> None:
             timeout_s=1.0,
         )
 
-        a.call("hud_clear", {"surface": zone, "key": "roster-ask"})
+        # R10.9 S1: hover roster-a -> × appears at close_rect -> press × -> row and card gone.
+        def mid(r: dict) -> tuple[int, int]:
+            return (int(r["x"] + r["w"] / 2), int(r["y"] + r["h"] / 2))
+
+        ra_rect = find_row(run.status(), "roster-a")["rect"]
+        run.glide(*mid(ra_rect))
+        hovered = run.expect(
+            "hovering roster-a reveals its trailing close_rect",
+            lambda s: (ra := find_row(s, "roster-a")) is not None and ra.get("close_rect") is not None,
+            timeout_s=1.0,
+        )
+        close_rect = find_row(hovered, "roster-a")["close_rect"]
+        run.mark()
+        run.glide(*mid(close_rect))
+        run.inj.click()
+        run.step("press × on roster-a")
         run.expect(
-            "clearing roster-a card clears waiting mark",
-            lambda s: (ra := find_row(s, "roster-a")) is not None and ra["marks"] == [],
+            "pressing × removes roster-a and its waiting card while roster-b remains",
+            lambda s: (
+                find_row(s, "roster-a") is None
+                and find_row(s, "roster-b") is not None
+                and not any(n.get("key") == "roster-ask" for n in (s.get("notifications") or []))
+            ),
             timeout_s=1.0,
         )
 
@@ -2314,8 +2333,8 @@ def scenario_dock_roster(run: Run) -> None:
             raise ScenarioFailed("roster-b DELETE releases it", {"status": status})
         run.step("roster-b DELETE")
         run.expect(
-            "roster-b leaves dock.roster within 1 s while roster-a remains",
-            lambda s: find_row(s, "roster-b") is None and find_row(s, "roster-a") is not None,
+            "roster-b leaves dock.roster within 1 s",
+            lambda s: find_row(s, "roster-b") is None,
             timeout_s=1.0,
         )
     finally:
