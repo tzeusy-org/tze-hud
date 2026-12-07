@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -4325,6 +4326,130 @@ def overlay_shell_desktop_probe(run: Run, card_key: str, original_editor: int, o
         run.step("limited desktop proof: the runner did not establish a switch within the proof deadline")
 
 
+def percentile_ms(samples: list[float], p: float) -> float:
+    """Nearest-rank percentile in milliseconds (matching repo p95 convention)."""
+    if not samples or not (0.0 < p <= 100.0):
+        raise ValueError(f"invalid percentile inputs: n={len(samples)}, p={p}")
+    ordered = sorted(samples)
+    return ordered[max(0, math.ceil((p / 100.0) * len(ordered)) - 1)]
+
+
+def reply_latency_payload(
+    injector: str,
+    portal_poll_ms: list[float],
+    card_publish_poll_ms: list[float],
+) -> tuple[dict, str]:
+    """Summarize reply-latency-poll samples into artifact payload + stdout line."""
+    combined_ms = portal_poll_ms + card_publish_poll_ms
+    groups = (
+        ("portal_poll", portal_poll_ms),
+        ("card_publish_poll", card_publish_poll_ms),
+        ("combined", combined_ms),
+    )
+    payload: dict = {"injector": injector}
+    parts: list[str] = []
+    for name, samples in groups:
+        p50 = round(percentile_ms(samples, 50), 2)
+        p95 = round(percentile_ms(samples, 95), 2)
+        peak = round(max(samples), 2)
+        payload[name] = {
+            "n": len(samples),
+            "samples_ms": [round(ms, 2) for ms in samples],
+            "p50_ms": p50,
+            "p95_ms": p95,
+            "max_ms": peak,
+        }
+        parts.append(f"{name} n={len(samples)} p50={p50:.1f}ms p95={p95:.1f}ms max={peak:.1f}ms")
+    return payload, "reply-latency-poll: " + " | ".join(parts)
+
+
+def scenario_reply_latency_poll(run: Run) -> None:
+    """REQ-pending-input-011: measure OS-input-to-hud_input poll latency (portal + card publish)."""
+    portal, zone = "portal:g-latency", "zone:notification-area"
+    session = SessionSmoke(run.smoke.url, run.psk, "latency-poll")
+    portal_poll_ms: list[float] = []
+    card_publish_poll_ms: list[float] = []
+    try:
+        session.ok("hud_publish", {"surface": portal, "content": "ready", "expects_reply": True, "ttl_ms": 0})
+        run.expect(f"{portal} drawn", on(portal, lambda p: p["output"]["at_tail"]))
+        run.settle()
+
+        # Path A: portal_poll (N = 10)
+        run.click(f"{portal}/composer")
+        run.expect("latency composer focused", on(portal, lambda p: p["focus"] == "composer"))
+        for i in range(10):
+            text = f"poll-reply-{i:02d}"
+            run.type(text)
+            run.expect(f"local echo {i}", on(portal, lambda p, n=len(text): p["input"]["draft_chars"] == n))
+            t0 = time.monotonic()
+            run.inj.key("Return")
+            got = session.ok(
+                "hud_input",
+                {"wait_ms": int(SETTLE_S * 1000), "max_items": 20},
+                timeout_s=10 + SETTLE_S,
+            )
+            t1 = time.monotonic()
+            items = got.get("items") or []
+            if len(items) != 1 or items[0].get("text") != text:
+                raise ScenarioFailed(f"portal_poll sample {i} exact reply", {"expected": text, "items": items})
+            session.ok("hud_input", {"ack": [items[0]["id"]]})
+            ms = (t1 - t0) * 1000.0
+            if not (0.0 < ms < SETTLE_S * 1000.0):
+                raise ScenarioFailed(f"portal_poll sample {i} latency bounds", {"ms": ms})
+            portal_poll_ms.append(ms)
+
+        # Path B: card_publish_poll (N = 5) — live proof of scope-wide pending_input
+        for i in range(5):
+            run.glide(1, 1)
+            key, cb = f"latency-card-{i:02d}", f"latency-pick-{i:02d}"
+            session.ok("hud_publish", {
+                "surface": zone, "key": key, "ttl_ms": 0,
+                "content": {"body": f"Latency card {i}", "actions": [{"label": "Pick", "callback_id": cb}]},
+            })
+            run.expect(
+                f"card {key} drawn and unguarded",
+                lambda st, k=key: bool(
+                    (card := notification_entry(st, k))
+                    and card.get("state") != "exiting"
+                    and not card.get("guarded")
+                ),
+            )
+            run.settle()
+            run.point(f"{zone}/{key}/0")
+            run.expect(f"hand over {key}/0", lambda st: st.get("cursor") == "hand")
+            t0 = time.monotonic()
+            run.inj.click()
+            deadline = t0 + SETTLE_S
+            while True:
+                pub = session.ok("hud_publish", {"surface": portal, "key": "step", "content": f"step {i}"})
+                if pub.get("pending_input", 0) >= 1:
+                    break
+                if time.monotonic() >= deadline:
+                    raise ScenarioFailed(f"card_publish_poll sample {i} pending_input >= 1", {"publish": pub})
+                time.sleep(0.01)
+            got = session.ok("hud_input", {"max_items": 20})
+            t1 = time.monotonic()
+            items = got.get("items") or []
+            if len(items) != 1 or items[0].get("action") != cb or items[0].get("key") != key:
+                raise ScenarioFailed(f"card_publish_poll sample {i} callback item", {"expected": cb, "items": items})
+            session.ok("hud_input", {"ack": [items[0]["id"]]})
+            after = session.ok("hud_publish", {"surface": portal, "key": "step", "content": f"acked {i}"})
+            if after.get("pending_input") != 0:
+                raise ScenarioFailed(f"card_publish_poll sample {i} cleared to 0", {"after": after})
+            run.expect(f"card {key} exited", lambda st, k=key: notification_entry(st, k) is None)
+            ms = (t1 - t0) * 1000.0
+            if not (0.0 < ms < SETTLE_S * 1000.0):
+                raise ScenarioFailed(f"card_publish_poll sample {i} latency bounds", {"ms": ms})
+            card_publish_poll_ms.append(ms)
+
+        payload, summary = reply_latency_payload(run.injector, portal_poll_ms, card_publish_poll_ms)
+        print(summary, flush=True)
+        run.timeline.append({"t": round(time.monotonic(), 3), "step": "reply-latency-poll", "reply_latency_poll": payload})
+        (run.out / "reply-latency-poll.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    finally:
+        session.end()
+
+
 # Windows only: they need Win32 foreground/edit-control access or global hotkeys.
 OVERLAY_SCENARIOS = ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell")
 TIER_W_ONLY = {*OVERLAY_SCENARIOS, "no-focus-steal", "safe-mode", "capture-exclusion", "pairing-card-copy"}
@@ -4362,6 +4487,7 @@ SCENARIOS: dict[str, Callable[[Run], None]] = {
     "lifecycle": scenario_lifecycle,                  # 13
     "resize-hotkey": scenario_resize_hotkey,          # 16
     "unicode-typing": scenario_unicode_typing,
+    "reply-latency-poll": scenario_reply_latency_poll,
     "go-to-session": scenario_go_to_session,          # tier W, overlay only
     "no-focus-steal": scenario_no_focus_steal,        # 10 (tier W)
     "tray": scenario_tray,                            # tier W, overlay only
