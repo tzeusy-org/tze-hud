@@ -60,6 +60,28 @@ pub struct DockRuntimeHoverTarget {
     pub pixels: [u8; 32],
 }
 
+/// One drawn dock session caption that can show a hover tooltip.
+#[derive(Clone, Debug)]
+pub struct DockCaptionHover {
+    pub namespace: Arc<str>,
+    pub label: Arc<str>,
+    pub bounds: Rect,
+    pub waiting: bool,
+    pub unread: usize,
+    pub last_call_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub delay: Duration,
+}
+
+impl DockCaptionHover {
+    pub fn same_visit(&self, other: &Self) -> bool {
+        self.namespace == other.namespace
+            && self.bounds == other.bounds
+            && self.label == other.label
+            && self.waiting == other.waiting
+            && self.unread == other.unread
+    }
+}
+
 /// Captured from drawable texture entries for one verified display. The
 /// swapchain acknowledges this receipt only when the image actually presents.
 #[derive(Debug)]
@@ -67,6 +89,7 @@ pub struct DockHoverFrame {
     pub column: DockPassiveColumn,
     pub cards: Vec<Arc<DockHoverCard>>,
     pub runtime_targets: Vec<DockRuntimeHoverTarget>,
+    pub captions: Vec<Arc<DockCaptionHover>>,
 }
 
 /// Ties actual presented pixels to the lifetime of one drawable.
@@ -91,12 +114,49 @@ impl DockHoverFrame {
                 .iter()
                 .any(|painted| painted.same_visit(card) || painted.same_pixels(card))
     }
+
+    pub fn presented_caption(
+        &self,
+        column: &DockPassiveColumn,
+        caption: &DockCaptionHover,
+    ) -> bool {
+        self.column.shares_attachment(column)
+            && self
+                .captions
+                .iter()
+                .any(|painted| painted.same_visit(caption))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DockTooltipTarget {
+    Card(Arc<DockHoverCard>),
+    Caption {
+        caption: Arc<DockCaptionHover>,
+        text: Arc<str>,
+    },
+}
+
+impl DockTooltipTarget {
+    pub fn bounds(&self) -> Rect {
+        match self {
+            Self::Card(card) => card.bounds,
+            Self::Caption { caption, .. } => caption.bounds,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Card(card) => &card.label,
+            Self::Caption { text, .. } => text,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct DockTooltipRequest {
     pub column: DockPassiveColumn,
-    pub card: Arc<DockHoverCard>,
+    pub target: DockTooltipTarget,
     pub surface_epoch: Arc<AtomicBool>,
     /// Verified available rectangle in Scene pixels.
     pub work_area: Rect,
@@ -112,10 +172,33 @@ impl DockTooltipRequest {
     ) -> Self {
         Self {
             column,
-            card,
+            target: DockTooltipTarget::Card(card),
             surface_epoch,
             work_area,
             presented: AtomicBool::new(false),
+        }
+    }
+
+    pub fn new_caption(
+        column: DockPassiveColumn,
+        caption: Arc<DockCaptionHover>,
+        text: Arc<str>,
+        surface_epoch: Arc<AtomicBool>,
+        work_area: Rect,
+    ) -> Self {
+        Self {
+            column,
+            target: DockTooltipTarget::Caption { caption, text },
+            surface_epoch,
+            work_area,
+            presented: AtomicBool::new(false),
+        }
+    }
+
+    pub fn card(&self) -> Option<&Arc<DockHoverCard>> {
+        match &self.target {
+            DockTooltipTarget::Card(card) => Some(card),
+            DockTooltipTarget::Caption { .. } => None,
         }
     }
 
@@ -152,6 +235,7 @@ struct DockDraws {
     display: DisplayRect,
     quads: Vec<WidgetDrawQuad>,
     captions: Vec<TextItem>,
+    marks: Vec<RoundedRectDrawCmd>,
     hover: Option<Arc<DockHoverFrame>>,
     tooltip: Option<DockTooltipPaint>,
 }
@@ -181,7 +265,7 @@ impl WidgetDraws {
         &self,
         target: &FrameTarget,
         display: Option<&str>,
-    ) -> ([&[WidgetDrawQuad]; 2], &[TextItem]) {
+    ) -> ([&[WidgetDrawQuad]; 2], &[TextItem], &[RoundedRectDrawCmd]) {
         let primary = if target.primary {
             self.primary.as_slice()
         } else {
@@ -192,8 +276,8 @@ impl WidgetDraws {
             .as_ref()
             .filter(|dock| dock.matches(target, display));
         match dock {
-            Some(dock) => ([primary, &dock.quads], &dock.captions),
-            None => ([primary, &[]], &[]),
+            Some(dock) => ([primary, &dock.quads], &dock.captions, &dock.marks),
+            None => ([primary, &[]], &[], &[]),
         }
     }
 
@@ -225,7 +309,7 @@ impl WidgetDraws {
             .clone()
     }
 
-    fn collect_dock_hover(&mut self, scene: &SceneGraph, wr: &WidgetRenderer) {
+    fn collect_dock_hover(&mut self, scene: &SceneGraph, wr: Option<&WidgetRenderer>) {
         let Some(dock) = &mut self.dock else { return };
         let Some(column) = scene.dock_passive_column() else {
             return;
@@ -235,96 +319,121 @@ impl WidgetDraws {
         }
         let mut cards = Vec::new();
         let mut runtime_targets = Vec::new();
-        for quad in &dock.quads {
-            let Some((entry, mut bounds)) =
-                wr.drawable_widget(quad, dock.display.rect.width, dock.display.rect.height)
-            else {
-                continue;
-            };
-            let Some(pixels) = entry.dock_pixels.filter(|_| !entry.dirty) else {
-                continue;
-            };
-            let Some(instance) = scene.widget_registry.instances.get(&quad.instance_name) else {
-                continue;
-            };
-            let Some(def) = scene
-                .widget_registry
-                .get_definition(&instance.widget_type_name)
-            else {
-                continue;
-            };
-            bounds.x += dock.display.rect.x;
-            bounds.y += dock.display.rect.y;
+        if let Some(wr) = wr {
+            for quad in &dock.quads {
+                let Some((entry, mut bounds)) =
+                    wr.drawable_widget(quad, dock.display.rect.width, dock.display.rect.height)
+                else {
+                    continue;
+                };
+                let Some(pixels) = entry.dock_pixels.filter(|_| !entry.dirty) else {
+                    continue;
+                };
+                let Some(instance) = scene.widget_registry.instances.get(&quad.instance_name)
+                else {
+                    continue;
+                };
+                let Some(def) = scene
+                    .widget_registry
+                    .get_definition(&instance.widget_type_name)
+                else {
+                    continue;
+                };
+                bounds.x += dock.display.rect.x;
+                bounds.y += dock.display.rect.y;
 
-            let presentation = entry.dock_presentation.as_deref();
-            if let Some(presentation) = presentation
-                && presentation.uses_builtin_countdown_layout()
-            {
-                let Some(uploaded_label) = entry.clipped_compact_label.as_ref() else {
+                let presentation = entry.dock_presentation.as_deref();
+                if let Some(presentation) = presentation
+                    && presentation.uses_builtin_countdown_layout()
+                {
+                    let Some(uploaded_label) = entry.clipped_compact_label.as_ref() else {
+                        continue;
+                    };
+                    let Some(WidgetParameterValue::String(label)) =
+                        instance.current_params.get("label")
+                    else {
+                        continue;
+                    };
+                    let Some(hover) = presentation
+                        .hover_behavior
+                        .as_ref()
+                        .or(def.hover_behavior.as_ref())
+                    else {
+                        continue;
+                    };
+                    if uploaded_label.as_ref() == label.as_str() {
+                        cards.push(Arc::new(DockHoverCard {
+                            instance: instance.id,
+                            label: Arc::clone(uploaded_label),
+                            bounds,
+                            delay: Duration::from_millis(u64::from(hover.delay_ms)),
+                            pixels: *pixels.as_bytes(),
+                        }));
+                    }
                     continue;
-                };
-                let Some(WidgetParameterValue::String(label)) =
-                    instance.current_params.get("label")
-                else {
-                    continue;
-                };
-                let Some(hover) = presentation
-                    .hover_behavior
-                    .as_ref()
-                    .or(def.hover_behavior.as_ref())
-                else {
-                    continue;
-                };
-                if uploaded_label.as_ref() == label.as_str() {
-                    cards.push(Arc::new(DockHoverCard {
-                        instance: instance.id,
-                        label: Arc::clone(uploaded_label),
-                        bounds,
-                        delay: Duration::from_millis(u64::from(hover.delay_ms)),
-                        pixels: *pixels.as_bytes(),
-                    }));
                 }
-                continue;
-            }
 
-            let behavior = match presentation {
-                Some(presentation) => presentation.hover_behavior.as_ref(),
-                None => def.hover_behavior.as_ref(),
-            };
-            let Some(behavior) = behavior.filter(|behavior| {
-                entry.dock_raster_current
-                    && def.parameter_schema.iter().any(|param| {
-                        param.name == behavior.visibility_param
-                            && param.audience == WidgetParamAudience::Runtime
-                    })
-            }) else {
-                continue;
-            };
-            let DockWidgetSlot::Placed(scene_bounds) = scene.dock_widget_slot(&quad.instance_name)
-            else {
-                continue;
-            };
-            let trigger = behavior.trigger_rect;
-            runtime_targets.push(DockRuntimeHoverTarget {
-                instance: instance.id,
-                instance_name: quad.instance_name.clone(),
-                scene_bounds,
-                bounds,
-                trigger: Rect::new(
-                    bounds.x + bounds.width * trigger.x_pct,
-                    bounds.y + bounds.height * trigger.y_pct,
-                    bounds.width * trigger.width_pct,
-                    bounds.height * trigger.height_pct,
-                ),
-                behavior: behavior.clone(),
-                pixels: *pixels.as_bytes(),
-            });
+                let behavior = match presentation {
+                    Some(presentation) => presentation.hover_behavior.as_ref(),
+                    None => def.hover_behavior.as_ref(),
+                };
+                let Some(behavior) = behavior.filter(|behavior| {
+                    entry.dock_raster_current
+                        && def.parameter_schema.iter().any(|param| {
+                            param.name == behavior.visibility_param
+                                && param.audience == WidgetParamAudience::Runtime
+                        })
+                }) else {
+                    continue;
+                };
+                let DockWidgetSlot::Placed(scene_bounds) =
+                    scene.dock_widget_slot(&quad.instance_name)
+                else {
+                    continue;
+                };
+                let trigger = behavior.trigger_rect;
+                runtime_targets.push(DockRuntimeHoverTarget {
+                    instance: instance.id,
+                    instance_name: quad.instance_name.clone(),
+                    scene_bounds,
+                    bounds,
+                    trigger: Rect::new(
+                        bounds.x + bounds.width * trigger.x_pct,
+                        bounds.y + bounds.height * trigger.y_pct,
+                        bounds.width * trigger.width_pct,
+                        bounds.height * trigger.height_pct,
+                    ),
+                    behavior: behavior.clone(),
+                    pixels: *pixels.as_bytes(),
+                });
+            }
         }
-        if !cards.is_empty() || !runtime_targets.is_empty() {
+        let mut captions = Vec::new();
+        if scene.widgets_shown()
+            && let Some(roster) = scene.dock_roster_view()
+        {
+            for row in roster.rows {
+                let Some(bounds) = row.caption_rect.filter(|_| row.drawn) else {
+                    continue;
+                };
+                let label = row.session.unwrap_or(row.agent);
+                captions.push(Arc::new(DockCaptionHover {
+                    namespace: Arc::from(row.namespace),
+                    label: Arc::from(label),
+                    bounds,
+                    waiting: row.waiting,
+                    unread: row.unread,
+                    last_call_ms: row.last_call_ms,
+                    delay: Duration::from_millis(180),
+                }));
+            }
+        }
+        if !cards.is_empty() || !runtime_targets.is_empty() || !captions.is_empty() {
             dock.hover = Some(Arc::new(DockHoverFrame {
                 column: column.clone(),
                 cards,
                 runtime_targets,
+                captions,
             }));
         }
     }
@@ -381,10 +490,7 @@ impl super::Compositor {
     }
 
     pub(super) fn prepare_dock_tooltip(&mut self, scene: &SceneGraph, widgets: &mut WidgetDraws) {
-        let Some(wr) = self.widget_renderer.as_ref() else {
-            return;
-        };
-        widgets.collect_dock_hover(scene, wr);
+        widgets.collect_dock_hover(scene, self.widget_renderer.as_ref());
         let Some(dock) = &mut widgets.dock else {
             return;
         };
@@ -392,12 +498,18 @@ impl super::Compositor {
         let Some(request) = self.dock_tooltip_current.as_ref() else {
             return;
         };
+        let target_matches = match &request.target {
+            DockTooltipTarget::Card(req_card) => hover.cards.iter().any(|card| {
+                req_card.same_visit(card) && (request.is_presented() || req_card.same_pixels(card))
+            }),
+            DockTooltipTarget::Caption { caption, .. } => hover
+                .captions
+                .iter()
+                .any(|painted| painted.same_visit(caption)),
+        };
         if !request.surface_epoch.load(Ordering::Acquire)
             || !hover.column.shares_attachment(&request.column)
-            || !hover.cards.iter().any(|card| {
-                request.card.same_visit(card)
-                    && (request.is_presented() || request.card.same_pixels(card))
-            })
+            || !target_matches
         {
             return;
         }
@@ -541,12 +653,13 @@ impl super::Compositor {
                 .is_none()
     }
 
+    #[cfg(test)]
     pub(super) fn dock_caption_items(
         &self,
         scene: &SceneGraph,
         display: &DisplayRect,
     ) -> Vec<TextItem> {
-        self.dock_caption_items_at(scene, display, |index| scene.dock_caption_rect(index))
+        self.dock_captions_and_marks(scene, display, false).0
     }
 
     pub(super) fn dock_caption_items_for_cache(
@@ -554,32 +667,24 @@ impl super::Compositor {
         scene: &SceneGraph,
         display: &DisplayRect,
     ) -> Vec<TextItem> {
-        let Some(projection) = scene.dock_projection() else {
-            return Vec::new();
-        };
-        let layout = &projection.layout;
-        // A live row can enter the aperture at terminal compaction without
-        // changing Scene.version. Prime its width/height key before that turn.
-        self.dock_caption_items_at(scene, display, |index| {
-            (index < layout.capacity).then(|| layout.caption(index))
-        })
+        self.dock_captions_and_marks(scene, display, true).0
     }
 
-    fn dock_caption_items_at(
+    fn dock_captions_and_marks(
         &self,
         scene: &SceneGraph,
         display: &DisplayRect,
-        bounds: impl Fn(usize) -> Option<Rect>,
-    ) -> Vec<TextItem> {
+        for_cache: bool,
+    ) -> (Vec<TextItem>, Vec<RoundedRectDrawCmd>) {
         let Some(projection) = scene.dock_projection() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         if !scene.widgets_shown()
-            || scene.dock_rows().is_empty()
-            || self.widget_renderer.is_none()
+            || !scene.dock_has_visible_rows()
             || self.text_rasterizer.is_none()
+            || (!scene.dock_roster_enabled() && self.widget_renderer.is_none())
         {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let tokens = &self.token_map;
         let number = |key| {
@@ -593,52 +698,149 @@ impl super::Compositor {
         let size = number("type.label.m.size") * scale;
         let line = number("type.label.m.line_height") * scale;
         if !size.is_finite() || !line.is_finite() || size <= 0.0 || line < 1.0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let font = match tokens.get("type.label.m.family").map(String::as_str) {
             Some("monospace") => FontFamily::SystemMonospace,
             Some("serif") => FontFamily::SystemSerif,
             _ => FontFamily::SystemSansSerif,
         };
-        let color = "color.on_surface.variant";
-        let policy = RenderingPolicy {
+        let secondary_color = resolve_token_color(tokens, "color.on_surface.variant")
+            .or_else(|| canonical_color("color.on_surface.variant"));
+        let primary_color = resolve_token_color(tokens, "color.on_surface")
+            .or_else(|| canonical_color("color.on_surface"));
+        let base_policy = |text_color| RenderingPolicy {
             font_family: Some(font),
             font_size_px: Some(size),
             font_weight: Some(number("type.label.m.weight") as u16),
-            text_color: resolve_token_color(tokens, color).or_else(|| canonical_color(color)),
+            text_color,
             overflow: Some(TextOverflow::Ellipsis),
             margin_px: Some(0.0),
             ..Default::default()
         };
-        scene
-            .dock_rows()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                let caption = scene.dock_caption(&row.namespace)?;
-                let bounds = bounds(index)?;
-                if bounds.width < 1.0 {
-                    return None;
-                }
-                let x = bounds.x - display.rect.x;
-                let top = bounds.y - display.rect.y;
-                let y = top + (bounds.height - line) * 0.5;
-                let mut item = TextItem::from_zone_policy(
-                    caption,
-                    x,
-                    y,
-                    bounds.width,
-                    line,
-                    &policy,
-                    1.0,
-                    1.0,
-                );
+        let secondary_policy = base_policy(secondary_color);
+        let make_text =
+            |text: &str, x: f32, top: f32, width: f32, height: f32, policy: &RenderingPolicy| {
+                let y = top + (height - line) * 0.5;
+                let mut item =
+                    TextItem::from_zone_policy(text, x, y, width, line, policy, 1.0, 1.0);
                 item.line_height_multiplier = line / item.font_size_px;
                 item.clip_pixel_y = top.max(y);
-                item.clip_bounds_height = (top + bounds.height - item.clip_pixel_y).min(line);
-                Some(item)
-            })
-            .collect()
+                item.clip_bounds_height = (top + height - item.clip_pixel_y).min(line);
+                item
+            };
+
+        if !scene.dock_roster_enabled() {
+            let layout = &projection.layout;
+            let items = scene
+                .dock_rows()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    let caption = scene.dock_caption(&row.namespace)?;
+                    let bounds = if for_cache {
+                        (index < layout.capacity).then(|| layout.caption(index))
+                    } else {
+                        scene.dock_caption_rect(index)
+                    }?;
+                    if bounds.width < 1.0 {
+                        return None;
+                    }
+                    Some(make_text(
+                        caption,
+                        bounds.x - display.rect.x,
+                        bounds.y - display.rect.y,
+                        bounds.width,
+                        bounds.height,
+                        &secondary_policy,
+                    ))
+                })
+                .collect();
+            return (items, Vec::new());
+        }
+
+        let Some(roster) = scene.dock_roster_view() else {
+            return (Vec::new(), Vec::new());
+        };
+        let primary_policy = base_policy(primary_color);
+        let caution_color = resolve_token_color(tokens, "color.caution")
+            .or_else(|| canonical_color("color.caution"));
+        let mark_size = projection.layout.mark_size();
+        let mark_gap = number("space.xs") * scale;
+        let slot_reserve = mark_size + mark_gap;
+        let mut items = Vec::new();
+        let mut marks = Vec::new();
+        for row in &roster.rows {
+            let bounds = if row.drawn {
+                row.caption_rect
+            } else if for_cache {
+                Some(Rect::new(
+                    projection.layout.column.x,
+                    projection.layout.column.y,
+                    projection.layout.caption_width(),
+                    match row.section {
+                        tze_hud_scene::dock::DockRowSection::Widget => {
+                            projection.layout.row_height()
+                        }
+                        tze_hud_scene::dock::DockRowSection::Roster => {
+                            projection.layout.roster_row_height()
+                        }
+                    },
+                ))
+            } else {
+                None
+            };
+            let Some(bounds) = bounds else { continue };
+            let local_x = bounds.x - display.rect.x;
+            let local_top = bounds.y - display.rect.y;
+            if !for_cache
+                && row.waiting
+                && mark_size >= 1.0
+                && let Some(caution) = caution_color
+            {
+                marks.push(RoundedRectDrawCmd {
+                    x: local_x,
+                    y: local_top + (bounds.height - mark_size) * 0.5,
+                    width: mark_size,
+                    height: mark_size,
+                    radius: mark_size * 0.5,
+                    color: self.gpu_color(caution),
+                    border: None,
+                    clip: None,
+                });
+            }
+            if let Some(caption) = row.session.as_deref() {
+                let text_w = bounds.width - slot_reserve;
+                if text_w >= 1.0 {
+                    let policy = if row.unread > 0 {
+                        &primary_policy
+                    } else {
+                        &secondary_policy
+                    };
+                    items.push(make_text(
+                        caption,
+                        local_x + slot_reserve,
+                        local_top,
+                        text_w,
+                        bounds.height,
+                        policy,
+                    ));
+                }
+            }
+        }
+        if let Some(summary) = &roster.summary
+            && summary.rect.width >= 1.0
+        {
+            items.push(make_text(
+                &summary.text,
+                summary.rect.x - display.rect.x,
+                summary.rect.y - display.rect.y,
+                summary.rect.width,
+                summary.rect.height,
+                &secondary_policy,
+            ));
+        }
+        (items, marks)
     }
 
     /// Update visible textures and prepare scene-free draw geometry in the
@@ -653,17 +855,30 @@ impl super::Compositor {
         let primary_target = FrameTarget::primary(width, height);
         let dock = self
             .dock_draw_display(scene, &primary_target)
-            .map(|display| DockDraws {
-                display: display.clone(),
-                quads: Vec::new(),
-                captions: self.dock_caption_items(scene, display),
-                hover: None,
-                tooltip: None,
+            .map(|display| {
+                let (captions, marks) = self.dock_captions_and_marks(scene, display, false);
+                DockDraws {
+                    display: display.clone(),
+                    quads: Vec::new(),
+                    captions,
+                    marks,
+                    hover: None,
+                    tooltip: None,
+                }
             });
         let countdowns_paused = self.safe_mode_overlay || scene.widget_time_paused();
         let wr = match &mut self.widget_renderer {
             Some(r) => r,
-            None => return WidgetDraws::default(),
+            None => {
+                return if scene.widgets_shown() && scene.dock_roster_enabled() {
+                    WidgetDraws {
+                        dock,
+                        ..Default::default()
+                    }
+                } else {
+                    WidgetDraws::default()
+                };
+            }
         };
         wr.begin_sync();
         let registry = &scene.widget_registry;
@@ -935,9 +1150,11 @@ fn layout_dock_tooltip(
         Some("serif") => (FontFamily::SystemSerif, Family::Serif),
         _ => (FontFamily::SystemSansSerif, Family::SansSerif),
     };
-    let label = request.card.label.as_ref();
-    let natural = rasterizer
-        .measure_single_line(label, size, font, weight)
+    let label = request.target.text();
+    let natural = label
+        .lines()
+        .map(|part| rasterizer.measure_single_line(part, size, font, weight))
+        .fold(0.0f32, f32::max)
         .ceil()
         + 2.0 * padding
         + 2.0;
@@ -976,7 +1193,8 @@ fn layout_dock_tooltip(
     })
     .clamp(area.x, area.x + area.width - width)
         - display.x;
-    let y = (request.card.bounds.y + (request.card.bounds.height - height) * 0.5)
+    let anchor = request.target.bounds();
+    let y = (anchor.y + (anchor.height - height) * 0.5)
         .clamp(area.y, area.y + area.height - height)
         - display.y;
     let mut fill = color("color.surface.container.high")?;

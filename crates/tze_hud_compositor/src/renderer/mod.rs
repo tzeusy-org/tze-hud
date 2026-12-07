@@ -76,8 +76,8 @@ pub(crate) mod token_colors;
 pub(crate) mod widget_geometry;
 pub(crate) mod widgets;
 pub use widgets::{
-    DockHoverCard, DockHoverFrame, DockRuntimeHoverTarget, DockTooltipHandle, DockTooltipRequest,
-    PresentedDockHover,
+    DockCaptionHover, DockHoverCard, DockHoverFrame, DockRuntimeHoverTarget, DockTooltipHandle,
+    DockTooltipRequest, DockTooltipTarget, PresentedDockHover,
 };
 #[cfg(any(test, feature = "dev-mode"))]
 mod work_observation;

@@ -1034,7 +1034,7 @@ impl Compositor {
         target: &FrameTarget,
         display: Option<&str>,
     ) -> TargetView<'a> {
-        let (widget_quads, dock_captions) = build.widgets.for_target(target, display);
+        let (widget_quads, dock_captions, dock_marks) = build.widgets.for_target(target, display);
         if target.primary && target.is_canvas(build.surf_w, build.surf_h) {
             let text_items = if dock_captions.is_empty() {
                 Cow::Borrowed(build.encode_sources.text_items.as_slice())
@@ -1049,6 +1049,19 @@ impl Compositor {
                         .collect(),
                 )
             };
+            let rr_post = if dock_marks.is_empty() {
+                Cow::Borrowed(build.encode_sources.rr_post.as_slice())
+            } else {
+                Cow::Owned(
+                    build
+                        .encode_sources
+                        .rr_post
+                        .iter()
+                        .chain(dock_marks)
+                        .cloned()
+                        .collect(),
+                )
+            };
             return TargetView {
                 width: build.surf_w,
                 height: build.surf_h,
@@ -1056,7 +1069,7 @@ impl Compositor {
                 textured_cmds: Cow::Borrowed(&build.textured_cmds),
                 rr_background: Cow::Borrowed(&build.encode_sources.rr_background),
                 rr_content: Cow::Borrowed(&build.encode_sources.rr_content),
-                rr_post: Cow::Borrowed(&build.encode_sources.rr_post),
+                rr_post,
                 text_items,
                 affordance_items: Cow::Borrowed(&build.encode_sources.affordance_items),
                 affordance_rects: Cow::Borrowed(&build.encode_sources.affordance_rects),
@@ -1138,6 +1151,8 @@ impl Compositor {
             !target.primary && (target.x, target.y) == (panel.display.x, panel.display.y)
         });
         let panel_here = (target.primary && build.panel_on_primary) || secondary_panel.is_some();
+        let mut rr_post = shift_rr(&build.encode_sources.rr_post);
+        rr_post.extend_from_slice(dock_marks);
         TargetView {
             width: tw,
             height: th,
@@ -1145,7 +1160,7 @@ impl Compositor {
             textured_cmds: Cow::Owned(textured_cmds),
             rr_background: Cow::Owned(shift_rr(&build.encode_sources.rr_background)),
             rr_content: Cow::Owned(shift_rr(&build.encode_sources.rr_content)),
-            rr_post: Cow::Owned(shift_rr(&build.encode_sources.rr_post)),
+            rr_post: Cow::Owned(rr_post),
             text_items: Cow::Owned(text_items),
             affordance_items: Cow::Owned(shift_text(&build.encode_sources.affordance_items)),
             affordance_rects: Cow::Owned(shift_rr(&build.encode_sources.affordance_rects)),
@@ -1560,7 +1575,7 @@ impl Compositor {
         let (context_menu_vertices, context_menu_text) = self.collect_context_menu(scene, sw, sh);
         let render_menu_text = self.prepare_menu_text(&context_menu_text, surf_w, surf_h);
 
-        let (widget_quads, dock_captions) =
+        let (widget_quads, dock_captions, dock_marks) =
             widgets.for_target(&FrameTarget::primary(surf_w, surf_h), None);
         // Headless never uses overlay mode — pass false for the pipeline selector.
         let (mut encoder, encode_us, encode_inputs, _) = self.encode_frame(
@@ -1583,6 +1598,9 @@ impl Compositor {
         // ── Widget pass: composite pre-synced textures above zone content ────
         widgets.publish_geometry(self.widget_renderer.as_ref(), scene, None);
         self.encode_widget_pass_prepared(&mut encoder, &frame.view, widget_quads, sw, sh);
+        if !dock_marks.is_empty() {
+            self.encode_rounded_rect_pass(&mut encoder, &frame.view, dock_marks, sw, sh);
+        }
         self.encode_rounded_rect_pass(&mut encoder, &frame.view, &drag_highlight_cmds, sw, sh);
         self.encode_drag_handle_pass(&mut encoder, &frame.view, &drag_handle_vertices);
 

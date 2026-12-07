@@ -284,12 +284,39 @@ fn dock_json(scene: &SceneGraph) -> Option<Value> {
             })
         })
         .collect();
-    Some(json!({
+    let mut dock = json!({
         "rows": rows.len(),
         "capacity": projection.map_or(0, |p| p.layout.capacity),
         "overflow": overflow,
         "scale": projection.map(|p| p.layout.scale),
-    }))
+    });
+    if let Some(roster) = scene.dock_roster_view() {
+        let roster_rows: Vec<Value> = roster
+            .rows
+            .into_iter()
+            .map(|row| {
+                let mut marks = Vec::new();
+                if row.waiting {
+                    marks.push("waiting");
+                }
+                json!({
+                    "agent": row.agent,
+                    "session": row.session,
+                    "section": row.section.as_str(),
+                    "marks": marks,
+                    "unread": row.unread,
+                    "drawn": row.drawn,
+                    "rect": row.caption_rect.map(rect_json),
+                })
+            })
+            .collect();
+        dock["roster"] = json!({
+            "expanded": roster.expanded,
+            "summary": roster.summary.map(|summary| summary.text),
+            "rows": roster_rows,
+        });
+    }
+    Some(dock)
 }
 
 fn widgets_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect]) -> Value {
@@ -724,6 +751,49 @@ instance_id = "dock"
             serde_json::to_value(&scene.widget_registry.active_publishes).unwrap(),
             records
         );
+
+        // With roster enabled, /admin/status dock.roster reports section, marks, unread,
+        // drawn, and overflow summary without leaking session ids.
+        install(
+            &mut scene,
+            Some(display(Rect::new(0.0, 0.0, 1920.0, 190.0), 1.0)),
+        );
+        assert!(scene.set_dock_roster_enabled(true));
+        for i in 0..9 {
+            let ns = scoped_namespace("claude", &format!("secret-{i}"));
+            scene.register_scope(
+                &ns,
+                None,
+                Some(tze_hud_scene::scope::SessionLabel {
+                    caption: format!("sess-{i}"),
+                    window_token: None,
+                }),
+                None,
+            );
+        }
+        // Clear widget rows so all 4 fitting roster slots go to the 9 caption-only sessions.
+        for owner in [
+            scoped_namespace("alpha", "private-a"),
+            scoped_namespace("alpha", "private-b"),
+            scoped_namespace("beta", "private-c"),
+            "script".to_owned(),
+        ] {
+            scene.clear_dock_widget(&owner, "countdown");
+        }
+        scene.advance_dock_compaction(false, 0, |t| t);
+        let status = dock_json(&scene).unwrap();
+        assert!(!status.to_string().contains("secret-"));
+        let roster = &status["roster"];
+        assert_eq!(roster["expanded"], true);
+        assert_eq!(roster["summary"], "+6 sessions · 0 waiting");
+        let roster_rows = roster["rows"].as_array().unwrap();
+        assert_eq!(roster_rows.len(), 9);
+        assert_eq!(roster_rows.iter().filter(|r| r["drawn"] == true).count(), 3);
+        assert_eq!(roster_rows[0]["section"], "roster");
+        assert_eq!(roster_rows[0]["marks"], json!([]));
+        assert_eq!(roster_rows[0]["unread"], 0);
+        assert!(roster_rows[0]["rect"].is_object());
+        assert!(roster_rows[3]["rect"].is_null());
     }
 
     #[test]

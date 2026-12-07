@@ -563,7 +563,7 @@ pub(super) fn present_to_secondaries(
         let signature =
             compositor.display_frame_signature(build, &frame_target, Some(&target.name));
         let build_hover = build.dock_hover().filter(|hover| {
-            !hover.runtime_targets.is_empty()
+            (!hover.runtime_targets.is_empty() || !hover.captions.is_empty())
                 && hover.column.target == target.name
                 && hover.column.display
                     == Rect::new(
