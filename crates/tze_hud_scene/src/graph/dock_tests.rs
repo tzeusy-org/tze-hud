@@ -1714,4 +1714,13 @@ fn dock_roster_hook_marks_precedence_blocked_expand_same_state_noop_and_done_exp
         None,
     );
     assert_eq!(mark_of(&scene, &b2), None);
+
+    // When roster is Off, set_scope_presence records state without bumping scene.version,
+    // and toggling roster back on displays the recorded mark immediately.
+    assert!(scene.set_dock_roster_mode(DockRosterMode::Off));
+    let version_off = scene.version;
+    assert!(!scene.set_scope_presence(&b2, DockReportedState::Working, 605_000));
+    assert_eq!(scene.version, version_off);
+    assert!(scene.set_dock_roster_mode(DockRosterMode::Expanded));
+    assert_eq!(mark_of(&scene, &b2), Some(DockRowMark::Working));
 }

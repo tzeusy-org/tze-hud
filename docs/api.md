@@ -1069,8 +1069,9 @@ agents until one is paired.
   where `summary` is the collapsed or overflow line (or `null`), `summary_rect`
   is its rect (or `null`), and each entry in `rows` is
   `{agent, session, section, marks, unread, drawn, rect, row_rect, close_rect, hue}`
-  (`section` is `"widget"` or `"roster"`, `marks` lists active marks such as
-  `"waiting"`, `rect` is the caption block or `null` when undrawn, `row_rect`
+  (`section` is `"widget"` or `"roster"`, `marks` lists active marks
+  (`"waiting"`, `"working"`, `"blocked"`, `"done"`), `rect` is the caption block
+  or `null` when undrawn, `row_rect`
   is the hover band or `null`, `close_rect` is the trailing `×` rect while that
   row is hovered else `null`, and `hue` is `1..8` when `session_hue = true`
   else `null`). Owner hiding does not change `dock` or `dock.roster`.

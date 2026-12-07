@@ -73,6 +73,14 @@ impl Scope {
     pub fn last_call_ms_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.last_call_ms)
     }
+
+    /// Current reported session state while the scope is live.
+    pub(crate) fn current_presence(&self) -> Option<ScopePresence> {
+        if self.is_released() {
+            return None;
+        }
+        *self.presence.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 /// A live scope as `/admin/status` reports it.

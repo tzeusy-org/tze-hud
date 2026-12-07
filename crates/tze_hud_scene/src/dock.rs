@@ -1155,6 +1155,9 @@ impl SceneGraph {
             dock.roster_expanded = true;
             dock.roster_collapse_due_us = None;
         }
+        if !self.dock_roster_enabled() {
+            return false;
+        }
         self.version += 1;
         true
     }

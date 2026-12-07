@@ -3392,14 +3392,25 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         !working_patch.iter().any(is_caution),
         "working ring must never be caution-coloured"
     );
-    // Done: secondary check glyph, never caution-coloured.
-    let done_patch = patch(
-        &hook_pixels,
-        Rect::new(rect_c.x, rect_c.y, 10.0, rect_c.height),
-    );
+    // Done: secondary check glyph (not ellipsized into "…"), never caution-coloured.
+    let done_box = mark_box(rect_c);
+    let done_patch = patch(&hook_pixels, done_box);
     assert!(
         done_patch.iter().any(is_secondary),
         "done check glyph must paint secondary pixels"
+    );
+    let done_upper_half = patch(
+        &hook_pixels,
+        Rect::new(
+            done_box.x,
+            done_box.y,
+            done_box.width,
+            done_box.height * 0.5,
+        ),
+    );
+    assert!(
+        done_upper_half.iter().any(is_secondary),
+        "done check glyph must paint in upper half of mark slot (not ellipsized to '…')"
     );
     assert!(
         !done_patch.iter().any(is_caution),

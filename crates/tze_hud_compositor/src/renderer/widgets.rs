@@ -877,18 +877,30 @@ impl super::Compositor {
                         }
                     }
                     Some(tze_hud_scene::dock::DockRowMark::Done) => {
+                        let check_size = mark_size.min(size);
+                        let check_line = check_size.max(1.0);
                         let check_policy = RenderingPolicy {
+                            font_size_px: Some(check_size),
+                            overflow: Some(TextOverflow::Clip),
                             text_align: Some(tze_hud_scene::types::TextAlign::Center),
                             ..secondary_policy.clone()
                         };
-                        items.push(make_text(
+                        let y = local_top + (bounds.height - check_line) * 0.5;
+                        let mut item = TextItem::from_zone_policy(
                             "\u{2713}",
                             mark_rect.x,
-                            local_top,
+                            y,
                             mark_rect.width,
-                            bounds.height,
+                            check_line,
                             &check_policy,
-                        ));
+                            1.0,
+                            1.0,
+                        );
+                        item.line_height_multiplier = 1.0;
+                        item.clip_pixel_y = local_top.max(y);
+                        item.clip_bounds_height =
+                            (local_top + bounds.height - item.clip_pixel_y).min(check_line);
+                        items.push(item);
                     }
                     None => {}
                 }
