@@ -299,6 +299,18 @@ fn dock_json(scene: &SceneGraph) -> Option<Value> {
                 if row.waiting {
                     marks.push("waiting");
                 }
+                let close_rect = scene
+                    .overlay
+                    .zone_hit_regions
+                    .iter()
+                    .find(|region| {
+                        matches!(
+                            &region.kind,
+                            ZoneInteractionKind::DockCloseSession { namespace }
+                                if *namespace == row.namespace
+                        )
+                    })
+                    .map(|region| region.bounds);
                 json!({
                     "agent": row.agent,
                     "session": row.session,
@@ -307,12 +319,20 @@ fn dock_json(scene: &SceneGraph) -> Option<Value> {
                     "unread": row.unread,
                     "drawn": row.drawn,
                     "rect": row.caption_rect.map(rect_json),
+                    "row_rect": row.row_rect.map(rect_json),
+                    "close_rect": close_rect.map(rect_json),
+                    "hue": row.hue_index,
                 })
             })
             .collect();
+        let (summary_text, summary_rect) = match roster.summary {
+            Some(summary) => (Some(summary.text), Some(rect_json(summary.rect))),
+            None => (None, None),
+        };
         dock["roster"] = json!({
             "expanded": roster.expanded,
-            "summary": roster.summary.map(|summary| summary.text),
+            "summary": summary_text,
+            "summary_rect": summary_rect,
             "rows": roster_rows,
         });
     }
@@ -624,6 +644,7 @@ mod tests {
 [dock]
 accepts = ["countdown"]
 max_rows = 4
+roster = "off"
 [[tabs]]
 name = "Main"
 [[tabs.widgets]]
@@ -793,7 +814,19 @@ instance_id = "dock"
         assert_eq!(roster_rows[0]["marks"], json!([]));
         assert_eq!(roster_rows[0]["unread"], 0);
         assert!(roster_rows[0]["rect"].is_object());
+        assert!(roster_rows[0]["row_rect"].is_object());
+        assert!(roster_rows[0]["close_rect"].is_null());
+        assert!(roster_rows[0]["hue"].is_null());
         assert!(roster_rows[3]["rect"].is_null());
+        // Hovering row 0 reveals close_rect; enabling session_hue exposes hue slot.
+        let first_ns = scoped_namespace("claude", "secret-0");
+        assert!(scene.set_dock_hovered_row(Some(first_ns)));
+        tze_hud_compositor::renderer::hit_regions::populate_dock_hit_regions(&mut scene);
+        assert!(scene.set_dock_session_hue(true));
+        let hovered_status = dock_json(&scene).unwrap();
+        assert!(hovered_status["roster"]["rows"][0]["close_rect"].is_object());
+        assert!(hovered_status["roster"]["rows"][1]["close_rect"].is_null());
+        assert_eq!(hovered_status["roster"]["rows"][0]["hue"], 1);
     }
 
     #[test]

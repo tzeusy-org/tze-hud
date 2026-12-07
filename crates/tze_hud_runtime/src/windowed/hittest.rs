@@ -177,7 +177,10 @@ pub(super) fn pressable_control_regions(scene: &SceneGraph, safe_mode: bool) -> 
                         .notification_choices
                         .contains_key(&r.publication_id)
             }
-            Kind::JumpToLatest { .. } | Kind::DismissTile { .. } => true,
+            Kind::JumpToLatest { .. }
+            | Kind::DismissTile { .. }
+            | Kind::DockCloseSession { .. }
+            | Kind::DockExpandRoster => true,
             Kind::ReplyField => !safe_mode,
             Kind::DragHandle { .. } => false,
         })
@@ -330,9 +333,14 @@ impl WinitApp {
         });
         self.state.dock_tooltip.remember(column, tooltip_point);
         self.state.dock_param_hover.remember(column, tooltip_point);
+        let point_changed = self.state.dock_pointer_point != tooltip_point;
+        if point_changed {
+            self.state.dock_pointer_point = tooltip_point;
+            self.state.dock_hovered_row_dirty = true;
+        }
         self.reconcile_dock_param_hover(snapshot, std::time::Instant::now());
         self.reconcile_dock_tooltip(snapshot, std::time::Instant::now());
-        contact_changed
+        contact_changed || point_changed
     }
 
     pub(super) fn dock_cursor_left(&mut self, window_id: WindowId) {
@@ -354,6 +362,9 @@ impl WinitApp {
         }
         self.state.dock_tooltip.remember(None, None);
         self.state.dock_param_hover.remember(None, None);
+        if self.state.dock_pointer_point.take().is_some() {
+            self.state.dock_hovered_row_dirty = true;
+        }
         self.reconcile_dock_param_hover(&snapshot, std::time::Instant::now());
         self.reconcile_dock_tooltip(&snapshot, std::time::Instant::now());
     }

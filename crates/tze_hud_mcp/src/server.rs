@@ -513,7 +513,9 @@ impl McpServer {
             return SessionEnd::Unauthenticated;
         };
         if let Some(id) = ctx.session_id.as_deref()
-            && self.release_session(&identity.agent_id, id).await
+            && self
+                .release_session_inner(&identity.agent_id, id, "ended", false)
+                .await
         {
             SessionEnd::Released
         } else {
@@ -521,18 +523,33 @@ impl McpServer {
         }
     }
 
-    /// End a scope selected by a trusted runtime caller and release its sibling.
+    /// End a scope selected by a trusted runtime caller (`×`) and release its sibling.
     pub async fn release_session(&self, agent: &str, id: &str) -> bool {
+        self.release_session_inner(agent, id, "closed", true).await
+    }
+
+    async fn release_session_inner(
+        &self,
+        agent: &str,
+        id: &str,
+        reason: &'static str,
+        reclaim_portals: bool,
+    ) -> bool {
         let closed = self.scopes.close(agent, id);
         for scope in &closed {
-            self.release_scope(scope, "ended").await;
+            self.release_scope(scope, reason, reclaim_portals).await;
         }
         !closed.is_empty()
     }
 
     /// Clear everything a closed scope owns: zone and widget content,
     /// delayed publishes, portals and un-ACKed input; end its armed waits.
-    async fn release_scope(&self, scope: &crate::scopes::Scope, reason: &'static str) {
+    async fn release_scope(
+        &self,
+        scope: &crate::scopes::Scope,
+        reason: &'static str,
+        reclaim_portals: bool,
+    ) {
         let ns = scope.namespace.as_str();
         let (cleared, wakes) = {
             let mut scene = self.scene.lock().await;
@@ -547,7 +564,13 @@ impl McpServer {
                 let mut hub = portals.hub.lock().unwrap_or_else(|p| p.into_inner());
                 let ids: Vec<String> = hub.list(ns).into_iter().map(|p| p.id).collect();
                 for id in &ids {
-                    let _ = hub.clear(&PortalKey::new(ns, id.as_str()));
+                    let key = PortalKey::new(ns, id.as_str());
+                    if reclaim_portals {
+                        hub.reclaim(&key);
+                        self.state.mark_portal_reclaimed(&scope.agent, id);
+                    } else {
+                        let _ = hub.clear(&key);
+                    }
                 }
                 ids.len()
             }
@@ -606,7 +629,7 @@ impl McpServer {
             self.render_wake.notify();
         }
         for evicted in evicted {
-            self.release_scope(&evicted, "session limit").await;
+            self.release_scope(&evicted, "session limit", false).await;
         }
         tracing::info!(
             agent,

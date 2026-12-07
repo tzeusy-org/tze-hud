@@ -146,6 +146,9 @@ impl WindowedRuntimeState {
             widget_hover_trackers: HashMap::new(),
             dock_tooltip: super::dock_tooltip::DockTooltipVisit::default(),
             dock_param_hover: super::dock_param_hover::DockParamHover::default(),
+            dock_pointer_point: None,
+            dock_hovered_row_dirty: false,
+            scope_closer: crate::mcp::ScopeCloseHandle::new(),
             pending_widget_svgs: Vec::new(),
             startup_diagnostics: None,
             text_fit: Default::default(),
@@ -408,7 +411,7 @@ impl HeadlessEventLoopHarness {
             bind_gate: None,
             pairing: pairing.clone(),
         };
-        let (_mcp_task, mcp_addrs) = crate::mcp::start_mcp_http_server_with_render_wake(
+        let (_mcp_task, mcp_addrs) = crate::mcp::start_mcp_http_server_with_scope_closer(
             scene_handle,
             mcp_config,
             state.shutdown.clone(),
@@ -416,6 +419,7 @@ impl HeadlessEventLoopHarness {
             render_wake.clone(),
             state.wake.main_work_notifier(),
             Arc::clone(&state.safe_mode_atomic),
+            Some(state.scope_closer.clone()),
         )
         .await?;
         let mcp_addr = mcp_addrs[0];
@@ -1112,6 +1116,8 @@ impl HeadlessEventLoopHarness {
                 height as f32,
                 &std::collections::HashMap::new(),
             );
+            scene.reconcile_dock_roster_collapse(true);
+            tze_hud_compositor::renderer::hit_regions::populate_dock_hit_regions(&mut scene);
         }
         let wakes = scene.take_notification_wait_notifiers();
         drop(scene);
@@ -1124,13 +1130,33 @@ impl HeadlessEventLoopHarness {
         settled && !self.app.state.press_guard.observation_due
     }
 
-    /// Press and release the primary pointer button at display `(x, y)`
-    /// through the winit pointer path.
-    pub fn click(&mut self, x: f32, y: f32) {
+    /// Move the primary pointer to display `(x, y)` through the winit pointer path.
+    pub fn move_pointer(&mut self, x: f32, y: f32) {
+        self.app.state.cursor_x = x;
+        self.app.state.cursor_y = y;
+        self.app.state.cursor_left_window = false;
+        self.app.enqueue_pointer_event(PointerEventKind::Move);
+    }
+
+    /// Press the primary pointer button at display `(x, y)` without releasing.
+    pub fn pointer_down(&mut self, x: f32, y: f32) {
         self.app.state.cursor_x = x;
         self.app.state.cursor_y = y;
         self.app.enqueue_pointer_event(PointerEventKind::Down);
+    }
+
+    /// Release the primary pointer button at display `(x, y)`.
+    pub fn pointer_up(&mut self, x: f32, y: f32) {
+        self.app.state.cursor_x = x;
+        self.app.state.cursor_y = y;
         self.app.enqueue_pointer_event(PointerEventKind::Up);
+    }
+
+    /// Press and release the primary pointer button at display `(x, y)`
+    /// through the winit pointer path.
+    pub fn click(&mut self, x: f32, y: f32) {
+        self.pointer_down(x, y);
+        self.pointer_up(x, y);
     }
 
     /// Type `text` key by key the way the winit keyboard handler delivers it:
@@ -12602,5 +12628,196 @@ mod tests {
             assert!(dev.app.state.shutdown.is_triggered());
             assert_eq!(*closing.0.borrow(), [Some(ControlFlow::Poll), None]);
         }
+    }
+
+    /// R10.9 S1/S3 + R10.10 S1–S4: hovering a dock row reveals `×` and enforces
+    /// release-on-origin; pressing `×` ends the MCP scope + linked sibling via
+    /// `.4`'s `release_session`; collapsed summary expands on press or folded
+    /// wait (not widget-row wait) and collapses 3 s after waits clear and the
+    /// pointer leaves the column.
+    #[tokio::test]
+    async fn dock_roster_row_close_release_on_origin_collapse_settle_and_summary_press() {
+        use tze_hud_scene::config::AgentDirectory;
+
+        let clock = Arc::new(tze_hud_scene::TestClock::new(10_000));
+        let cfg = super::super::WindowedConfig {
+            agents: AgentDirectory::unrestricted("psk-roster").shared(),
+            config_toml: Some(
+                "[dock]\naccepts = [\"progress-bar\"]\n[[tabs]]\nname = \"Main\"\n".into(),
+            ),
+            ..Default::default()
+        };
+        let mut harness =
+            HeadlessEventLoopHarness::with_network(cfg, Arc::clone(&clock) as Arc<dyn Clock>)
+                .await
+                .expect("start harness");
+        harness.apply_primary_display(1920, 1080).await;
+        harness.tick();
+
+        let addr = harness.mcp_addr();
+        let rpc = |body: String, sid: Option<String>| async move {
+            let sid_hdr = sid
+                .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer psk-roster\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        };
+        let init = |label: &str, parent: Option<&str>| {
+            let body = match parent {
+                Some(p) => format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"_meta":{{"tze-hud/label":"{label}","tze.hud/parent":"{p}"}}}}}}"#
+                ),
+                None => format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"_meta":{{"tze-hud/label":"{label}"}}}}}}"#
+                ),
+            };
+            async move {
+                let resp = rpc(body, None).await;
+                resp.lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("mcp-session-id")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .expect("session id")
+            }
+        };
+
+        let sid_w = init("widget-row", None).await;
+        let sid_a = init("alpha", None).await;
+        let sid_s = init("alpha-sib", Some(&sid_a)).await;
+        let sid_b = init("beta", None).await;
+        // Put widget-row in the widget section; alpha and beta stay folded.
+        let pub_widget = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"dock:progress-bar","params":{"label":"Run","progress":0.4}}}}"#.to_owned();
+        assert!(rpc(pub_widget, Some(sid_w.clone())).await.contains("200"));
+        harness.tick();
+        {
+            let mut scene = harness.scene();
+            scene.certify_dock_passive_column("PRIMARY", Rect::new(0.0, 0.0, 1920.0, 1080.0));
+        }
+
+        // R10.10 S2: widget row waiting must NOT expand the collapsed roster.
+        let pub_wait = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"zone:notification-area","key":"q","content":{"body":"Wait?","actions":[{"label":"Ok","callback_id":"ok"}]}}}}"#.to_owned();
+        assert!(
+            rpc(pub_wait.clone(), Some(sid_w.clone()))
+                .await
+                .contains("200")
+        );
+        harness.tick();
+        let summary_rect = {
+            let scene = harness.scene();
+            let view = scene.dock_roster_view().unwrap();
+            assert!(!view.expanded, "widget-row wait must not expand roster");
+            let summary = view.summary.expect("collapsed summary");
+            assert_eq!(summary.text, "2 sessions");
+            summary.rect
+        };
+
+        // R10.10 S4: press collapsed summary line -> expands; pointer inside holds collapse,
+        // outside + 3 s collapses.
+        let cx = summary_rect.x + summary_rect.width * 0.5;
+        let cy = summary_rect.y + summary_rect.height * 0.5;
+        harness.move_pointer(cx, cy);
+        harness.click(cx, cy);
+        harness.tick();
+        assert!(harness.scene().dock_roster_view().unwrap().expanded);
+        clock.advance(5_000);
+        harness.tick();
+        assert!(
+            harness.scene().dock_roster_view().unwrap().expanded,
+            "pointer inside column defers collapse"
+        );
+        // Move pointer outside column -> settles 3 s later.
+        harness.move_pointer(1500.0, 500.0);
+        harness.tick();
+        clock.advance(2_999);
+        harness.tick();
+        assert!(harness.scene().dock_roster_view().unwrap().expanded);
+        clock.advance(1);
+        harness.tick();
+        assert!(!harness.scene().dock_roster_view().unwrap().expanded);
+
+        // Sibling of alpha publishes a waiting card -> folded alpha turns waiting -> expands!
+        assert!(rpc(pub_wait, Some(sid_s.clone())).await.contains("200"));
+        harness.tick();
+        let (alpha_row_rect, alpha_close_rect) = {
+            let scene = harness.scene();
+            let view = scene.dock_roster_view().unwrap();
+            assert!(view.expanded, "folded row wait must expand roster");
+            let row = view
+                .rows
+                .iter()
+                .find(|r| r.session.as_deref() == Some("alpha"))
+                .unwrap();
+            assert!(row.waiting);
+            (row.row_rect.unwrap(), row.close_rect.unwrap())
+        };
+
+        // R10.9 S1: hover alpha -> × hit region appears; press Down on × and release Up outside
+        // must NOT close alpha (release-on-origin).
+        harness.move_pointer(
+            alpha_row_rect.x + 10.0,
+            alpha_row_rect.y + alpha_row_rect.height * 0.5,
+        );
+        harness.tick();
+        let close_cx = alpha_close_rect.x + alpha_close_rect.width * 0.5;
+        let close_cy = alpha_close_rect.y + alpha_close_rect.height * 0.5;
+        harness.move_pointer(close_cx, close_cy);
+        harness.tick();
+        harness.pointer_down(close_cx, close_cy);
+        harness.pointer_up(close_cx + 100.0, close_cy + 100.0);
+        harness.tick();
+        assert!(
+            harness
+                .scene()
+                .dock_roster_view()
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.session.as_deref() == Some("alpha")),
+            "release off × must not close session"
+        );
+
+        // Press Down + Up on × -> ends alpha AND its linked sibling while beta remains!
+        harness.move_pointer(close_cx, close_cy);
+        harness.tick();
+        harness.click(close_cx, close_cy);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                harness.tick();
+                let view = harness.scene().dock_roster_view().unwrap();
+                if view
+                    .rows
+                    .iter()
+                    .all(|r| r.session.as_deref() != Some("alpha"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pressing × closes alpha");
+        // Verify alpha and its sibling S both get 404, while beta stays 200.
+        let ping = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#.to_owned();
+        assert!(
+            rpc(ping.clone(), Some(sid_a))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            rpc(ping.clone(), Some(sid_s))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(rpc(ping, Some(sid_b)).await.starts_with("HTTP/1.1 200"));
     }
 }

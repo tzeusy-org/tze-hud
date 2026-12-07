@@ -77,7 +77,7 @@ fn is_valid_subsequent_segment(s: &str) -> bool {
     }
     let mut chars = s.chars();
     match chars.next() {
-        Some(c) if c.is_ascii_lowercase() => {}
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
         _ => return false,
     }
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
@@ -1038,6 +1038,47 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
         key: "color.on_error.container",
         description: "Content on an error container",
         default_value: "#FFDAD6",
+    },
+    // Optional per-session dock hue swatches (alias existing palette roles until visual sign-off)
+    CanonicalToken {
+        key: "color.session.1",
+        description: "Dock session hue slot 1 (aliases color.primary)",
+        default_value: "#8AB4FF",
+    },
+    CanonicalToken {
+        key: "color.session.2",
+        description: "Dock session hue slot 2 (aliases color.success)",
+        default_value: "#7BD88F",
+    },
+    CanonicalToken {
+        key: "color.session.3",
+        description: "Dock session hue slot 3 (aliases color.caution)",
+        default_value: "#F2C14E",
+    },
+    CanonicalToken {
+        key: "color.session.4",
+        description: "Dock session hue slot 4 (aliases color.error)",
+        default_value: "#FF8A80",
+    },
+    CanonicalToken {
+        key: "color.session.5",
+        description: "Dock session hue slot 5 (aliases color.on_primary.container)",
+        default_value: "#D6E3FF",
+    },
+    CanonicalToken {
+        key: "color.session.6",
+        description: "Dock session hue slot 6 (aliases color.on_caution.container)",
+        default_value: "#FFE7A8",
+    },
+    CanonicalToken {
+        key: "color.session.7",
+        description: "Dock session hue slot 7 (aliases color.on_error.container)",
+        default_value: "#FFDAD6",
+    },
+    CanonicalToken {
+        key: "color.session.8",
+        description: "Dock session hue slot 8 (aliases color.on_surface.variant)",
+        default_value: "#A9B1BE",
     },
     // State layers and focus
     CanonicalToken {

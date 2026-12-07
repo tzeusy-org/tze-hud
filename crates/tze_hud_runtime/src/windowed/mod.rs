@@ -94,7 +94,7 @@ use tze_hud_telemetry::TelemetryCollector;
 
 use crate::channels::{FrameReadyRx, FrameReadyTx, frame_ready_channel};
 use crate::element_store::bootstrap_scene_element_store;
-use crate::mcp::{McpServerConfig, start_mcp_http_server_with_render_wake};
+use crate::mcp::{McpServerConfig, ScopeCloseHandle, start_mcp_http_server_with_scope_closer};
 use crate::pipeline::FramePipeline;
 use crate::runtime_context::SharedRuntimeContext;
 use crate::threads::{CompositorReady, NetworkRuntime, ShutdownToken, spawn_compositor_thread};
@@ -419,6 +419,12 @@ struct WindowedRuntimeState {
     widget_hover_trackers: std::collections::HashMap<String, WidgetHoverTracker>,
     dock_tooltip: dock_tooltip::DockTooltipVisit,
     dock_param_hover: dock_param_hover::DockParamHover,
+    /// Last passive dock pointer sample for row `×` hover reveal.
+    dock_pointer_point: Option<(f32, f32)>,
+    dock_hovered_row_dirty: bool,
+    /// Ends one MCP session scope (and any linked sibling) when a dock row `×`
+    /// is pressed, reusing `.4`'s `McpServer::release_session`.
+    scope_closer: ScopeCloseHandle,
     /// Pending widget SVG assets to register with the compositor after
     /// `init_widget_renderer` is called. Consumed once during first `resumed()`.
     pending_widget_svgs: Vec<crate::widget_startup::WidgetSvgAsset>,
@@ -1027,6 +1033,33 @@ impl WinitApp {
         };
         sync_portal_tile_owners(&self.state.portal_projection_driver, &mut scene);
     }
+
+    pub(super) fn settle_dock_roster(&mut self) -> bool {
+        let Ok(state) = self.state.shared_state.try_lock() else {
+            return false;
+        };
+        let Ok(mut scene) = state.scene.try_lock() else {
+            return false;
+        };
+        let mut changed = false;
+        if self.state.dock_hovered_row_dirty || scene.overlay.dock_hovered_row.is_some() {
+            self.state.dock_hovered_row_dirty = false;
+            let hovered = self.state.dock_pointer_point.and_then(|(x, y)| {
+                scene.dock_roster_view().and_then(|roster| {
+                    roster
+                        .rows
+                        .into_iter()
+                        .find(|row| {
+                            row.drawn && row.row_rect.is_some_and(|r| r.contains_point(x, y))
+                        })
+                        .map(|row| row.namespace)
+                })
+            });
+            changed |= scene.set_dock_hovered_row(hovered);
+        }
+        changed |= scene.reconcile_dock_roster_collapse(true);
+        changed
+    }
 }
 
 pub(crate) fn sync_portal_tile_owners(
@@ -1146,6 +1179,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
         let now = Instant::now();
         settled_scene_changed |= self.settle_dock_tooltip(now);
         settled_scene_changed |= self.settle_dock_param_hover(now);
+        settled_scene_changed |= self.settle_dock_roster();
         let counters = Arc::clone(self.state.wake.counters());
         let quiescent_completion = self
             .state
@@ -1285,6 +1319,13 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 deadlines.push(Deadline::new(
                     now + std::time::Duration::from_micros(remaining_us),
                     crate::idle_efficiency::RuntimeWakeupSource::AnimationDeadline,
+                ));
+            }
+            if let Some(due_mono_us) = scene.next_dock_roster_collapse_due_us() {
+                let remaining_us = due_mono_us.saturating_sub(scene.now_monotonic_us());
+                deadlines.push(Deadline::new(
+                    now + std::time::Duration::from_micros(remaining_us),
+                    crate::idle_efficiency::RuntimeWakeupSource::TtlDeadline,
                 ));
             }
             if let Some(menu) = &scene.overlay.drag_handle_context_menu {
@@ -3174,6 +3215,7 @@ impl WindowedRuntime {
                 Arc::clone(&clock),
             ));
         let portals = portal_projection_driver.portal_handle();
+        let scope_closer = ScopeCloseHandle::new();
         if cfg.mcp_port > 0 {
             // Ensure we have a network runtime to host the MCP task. If gRPC
             // was disabled (grpc_port == 0), network_rt is None and we need
@@ -3223,7 +3265,7 @@ impl WindowedRuntime {
                     pairing: pairing.clone(),
                 };
                 let mcp_shutdown = shutdown.clone();
-                match rt.rt.block_on(start_mcp_http_server_with_render_wake(
+                match rt.rt.block_on(start_mcp_http_server_with_scope_closer(
                     Arc::clone(&shared_scene),
                     mcp_config,
                     mcp_shutdown,
@@ -3231,6 +3273,7 @@ impl WindowedRuntime {
                     render_wake.clone(),
                     portal_ingress_wake.clone(),
                     Arc::clone(&safe_mode_atomic),
+                    Some(scope_closer.clone()),
                 )) {
                     Ok((handle, local_addrs)) => {
                         network_handles.push(handle);
@@ -3494,6 +3537,9 @@ impl WindowedRuntime {
             widget_hover_trackers: std::collections::HashMap::new(),
             dock_tooltip: dock_tooltip::DockTooltipVisit::default(),
             dock_param_hover: dock_param_hover::DockParamHover::default(),
+            dock_pointer_point: None,
+            dock_hovered_row_dirty: false,
+            scope_closer,
             pending_widget_svgs,
             startup_diagnostics,
             text_fit,

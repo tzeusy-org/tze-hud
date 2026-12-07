@@ -164,6 +164,9 @@ impl SceneGraph {
             }
         }
         self.live_scopes.retain(|s| s.namespace != namespace);
+        if self.overlay.dock_hovered_row.as_deref() == Some(namespace) {
+            self.overlay.dock_hovered_row = None;
+        }
         let reclaim = self.reclaim_where(|ns| ns == namespace);
         self.pending_actions.remove(namespace);
         self.pending_action_notifiers.remove(namespace);
@@ -492,6 +495,9 @@ mod tests {
             crate::scope::scoped_namespace("claude", "a"),
             crate::scope::scoped_namespace("claude", "b"),
         );
+        // Agent-level gRPC/unscoped lease and sibling scope B's lease stay active on release_scope(&a).
+        let grpc_lease = scene.grant_lease("claude", 60_000);
+        let b_lease = scene.grant_lease(&b, 60_000);
         for ns in [&a, &b, &"claude".to_string()] {
             scene
                 .publish_to_zone("notification-area", note(ns), ns, None, None, None)
@@ -527,6 +533,9 @@ mod tests {
             released.cleared.zones, 2,
             "the card and the delayed publish"
         );
+        assert!(released.expiries.is_empty());
+        assert!(scene.lease_is_active(&grpc_lease));
+        assert!(scene.lease_is_active(&b_lease));
         assert!(scene.scheduled_publications.is_empty());
         assert_eq!(
             scene.notification_wait_outcome(wait),

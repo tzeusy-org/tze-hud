@@ -66,6 +66,7 @@ impl LayoutSection {
     const ZONE: &'static str = "layout.zone.";
     const DOCK_ACCEPTS: &'static str = "layout.dock_accepts";
     const DOCK_CLEAR: &'static str = "layout.dock_auto_clear";
+    const DOCK_ROSTER: &'static str = "layout.dock_roster";
     pub(crate) const QUESTIONS: &'static str = "layout.question_placement";
 
     pub(crate) fn new(
@@ -99,11 +100,26 @@ impl LayoutSection {
         self
     }
 
-    fn dock_rows(&self, scene: &SceneGraph) -> Option<[Row; 2]> {
+    fn dock_rows(&self, scene: &SceneGraph) -> Option<[Row; 3]> {
         let current = scene.dock_auto_clear_ms()?;
+        let roster_mode = scene.dock_roster_mode()?;
         let accepts: Vec<_> = scene.dock_types().map(|(name, _)| name).collect();
         let options = dock_clear_options(current);
         let selected = options.iter().position(|ms| *ms == current).unwrap();
+        let saved_note = if self
+            .runtime
+            .as_ref()
+            .is_some_and(|r| r.config_path.is_some())
+        {
+            "Saved to config"
+        } else {
+            "No config file; lasts until restart"
+        };
+        let roster_selected = match roster_mode {
+            tze_hud_scene::dock::DockRosterMode::Collapsed => 0,
+            tze_hud_scene::dock::DockRosterMode::Expanded => 1,
+            tze_hud_scene::dock::DockRosterMode::Off => 2,
+        };
         Some([
             Row::new(
                 Self::DOCK_ACCEPTS,
@@ -128,19 +144,39 @@ impl LayoutSection {
                         .collect(),
                 },
             )
-            .detail(
-                if self
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|r| r.config_path.is_some())
-                {
-                    "Applies on the next publish · Saved to config"
-                } else {
-                    "Applies on the next publish · No config file; lasts until restart"
+            .detail(format!("Applies on the next publish · {saved_note}"))
+            .resettable(current.get() != DEFAULT_AUTO_CLEAR_MS),
+            Row::new(
+                Self::DOCK_ROSTER,
+                "Session rows",
+                Control::Choice {
+                    selected: roster_selected,
+                    options: ["Collapsed", "Expanded", "Off"].map(str::to_owned).to_vec(),
                 },
             )
-            .resettable(current.get() != DEFAULT_AUTO_CLEAR_MS),
+            .detail(format!("Applies live · {saved_note}"))
+            .keywords(&["dock", "roster", "session", "sessions", "collapse"])
+            .resettable(roster_mode != tze_hud_scene::dock::DockRosterMode::Collapsed),
         ])
+    }
+
+    async fn apply_dock_roster(&self, edit: Edit) -> Result<(), String> {
+        use tze_hud_config::dock::DockRosterMode;
+        let appearance = self.appearance.as_ref().ok_or("No appearance settings")?;
+        let mode = match edit {
+            Edit::Choose(index) => *DockRosterMode::ALL
+                .get(index)
+                .ok_or("No such session row mode")?,
+            Edit::Reset => DockRosterMode::Collapsed,
+            _ => return Err("Choose Collapsed, Expanded, Off, or Reset".into()),
+        };
+        appearance.set_dock_roster_mode(mode).await?;
+        if let Some(path) = self.runtime.as_ref().and_then(|r| r.config_path.as_ref()) {
+            let saved = (mode != DockRosterMode::Collapsed).then_some(mode);
+            tze_hud_config::set_dock_roster(path, saved)
+                .map_err(|e| format!("Applied until restart; not saved: {e}"))?;
+        }
+        Ok(())
     }
 
     async fn apply_dock_clear(&self, edit: Edit) -> Result<(), String> {
@@ -515,6 +551,9 @@ impl Section for LayoutSection {
             if row == Self::DOCK_CLEAR {
                 return self.apply_dock_clear(edit).await;
             }
+            if row == Self::DOCK_ROSTER {
+                return self.apply_dock_roster(edit).await;
+            }
             if let Some(zone_row) = row.strip_prefix(Self::ZONE) {
                 let Edit::Choose(index) = edit else {
                     return Err(unsupported());
@@ -785,6 +824,47 @@ instance_id = "dock"
         );
         assert!(clear.reset);
         assert!(clear.detail.as_deref().unwrap().contains("Saved to config"));
+
+        // R10.10 S5: "Session rows" starts at Collapsed, applies live, saves to [dock] roster,
+        // and Reset restores Collapsed.
+        let session_rows = row(LayoutSection::DOCK_ROSTER);
+        assert_eq!(session_rows.label, "Session rows");
+        assert_eq!(
+            session_rows.control,
+            Control::Choice {
+                options: ["Collapsed", "Expanded", "Off"].map(str::to_owned).to_vec(),
+                selected: 0,
+            }
+        );
+        assert!(!session_rows.reset);
+        layout
+            .apply(LayoutSection::DOCK_ROSTER, Edit::Choose(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.lock().await.dock_roster_mode(),
+            Some(tze_hud_scene::dock::DockRosterMode::Expanded)
+        );
+        let saved_expanded: RawConfig =
+            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            saved_expanded.dock.unwrap().roster,
+            tze_hud_config::dock::DockRosterMode::Expanded
+        );
+        layout
+            .apply(LayoutSection::DOCK_ROSTER, Edit::Reset)
+            .await
+            .unwrap();
+        assert_eq!(
+            shared.lock().await.dock_roster_mode(),
+            Some(tze_hud_scene::dock::DockRosterMode::Collapsed)
+        );
+        let saved_reset: RawConfig =
+            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            saved_reset.dock.unwrap().roster,
+            tze_hud_config::dock::DockRosterMode::Collapsed
+        );
 
         let report = |target: &str, x| DisplayReport {
             dock: Some(DockDisplay {

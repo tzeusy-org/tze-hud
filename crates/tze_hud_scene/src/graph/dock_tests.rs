@@ -1271,3 +1271,269 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
         Some("+6 sessions · 2 waiting")
     );
 }
+
+#[test]
+fn dock_roster_collapse_settle_summary_and_session_hue() {
+    use crate::dock::{DockPointer, DockRosterMode, DockRowSection};
+    use crate::scope::scoped_namespace;
+    use crate::types::{
+        ContentionPolicy, GeometryPolicy, LayerAttachment, NotificationAction, NotificationPayload,
+        PortalDisplayState, PortalIdentity, PortalLifecycleState, PortalPeerClass, PortalSurface,
+        RenderingPolicy, ZoneContent, ZoneDefinition, ZoneMediaType,
+    };
+
+    let (mut scene, clock) = setup(4);
+    scene.register_zone(ZoneDefinition {
+        id: crate::SceneId::new(),
+        name: "notification-area".into(),
+        description: String::new(),
+        geometry_policy: GeometryPolicy::Relative {
+            x_pct: 0.6,
+            y_pct: 0.0,
+            width_pct: 0.35,
+            height_pct: 0.3,
+        },
+        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
+        rendering_policy: RenderingPolicy::default(),
+        contention_policy: ContentionPolicy::Stack { max_depth: 4 },
+        max_publishers: 8,
+        auto_clear_ms: None,
+        layer_attachment: LayerAttachment::Chrome,
+        ephemeral: false,
+    });
+    let proj = named_projection(&scene, 1080.0);
+    place(&mut scene, Some(proj.clone()));
+    assert!(scene.set_dock_roster_mode(DockRosterMode::Collapsed));
+
+    // Register 1 widget session + 9 caption-only sessions; 2 of the 9 have portal unread.
+    let w = scoped_namespace("claude", "w-0");
+    scene.register_scope(
+        &w,
+        None,
+        Some(crate::scope::SessionLabel {
+            caption: "widget-sess".into(),
+            window_token: None,
+        }),
+        None,
+    );
+    scene
+        .publish_to_dock(PROGRESS, level(0.5), &w, None, 0, 0)
+        .unwrap();
+    let widget_y = scene.dock_caption_rect(0).unwrap().y;
+
+    let tab = scene.active_tab.unwrap();
+    let mut folded = Vec::new();
+    for i in 0..9 {
+        let ns = scoped_namespace("claude", &format!("f-{i}"));
+        scene.register_scope(
+            &ns,
+            None,
+            Some(crate::scope::SessionLabel {
+                caption: format!("s-{i}"),
+                window_token: None,
+            }),
+            None,
+        );
+        if i < 2 {
+            let lease = scene.grant_lease(&ns, 60_000);
+            let tile = scene
+                .create_tile(tab, &ns, lease, Rect::new(0.0, 0.0, 100.0, 100.0), 10)
+                .unwrap();
+            scene.overlay.portal_surfaces.insert(
+                tile,
+                PortalSurface {
+                    identity: PortalIdentity {
+                        session_id: format!("text-stream://portal/{ns}/p"),
+                        display_name: "p".into(),
+                        peer_class: PortalPeerClass::ResidentLlm,
+                    },
+                    lifecycle: PortalLifecycleState::Active,
+                    display_state: PortalDisplayState::Expanded,
+                    parts: Vec::new(),
+                },
+            );
+            scene.set_tile_unread_count(tile, i + 1);
+        }
+        folded.push(ns);
+    }
+
+    // R10.10 S1: 9 caption-only sessions, none waiting, 2 with unread -> collapsed summary.
+    let collapsed = scene.dock_roster_view().unwrap();
+    assert!(!collapsed.expanded);
+    assert_eq!(
+        collapsed
+            .summary
+            .as_ref()
+            .map(|s| (s.text.as_str(), s.expandable)),
+        Some(("9 sessions · 2 unread", true))
+    );
+    assert_eq!(
+        collapsed
+            .rows
+            .iter()
+            .filter(|r| r.section == DockRowSection::Widget && r.drawn)
+            .count(),
+        1
+    );
+    assert_eq!(
+        collapsed
+            .rows
+            .iter()
+            .filter(|r| r.section == DockRowSection::Roster && r.drawn)
+            .count(),
+        0
+    );
+
+    let question = || {
+        ZoneContent::Notification(NotificationPayload {
+            text: "Confirm?".into(),
+            actions: vec![NotificationAction {
+                label: "Yes".into(),
+                callback_id: Some("yes".into()),
+                url: None,
+                copy: None,
+                reply: None,
+                role: None,
+            }],
+            ..Default::default()
+        })
+    };
+
+    // R10.10 S2: widget row turning waiting must NOT expand the collapsed roster.
+    scene
+        .publish_to_zone(
+            "notification-area",
+            question(),
+            &w,
+            Some("wq".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(!scene.dock_roster_view().unwrap().expanded);
+
+    // R10.10 S2: caption-only row turning waiting expands in that frame; widget row stays put.
+    scene
+        .publish_to_zone(
+            "notification-area",
+            question(),
+            &folded[3],
+            Some("fq".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(scene.reconcile_dock_roster_collapse(true));
+    let expanded = scene.dock_roster_view().unwrap();
+    assert!(expanded.expanded);
+    assert_eq!(scene.dock_caption_rect(0).unwrap().y, widget_y);
+    assert_eq!(
+        expanded
+            .rows
+            .iter()
+            .filter(|r| r.section == DockRowSection::Roster && r.drawn)
+            .count(),
+        9
+    );
+
+    // R10.10 S3: wait clears -> settles after 3 s; new wait within 3 s keeps it expanded.
+    scene.certify_dock_passive_column("DOCK", proj.layout.display);
+    let col = scene.dock_passive_column().unwrap().clone();
+    col.observe(DockPointer::Outside);
+    scene
+        .clear_zone_for_publisher("notification-area", &folded[3])
+        .unwrap();
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.next_dock_roster_collapse_due_us().is_some());
+    clock.advance(2_000);
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.dock_roster_view().unwrap().expanded);
+    scene
+        .publish_to_zone(
+            "notification-area",
+            question(),
+            &folded[4],
+            Some("fq2".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.next_dock_roster_collapse_due_us().is_none());
+    clock.advance(5_000);
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.dock_roster_view().unwrap().expanded);
+
+    // Pointer inside column defers collapse until 3 s after pointer leaves.
+    col.observe(DockPointer::Inside);
+    scene
+        .clear_zone_for_publisher("notification-area", &folded[4])
+        .unwrap();
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.next_dock_roster_collapse_due_us().is_none());
+    clock.advance(10_000);
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.dock_roster_view().unwrap().expanded);
+    col.observe(DockPointer::Outside);
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.next_dock_roster_collapse_due_us().is_some());
+    clock.advance(2_999);
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    assert!(scene.dock_roster_view().unwrap().expanded);
+    clock.advance(1);
+    assert!(scene.reconcile_dock_roster_collapse(true));
+    assert!(!scene.dock_roster_view().unwrap().expanded);
+
+    // R10.10 S4: owner presses summary -> expands, then collapses 3 s after pointer leaves.
+    assert!(scene.expand_dock_roster());
+    assert!(scene.dock_roster_view().unwrap().expanded);
+    col.observe(DockPointer::Inside);
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    col.observe(DockPointer::Outside);
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    clock.advance(3_000);
+    assert!(scene.reconcile_dock_roster_collapse(true));
+    assert!(!scene.dock_roster_view().unwrap().expanded);
+
+    // R10.10 S6: session_hue = false -> no hue; true -> lowest free 1..=8, reused after end.
+    assert!(
+        scene
+            .dock_roster_view()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|r| r.hue_index.is_none())
+    );
+    assert!(scene.set_dock_session_hue(true));
+    let view = scene.dock_roster_view().unwrap();
+    assert_eq!(view.rows[0].hue_index, Some(1));
+    assert_eq!(view.rows[1].hue_index, Some(2));
+    assert_eq!(view.rows[2].hue_index, Some(3));
+    // Drop folded[7..9] so only slots 1..=8 are held (1..=8 distinct), then release folded[0]
+    // (hue 2): a newcomer must reuse slot 2 while folded[1] keeps slot 3.
+    scene.release_scope(&folded[7]);
+    scene.release_scope(&folded[8]);
+    scene.release_scope(&folded[0]);
+    let newcomer = scoped_namespace("claude", "newcomer");
+    scene.register_scope(&newcomer, None, None, None);
+    let after = scene.dock_roster_view().unwrap();
+    assert_eq!(
+        after
+            .rows
+            .iter()
+            .find(|r| r.namespace == newcomer)
+            .unwrap()
+            .hue_index,
+        Some(2)
+    );
+    assert_eq!(
+        after
+            .rows
+            .iter()
+            .find(|r| r.namespace == folded[1])
+            .unwrap()
+            .hue_index,
+        Some(3)
+    );
+}

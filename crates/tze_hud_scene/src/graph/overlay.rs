@@ -388,6 +388,12 @@ pub struct RuntimeOverlayState {
     /// Ephemeral: skipped during serialization.
     #[serde(skip, default)]
     pub tile_portal_owners: HashMap<SceneId, String>,
+    /// Scoped namespace of the dock session row currently hovered by the
+    /// pointer, revealing its trailing `×` close button.
+    ///
+    /// Ephemeral: skipped during serialization.
+    #[serde(skip, default)]
+    pub dock_hovered_row: Option<String>,
     /// Tile IDs removed since the last runtime drain.
     ///
     /// Populated by `SceneGraph::remove_tile_and_nodes` on every tile

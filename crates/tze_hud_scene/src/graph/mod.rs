@@ -356,7 +356,7 @@ impl SceneGraph {
         if changed
             && self.dock.as_ref().is_some_and(|dock| {
                 dock.rows.iter().any(|r| r.namespace == namespace)
-                    || (dock.roster_enabled
+                    || (dock.roster_enabled()
                         && dock.roster_rows.iter().any(|r| r.namespace == namespace))
             })
         {
@@ -388,15 +388,34 @@ impl SceneGraph {
             ))
         });
         let is_primary = parent_namespace.is_none();
+        let hue_index = if is_primary {
+            (1u8..=8)
+                .find(|n| !self.live_scopes.iter().any(|s| s.hue_index == Some(*n)))
+                .or_else(|| Some(((arrival_order % 8) as u8) + 1))
+        } else {
+            None
+        };
         self.live_scopes.push(crate::dock::LiveScope {
             namespace: namespace.to_owned(),
             parent_namespace,
             arrival_order,
             last_call_ms,
+            hue_index,
         });
         if is_primary && self.sync_dock_roster() {
             self.version += 1;
         }
+    }
+
+    /// Update the hovered dock row namespace that reveals its trailing `×`.
+    pub fn set_dock_hovered_row(&mut self, namespace: Option<String>) -> bool {
+        let next = namespace.filter(|_| self.dock_roster_enabled() && self.widgets_shown());
+        if self.overlay.dock_hovered_row == next {
+            return false;
+        }
+        self.overlay.dock_hovered_row = next;
+        self.version += 1;
+        true
     }
 
     /// Current scoped session caption. Unscoped dock rows reserve the same space without text.

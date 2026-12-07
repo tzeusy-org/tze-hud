@@ -2159,6 +2159,16 @@ pub enum ZoneInteractionKind {
         /// Tile the button belongs to.
         tile_id: SceneId,
     },
+    /// Runtime close button (`×`) shown at the trailing end of a hovered dock
+    /// session row. Ends that session's scope via `.4`'s scope-release function
+    /// without revoking any lease.
+    DockCloseSession {
+        /// Scoped namespace (`<agent>\x1f<session_id>`) of the row to close.
+        namespace: String,
+    },
+    /// Collapsed dock roster summary line (`"N sessions · M unread"`).
+    /// Pressing expands the roster section; collapses again by the settle rule.
+    DockExpandRoster,
 }
 
 /// Element class for runtime drag handle interactions.

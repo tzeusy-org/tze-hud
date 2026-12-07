@@ -86,6 +86,9 @@ struct AgentState {
 #[derive(Default, Debug)]
 pub struct McpState {
     agents: std::sync::Mutex<HashMap<String, AgentState>>,
+    /// Portals reclaimed by an owner override (`×`) for `(agent_id, portal_id)`
+    /// so the session's next publish after 404 re-init reports `reattached: true`.
+    reclaimed_portals: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 impl McpState {
@@ -120,6 +123,20 @@ impl McpState {
     pub(crate) fn forget(&self, owner: &str) {
         let mut agents = self.agents.lock().unwrap_or_else(|p| p.into_inner());
         agents.remove(owner);
+    }
+
+    pub(crate) fn mark_portal_reclaimed(&self, agent: &str, portal_id: &str) {
+        self.reclaimed_portals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((agent.to_owned(), portal_id.to_owned()));
+    }
+
+    pub(crate) fn take_portal_reclaimed(&self, agent: &str, portal_id: &str) -> bool {
+        self.reclaimed_portals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(agent.to_owned(), portal_id.to_owned()))
     }
 
     #[cfg(test)]
@@ -1444,7 +1461,9 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
         )
     })?;
     let mut result = ok_with_expiry(p.ttl_ms.filter(|ms| *ms > 0));
-    result["reattached"] = json!(outcome.reattached);
+    let reattached =
+        outcome.reattached || ctx.state.take_portal_reclaimed(&ctx.agent.agent_id, pid);
+    result["reattached"] = json!(reattached);
     result["pending_input"] = json!(outcome.pending_input);
     if outcome.unread > 0 {
         result["unread"] = json!(outcome.unread);
