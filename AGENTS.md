@@ -70,26 +70,27 @@ bd close <id>         # Complete work
 ## HUD dogfooding: use what we build
 
 The owner wants sessions working in this repository to actively use the HUD
-for concise status, attention and quick decisions. Treat this as standing
-opt-in for deliberate HUD publication using the existing paired connection.
+for decisions, outcomes, and standing progress on long-running work. Treat
+this as standing opt-in for deliberate HUD publication using the existing
+paired connection.
 Prefer a useful HUD element over another chat progress paragraph when the HUD
 is available; keep the final outcome and durable evidence in chat or the PR.
 The main session owns this presence. Subagents report through their parent
 unless explicitly delegated an existing element; they do not each create a
 status entry, notification stream or portal.
 
-- **Status:** prefer one compact status element with a unique session/work
-  key and a recognizable label. Update it on meaningful changes such as
-  working, testing, blocked and done; coalesce updates under that key. Discover
-  surfaces first and verify their actual presentation. The current status bar
-  rendered as an intrusive slab in owner dogfooding (2026-11-04; tracked under
-  `hud-h51u7.4.4`); do not use it by default until its compact presentation is
-  accepted. Use brief milestone notifications meanwhile. Use your session's
-  dock widget (`dock:progress-bar`, `dock:countdown`) for standing per-session
-  progress or countdowns — each MCP session gets its own row automatically,
-  released on clean exit or after the dock idle cap. Use an owner-placed
-  `widget:` only when its typed params fit and it is allocated to this work;
-  never commandeer an owner-placed widget.
+- **Status and progress:** do not publish manual status-bar updates or brief
+  milestone status notifications — session presence, waiting, and unread marks
+  appear automatically in the fleet roster (with `working`, `blocked`, and
+  `done` marks active once the user-scope presence hook block is installed).
+  Limit routine HUD publishes to **decisions** (question cards), **outcomes**
+  (meaningful completions or blockers), and your session's dock widgets
+  (`dock:progress-bar`, `dock:countdown`) for standing per-session progress or
+  countdowns on long-running work — each MCP session gets its own row
+  automatically, released on clean exit or after the dock idle cap. Discover
+  surfaces first and verify their actual presentation; use an owner-placed
+  `widget:` only when its typed params fit and it is allocated to this work,
+  and never commandeer an owner-placed widget.
 - **Attention and decisions:** prefer a short notification for an actionable
   blocker, meaningful completion, or an actual owner choice. Use a concise
   question with explicit action labels, such as Yes / No / Later, within the
