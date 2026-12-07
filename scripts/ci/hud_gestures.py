@@ -545,6 +545,7 @@ class Run:
     injector: str = "xtest"
     window_mode: str = "fullscreen"
     go_to_probe: bool = False
+    roster_probe: bool = False
     inj: object | None = None  # XTest or hud_sendinput.SendInput
     helper_pids: list[int] = field(default_factory=list)  # owned non-HUD apps (scenario 10's Notepad)
     timeline: list[dict] = field(default_factory=list)
@@ -618,6 +619,15 @@ class Run:
         if self.dock_build_sha:
             configure = dock_progress_config if self.dock_scenario == DOCK_PROGRESS_SCENARIO else dock_tooltip_config
             config.write_text(configure(config.read_text(encoding="utf-8")), encoding="utf-8")
+        elif self.roster_probe:
+            config.write_text(
+                _replace_production_dock(
+                    config.read_text(encoding="utf-8"),
+                    '[dock]\naccepts = ["progress-bar", "countdown"]\nroster = "expanded"\n',
+                    "dock-roster",
+                ),
+                encoding="utf-8",
+            )
         if self.go_to_probe:
             seeded = config.read_text(encoding="utf-8")
             config.write_text(seeded.replace("[runtime]\n",
@@ -2226,6 +2236,88 @@ def scenario_sessions(run: Run) -> None:
                    and notification_entry(st, "gesture-session-a") is not None, timeout_s=1.0)
         if not entry_held(a.ok("hud_surfaces"), zone):
             raise ScenarioFailed("A still holds its card", {})
+    finally:
+        for who in (a, b):
+            who.end()
+
+
+def scenario_dock_roster(run: Run) -> None:
+    """Tier L: two labeled sessions appear in /admin/status dock.roster in
+    arrival order; a callback card marks only its session waiting; a dock
+    widget moves its row to the widget section; clean exit removes the row."""
+    zone, url = "zone:notification-area", run.smoke.url
+    a, b = SessionSmoke(url, run.psk, "roster-a"), SessionSmoke(url, run.psk, "roster-b")
+    try:
+        def find_row(st: dict, name: str) -> dict | None:
+            rows = ((st.get("dock") or {}).get("roster") or {}).get("rows") or []
+            return next((r for r in rows if r.get("session") == name), None)
+
+        st = run.expect(
+            "both sessions appear as caption-only roster rows",
+            lambda s: (
+                bool((s.get("dock") or {}).get("roster", {}).get("expanded"))
+                and (ra := find_row(s, "roster-a")) is not None
+                and (rb := find_row(s, "roster-b")) is not None
+                and ra["section"] == "roster"
+                and rb["section"] == "roster"
+                and ra["drawn"] and rb["drawn"]
+                and ra["rect"]["y"] < rb["rect"]["y"]
+            ),
+            timeout_s=1.0,
+        )
+        if find_row(st, "roster-a")["marks"] != [] or find_row(st, "roster-b")["marks"] != []:
+            raise ScenarioFailed("idle sessions start unmarked", {"roster": st["dock"]["roster"]})
+
+        run.mark()
+        is_error, reply = a.call("hud_publish", {
+            "surface": zone, "key": "roster-ask", "ttl_ms": 0,
+            "content": {"body": "Roster waiting check", "actions": [{"label": "OK", "callback_id": "ok"}]},
+        })
+        if is_error:
+            raise ScenarioFailed("roster-a question publish refused", reply)
+        run.step("roster-a publishes waiting card")
+        run.expect(
+            "roster-a marked waiting while roster-b stays unmarked",
+            lambda s: (
+                (ra := find_row(s, "roster-a")) is not None and ra["marks"] == ["waiting"]
+                and (rb := find_row(s, "roster-b")) is not None and rb["marks"] == []
+            ),
+            timeout_s=1.0,
+        )
+
+        run.mark()
+        is_error, reply = b.call("hud_publish", {
+            "surface": "dock:progress-bar", "ttl_ms": 60_000,
+            "params": {"label": "Build", "progress": 0.5},
+        })
+        if is_error:
+            raise ScenarioFailed("roster-b dock widget publish refused", reply)
+        run.step("roster-b publishes dock:progress-bar")
+        run.expect(
+            "roster-b moves to widget section while roster-a stays in roster",
+            lambda s: (
+                (rb := find_row(s, "roster-b")) is not None and rb["section"] == "widget"
+                and (ra := find_row(s, "roster-a")) is not None and ra["section"] == "roster"
+            ),
+            timeout_s=1.0,
+        )
+
+        a.call("hud_clear", {"surface": zone, "key": "roster-ask"})
+        run.expect(
+            "clearing roster-a card clears waiting mark",
+            lambda s: (ra := find_row(s, "roster-a")) is not None and ra["marks"] == [],
+            timeout_s=1.0,
+        )
+
+        run.mark()
+        if (status := b.end()) != 202:
+            raise ScenarioFailed("roster-b DELETE releases it", {"status": status})
+        run.step("roster-b DELETE")
+        run.expect(
+            "roster-b leaves dock.roster within 1 s while roster-a remains",
+            lambda s: find_row(s, "roster-b") is None and find_row(s, "roster-a") is not None,
+            timeout_s=1.0,
+        )
     finally:
         for who in (a, b):
             who.end()
@@ -4233,6 +4325,7 @@ SCENARIOS: dict[str, Callable[[Run], None]] = {
     "card-dismiss": scenario_card_dismiss,
     "foreign-publisher": scenario_foreign_publisher,
     "sessions": scenario_sessions,
+    "dock-roster": scenario_dock_roster,
     "held-press": scenario_held_press,
     "press-hold": scenario_press_hold,
     "card-link": scenario_card_link,
@@ -4412,7 +4505,8 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out or REPO / "test_results/gestures" / sha / f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
     out.mkdir(parents=True, exist_ok=not dock_witness)
     run = Run(exe=args.exe.resolve(), out=out, injector=args.injector, window_mode=args.window_mode,
-              go_to_probe="go-to-session" in names, dock_build_sha=args.expected_dock_build_sha,
+              go_to_probe="go-to-session" in names, roster_probe="dock-roster" in names,
+              dock_build_sha=args.expected_dock_build_sha,
               dock_scenario=dock_scenario or DOCK_TOOLTIP_SCENARIO)
     if args.mouse_receipt_diagnostics:
         run.mouse_receipts = MouseReceiptCapture(out)

@@ -653,12 +653,18 @@ scene access and `CompositorDegradationPolicy` carries no suppression set.
 Widget dock overflow follows the same rule: when a display or scale change
 leaves the column too short, the bottom rows stop drawing and are listed in
 `/admin/status` `dock.overflow`, but no publication is removed, updates
-keep landing, and the rows draw again when room returns.
+keep landing, and the rows draw again when room returns. The dock's caption-only
+roster section follows the same rule: when more sessions live than fit below the
+widget rows, the last fitting slot summarizes the rest (`+N sessions · k waiting`)
+and `/admin/status` `dock.roster` lists the undrawn rows without removing any
+scope or publication.
 
 - `tze_hud_compositor` [`significant_degradation_preserves_hidden_tiles_and_opaques_visible_tiles`](../crates/tze_hud_compositor/src/renderer/tile_render.rs)
-- Dock overflow: `tze_hud_scene` [`dock_identity_and_order_survive_updates_and_rejected_admission`](../crates/tze_hud_scene/src/graph/dock_tests.rs)
-  and [`dock_revokes_stale_samples_and_keeps_existing_rows_on_display_loss`](../crates/tze_hud_scene/src/graph/dock_tests.rs),
-  `tze_hud_compositor` [`dock_draws_only_on_its_accepted_display_and_parks_overflow`](../crates/tze_hud_compositor/tests/widget_raster_count.rs),
+- Dock overflow: `tze_hud_scene` [`dock_identity_and_order_survive_updates_and_rejected_admission`](../crates/tze_hud_scene/src/graph/dock_tests.rs),
+  [`dock_revokes_stale_samples_and_keeps_existing_rows_on_display_loss`](../crates/tze_hud_scene/src/graph/dock_tests.rs),
+  and [`dock_roster_waiting_sibling_unread_capacity_and_overflow`](../crates/tze_hud_scene/src/graph/dock_tests.rs),
+  `tze_hud_compositor` [`dock_draws_only_on_its_accepted_display_and_parks_overflow`](../crates/tze_hud_compositor/tests/widget_raster_count.rs)
+  and [`dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widgets`](../crates/tze_hud_compositor/tests/widget_raster_count.rs),
   `tze_hud_runtime` [`reports_dock_capacity_overflow_and_widget_session`](../crates/tze_hud_runtime/src/operator/surface_status.rs)
 - `tze_hud_runtime` [`degradation::tests::sustained_overload_does_not_escalate_past_simplified`](../crates/tze_hud_runtime/src/degradation.rs)
 
@@ -666,7 +672,7 @@ keep landing, and the rows draw again when room returns.
 
 gRPC session admission enforces separate resident and guest capacity pools. A full pool refuses a new session with its recovery hint. MCP bounds its scoped sessions per agent and releases the least recently used scope when it needs space.
 
-Zone admission honors the configured contention, publisher caps, and stack depth. A full stack follows its published trim policy and keeps a bounded set of cards. The widget dock's `max_rows` is a hard cap on session rows, as is the number of rows its column fits: a publish that needs another row fails `CONTENT_REJECTED` and changes nothing, and no instance is evicted to admit another session's. Portal publish bounds each payload and its retained transcript, and coalesces render work at its render interval. Its reply queue bounds count and bytes, refuses overflow, and keeps accepted replies until acknowledgement or expiry.
+Zone admission honors the configured contention, publisher caps, and stack depth. A full stack follows its published trim policy and keeps a bounded set of cards. The widget dock's `max_rows` is a hard cap on widget rows, as is the number of rows its column fits: a publish that needs another widget row fails `CONTENT_REJECTED` and changes nothing, and no instance is evicted to admit another session's. Caption-only roster rows are runtime chrome outside `max_rows` and never count toward dock capacity or cause a dock publish to fail (covered by [`dock_roster_waiting_sibling_unread_capacity_and_overflow`](../crates/tze_hud_scene/src/graph/dock_tests.rs)). Portal publish bounds each payload and its retained transcript, and coalesces render work at its render interval. Its reply queue bounds count and bytes, refuses overflow, and keeps accepted replies until acknowledgement or expiry.
 
 Resident resource upload enforces runtime-wide texture memory and resource count, per-resource raw and decoded size, concurrent upload slots, and the upload byte rate. A rejected resource adds no stored object, and its upload reservation is released on failed completion or abort. The upload lane applies byte-rate backpressure while the resident session can still acknowledge heartbeats.
 
