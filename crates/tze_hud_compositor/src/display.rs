@@ -7,8 +7,8 @@
 //! its desktop offset — possibly negative.
 //!
 //! [`DisplayLayout`] answers which display a zone resolves its geometry against
-//! (config assigns zones by display name; anything unassigned, or assigned to a
-//! display that is not connected, stays on the primary). [`FrameTarget`] is one
+//! (the runtime resolves configured EDID display keys to connected OS names;
+//! anything unassigned or disconnected stays on the primary). [`FrameTarget`] is one
 //! window's view of the shared frame: the compositor builds a frame once in
 //! primary-display ("canvas") pixels and maps it onto each target.
 
@@ -16,10 +16,10 @@ use std::collections::HashMap;
 
 use tze_hud_scene::Rect;
 
-/// Canonical form of a display name for matching config against the OS.
+/// Canonical form of a runtime-resolved OS display name.
 ///
-/// Windows reports names like `\\.\DISPLAY6`; config may say `DISPLAY6` or
-/// `display6`. Strips the device-namespace prefix and uppercases.
+/// Windows reports names like `\\.\DISPLAY6` while other lookup sites pass
+/// `DISPLAY6`; strips the device-namespace prefix and uppercases.
 pub fn normalize_display_name(name: &str) -> String {
     name.trim().trim_start_matches(r"\\.\").to_ascii_uppercase()
 }
