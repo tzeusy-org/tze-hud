@@ -122,6 +122,8 @@ pub struct DockLayout {
     max_rows: usize,
     physical_capacity: usize,
     metrics: DockMetrics,
+    roster_row_height: f32,
+    mark_size: f32,
 }
 
 impl DockLayout {
@@ -172,8 +174,76 @@ impl DockLayout {
             scale: scale as f32,
             max_rows,
             physical_capacity,
+            roster_row_height: metrics.row_height * (28.0 / 52.0),
+            mark_size: metrics.row_height * (10.0 / 52.0),
             metrics,
         }
+    }
+
+    /// Override compact roster row height and mark size (unscaled physical px).
+    pub fn with_roster_metrics(mut self, roster_row_height: f32, mark_size: f32) -> Self {
+        let scale = f64::from(self.scale);
+        self.roster_row_height = (f64::from(roster_row_height) * scale) as f32;
+        self.mark_size = (f64::from(mark_size) * scale) as f32;
+        self
+    }
+
+    pub fn roster_row_height(&self) -> f32 {
+        self.roster_row_height
+    }
+
+    pub fn row_height(&self) -> f32 {
+        self.metrics.row_height
+    }
+
+    pub fn caption_width(&self) -> f32 {
+        self.metrics.caption_width
+    }
+
+    pub fn mark_size(&self) -> f32 {
+        self.mark_size
+    }
+
+    pub fn gap(&self) -> f32 {
+        self.metrics.gap
+    }
+
+    pub fn roster_top(&self, widget_rows_units: f32) -> f32 {
+        self.column.y + widget_rows_units * (self.metrics.row_height + self.metrics.gap)
+    }
+
+    pub fn roster_capacity_below(&self, widget_rows_units: f32) -> usize {
+        let top = self.roster_top(widget_rows_units);
+        let remaining = self.column.y + self.column.height - top;
+        let pitch = self.roster_row_height + self.metrics.gap;
+        if self.roster_row_height <= 0.0
+            || !remaining.is_finite()
+            || remaining + 1e-3 < self.roster_row_height
+            || pitch <= 0.0
+        {
+            return 0;
+        }
+        (((remaining + self.metrics.gap) / pitch) + 1e-4)
+            .floor()
+            .max(0.0) as usize
+    }
+
+    pub fn roster_caption_at(&self, top: f32, row: f32) -> Rect {
+        Rect::new(
+            self.column.x,
+            top + row * (self.roster_row_height + self.metrics.gap),
+            self.metrics.caption_width,
+            self.roster_row_height,
+        )
+    }
+
+    pub fn roster_summary_at(&self, top: f32, slot: usize) -> Rect {
+        Rect::new(
+            self.column.x,
+            top + slot as f32 * (self.roster_row_height + self.metrics.gap),
+            self.column.width,
+            self.roster_row_height,
+        )
     }
 
     pub fn caption(&self, row: usize) -> Rect {
@@ -303,12 +373,72 @@ struct DockMotion {
     hold_edge: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LiveScope {
+    pub namespace: String,
+    pub parent_namespace: Option<String>,
+    pub arrival_order: u64,
+    pub last_call_ms: Arc<AtomicU64>,
+}
+
+/// Which dock section a live scoped session currently occupies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockRowSection {
+    Widget,
+    Roster,
+}
+
+impl DockRowSection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Widget => "widget",
+            Self::Roster => "roster",
+        }
+    }
+}
+
+/// Runtime view of one live non-sibling scoped session in the dock.
+#[derive(Clone, Debug)]
+pub struct DockRosterRowView {
+    pub namespace: String,
+    pub agent: String,
+    pub session: Option<String>,
+    pub section: DockRowSection,
+    pub waiting: bool,
+    pub unread: usize,
+    pub drawn: bool,
+    pub caption_rect: Option<Rect>,
+    pub last_call_ms: Option<Arc<AtomicU64>>,
+}
+
+/// Overflow summary line drawn in the last fitting roster slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockRosterSummary {
+    pub text: String,
+    pub rect: Rect,
+}
+
+/// Snapshot of the dock roster section and marks across both sections.
+#[derive(Clone, Debug)]
+pub struct DockRosterView {
+    pub expanded: bool,
+    pub rows: Vec<DockRosterRowView>,
+    pub summary: Option<DockRosterSummary>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DockRosterSlot {
+    pub(crate) namespace: String,
+    slot: usize,
+    position: f32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct DockState {
     accepts: Vec<String>,
     capacity: usize,
     auto_clear_ms: NonZeroU64,
-    rows: Vec<DockRow>,
+    pub(crate) rows: Vec<DockRow>,
     /// A restored scene must wait for the current runtime's actual display.
     #[serde(skip)]
     projection: Option<DockProjection>,
@@ -318,6 +448,12 @@ pub(crate) struct DockState {
     needs_compaction: bool,
     #[serde(skip)]
     motion: Option<DockMotion>,
+    #[serde(skip)]
+    pub(crate) roster_enabled: bool,
+    #[serde(skip)]
+    pub(crate) roster_rows: Vec<DockRosterSlot>,
+    #[serde(skip)]
+    roster_top_hold: Option<f32>,
 }
 
 impl DockState {
@@ -332,13 +468,29 @@ impl DockState {
         };
         let row = &mut self.rows[row_index];
         row.widgets.remove(widget_index);
+        let removed_row_pos = row.position;
+        let removed_row_slot = row.slot;
         let gap = if row.widgets.is_empty() {
             self.rows.remove(row_index);
-            row_index < self.rows.len()
+            let was_drawn = self.projection.as_ref().is_some_and(|p| {
+                p.target.is_some()
+                    && row_index < p.layout.capacity
+                    && removed_row_slot < p.layout.physical_capacity
+            });
+            if self.rows.is_empty()
+                && self.roster_enabled
+                && !self.roster_rows.is_empty()
+                && was_drawn
+            {
+                self.roster_top_hold = Some(removed_row_pos + 1.0);
+                true
+            } else {
+                row_index < self.rows.len()
+            }
         } else {
             widget_index < row.widgets.len()
         };
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && (!self.roster_enabled || self.roster_rows.is_empty()) {
             self.reset_motion();
         } else if gap && self.projection.as_ref().is_some_and(|p| p.target.is_some()) {
             self.needs_compaction = true;
@@ -355,13 +507,74 @@ impl DockState {
     fn reset_motion_keep_pointer(&mut self) {
         self.needs_compaction = false;
         self.motion = None;
+        self.roster_top_hold = None;
     }
 
     fn normalize(&mut self) {
         if self.projection.is_some() {
             self.compact(1.0, true);
+        } else {
+            for (index, row) in self.roster_rows.iter_mut().enumerate() {
+                row.slot = index;
+                row.position = index as f32;
+            }
         }
         self.reset_motion();
+    }
+
+    /// Reconcile caption-only roster slots with `desired` (live primary scopes
+    /// without a widget row, in ascending arrival order). Returns true when
+    /// membership or order changed.
+    fn sync_roster(&mut self, desired: &[String]) -> bool {
+        if !self.roster_enabled {
+            let had = !self.roster_rows.is_empty();
+            self.roster_rows.clear();
+            self.roster_top_hold = None;
+            return had;
+        }
+        if self.roster_rows.len() == desired.len()
+            && self
+                .roster_rows
+                .iter()
+                .zip(desired)
+                .all(|(row, ns)| row.namespace == *ns)
+        {
+            return false;
+        }
+        let projected = self.projection.as_ref().is_some_and(|p| p.target.is_some());
+        let old: HashMap<String, (usize, f32)> = self
+            .roster_rows
+            .drain(..)
+            .map(|r| (r.namespace, (r.slot, r.position)))
+            .collect();
+        let mut next_min_slot = 0usize;
+        let mut gap = false;
+        for (index, ns) in desired.iter().enumerate() {
+            let (slot, position) = match old.get(ns) {
+                Some(&(old_slot, old_pos)) if old_slot >= next_min_slot => {
+                    gap |= old_slot != index || old_pos != index as f32;
+                    (old_slot, old_pos)
+                }
+                _ => {
+                    let slot = next_min_slot;
+                    gap |= slot != index;
+                    (slot, slot as f32)
+                }
+            };
+            next_min_slot = slot + 1;
+            self.roster_rows.push(DockRosterSlot {
+                namespace: ns.clone(),
+                slot,
+                position,
+            });
+        }
+        if self.rows.is_empty() && self.roster_rows.is_empty() {
+            self.reset_motion();
+        } else if gap && projected {
+            self.needs_compaction = true;
+            self.motion = None;
+        }
+        true
     }
 
     fn next_row_slot(&self) -> Option<usize> {
@@ -415,6 +628,7 @@ impl DockState {
                     compacted = self.compact(1.0, true);
                     self.reset_motion_keep_pointer();
                 }
+                self.roster_top_hold = None;
                 let projection = self.projection.as_ref().expect("admitted dock projection");
                 let first = projection.first_widget_x();
                 widget.x = projection.fits(first, &widget.widget_type).then_some(first);
@@ -433,7 +647,7 @@ impl DockState {
         let Some(projection) = &self.projection else {
             return false;
         };
-        self.rows.iter().enumerate().any(|(index, row)| {
+        let widget_gap = self.rows.iter().enumerate().any(|(index, row)| {
             if row.slot != index || row.position != index as f32 {
                 return true;
             }
@@ -443,7 +657,15 @@ impl DockState {
                 x = goal.and_then(|x| projection.after(x, &widget.widget_type));
                 widget.x != goal
             })
-        })
+        });
+        widget_gap
+            || (self.roster_enabled
+                && (self.roster_top_hold.is_some()
+                    || self
+                        .roster_rows
+                        .iter()
+                        .enumerate()
+                        .any(|(index, row)| row.slot != index || row.position != index as f32)))
     }
 
     fn compact(&mut self, fraction: f32, terminal: bool) -> bool {
@@ -472,6 +694,28 @@ impl DockState {
                 changed |= widget.x != position;
                 widget.x = position;
                 x = goal.and_then(|x| projection.after(x, &widget.widget_type));
+            }
+        }
+        if self.roster_enabled {
+            if let Some(hold) = self.roster_top_hold {
+                if terminal || !self.rows.is_empty() {
+                    self.roster_top_hold = None;
+                    changed = true;
+                } else {
+                    let next = hold + (0.0 - hold) * fraction;
+                    changed |= next != hold;
+                    self.roster_top_hold = Some(next);
+                }
+            }
+            for (index, row) in self.roster_rows.iter_mut().enumerate() {
+                let position = if terminal {
+                    row.slot = index;
+                    index as f32
+                } else {
+                    row.position + (index as f32 - row.position) * fraction
+                };
+                changed |= row.position != position;
+                row.position = position;
             }
         }
         changed
@@ -602,10 +846,210 @@ impl SceneGraph {
                 pointer: None,
                 needs_compaction: false,
                 motion: None,
+                roster_enabled: false,
+                roster_rows: Vec::new(),
+                roster_top_hold: None,
             });
         }
+        self.sync_dock_roster();
         self.version += 1;
         true
+    }
+
+    /// Enable or disable caption-only roster rows in the configured dock.
+    pub fn set_dock_roster_enabled(&mut self, enabled: bool) -> bool {
+        let Some(dock) = &mut self.dock else {
+            return false;
+        };
+        if dock.roster_enabled == enabled {
+            return false;
+        }
+        dock.roster_enabled = enabled;
+        self.sync_dock_roster();
+        self.version += 1;
+        true
+    }
+
+    pub fn dock_roster_enabled(&self) -> bool {
+        self.dock.as_ref().is_some_and(|dock| dock.roster_enabled)
+    }
+
+    /// True when the dock has at least one row (widget or roster) to display.
+    pub fn dock_has_visible_rows(&self) -> bool {
+        self.dock.as_ref().is_some_and(|dock| {
+            !dock.rows.is_empty() || (dock.roster_enabled && !dock.roster_rows.is_empty())
+        })
+    }
+
+    pub(crate) fn sync_dock_roster(&mut self) -> bool {
+        let desired: Vec<String> = if self.dock.as_ref().is_some_and(|d| d.roster_enabled) {
+            let widget_rows = &self.dock.as_ref().expect("checked").rows;
+            let mut primaries: Vec<&LiveScope> = self
+                .live_scopes
+                .iter()
+                .filter(|scope| {
+                    scope.parent_namespace.is_none()
+                        && !widget_rows
+                            .iter()
+                            .any(|row| row.namespace == scope.namespace)
+                })
+                .collect();
+            primaries.sort_by_key(|scope| scope.arrival_order);
+            primaries.into_iter().map(|s| s.namespace.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        self.dock
+            .as_mut()
+            .is_some_and(|dock| dock.sync_roster(&desired))
+    }
+
+    fn scope_family_matches(&self, primary_ns: &str, candidate_ns: &str) -> bool {
+        candidate_ns == primary_ns
+            || self.live_scopes.iter().any(|s| {
+                s.namespace == candidate_ns && s.parent_namespace.as_deref() == Some(primary_ns)
+            })
+    }
+
+    /// True when `namespace` (or a linked sibling) holds a live unanswered
+    /// question card, reusing move 5's trim predicate.
+    pub fn scope_is_waiting(&self, namespace: &str) -> bool {
+        self.zone_registry
+            .active_publishes
+            .values()
+            .flatten()
+            .any(|record| {
+                self.scope_family_matches(namespace, &record.publisher_namespace)
+                    && self.is_unanswered_question(record)
+            })
+    }
+
+    /// Total unread portal lines across portals owned by `namespace` (or its
+    /// linked sibling).
+    pub fn scope_unread_count(&self, namespace: &str) -> usize {
+        self.overlay
+            .tile_unread_counts
+            .iter()
+            .filter(|(tile_id, count)| {
+                **count > 0
+                    && self.overlay.portal_surfaces.contains_key(tile_id)
+                    && self
+                        .tiles
+                        .get(tile_id)
+                        .and_then(|tile| self.leases.get(&tile.lease_id))
+                        .is_some_and(|lease| self.scope_family_matches(namespace, &lease.namespace))
+            })
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    fn scope_last_call_handle(&self, namespace: &str) -> Option<Arc<AtomicU64>> {
+        self.live_scopes
+            .iter()
+            .find(|s| s.namespace == namespace)
+            .map(|s| Arc::clone(&s.last_call_ms))
+    }
+
+    fn widget_section_height_units(&self, dock: &DockState, projection: &DockProjection) -> f32 {
+        let max_pos = dock
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(index, row)| Self::dock_row_fits(projection, *index, row))
+            .map(|(_, row)| row.position)
+            .reduce(f32::max);
+        match max_pos {
+            Some(pos) => pos + 1.0,
+            None => dock.roster_top_hold.unwrap_or(0.0),
+        }
+    }
+
+    /// Build the current two-section roster view over live scopes, widget rows,
+    /// waiting questions and portal unread counts. Returns `None` when roster is off.
+    pub fn dock_roster_view(&self) -> Option<DockRosterView> {
+        let dock = self.dock.as_ref()?;
+        if !dock.roster_enabled {
+            return None;
+        }
+        let projection = dock.projection.as_ref();
+        let mut rows = Vec::with_capacity(dock.rows.len() + dock.roster_rows.len());
+        for (index, row) in dock.rows.iter().enumerate() {
+            if !row.namespace.contains(crate::scope::SCOPE_SEPARATOR) {
+                continue;
+            }
+            let caption_rect = self.dock_caption_rect(index);
+            rows.push(DockRosterRowView {
+                agent: crate::scope::owner_agent(&row.namespace).to_owned(),
+                session: self.dock_caption(&row.namespace).map(str::to_owned),
+                section: DockRowSection::Widget,
+                waiting: self.scope_is_waiting(&row.namespace),
+                unread: self.scope_unread_count(&row.namespace),
+                drawn: caption_rect.is_some(),
+                caption_rect,
+                last_call_ms: self.scope_last_call_handle(&row.namespace),
+                namespace: row.namespace.clone(),
+            });
+        }
+
+        let n = dock.roster_rows.len();
+        let (roster_top, roster_slots) = match projection {
+            Some(proj) => {
+                let units = self.widget_section_height_units(dock, proj);
+                (
+                    proj.layout.roster_top(units),
+                    proj.layout.roster_capacity_below(units),
+                )
+            }
+            None => (0.0, 0),
+        };
+        let overflowing = n > roster_slots && roster_slots > 0;
+        let drawn_limit = if overflowing {
+            roster_slots - 1
+        } else {
+            roster_slots
+        };
+        let mut undrawn_waiting = 0usize;
+        let mut undrawn_count = 0usize;
+        for (index, slot_row) in dock.roster_rows.iter().enumerate() {
+            let waiting = self.scope_is_waiting(&slot_row.namespace);
+            let unread = self.scope_unread_count(&slot_row.namespace);
+            let drawn = projection.is_some()
+                && index < drawn_limit
+                && (projection.is_none_or(|p| p.target.is_none()) || slot_row.slot < drawn_limit);
+            let caption_rect = if drawn {
+                projection.map(|p| p.layout.roster_caption_at(roster_top, slot_row.position))
+            } else {
+                undrawn_count += 1;
+                if waiting {
+                    undrawn_waiting += 1;
+                }
+                None
+            };
+            rows.push(DockRosterRowView {
+                agent: crate::scope::owner_agent(&slot_row.namespace).to_owned(),
+                session: self.dock_caption(&slot_row.namespace).map(str::to_owned),
+                section: DockRowSection::Roster,
+                waiting,
+                unread,
+                drawn,
+                caption_rect,
+                last_call_ms: self.scope_last_call_handle(&slot_row.namespace),
+                namespace: slot_row.namespace.clone(),
+            });
+        }
+        let summary = if overflowing && undrawn_count > 0 {
+            projection.map(|p| DockRosterSummary {
+                text: format!("+{undrawn_count} sessions · {undrawn_waiting} waiting"),
+                rect: p.layout.roster_summary_at(roster_top, drawn_limit),
+            })
+        } else {
+            None
+        };
+        Some(DockRosterView {
+            expanded: true,
+            rows,
+            summary,
+        })
     }
 
     /// The configured cap for the next publish, even while there is no display.
@@ -735,11 +1179,15 @@ impl SceneGraph {
         let Some(projection) = &dock.projection else {
             return;
         };
+        let has_rows =
+            !dock.rows.is_empty() || (dock.roster_enabled && !dock.roster_rows.is_empty());
+        let has_room = projection.layout.capacity > 0
+            || (dock.roster_enabled && projection.layout.roster_capacity_below(0.0) > 0);
         if dock.pointer.is_none()
-            && !dock.rows.is_empty()
+            && has_rows
             && projection.target.as_deref() == Some(target)
             && projection.layout.display == display
-            && projection.layout.capacity > 0
+            && has_room
         {
             dock.pointer = Some(DockPassiveColumn {
                 target: target.into(),
@@ -1010,6 +1458,7 @@ impl SceneGraph {
                 .as_mut()
                 .expect("configured dock")
                 .append(row, namespace, widget);
+            self.sync_dock_roster();
             if compacted {
                 self.bump_geometry_epoch();
             }

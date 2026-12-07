@@ -7,8 +7,12 @@ use tze_hud_scene::config::{ConfigError, ConfigErrorCode};
 
 pub const ROW_HEIGHT_TOKEN: &str = "dock.row.height";
 pub const CAPTION_WIDTH_TOKEN: &str = "dock.caption.width";
+pub const ROSTER_ROW_HEIGHT_TOKEN: &str = "dock.roster.row.height";
+pub const MARK_SIZE_TOKEN: &str = "dock.mark.size";
 pub const DEFAULT_ROW_HEIGHT_DP: f32 = 52.0;
 pub const DEFAULT_CAPTION_WIDTH_DP: f32 = 96.0;
+pub const DEFAULT_ROSTER_ROW_HEIGHT_DP: f32 = 28.0;
+pub const DEFAULT_MARK_SIZE_DP: f32 = 10.0;
 pub const DEFAULT_AUTO_CLEAR_MS: u64 = 900_000;
 /// The longest dock lifetime, so a crashed session's row always frees.
 pub const MAX_AUTO_CLEAR_MS: u64 = 3_600_000;
@@ -34,12 +38,22 @@ impl fmt::Display for DockValidationErrors {
 
 impl std::error::Error for DockValidationErrors {}
 
+/// Owner selection for caption-only session rows in the dock.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockRosterMode {
+    #[default]
+    Off,
+    Expanded,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DockConfig {
     pub accepts: Vec<String>,
     pub max_rows: usize,
     pub auto_clear_ms: u64,
+    pub roster: DockRosterMode,
 }
 
 impl Default for DockConfig {
@@ -48,6 +62,7 @@ impl Default for DockConfig {
             accepts: Vec::new(),
             max_rows: 16,
             auto_clear_ms: DEFAULT_AUTO_CLEAR_MS,
+            roster: DockRosterMode::Off,
         }
     }
 }
@@ -198,6 +213,7 @@ mod tests {
         assert_eq!(dock.accepts, ["progress-bar", "countdown"]);
         assert_eq!(dock.max_rows, 16);
         assert_eq!(dock.auto_clear_ms, DEFAULT_AUTO_CLEAR_MS);
+        assert_eq!(dock.roster, DockRosterMode::Off);
         assert_eq!(
             crate::tokens::canonical_token(ROW_HEIGHT_TOKEN)
                 .unwrap()
@@ -210,6 +226,24 @@ mod tests {
                 .default_value,
             "96",
         );
+        assert_eq!(
+            crate::tokens::canonical_token(ROSTER_ROW_HEIGHT_TOKEN)
+                .unwrap()
+                .default_value,
+            "28",
+        );
+        assert_eq!(
+            crate::tokens::canonical_token(MARK_SIZE_TOKEN)
+                .unwrap()
+                .default_value,
+            "10",
+        );
+        let expanded: RawConfig = toml::from_str(&format!(
+            "{base}[dock]\naccepts = ['progress-bar']\nroster = 'expanded'\n"
+        ))
+        .unwrap();
+        assert_eq!(expanded.dock.unwrap().roster, DockRosterMode::Expanded);
+        assert!(toml::from_str::<RawConfig>(&format!("{base}[dock]\nroster = 'bogus'\n")).is_err());
     }
 
     #[test]

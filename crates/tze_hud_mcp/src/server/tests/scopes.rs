@@ -1407,3 +1407,116 @@ async fn dock_tools_require_the_widget_wildcard_and_keep_ordinary_names() {
         assert!(bpe.encode_with_special_tokens(hint).len() <= 60, "{hint}");
     }
 }
+
+/// R10.6 S1, S4, S11, S12: initialized primary scopes appear in the roster
+/// without publishing; display_name updates the caption; PR #N scope appears
+/// marked waiting and leaves on DELETE; linked sibling has no row and its
+/// unanswered card marks its parent waiting.
+#[tokio::test]
+async fn dock_roster_tracks_mcp_scopes_pr_scopes_and_sibling_waiting() {
+    use std::num::NonZeroU64;
+    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection, DockRowSection};
+
+    let (server, _) = server();
+    {
+        let mut scene = server.scene.lock().await;
+        let display = tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let layout = DockLayout::new(
+            display,
+            16,
+            DockMetrics {
+                row_height: 52.0,
+                caption_width: 96.0,
+                gap: 8.0,
+            },
+            [],
+        );
+        scene.set_dock_projection(
+            &[],
+            Some(DockProjection {
+                target: Some("PRIMARY".into()),
+                layout,
+                pixels_per_dp: 1.0,
+                aspect_ratios: Vec::new(),
+            }),
+            NonZeroU64::new(60_000).unwrap(),
+        );
+        scene.set_dock_roster_enabled(true);
+    }
+
+    let primary = session(&server, "tze-hud").await;
+    let sib_req = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "_meta": {PARENT_META_KEY: primary.session_id.as_deref().unwrap()}
+        }
+    });
+    let SessionReply::Body {
+        opened: Some(sib_id),
+        ..
+    } = server.dispatch_session(&sib_req.to_string(), &ctx()).await
+    else {
+        panic!("expected linked sibling session");
+    };
+    let sibling = ctx().in_session(sib_id);
+    let pr = session(&server, "PR #42").await;
+
+    {
+        let scene = server.scene.lock().await;
+        let view = scene.dock_roster_view().unwrap();
+        let names: Vec<_> = view
+            .rows
+            .iter()
+            .map(|r| (r.session.as_deref(), r.section, r.waiting))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                (Some("tze-hud"), DockRowSection::Roster, false),
+                (Some("PR #42"), DockRowSection::Roster, false),
+            ],
+            "sibling must not get its own roster row"
+        );
+    }
+
+    ok(&server, &sibling, "hud_publish", question("Sibling ask")).await;
+    ok(&server, &pr, "hud_publish", question("PR review")).await;
+    {
+        let scene = server.scene.lock().await;
+        let view = scene.dock_roster_view().unwrap();
+        assert!(
+            view.rows[0].waiting,
+            "sibling question marks parent waiting"
+        );
+        assert!(view.rows[1].waiting, "PR #42 scope marked waiting");
+    }
+
+    assert_eq!(server.end_session(&pr).await, SessionEnd::Released);
+    ok(
+        &server,
+        &primary,
+        "hud_publish",
+        json!({
+            "surface": "zone:notification-area",
+            "key": "note",
+            "display_name": "release bot",
+            "content": {"type": "notification", "body": "info"}
+        }),
+    )
+    .await;
+    ok(
+        &server,
+        &sibling,
+        "hud_clear",
+        json!({"surface": "zone:notification-area", "key": "build"}),
+    )
+    .await;
+    {
+        let scene = server.scene.lock().await;
+        let view = scene.dock_roster_view().unwrap();
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].session.as_deref(), Some("release bot"));
+        assert!(!view.rows[0].waiting);
+    }
+}

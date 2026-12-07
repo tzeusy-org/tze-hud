@@ -2093,6 +2093,7 @@ impl SceneGraph {
                 .is_some_and(|dock| dock.remove_instance(widget_name))
         {
             self.widget_registry.instances.remove(widget_name);
+            self.sync_dock_roster();
             return;
         }
         let tab_id = match self.widget_registry.instances.get(widget_name) {

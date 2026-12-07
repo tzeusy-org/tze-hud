@@ -589,9 +589,22 @@ impl McpServer {
             .scopes
             .open_with_parent(agent, label, parent, |s| !held.contains(&s.namespace))
             .ok_or_else(|| JsonRpcError::invalid_params("Invalid MCP parent session"))?;
-        // Its cards carry its label as a caption.
-        scene.set_scoped_session_label(&scope.namespace, scope.session_label());
+        // Its cards carry its label as a caption, and the dock roster tracks live scopes.
+        let parent_namespace = scope
+            .parent
+            .as_deref()
+            .map(|parent_id| tze_hud_scene::scope::scoped_namespace(agent, parent_id));
+        let roster_wake = parent_namespace.is_none() && scene.dock_roster_enabled();
+        scene.register_scope(
+            &scope.namespace,
+            parent_namespace,
+            scope.session_label(),
+            Some(scope.last_call_ms_handle()),
+        );
         drop(scene);
+        if roster_wake {
+            self.render_wake.notify();
+        }
         for evicted in evicted {
             self.release_scope(&evicted, "session limit").await;
         }
