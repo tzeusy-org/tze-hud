@@ -126,6 +126,14 @@ impl McpState {
             .lease
     }
 
+    fn delivered_count(&self, owner: &str) -> usize {
+        self.agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(owner)
+            .map_or(0, |s| s.delivered.len())
+    }
+
     /// Drop a released session's lease record and un-ACKed actions.
     pub(crate) fn forget(&self, owner: &str) {
         let mut agents = self.agents.lock().unwrap_or_else(|p| p.into_inner());
@@ -1462,7 +1470,7 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
         .map(PortalStatus::parse)
         .transpose()
         .map_err(|_| invalid("portal status must be active or degraded; hud_clear detaches"))?;
-    let (was_live, outcome) = with_portals(ctx, |hub, now| {
+    let (was_live, outcome, portal_pending) = with_portals(ctx, |hub, now| {
         if let Err(error) = check_not_safe_mode(ctx).and_then(|()| check_scope_live(ctx)) {
             return (Err(error), false);
         }
@@ -1490,11 +1498,19 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
                 p.ttl_ms,
                 now,
             )
-            .map(|outcome| (was_live, outcome))
+            .map(|outcome| {
+                let portal_pending: usize =
+                    hub.list(ctx.owner).iter().map(|p| p.pending_input).sum();
+                (was_live, outcome, portal_pending)
+            })
             .map_err(|e| portal_err(e, &p.surface)),
             true,
         )
     })?;
+    let zone_pending = {
+        let scene = ctx.scene.lock().await;
+        scene.pending_action_count(ctx.owner) + ctx.state.delivered_count(ctx.owner)
+    };
     let mut result = ok_with_expiry(p.ttl_ms.filter(|ms| *ms > 0));
     let scope_label = ctx.scope.and_then(crate::scopes::Scope::label);
     let reattached = outcome.reattached
@@ -1503,7 +1519,7 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
                 .state
                 .take_portal_reclaimed(&ctx.agent.agent_id, scope_label.as_deref(), pid));
     result["reattached"] = json!(reattached);
-    result["pending_input"] = json!(outcome.pending_input);
+    result["pending_input"] = json!(portal_pending + zone_pending);
     if outcome.unread > 0 {
         result["unread"] = json!(outcome.unread);
     }

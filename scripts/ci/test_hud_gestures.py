@@ -1520,7 +1520,8 @@ class WindowsGuardTests(unittest.TestCase):
                     self.assertEqual("card-reply" in selected, mode == "fullscreen")
                     self.assertEqual("card-reveal" in selected, mode == "fullscreen")
                     self.assertEqual("dock-roster" in selected, mode == "fullscreen")
-                    self.assertEqual(len(selected), len(g.OVERLAY_SCENARIOS) if mode == "overlay" else 36)
+                    self.assertEqual("reply-latency-poll" in selected, mode == "fullscreen")
+                    self.assertEqual(len(selected), len(g.OVERLAY_SCENARIOS) if mode == "overlay" else 37)
                     # Real link handoffs can foreground a browser late, so they run
                     # after every other injecting scenario; MCP-only restart stays last.
                     self.assertEqual(selected[-3:] == ["portal-reading", "card-link", "restart"],
@@ -2064,6 +2065,50 @@ class SmokeErrorTests(unittest.TestCase):
                 self.assertRaisesRegex(AssertionError, "hud_input: tool error response "
                                        "INTERNAL: input state busy; retry hud_input"):
             smoke.ok("hud_input", {"ack": ["a1"]})
+
+
+class ReplyLatencyPollTests(unittest.TestCase):
+    """REQ-pending-input-011: percentile math, summary formatting, and scenario registration."""
+
+    def test_nearest_rank_percentile_ms(self) -> None:
+        self.assertEqual(g.percentile_ms([42.0], 50), 42.0)
+        self.assertEqual(g.percentile_ms([42.0], 95), 42.0)
+        samples = [100.0, 10.0, 50.0, 20.0, 90.0, 30.0, 80.0, 40.0, 70.0, 60.0]
+        # Nearest-rank for n=10: p50 -> index 4 (50.0), p95 -> index 9 (100.0).
+        self.assertEqual(g.percentile_ms(samples, 50), 50.0)
+        self.assertEqual(g.percentile_ms(samples, 95), 100.0)
+        # Nearest-rank for n=20: p95 -> ceil(19) - 1 = 18 (19th value).
+        twenty = [float(i) for i in range(1, 21)]
+        self.assertEqual(g.percentile_ms(twenty, 50), 10.0)
+        self.assertEqual(g.percentile_ms(twenty, 95), 19.0)
+        for bad_samples, bad_p in (([], 50), ([1.0], 0), ([1.0], 101)):
+            with self.assertRaises(ValueError):
+                g.percentile_ms(bad_samples, bad_p)
+
+    def test_reply_latency_payload_and_summary_line(self) -> None:
+        portal = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0]
+        card = [15.0, 25.0, 35.0, 45.0, 55.0]
+        payload, line = g.reply_latency_payload("xtest", portal, card)
+        self.assertEqual(payload["injector"], "xtest")
+        self.assertEqual(payload["portal_poll"]["n"], 10)
+        self.assertEqual(payload["portal_poll"]["p50_ms"], 50.0)
+        self.assertEqual(payload["portal_poll"]["p95_ms"], 100.0)
+        self.assertEqual(payload["portal_poll"]["max_ms"], 100.0)
+        self.assertEqual(payload["card_publish_poll"]["n"], 5)
+        self.assertEqual(payload["card_publish_poll"]["p50_ms"], 35.0)
+        self.assertEqual(payload["card_publish_poll"]["p95_ms"], 55.0)
+        self.assertEqual(payload["combined"]["n"], 15)
+        self.assertEqual(payload["combined"]["p50_ms"], 45.0)
+        self.assertEqual(payload["combined"]["p95_ms"], 100.0)
+        self.assertEqual(
+            line,
+            "reply-latency-poll: portal_poll n=10 p50=50.0ms p95=100.0ms max=100.0ms"
+            " | card_publish_poll n=5 p50=35.0ms p95=55.0ms max=55.0ms"
+            " | combined n=15 p50=45.0ms p95=100.0ms max=100.0ms",
+        )
+        self.assertIn("reply-latency-poll", g.SCENARIOS)
+        self.assertNotIn("reply-latency-poll", g.TIER_W_ONLY)
+        self.assertNotIn("reply-latency-poll", g.OVERLAY_SCENARIOS)
 
 
 if __name__ == "__main__":

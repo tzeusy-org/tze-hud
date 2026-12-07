@@ -1533,3 +1533,191 @@ async fn dock_roster_tracks_mcp_scopes_pr_scopes_and_sibling_waiting() {
         assert!(!view.rows[0].waiting);
     }
 }
+
+async fn p_pub(s: &McpServer, w: &CallerContext, surface: &str) -> Value {
+    let args = json!({"surface": surface, "key": "k", "content": "x"});
+    ok(s, w, "hud_publish", args).await
+}
+
+async fn ack_all(s: &McpServer, w: &CallerContext, resp: &Value) -> Value {
+    let ids: Vec<_> = resp["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["id"])
+        .collect();
+    ok(s, w, "hud_input", json!({"ack": ids})).await
+}
+
+async fn surf_pending(s: &McpServer, w: &CallerContext, name: &str) -> Option<u64> {
+    let v = ok(s, w, "hud_surfaces", json!({})).await;
+    let r = v["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["s"] == name)?;
+    r.get("pending_input").and_then(Value::as_u64)
+}
+
+fn portal_reply(hub: &std::sync::Mutex<PortalHub>, ns: &str, id: &str) {
+    let key = PortalKey::new(ns, id);
+    hub.lock()
+        .unwrap()
+        .submit_reply(&key, "r".into(), 1)
+        .unwrap();
+}
+
+/// REQ-pending-input-001..006, 009, 010: portal `hud_publish` sums target + sibling
+/// portal replies and all zone kinds (callbacks, typed replies, dismisses, displaced
+/// receipts; queued or delivered-unacked), adds no fields, preserves displaced cap/coalescing,
+/// decrements on ACK, and keeps `hud_surfaces` portal-local.
+#[tokio::test]
+async fn portal_publish_pending_input_counts_scope_kinds_siblings_displaced_and_acks() {
+    let (s, hub) = hub_portal(server().0);
+    let (a, f) = (session(&s, "a").await, session(&s, "f").await);
+    let ns = scope_of(&s, &a).namespace.clone();
+    let p = "portal:main";
+    let zero = json!({"ok": true, "reattached": false, "pending_input": 0});
+    assert_eq!(p_pub(&s, &a, p).await, zero);
+    portal_reply(&hub, &ns, "main");
+    let r1 = p_pub(&s, &a, p).await;
+    assert_eq!(r1["pending_input"], 1);
+    let ok_k = |k: &String| matches!(k.as_str(), "ok" | "reattached" | "pending_input" | "unread");
+    assert!(r1.as_object().unwrap().keys().all(ok_k));
+
+    // Callback + sibling portal + delivered-unacked + hud_surfaces local (002, 006, 009, 010)
+    p_pub(&s, &a, "portal:b").await;
+    portal_reply(&hub, &ns, "b");
+    ok(&s, &a, "hud_publish", question("cb")).await;
+    activate(&s, card_of(&s, &ns).await, Some(0)).await;
+    assert_eq!(p_pub(&s, &a, p).await["pending_input"], 3);
+    let peek = ok(&s, &a, "hud_input", json!({"max_items": 0})).await;
+    assert_eq!(peek["remaining"], 3);
+    assert_eq!(surf_pending(&s, &a, p).await, Some(1));
+    assert_eq!(surf_pending(&s, &a, "portal:b").await, Some(1));
+
+    let del = ok(&s, &a, "hud_input", json!({"max_items": 1})).await;
+    assert_eq!(del["items"][0]["action"], "yes");
+    assert_eq!(p_pub(&s, &a, p).await["pending_input"], 3); // delivered-unacked stays counted
+    let rem = ack_all(&s, &a, &del).await;
+    assert_eq!(p_pub(&s, &a, p).await["pending_input"], 2);
+    ack_all(&s, &a, &rem).await;
+    assert_eq!(p_pub(&s, &a, p).await["pending_input"], 0);
+    assert_eq!(surf_pending(&s, &a, p).await, None);
+
+    // Typed reply (003) and human-X dismiss (004)
+    let ask = json!({"surface": "zone:notification-area", "key": "ask",
+        "content": {"title": "Why?", "actions": [{"label": "Reply", "reply": "reason"}]}});
+    ok(&s, &a, "hud_publish", ask).await;
+    let cid = card_of(&s, &ns).await;
+    {
+        let mut sc = s.scene.lock().await;
+        let reg = render_card_control(&mut sc, cid, Some(0));
+        sc.activate_notification(&reg, 0);
+        sc.submit_notification_reply(&reg, "ship it".into(), 0)
+            .unwrap();
+    }
+    assert_eq!(p_pub(&s, &a, p).await["pending_input"], 1);
+    ok(&s, &a, "hud_publish", question("d")).await;
+    activate(&s, card_of(&s, &ns).await, None).await;
+    assert_eq!(p_pub(&s, &a, p).await["pending_input"], 2);
+    let it = ok(&s, &a, "hud_input", json!({})).await;
+    assert_eq!(it["items"][0]["action"], "reason");
+    assert_eq!(it["items"][0]["text"], "ship it");
+    assert_eq!(it["items"][1]["kind"], "dismiss");
+    ack_all(&s, &a, &it).await;
+    assert_eq!(p_pub(&s, &a, p).await["pending_input"], 0);
+
+    // Displaced receipt coalescing + DISPLACED_RECEIPT_CAP = 5 preserved (005)
+    let note = |k: Option<&str>, b: String| match k {
+        Some(k) => json!({"surface": "zone:notification-area", "key": k, "content": {"body": b}}),
+        None => json!({"surface": "zone:notification-area", "content": {"body": b}}),
+    };
+    for r in 0..2 {
+        ok(&s, &a, "hud_publish", note(Some("k1"), format!("r{r}"))).await;
+        for i in 0..5 {
+            ok(&s, &f, "hud_publish", note(None, format!("f{r}-{i}"))).await;
+        }
+        assert_eq!(p_pub(&s, &a, p).await["pending_input"], 1);
+    }
+    let got = ok(&s, &a, "hud_input", json!({})).await;
+    assert_eq!(got["items"].as_array().unwrap().len(), 1);
+    assert_eq!(got["items"][0]["kind"], "displaced");
+    assert_eq!(got["items"][0]["key"], "k1");
+    ack_all(&s, &a, &got).await;
+    for i in 0..12 {
+        ok(&s, &a, "hud_publish", note(None, format!("u{i}"))).await;
+        assert!(p_pub(&s, &a, p).await["pending_input"].as_u64().unwrap() <= 5);
+    }
+    let cap = ok(&s, &a, "hud_input", json!({})).await;
+    let items = cap["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert!(items.iter().all(|i| i["kind"] == "displaced"));
+}
+
+/// REQ-pending-input-007: `wait_ms`-claimed answers are excluded while claimed or
+/// consumed, and immediately counted if the armed wait is cancelled without consumption.
+#[tokio::test(start_paused = true)]
+async fn portal_publish_pending_input_excludes_wait_ms_claims_until_released() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let (s, _) = hub_portal(server().0);
+    let a = session(&s, "a").await;
+    let ns = scope_of(&s, &a).namespace.clone();
+    let mut ask_args = question("wait-q");
+    ask_args["wait_ms"] = json!(30000);
+    for cancel in [false, true] {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut ask = Box::pin(ok(&s, &a, "hud_publish", ask_args.clone()));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        activate(&s, card_of(&s, &ns).await, Some(0)).await;
+        assert_eq!(p_pub(&s, &a, "portal:main").await["pending_input"], 0);
+        if cancel {
+            drop(ask);
+            assert_eq!(p_pub(&s, &a, "portal:main").await["pending_input"], 1);
+            let got = ok(&s, &a, "hud_input", json!({})).await;
+            assert_eq!(got["items"][0]["action"], "yes");
+            ack_all(&s, &a, &got).await;
+        } else {
+            let Poll::Ready(ans) = ask.as_mut().poll(&mut cx) else {
+                panic!("wait");
+            };
+            assert_eq!(ans["action"], "yes");
+            assert_eq!(p_pub(&s, &a, "portal:main").await["pending_input"], 0);
+        }
+    }
+}
+
+/// REQ-pending-input-008: scoped sessions, unscoped caller (same PSK), and foreign
+/// agents are isolated, and portal-only calls never allocate phantom `AgentState`.
+#[tokio::test]
+async fn portal_publish_pending_input_isolates_scopes_unscoped_and_foreign_agents() {
+    let clock = TestClock::new(1_000);
+    let mut agents = AgentDirectory::unrestricted(psk());
+    agents.insert("foreign", hash_psk("f-key"), vec!["*".into()]);
+    let s = McpServer::new(scene(&clock)).with_config(McpConfig::with_agents(agents.shared()));
+    let (s, hub) = hub_portal(s);
+    let (a, b) = (session(&s, "a").await, session(&s, "b").await);
+    let (pu, fc) = (ctx(), CallerContext::with_bearer("f-key"));
+    let a_ns = scope_of(&s, &a).namespace.clone();
+    let b_ns = scope_of(&s, &b).namespace.clone();
+    let p_ns = psk_agent();
+    for (w, pid, ns, add) in [
+        (&a, "pa", a_ns.as_str(), false),
+        (&b, "pb", b_ns.as_str(), true),
+        (&pu, "pu", p_ns.as_str(), true),
+        (&fc, "pf", "foreign", true),
+    ] {
+        p_pub(&s, w, &format!("portal:{pid}")).await;
+        if add {
+            ok(&s, w, "hud_publish", question(pid)).await;
+            activate(&s, card_of(&s, ns).await, Some(0)).await;
+            portal_reply(&hub, ns, pid);
+        }
+    }
+    assert_eq!(p_pub(&s, &a, "portal:pa").await["pending_input"], 0);
+    assert!(!s.state.knows(&a_ns));
+    for (w, p) in [(&b, "portal:pb"), (&pu, "portal:pu"), (&fc, "portal:pf")] {
+        assert_eq!(p_pub(&s, w, p).await["pending_input"], 2);
+    }
+}
