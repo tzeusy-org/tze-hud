@@ -477,16 +477,17 @@ impl DockState {
                     && row_index < p.layout.capacity
                     && removed_row_slot < p.layout.physical_capacity
             });
-            if self.rows.is_empty()
-                && self.roster_enabled
+            let remaining_units = self.drawn_widget_height_units();
+            let removed_bottom = removed_row_pos + 1.0;
+            let hold_roster = self.roster_enabled
                 && !self.roster_rows.is_empty()
                 && was_drawn
-            {
-                self.roster_top_hold = Some(removed_row_pos + 1.0);
-                true
-            } else {
-                row_index < self.rows.len()
+                && removed_bottom > remaining_units;
+            if hold_roster {
+                self.roster_top_hold =
+                    Some(self.roster_top_hold.unwrap_or(0.0).max(removed_bottom));
             }
+            hold_roster || row_index < self.rows.len()
         } else {
             widget_index < row.widgets.len()
         };
@@ -497,6 +498,18 @@ impl DockState {
             self.motion = None;
         }
         true
+    }
+
+    fn drawn_widget_height_units(&self) -> f32 {
+        let Some(projection) = &self.projection else {
+            return 0.0;
+        };
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(index, row)| SceneGraph::dock_row_fits(projection, *index, row))
+            .map(|(_, row)| row.position + 1.0)
+            .fold(0.0_f32, f32::max)
     }
 
     fn reset_motion(&mut self) {
@@ -628,7 +641,6 @@ impl DockState {
                     compacted = self.compact(1.0, true);
                     self.reset_motion_keep_pointer();
                 }
-                self.roster_top_hold = None;
                 let projection = self.projection.as_ref().expect("admitted dock projection");
                 let first = projection.first_widget_x();
                 widget.x = projection.fits(first, &widget.widget_type).then_some(first);
@@ -638,6 +650,12 @@ impl DockState {
                     slot,
                     position: slot as f32,
                 });
+                if self
+                    .roster_top_hold
+                    .is_some_and(|hold| self.drawn_widget_height_units() >= hold)
+                {
+                    self.roster_top_hold = None;
+                }
             }
         }
         compacted
@@ -698,13 +716,14 @@ impl DockState {
         }
         if self.roster_enabled {
             if let Some(hold) = self.roster_top_hold {
-                if terminal || !self.rows.is_empty() {
+                let target_units = self.rows.len().min(projection.layout.capacity) as f32;
+                if terminal || hold <= target_units {
                     self.roster_top_hold = None;
                     changed = true;
                 } else {
-                    let next = hold + (0.0 - hold) * fraction;
+                    let next = hold + (target_units - hold) * fraction;
                     changed |= next != hold;
-                    self.roster_top_hold = Some(next);
+                    self.roster_top_hold = (next > target_units).then_some(next);
                 }
             }
             for (index, row) in self.roster_rows.iter_mut().enumerate() {
@@ -924,6 +943,31 @@ impl SceneGraph {
             })
     }
 
+    fn portal_tile_owner(&self, tile_id: SceneId) -> Option<&str> {
+        if let Some(owner) = self.overlay.tile_portal_owners.get(&tile_id) {
+            return Some(owner.as_str());
+        }
+        if let Some(owner) = self
+            .overlay
+            .portal_surfaces
+            .get(&tile_id)
+            .and_then(|surface| {
+                surface
+                    .identity
+                    .session_id
+                    .strip_prefix("text-stream://portal/")
+            })
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(owner, _)| owner)
+        {
+            return Some(owner);
+        }
+        self.tiles
+            .get(&tile_id)
+            .and_then(|tile| self.leases.get(&tile.lease_id))
+            .map(|lease| lease.namespace.as_str())
+    }
+
     /// Total unread portal lines across portals owned by `namespace` (or its
     /// linked sibling).
     pub fn scope_unread_count(&self, namespace: &str) -> usize {
@@ -934,10 +978,8 @@ impl SceneGraph {
                 **count > 0
                     && self.overlay.portal_surfaces.contains_key(tile_id)
                     && self
-                        .tiles
-                        .get(tile_id)
-                        .and_then(|tile| self.leases.get(&tile.lease_id))
-                        .is_some_and(|lease| self.scope_family_matches(namespace, &lease.namespace))
+                        .portal_tile_owner(**tile_id)
+                        .is_some_and(|owner| self.scope_family_matches(namespace, owner))
             })
             .map(|(_, count)| *count)
             .sum()
@@ -958,10 +1000,9 @@ impl SceneGraph {
             .filter(|(index, row)| Self::dock_row_fits(projection, *index, row))
             .map(|(_, row)| row.position)
             .reduce(f32::max);
-        match max_pos {
-            Some(pos) => pos + 1.0,
-            None => dock.roster_top_hold.unwrap_or(0.0),
-        }
+        max_pos
+            .map_or(0.0, |pos| pos + 1.0)
+            .max(dock.roster_top_hold.unwrap_or(0.0))
     }
 
     /// Build the current two-section roster view over live scopes, widget rows,

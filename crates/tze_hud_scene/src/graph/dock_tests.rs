@@ -882,6 +882,17 @@ fn dock_roster_rows_order_section_moves_compaction_and_killed_adapter() {
             (Some("delta".into()), DockRowSection::Roster),
         ]
     );
+    // Compact after alpha and gamma leave roster so delta sits at roster slot 0.
+    column.observe(DockPointer::Outside);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    // Deferred compaction across sections: while the pointer is inside, removing the bottom
+    // widget row (gamma) while alpha remains must hold the roster section top until the
+    // pointer leaves.
+    column.observe(DockPointer::Inside);
+    let roster_top_under_two_widgets = scene.dock_roster_view().unwrap().rows[2]
+        .caption_rect
+        .unwrap()
+        .y;
     scene.clear_dock_widget(&c, PROGRESS);
     assert_eq!(
         labels(&scene),
@@ -890,6 +901,55 @@ fn dock_roster_rows_order_section_moves_compaction_and_killed_adapter() {
             (Some("gamma".into()), DockRowSection::Roster),
             (Some("delta".into()), DockRowSection::Roster),
         ]
+    );
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert_eq!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y,
+        roster_top_under_two_widgets,
+        "roster section top must stay held under pointer when bottom widget row leaves"
+    );
+    column.observe(DockPointer::Outside);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y
+            < roster_top_under_two_widgets,
+        "roster section compacts up once pointer leaves"
+    );
+    // Also verify when the departing bottom widget row (delta) returns AFTER an existing
+    // roster row (gamma): gamma keeps the exact same y while pointer is inside.
+    scene
+        .publish_to_dock(PROGRESS, level(0.8), &d, None, 0, 0)
+        .unwrap();
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    let gamma_y_under_two_widgets = scene.dock_roster_view().unwrap().rows[2]
+        .caption_rect
+        .unwrap()
+        .y;
+    column.observe(DockPointer::Inside);
+    scene.clear_dock_widget(&d, PROGRESS);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert_eq!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y,
+        gamma_y_under_two_widgets,
+        "existing roster row must not snap upward under pointer when bottom widget row leaves"
+    );
+    column.observe(DockPointer::Outside);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y
+            < gamma_y_under_two_widgets
     );
 
     // R10.2 S2 (amended): A's adapter killed -> A's widget expires after auto_clear_ms,

@@ -785,7 +785,15 @@ async fn a_refused_relabel_leaves_the_caption_alone() {
         let expiry = scene.widget_registry.active_publishes[&instance][0].expires_at_wall_us;
         (instance, expiry)
     };
+    let before_plain = server.scene.lock().await.version;
+    let mut plain_refused = question("plain-refused");
+    plain_refused["key"] = json!("another");
+    let (_, is_error) = call_as(&server, &a, "hud_publish", plain_refused).await;
+    assert!(is_error);
+    let plain_refusal_delta = server.scene.lock().await.version - before_plain;
+
     let before_refusal = wakes.load(Ordering::Relaxed);
+    let version_before_refusal = server.scene.lock().await.version;
     let mut named = question("named");
     named["display_name"] = json!("release bot");
     named["key"] = json!("another"); // a keyed replacement is never capped
@@ -802,6 +810,11 @@ async fn a_refused_relabel_leaves_the_caption_alone() {
     assert_eq!(
         server.scene.lock().await.dock_caption(&ns),
         Some("tze-hud (2)")
+    );
+    assert_eq!(
+        server.scene.lock().await.version - version_before_refusal,
+        plain_refusal_delta,
+        "refused publish carrying display_name must not add extra scene.version bumps"
     );
     assert_eq!(wakes.load(Ordering::Relaxed), before_refusal);
 

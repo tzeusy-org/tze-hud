@@ -919,6 +919,7 @@ async fn publish_zone<'a>(
         None
     };
     // The new label captions this card too; a refused publish restores it.
+    let version_before_relabel = scene.version;
     let previous_label = relabel.as_ref().map(|(scope, label)| {
         scene.set_scoped_session_label(&ns, Some(label.clone()));
         scope.session_label()
@@ -926,6 +927,7 @@ async fn publish_zone<'a>(
     let refused = |scene: &mut SceneGraph, error: &ValidationError| {
         if let Some(previous) = previous_label.clone() {
             scene.set_scoped_session_label(&ns, previous);
+            scene.version = version_before_relabel;
         }
         scene_error(error)
     };

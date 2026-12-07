@@ -380,6 +380,14 @@ pub struct RuntimeOverlayState {
     /// Ephemeral: skipped during serialization.
     #[serde(skip, default)]
     pub portal_surfaces: HashMap<SceneId, PortalSurface>,
+    /// Runtime-synced portal owner namespace (`PortalKey.agent`) per tile.
+    ///
+    /// Used when `PortalSurface.identity.session_id` falls back to
+    /// `text-stream://portal-tile/{tile_id}` (long or slash-containing owner).
+    ///
+    /// Ephemeral: skipped during serialization.
+    #[serde(skip, default)]
+    pub tile_portal_owners: HashMap<SceneId, String>,
     /// Tile IDs removed since the last runtime drain.
     ///
     /// Populated by `SceneGraph::remove_tile_and_nodes` on every tile

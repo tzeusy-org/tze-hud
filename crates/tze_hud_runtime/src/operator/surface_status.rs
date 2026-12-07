@@ -797,6 +797,150 @@ instance_id = "dock"
     }
 
     #[test]
+    fn dock_roster_unread_tracks_real_portal_driver_and_clears_at_tail() {
+        use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
+        use tze_hud_scene::scope::scoped_namespace;
+
+        let clock = tze_hud_scene::TestClock::from_us(1_000_000);
+        let mut driver = crate::portal::PortalDriver::new(tze_hud_mcp::PortalHandle::new(
+            PortalHub::default(),
+            Arc::new(clock.clone()),
+        ));
+        let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, Arc::new(clock.clone()));
+        let tab = scene.create_tab("Main", 0).unwrap();
+        scene.set_dock_projection(
+            &[],
+            Some(DockProjection {
+                target: Some("DOCK".into()),
+                layout: DockLayout::new(
+                    Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                    4,
+                    DockMetrics {
+                        row_height: 52.0,
+                        caption_width: 96.0,
+                        gap: 8.0,
+                    },
+                    [],
+                ),
+                pixels_per_dp: 1.0,
+                aspect_ratios: Vec::new(),
+            }),
+            std::num::NonZeroU64::new(60_000).unwrap(),
+        );
+        assert!(scene.set_dock_roster_enabled(true));
+
+        let normal_ns = scoped_namespace("claude", "real-sess");
+        let slash_ns = scoped_namespace("team/claude", "slash-sess");
+        for (ns, label) in [(&normal_ns, "alpha"), (&slash_ns, "beta")] {
+            scene.register_scope(
+                ns,
+                None,
+                Some(tze_hud_scene::scope::SessionLabel {
+                    caption: label.into(),
+                    window_token: None,
+                }),
+                None,
+            );
+        }
+
+        let normal_key = PortalKey::new(&normal_ns, "main");
+        let slash_key = PortalKey::new(&slash_ns, "main");
+        for (key, lines) in [
+            (&normal_key, &["first", "second"][..]),
+            (&slash_key, &["only"][..]),
+        ] {
+            for (i, line) in lines.iter().enumerate() {
+                driver
+                    .hub_mut()
+                    .publish(
+                        key,
+                        Publish {
+                            text: Some((*line).into()),
+                            ..Default::default()
+                        },
+                        100 + i as u64,
+                    )
+                    .expect("publish accepted");
+            }
+        }
+
+        let mut processor = tze_hud_input::InputProcessor::new();
+        driver.drain(&mut scene, &mut processor, Some(tab));
+        // Real PortalDriver tiles live under PORTAL_DRIVER_NAMESPACE, not the agent namespace.
+        assert_eq!(scene.tiles.len(), 2);
+        for tile in scene.tiles.values() {
+            assert_eq!(
+                scene.leases[&tile.lease_id].namespace,
+                crate::portal::PORTAL_DRIVER_NAMESPACE
+            );
+        }
+        // Normal scoped session matches via PortalSurface.identity.session_id without extra sync.
+        assert_eq!(scene.scope_unread_count(&normal_ns), 2);
+        // Slash-containing owner uses `text-stream://portal-tile/{tile_id}` and syncs via driver.
+        crate::windowed::sync_portal_tile_owners(&driver, &mut scene);
+        assert_eq!(scene.scope_unread_count(&slash_ns), 1);
+
+        let rows_before = dock_json(&scene).unwrap()["roster"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows_before[0]["session"], "alpha");
+        assert_eq!(rows_before[0]["unread"], 2);
+        assert_eq!(rows_before[1]["session"], "beta");
+        assert_eq!(rows_before[1]["unread"], 1);
+
+        // Measure both OUTPUT documents at tail so InputProcessor acknowledges read-to-tail.
+        let tile_ids: Vec<SceneId> = scene.tiles.keys().copied().collect();
+        for tile_id in tile_ids {
+            let tile_size = (
+                scene.tiles[&tile_id].bounds.width,
+                scene.tiles[&tile_id].bounds.height,
+            );
+            let docs: Vec<_> = scene
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| {
+                    let pane = scene.portal_document_kind(tile_id, *id)?;
+                    let NodeData::TextMarkdown(source) = &node.data else {
+                        return None;
+                    };
+                    Some((*id, pane, source.clone()))
+                })
+                .collect();
+            for (node_id, pane, source) in docs {
+                scene.overlay.portal_document_layouts.insert(
+                    (tile_id, pane),
+                    PortalDocumentLayout {
+                        node_id,
+                        signature: [2; 32],
+                        content: source.content.clone().into(),
+                        source,
+                        tile_size,
+                        font_scale: scene.tile_font_scale(tile_id),
+                        height: 80.0,
+                        viewport: Rect::new(0.0, 0.0, 100.0, 100.0),
+                        line_height: 20.0,
+                        rows: Default::default(),
+                        reading: Default::default(),
+                    },
+                );
+            }
+        }
+        processor.reconcile_portal_document_layouts(&mut scene);
+        clock.advance(50);
+        driver.drain(&mut scene, &mut processor, Some(tab));
+
+        assert_eq!(scene.scope_unread_count(&normal_ns), 0);
+        assert_eq!(scene.scope_unread_count(&slash_ns), 0);
+        let rows_after = dock_json(&scene).unwrap()["roster"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows_after[0]["unread"], 0);
+        assert_eq!(rows_after[1]["unread"], 0);
+    }
+
+    #[test]
     fn reports_last_frame_cards_and_widgets_without_mutating_the_scene() {
         use tze_hud_compositor::renderer::hit_regions::populate_notification_hit_regions;
         use tze_hud_scene::{
