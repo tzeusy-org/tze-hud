@@ -182,9 +182,8 @@ pub(super) fn pressable_control_regions(scene: &SceneGraph, safe_mode: bool) -> 
             Kind::JumpToLatest { .. }
             | Kind::DismissTile { .. }
             | Kind::DockCloseSession { .. }
-            | Kind::DockExpandRoster
-            | Kind::ReplyField => true,
-            Kind::DragHandle { .. } => false,
+            | Kind::DockExpandRoster => true,
+            Kind::ReplyField | Kind::DragHandle { .. } => false,
         })
         .map(|r| HitRegion::new(r.bounds.x, r.bounds.y, r.bounds.width, r.bounds.height))
         .collect()

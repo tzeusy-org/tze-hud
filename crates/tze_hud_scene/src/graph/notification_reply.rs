@@ -26,6 +26,23 @@ impl SceneGraph {
         self.set_notification_reply_view_from(view, false)
     }
 
+    pub fn set_notification_reply_preedit(
+        &mut self,
+        preedit: Option<(String, Option<(usize, usize)>)>,
+    ) {
+        if self.overlay.notification_reply_preedit != preedit {
+            self.overlay.notification_reply_preedit = preedit;
+            self.version += 1;
+        }
+    }
+
+    pub fn set_notification_reply_scroll_row(&mut self, row: Option<usize>) {
+        if self.overlay.notification_reply_scroll_row != row {
+            self.overlay.notification_reply_scroll_row = row;
+            self.version += 1;
+        }
+    }
+
     /// [`Self::set_notification_reply_view`]; `pressed` (the press's own
     /// activation of this reply action) also opens the field on a card that
     /// press holds past its deadline, and that field then keeps the card.
@@ -62,7 +79,17 @@ impl SceneGraph {
         {
             self.overlay.notification_reply_press_opened = None;
         }
+        let prev_pub = self
+            .overlay
+            .notification_reply
+            .as_ref()
+            .map(|v| v.publication_id);
+        let next_pub = view.as_ref().map(|v| v.publication_id);
         self.overlay.notification_reply = view;
+        if next_pub.is_none() || next_pub != prev_pub {
+            self.overlay.notification_reply_preedit = None;
+            self.overlay.notification_reply_scroll_row = None;
+        }
         self.version += 1;
         if previous_hold.is_some()
             && previous_hold != self.overlay.notification_reply_holding_expiry()

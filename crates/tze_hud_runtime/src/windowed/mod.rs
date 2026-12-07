@@ -614,6 +614,7 @@ struct WindowedRuntimeState {
     /// dispatching ArrowUp/ArrowDown so the caret can step between soft-wrapped
     /// visual rows. Cloned from `compositor.composer_visual_layout` at init.
     composer_visual_layout: tze_hud_compositor::ComposerVisualLayoutHandle,
+    notification_reply_visual_layout: tze_hud_compositor::NotificationReplyVisualLayoutHandle,
     /// Portal driver: owns the `PortalHub` and renders its portals on each
     /// `about_to_wait` call.  Wires
     /// `InputProcessor::notify_tile_content_appended` so follow-tail advances
@@ -1714,6 +1715,8 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
         // Reverse channel: read the compositor's per-frame wrapped-line layout for
         // soft-wrap vertical caret movement.
         self.state.composer_visual_layout = Arc::clone(&compositor.composer_visual_layout);
+        self.state.notification_reply_visual_layout =
+            Arc::clone(&compositor.notification_reply_visual_layout);
 
         if let Some(config) = cfg.quiescent_efficiency.clone() {
             self.state.quiescent_efficiency = Some(WindowedQuiescentEfficiencyRunState::new(
@@ -3620,6 +3623,7 @@ impl WindowedRuntime {
             cursor_left_window: false,
             // Placeholder; replaced in resumed() with the compositor's Arc.
             composer_visual_layout: Arc::new(StdMutex::new(None)),
+            notification_reply_visual_layout: Arc::new(StdMutex::new(None)),
             portal_projection_driver,
             capture_inbox,
             pending_keyboard_events: VecDeque::new(),

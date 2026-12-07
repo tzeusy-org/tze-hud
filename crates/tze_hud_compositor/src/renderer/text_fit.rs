@@ -147,13 +147,16 @@ impl tze_hud_scene::TextFit for TextFitMeasurer {
             scene.display_area.width,
             scene.display_area.height,
         );
+        let usable_h =
+            (super::stack_display_bottom_in(&state.layout, &stack, scene.display_area.height) - zy)
+                .max(1.0);
         let slots = Compositor::zone_slot_layout_with_tokens(
             &zone_tokens,
             scene,
             zone,
             &stack.publishes,
             policy,
-            (zw, zh),
+            (zw, zh, usable_h),
             &state.cards,
         );
         let Some((_, card)) = slots

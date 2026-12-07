@@ -370,7 +370,8 @@ impl super::Compositor {
                 ContentionPolicy::Stack { .. } => {
                     // Slot geometry is computed once by zone_slot_layout and shared
                     // with render_zone_content / collect_all_rounded_rect_cmds.
-                    let layout = self.zone_slot_layout(scene, zone_name, publishes, policy, zh, zw);
+                    let layout =
+                        self.zone_slot_layout_for_stack(scene, &stack, policy, (zy, zw, zh), sh);
                     // Cards and alert banners take every size and colour from
                     // their `NotificationStyle`.
                     let style = NotificationStyle::for_zone(zone_name, zone_tokens, policy);
@@ -571,28 +572,41 @@ impl super::Compositor {
                                 }
 
                                 let action_layout = self.notification_action_layout(
-                                    scene, zone_name, record, policy, card.width,
+                                    scene,
+                                    zone_name,
+                                    record,
+                                    policy,
+                                    card.width,
+                                    layout.reply_height(record.publication_id),
                                 );
                                 let (label_size, label_weight) =
                                     (style.action_label.size, style.action_label.weight);
                                 let action_bounds =
                                     action_layout.bounds(card.x, card.y, card.width, card.height);
+                                let has_preedit = scene
+                                    .overlay
+                                    .notification_reply_preedit
+                                    .as_ref()
+                                    .is_some_and(|(t, _)| !t.is_empty());
                                 if let Some((field, draft)) = action_layout
                                     .reply_bounds(card, &action_bounds)
                                     .zip(scene.overlay.notification_reply.as_ref())
-                                    .filter(|(_, draft)| !draft.text.is_empty())
+                                    .filter(|(_, draft)| !draft.text.is_empty() || has_preedit)
                                 {
-                                    let style = super::notification_reply::reply_style(zone_tokens);
-                                    let geometry = super::notification_reply::line_geometry(
-                                        &mut self.notification_layouts.borrow_mut(),
-                                        field,
-                                        draft,
-                                        &style,
-                                        zone_tokens,
-                                    );
+                                    let mut cache = self.notification_layouts.borrow_mut();
+                                    let (r_style, geometry) =
+                                        super::notification_reply::resolve_reply_geometry(
+                                            &mut cache,
+                                            scene,
+                                            zone_name,
+                                            zone_tokens,
+                                            policy,
+                                            field,
+                                            draft,
+                                        );
                                     items.push(geometry.text_item(
                                         draft,
-                                        &style,
+                                        &r_style,
                                         effective_opacity,
                                     ));
                                 }

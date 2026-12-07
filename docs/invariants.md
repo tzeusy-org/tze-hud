@@ -159,7 +159,9 @@ host and at most 2048 supplied UTF-8 bytes. Copy text requires 1 through
 2048 UTF-8 bytes without NUL. All action kinds share the four-action
 admission cap.
 
-Each card can open one typed reply field. Only a submitted line reaches the
+Each card can open one typed reply field, which soft-wraps across up to four
+visible rows locally while preserving single-paragraph submission with no
+embedded line breaks. Only a submitted reply reaches the
 publisher FIFO, with its callback id and committed text. A claimed wait consumes
 the reply after encoding, as for a fixed action. Resident-origin replies use
 the authenticated agent's unscoped MCP namespace. Scoped MCP replies stay with

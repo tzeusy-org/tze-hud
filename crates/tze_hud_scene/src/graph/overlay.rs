@@ -208,6 +208,10 @@ pub struct RuntimeOverlayState {
     /// The open reply field. This local presentation never enters snapshots.
     #[serde(skip, default)]
     pub notification_reply: Option<NotificationReplyView>,
+    #[serde(skip, default)]
+    pub notification_reply_preedit: Option<(String, Option<(usize, usize)>)>,
+    #[serde(skip, default)]
+    pub notification_reply_scroll_row: Option<usize>,
     /// The card whose reply field a press held past its deadline opened.
     /// That field keeps the card even while empty (docs/invariants.md §1:
     /// the press's own activation is accepted) until it closes.
@@ -462,6 +466,13 @@ pub struct RuntimeOverlayState {
 }
 
 impl RuntimeOverlayState {
+    pub(super) fn clear_notification_reply(&mut self) {
+        self.notification_reply = None;
+        self.notification_reply_press_opened = None;
+        self.notification_reply_preedit = None;
+        self.notification_reply_scroll_row = None;
+    }
+
     pub(super) fn notification_reply_holding_expiry(&self) -> Option<SceneId> {
         self.notification_reply
             .as_ref()
@@ -673,7 +684,6 @@ impl SceneGraph {
     ) -> Result<(), ValidationError> {
         let lease_id = self.portal_tile_lease_checked(tile_id, agent_namespace)?;
         self.require_active_lease(lease_id)?;
-        self.require_active_lease(lease_id)?;
         self.set_tile_lifecycle_accent(tile_id, accent)
     }
 
@@ -706,7 +716,6 @@ impl SceneGraph {
         agent_namespace: &str,
     ) -> Result<(), ValidationError> {
         let lease_id = self.portal_tile_lease_checked(tile_id, agent_namespace)?;
-        self.require_active_lease(lease_id)?;
         self.require_active_lease(lease_id)?;
         self.clear_tile_lifecycle_accent(tile_id);
         Ok(())
@@ -783,7 +792,6 @@ impl SceneGraph {
         agent_namespace: &str,
     ) -> Result<(), ValidationError> {
         let lease_id = self.portal_tile_lease_checked(tile_id, agent_namespace)?;
-        self.require_active_lease(lease_id)?;
         self.require_active_lease(lease_id)?;
         self.set_tile_composer_interaction(tile_id, region)
     }

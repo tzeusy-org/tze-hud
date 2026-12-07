@@ -2634,19 +2634,44 @@ def pairing_card_copy(run: Run) -> None:
 
 
 def scenario_card_reply(run: Run) -> None:
-    """R11.2 S1: the on-card reply field sends the typed line once."""
-    key, action, text = "gesture-card-reply", "use-database", "use the staging DB"
+    """R11.2 S1 + hud-ljhku.18: wrapped reply grows 1->4 rows, caps at 4, submits once."""
+    key, action = "gesture-card-reply", "use-database"
+    part1 = "use the staging DB "
+    part2 = "and verify every migration runs cleanly across all four shards before promoting traffic "
+    part3 = "with rollback checkpoints enabled for every replica and zero dropped writes during cutover"
+    full_text = part1 + part2 + part3
     open_card(run, key, actions=[{"label": "Other…", "reply": action}])
     run.click(f"zone:notification-area/{key}/0")
-    run.expect("inline reply field is drawn", lambda st: (
+    opened = run.expect("inline reply field is drawn", lambda st: (
         (card := notification_entry(st, key)) and card.get("reply_field")
     ))
-    run.type(text)
+    card0 = notification_entry(opened, key)
+    h1 = card0["reply_field"]["h"]
+    btn_y = card0["actions"][0]["rect"]["y"]
+    run.type(part1)
+    run.type(part2)
+    grown = run.expect("wrapped reply grows while Reply button stays put", lambda st: (
+        (card := notification_entry(st, key))
+        and (rf := card.get("reply_field"))
+        and rf["h"] > h1 + 8.0
+        and abs(card["actions"][0]["rect"]["y"] - btn_y) < 1.0
+    ))
+    h_mid = notification_entry(grown, key)["reply_field"]["h"]
+    run.type(part3)
+    capped = run.expect("wrapped reply caps at 4 visible rows", lambda st: (
+        (card := notification_entry(st, key))
+        and (rf := card.get("reply_field"))
+        and rf["h"] >= h_mid
+        and rf["h"] <= h1 * 4.0 + 1.0
+        and abs(card["actions"][0]["rect"]["y"] - btn_y) < 1.0
+    ))
+    h_cap = notification_entry(capped, key)["reply_field"]["h"]
+    run.step(f"ok card reply wrapped height {h1:.1f} -> {h_mid:.1f} -> {h_cap:.1f} px")
     if items := run.inputs():
         raise ScenarioFailed("typing does not publish draft text", {"items": items})
     run.snapshot("card-reply.draft")
     run.key("Return")
-    take_card_answer(run, key, action, reply_text=text)
+    take_card_answer(run, key, action, reply_text=full_text)
 
 
 def scenario_card_reveal(run: Run) -> None:

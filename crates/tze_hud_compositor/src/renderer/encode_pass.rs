@@ -412,7 +412,8 @@ impl super::Compositor {
                 ContentionPolicy::Stack { .. } => {
                     // Slot geometry is computed once by zone_slot_layout and shared
                     // with collect_text_items / render_zone_content.
-                    let layout = self.zone_slot_layout(scene, zone_name, publishes, policy, h, w);
+                    let layout =
+                        self.zone_slot_layout_for_stack(scene, &stack, policy, (y, w, h), sh);
                     let style = NotificationStyle::for_zone(zone_name, zone_tokens, policy);
                     for (pub_idx, slot) in layout.iter_visible(Rect::new(x, y, w, h)) {
                         let record = &publishes[pub_idx];
@@ -459,7 +460,12 @@ impl super::Compositor {
                                 .unwrap_or_default()
                         };
                         let action_layout = self.notification_action_layout(
-                            scene, zone_name, record, policy, slot.width,
+                            scene,
+                            zone_name,
+                            record,
+                            policy,
+                            slot.width,
+                            layout.reply_height(record.publication_id),
                         );
                         // Alert banner severity mark: a hairline ring in the
                         // icon column (its glyph is text).
@@ -527,20 +533,20 @@ impl super::Compositor {
                             .reply_bounds(slot, &action_bounds)
                             .zip(scene.overlay.notification_reply.as_ref())
                         {
-                            let style = super::notification_reply::reply_style(zone_tokens);
-                            let geometry = super::notification_reply::line_geometry(
-                                &mut self.notification_layouts.borrow_mut(),
-                                field,
-                                draft,
-                                &style,
-                                zone_tokens,
+                            let mut cache = self.notification_layouts.borrow_mut();
+                            let (r_style, geometry) =
+                                super::notification_reply::resolve_reply_geometry(
+                                    &mut cache,
+                                    scene,
+                                    zone_name,
+                                    zone_tokens,
+                                    policy,
+                                    field,
+                                    draft,
+                                );
+                            out.extend(
+                                self.reply_field_commands(field, &geometry, &r_style, opacity),
                             );
-                            out.extend(self.reply_field_commands(
-                                field,
-                                geometry.caret,
-                                &style,
-                                opacity,
-                            ));
                         }
                         for (index, (action, b)) in payload
                             .actions

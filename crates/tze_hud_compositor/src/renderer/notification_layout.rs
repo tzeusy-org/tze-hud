@@ -33,23 +33,18 @@ pub(super) struct NotificationActionLayout {
     reply: Option<(usize, f32)>,
 }
 impl NotificationActionLayout {
-    pub(super) fn with_reply(
+    pub(super) fn with_reply_height(
         mut self,
         scene: &SceneGraph,
         record: &ZonePublishRecord,
-        tokens: &HashMap<String, String>,
+        field_height: Option<f32>,
     ) -> Self {
         if let Some(reply) = &scene.overlay.notification_reply
             && reply.publication_id == record.publication_id
             && reply.action_index < self.heights.len()
+            && let Some(height) = field_height
         {
-            let composer = super::notification_reply::reply_style(tokens);
-            let line_height =
-                (composer.font_size_px * crate::text::LINE_HEIGHT_MULTIPLIER).max(1.0);
-            self.reply = Some((
-                reply.action_index,
-                line_height + 2.0 * composer.content_inset_px,
-            ));
+            self.reply = Some((reply.action_index, height));
         }
         self
     }
@@ -58,7 +53,7 @@ impl NotificationActionLayout {
         self.reply.map_or(0.0, |(_, height)| height + self.gap)
     }
 
-    fn rows_height(&self) -> f32 {
+    pub(super) fn rows_height(&self) -> f32 {
         if self.stacked {
             self.heights.iter().sum::<f32>()
                 + self.gap * self.heights.len().saturating_sub(1) as f32
@@ -132,11 +127,15 @@ impl NotificationActionLayout {
     pub(super) fn reply_bounds(&self, card: Rect, buttons: &[Rect]) -> Option<Rect> {
         let (index, height) = self.reply?;
         let button = buttons.get(index)?;
+        let max_bottom = (card.y + card.height - self.inset_bottom).max(card.y);
+        let raw_y = button.y + button.height + self.gap;
+        let y = raw_y.min((max_bottom - height).max(card.y));
+        let clamped_h = height.min((max_bottom - y).max(1.0));
         Some(Rect::new(
             card.x + self.inset,
-            button.y + button.height + self.gap,
+            y,
             (card.width - 2.0 * self.inset).max(1.0),
-            height,
+            clamped_h,
         ))
     }
 }
@@ -158,14 +157,19 @@ struct LayoutInputs {
     row_gap: f32,
     padding: f32,
 }
+type ReplyLayoutKey = (String, u32, u32, u32, FontFamily, u16);
+
 #[derive(Default)]
 pub(super) struct NotificationLayoutCache {
     entries: HashMap<(String, SceneId), (LayoutInputs, NotificationActionLayout, bool)>,
     config: Option<crate::fonts::FontConfig>,
     fonts: Option<glyphon::FontSystem>,
-    /// Whether the reply layout came from the rasterizer's fonts, which hold
-    /// the lazily loaded system fallback faces (CJK, emoji).
-    reply_line: Option<(String, f32, tze_hud_input::ComposerVisualLayout, bool)>,
+    /// Cached wrapped reply layouts (up to 2 slots: displayed text + raw draft);
+    /// the bool tracks whether the layout came from the rasterizer's fonts, which
+    /// hold the lazily loaded system fallback faces (CJK, emoji).
+    reply_layouts: Vec<(ReplyLayoutKey, tze_hud_input::ComposerVisualLayout, bool)>,
+    last_reply_pub: Option<SceneId>,
+    pub(super) last_reply_scroll_row: usize,
     pub(super) shapes: u64,
 }
 impl NotificationLayoutCache {
@@ -186,43 +190,55 @@ impl NotificationLayoutCache {
         if self.config.as_ref() != Some(&config) {
             self.entries.clear();
             self.fonts = None;
-            self.reply_line = None;
+            self.reply_layouts.clear();
             self.config = Some(config.clone());
         }
         config
     }
 
-    /// The reply draft's layout. The commit-time prime passes the
+    /// The reply draft's wrapped layout. The commit-time prime passes the
     /// rasterizer's `actual` fonts, so later reads match the drawn glyphs.
-    pub(super) fn reply_line(
+    pub(super) fn reply_layout(
         &mut self,
         tokens: &HashMap<String, String>,
         text: &str,
-        font_size: f32,
+        wrap_width: f32,
+        style: &super::notification_reply::ReplyStyle,
         actual: Option<&mut glyphon::FontSystem>,
     ) -> &tze_hud_input::ComposerVisualLayout {
         self.sync_config(tokens);
-        if self
-            .reply_line
-            .as_ref()
-            .is_none_or(|(content, size, _, from_actual)| {
-                content != text || *size != font_size || (actual.is_some() && !from_actual)
-            })
+        let key: ReplyLayoutKey = (
+            text.to_owned(),
+            wrap_width.to_bits(),
+            style.text.size.to_bits(),
+            style.text.line_height.to_bits(),
+            style.font_family,
+            style.text.weight,
+        );
+        if let Some(pos) = self
+            .reply_layouts
+            .iter()
+            .position(|(k, _, from_actual)| *k == key && (actual.is_none() || *from_actual))
         {
-            let from_actual = actual.is_some();
-            let fonts = match actual {
-                Some(fonts) => fonts,
-                None => self.fallback_fonts(tokens),
-            };
-            let layout = crate::text::measure_editor_line(
-                fonts,
-                text,
-                font_size,
-                crate::text::LINE_HEIGHT_MULTIPLIER,
-            );
-            self.reply_line = Some((text.to_owned(), font_size, layout, from_actual));
+            return &self.reply_layouts[pos].1;
         }
-        &self.reply_line.as_ref().expect("reply layout primed").2
+        let from_actual = actual.is_some();
+        let fonts = actual.unwrap_or_else(|| self.fallback_fonts(tokens));
+        let layout = crate::text::measure_wrapped_editor_layout(
+            fonts,
+            text,
+            Some(wrap_width),
+            style.text.size,
+            style.text.line_height,
+            style.font_family,
+            style.text.weight,
+        );
+        self.reply_layouts.retain(|(k, _, _)| *k != key);
+        if self.reply_layouts.len() >= 2 {
+            self.reply_layouts.remove(0);
+        }
+        self.reply_layouts.push((key, layout, from_actual));
+        &self.reply_layouts.last().expect("reply layout primed").1
     }
     pub(super) fn resolve(
         &mut self,
@@ -383,11 +399,20 @@ impl NotificationLayoutCache {
     /// Forget every layout (a font change alters label widths).
     pub(super) fn invalidate(&mut self) {
         self.entries.clear();
-        self.reply_line = None;
+        self.reply_layouts.clear();
     }
     pub(super) fn retain(&mut self, scene: &tze_hud_scene::graph::SceneGraph) {
-        if scene.overlay.notification_reply.is_none() {
-            self.reply_line = None;
+        let current_pub = scene
+            .overlay
+            .notification_reply
+            .as_ref()
+            .map(|r| r.publication_id);
+        if current_pub != self.last_reply_pub {
+            self.last_reply_pub = current_pub;
+            self.last_reply_scroll_row = 0;
+        }
+        if current_pub.is_none() {
+            self.reply_layouts.clear();
         }
         self.entries.retain(|(zone, id), _| {
             scene

@@ -359,6 +359,7 @@ pub(super) fn make_windowed_keyboard_test_app(
         drag_handle_hover_state: Arc::new(StdMutex::new(None)),
         cursor_left_window: false,
         composer_visual_layout: Arc::new(StdMutex::new(None)),
+        notification_reply_visual_layout: Arc::new(StdMutex::new(None)),
         portal_projection_driver: crate::portal::PortalDriver::new(portals),
         capture_inbox: crate::operator::screenshot::CaptureInbox::detached(),
         pending_keyboard_events: VecDeque::new(),
