@@ -21,8 +21,10 @@ use crate::shell::control_panel::{ControlPanelHandle, PanelEvent, PanelKey};
 pub(super) struct PanelInputState {
     /// The opening observed at the last focus sync, if any.
     visit: Option<NonZeroU64>,
+    /// The resolved panel display window at the last sync (`Some(None)` = primary).
+    window: Option<Option<usize>>,
     /// A matching release clicks only during the visit that handled the press.
-    pressed: Option<(NonZeroU64, PanelHitTarget)>,
+    pub(super) pressed: Option<(NonZeroU64, PanelHitTarget)>,
     /// Right, middle or other buttons that went down over the panel: each
     /// one's release is the panel's too, wherever it lands.
     other_pressed: Vec<winit::event::MouseButton>,
@@ -108,7 +110,7 @@ pub(super) fn panel_key(
 impl WinitApp {
     /// Take the opening and its resolved window together. A missing overlay
     /// falls back to the primary, like other local chrome.
-    fn panel_target(&self) -> Option<(NonZeroU64, Option<usize>, Option<DisplayRect>)> {
+    pub(super) fn panel_target(&self) -> Option<(NonZeroU64, Option<usize>, Option<DisplayRect>)> {
         let panel = self
             .state
             .control_panel
@@ -414,6 +416,14 @@ impl WinitApp {
         )
     }
 
+    fn focus_panel_on_window(&mut self, secondary: Option<usize>) -> bool {
+        self.select_text_input_window(secondary);
+        self.panel_window(secondary).is_none_or(|window| {
+            focus_window_for_text_input(window);
+            window_is_foreground(window)
+        })
+    }
+
     /// Synchronize the latest opening even if a close and reopen landed in
     /// the same winit turn. An unchanged visit costs one atomic load.
     pub(super) fn sync_panel_focus(&mut self) {
@@ -421,6 +431,20 @@ impl WinitApp {
         let observed = self.state.panel_input.visit;
         let latest = panel.and_then(ControlPanelHandle::open_visit);
         if latest == observed {
+            if let Some(visit) = latest {
+                let target_window = self.panel_target().map(|(_, secondary, _)| secondary);
+                if target_window != self.state.panel_input.window {
+                    self.state.panel_input.window = target_window;
+                    self.state.panel_input.pressed = None;
+                    self.state.panel_input.hovered = None;
+                    if let Some(secondary) = target_window {
+                        let focused = self.focus_panel_on_window(secondary);
+                        self.send_panel_event(visit, PanelEvent::WindowFocus(focused));
+                    }
+                    self.push_focus_ring_owner();
+                    self.update_overlay_cursor_hittest();
+                }
+            }
             return;
         }
         let opening = latest.and_then(|_| panel.and_then(ControlPanelHandle::opening));
@@ -434,17 +458,14 @@ impl WinitApp {
             self.state.answer_keyboard.focus = None;
             self.state.input_processor.chrome_feedback_cancel_pending = true;
             let secondary = self.panel_display_target(location.display.as_deref()).0;
-            self.select_text_input_window(secondary);
+            self.state.panel_input.window = Some(secondary);
             // A coalesced reopen keeps the outer origin if HUD already has
             // focus. If an external app is in front now, the focus take
             // records it. Tray visits carry the origin from click time.
             let tray_origin = location
                 .tray
                 .map(|tray| super::lifecycle::tray_focus_return(tray.origin));
-            let focused = self.panel_window(secondary).is_none_or(|window| {
-                focus_window_for_text_input(window);
-                window_is_foreground(window)
-            });
+            let focused = self.focus_panel_on_window(secondary);
             if let Some(origin) = tray_origin {
                 super::lifecycle::redirect_focus_return(origin);
             }
@@ -454,10 +475,13 @@ impl WinitApp {
                 );
             }
             self.send_panel_event(visit, PanelEvent::WindowFocus(focused));
-        } else if self.state.answer_keyboard.focus.is_none()
-            && self.state.answer_keyboard.return_key.is_none()
-        {
-            super::lifecycle::restore_foreground();
+        } else {
+            self.state.panel_input.window = None;
+            if self.state.answer_keyboard.focus.is_none()
+                && self.state.answer_keyboard.return_key.is_none()
+            {
+                super::lifecycle::restore_foreground();
+            }
         }
         self.update_overlay_cursor_hittest();
     }
@@ -2884,5 +2908,130 @@ pub(super) mod panel_task_tests {
 
         panel.send(PanelEvent::Key(PanelKey::Escape));
         wait("closed and resumed", || !panel.is_open() && !paused()).await;
+    }
+
+    /// REQ-safe-mode-single-004, 005, 006: multi-display paused panel captures
+    /// only its own rect on DISPLAY3, leaves DISPLAY1/DISPLAY2 passthrough
+    /// during live token preview, and relocates to primary on DISPLAY3 disconnect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paused_secondary_panel_capture_preview_and_disconnect_fallback() {
+        use crate::question_placement::{DisplayProbe, Foreground, NotificationState};
+        use crate::window::{HitRegion, WindowMode};
+        use crate::windowed::WinitApp;
+        use tze_hud_compositor::{DisplayLayout, DisplayRect, estimate_control_panel_geometry};
+        use tze_hud_scene::types::Rect;
+
+        #[derive(Debug)]
+        struct Probe(&'static str);
+        impl DisplayProbe for Probe {
+            fn foreground(&self) -> Option<Foreground> {
+                Some(Foreground {
+                    display: self.0.into(),
+                    window: 1,
+                })
+            }
+            fn pointer_display(&self) -> Option<String> {
+                None
+            }
+            fn notification_state(&self) -> Option<NotificationState> {
+                None
+            }
+            fn fills_monitor(&self, _: &Foreground) -> bool {
+                false
+            }
+        }
+        let disp = |n: &str, rect, primary| DisplayRect {
+            name: n.into(),
+            rect,
+            primary,
+        };
+        let (d1, d2, d3) = (
+            Rect::new(0.0, 0.0, 1280.0, 720.0),
+            Rect::new(1280.0, 0.0, 1280.0, 720.0),
+            Rect::new(-880.0, 108.0, 880.0, 500.0),
+        );
+        let f = fixture_with_display_probe(
+            default_sections,
+            Arc::new(tze_hud_scene::SystemClock::new()),
+            Arc::new(Probe("DISPLAY3")),
+        );
+        let mk_layout = |ds: Vec<DisplayRect>| DisplayLayout::new(ds, &Default::default());
+        *f.state.placement_layout.lock().unwrap() = mk_layout(vec![
+            disp("DISPLAY1", d1, true),
+            disp("DISPLAY2", d2, false),
+            disp("DISPLAY3", d3, false),
+        ]);
+        let panel = f.panel;
+        let mut app = WinitApp { state: f.state };
+        app.state.effective_mode = WindowMode::Overlay;
+        app.state.control_panel = Some(panel.clone());
+        app.state.hit_regions = vec![
+            HitRegion::new(100.0, 100.0, 200.0, 200.0),
+            HitRegion::new(1380.0, 100.0, 200.0, 200.0),
+        ];
+
+        panel.send(PanelEvent::Chord(ChordRole::Pause));
+        wait("paused on DISPLAY3", || {
+            panel.is_open() && app.state.safe_mode_atomic.load(Ordering::Acquire)
+        })
+        .await;
+        app.sync_panel_focus();
+        app.sync_safe_mode_interaction();
+        assert_eq!(app.panel_display_name().as_deref(), Some("DISPLAY3"));
+
+        let model = panel.current_model().unwrap();
+        let geom =
+            estimate_control_panel_geometry(&Default::default(), &model, d3.width, d3.height);
+        let search = geom
+            .hits
+            .iter()
+            .find(|h| h.target == PanelHitTarget::Search)
+            .unwrap()
+            .rect;
+        panel.set_geometry(panel.open_visit().unwrap(), 1, || geom);
+
+        let cap = |a: &mut WinitApp, x, y| {
+            (a.state.cursor_x, a.state.cursor_y) = (x, y);
+            a.update_overlay_cursor_hittest();
+            a.state.overlay_capturing
+        };
+        assert!(cap(
+            &mut app,
+            d3.x + search.x + search.w * 0.5,
+            d3.y + search.y + search.h * 0.5
+        ));
+        assert!(!cap(&mut app, 150.0, 150.0) && !cap(&mut app, 1450.0, 150.0));
+
+        // Live preview token update while paused keeps DISPLAY2 passthrough and unfocused.
+        app.state
+            .global_tokens
+            .insert("color.primary".into(), "#123456".into());
+        assert!(!cap(&mut app, 1450.0, 150.0));
+        assert_eq!(app.state.keyboard_window, Some(1));
+
+        // Disconnecting DISPLAY3 relocates panel_display to DISPLAY1; DISPLAY2 stays passthrough.
+        *app.state.placement_layout.lock().unwrap() = mk_layout(vec![
+            disp("DISPLAY1", d1, true),
+            disp("DISPLAY2", d2, false),
+        ]);
+        app.sync_panel_focus();
+        assert_eq!(app.panel_display_name().as_deref(), Some("DISPLAY1"));
+        assert_eq!(
+            app.state
+                .surface_ui
+                .lock()
+                .unwrap()
+                .panel_display
+                .as_deref(),
+            Some("DISPLAY1")
+        );
+        assert_eq!(app.state.keyboard_window, None);
+        assert!(!cap(&mut app, 1450.0, 150.0));
+
+        panel.send(PanelEvent::Key(PanelKey::Escape));
+        wait("resumed", || {
+            !panel.is_open() && !app.state.safe_mode_atomic.load(Ordering::Acquire)
+        })
+        .await;
     }
 }

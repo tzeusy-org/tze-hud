@@ -1556,8 +1556,10 @@ The pointer is a hand exactly where a primary press would act on a HUD
 control: card action buttons and the card ×, each portal's × and unread
 badge, OUTPUT links and Copy buttons, and the control panel's chips, tiles,
 steppers, Reset and pressable rows (not its search or text fields). An
-answered card's controls and card controls in safe mode show the arrow, as a
-press there does nothing. Precedence, highest first: an active resize or
+answered card's controls show the arrow; in safe mode all scene HUD surfaces
+(cards, portals, dock, widgets, drag handles, and resize grips) are
+click-through and show the arrow, while only the open control panel on its
+monitor and any active system card show interactive cursors. Precedence, highest first: an active resize or
 drag, a resize grip or edge, a pressable control, a drag handle (open hand;
 a portal × in the header band shows the hand), OUTPUT or composer text
 (I-beam), the arrow. The shape follows controls that appear or leave under a
@@ -1631,9 +1633,13 @@ its default (an override that matches the theme does not) shows Reset:
 clicking it, or Delete on the row (not while typing in a field or the
 search), puts the default back live and removes the key from the config
 file. Visibility, Appearance, Advanced tokens, Input, Diagnostics and the
-Agents answer-window row offer it; ports and widget boxes take a typed value. Clicks outside the
-panel pass through to the desktop. Closing the panel always resumes
-agents. While paused, the pause tile and row turn caution-colored.
+Agents answer-window row offer it; ports and widget boxes take a typed value.
+Safe mode pauses agents globally while dimming only the control panel's monitor;
+other monitors stay undimmed and click-through (any live preview from the panel
+updates there without dimming or taking focus), and pausing without an open
+panel dims and captures no monitor. Clicks outside the panel pass through to the
+desktop. Closing the panel always resumes agents. While paused, the pause tile
+and row turn caution-colored.
 
 Value fields edit locally. Clicking a field or pressing Enter on a field result
 selects its current value; typing replaces the selection. Left/Right move by
@@ -2038,7 +2044,7 @@ color overrides still take precedence.
 | State | `state.hover.opacity`, `state.pressed.opacity`, `focus.ring.width`, `focus.ring.offset` |
 | Notification card | `color.notification.container[.low]`, `color.notification[.caution\|.error].outline`, `color.on_notification.{variant,caution,error}`, `opacity.notification`, `shape.notification`, `space.notification`, `type.notification.{title,body}.{size,line_height,weight}` |
 | Alert banner | `color.alert.container`, `color.alert.{caution,error}.container`, `color.alert.outline`, `color.on_alert[.variant\|.error]`, `color.severity.{info,warning,critical}` (the severity mark), `opacity.alert`, `shape.alert`, `space.alert.{margin,horizontal,vertical}`, `type.alert.{title,body}.{size,line_height,weight}` |
-| Safe mode | `safe_mode.overlay.color` (the full-display dim), `safe_mode.banner.color` and `safe_mode.banner.height_px` (the top bar, dp). A theme may set them; `[design_tokens]` cannot. Every built-in theme keeps the canonical dim and amber bar |
+| Safe mode | `safe_mode.overlay.color` (the full-display dim), `safe_mode.banner.color` and `safe_mode.banner.height_px` (the top bar, dp). They style the safe-mode overlay drawn on the control panel's display when panel chrome is omitted (such as `/admin/screenshot`) and do not dim non-panel displays. A theme may set them; `[design_tokens]` cannot. Every built-in theme keeps the canonical dim and amber bar |
 | Gauge ring | `gauge.{width,height,edge.*,ring.*,caption.y,hover.delay_ms}`, `type.gauge.readout.size` (centred percent; family and weight follow `type.readout`) |
 | Progress card | `progress.{width,height,edge.*,content.x,text.y,label.width,track.*,readout.*,hover.delay_ms}`, `type.label.m`, `type.readout.family` |
 | Status pill | `status.{width,height,pill.*,edge.*,marker.*,name.x,text.*,separator.*,reason.*,tooltip.*,hover.*}`, `type.body.m`, `type.label.m` |

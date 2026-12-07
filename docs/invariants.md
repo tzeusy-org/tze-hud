@@ -640,6 +640,18 @@ Terminal lease cleanup still removes its queued publications during pause,
 including revocation at the maximum suspension bound. Other owners' queued
 publications survive.
 
+Safe mode pauses agents, leases, TTLs, and widget countdown/elapsed clocks
+globally across all displays, but its visual dimming and pointer capture apply
+only to the open control panel's display (the panel's own scrim in live frames;
+the safe-mode overlay when the panel is omitted from `/admin/screenshot`). Every
+other display stays undimmed and click-through while paused: existing HUD
+surfaces remain visible in their last state without intercepting pointer, wheel,
+or focus events, and live previews triggered from the control panel render on
+their target displays without dimming them or stealing desktop focus. When safe
+mode is active without an open control panel (`panel_display == None`), no
+display is dimmed or scene-captured; standalone runtime system cards keep their
+own layering above content.
+
 - `tze_hud_runtime` [`test_ttl_excluded_during_suspension`](../crates/tze_hud_runtime/src/shell/safe_mode.rs),
   [`test_lease_identity_preserved_across_suspend_resume`](../crates/tze_hud_runtime/src/shell/safe_mode.rs),
   [`portal_liveness_paused_during_safe_mode`](../crates/tze_hud_runtime/src/windowed/panel_input.rs)

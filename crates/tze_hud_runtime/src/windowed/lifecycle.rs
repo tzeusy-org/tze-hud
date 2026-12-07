@@ -2686,6 +2686,48 @@ impl WinitApp {
         }
     }
 
+    /// Disarm in-flight scene gestures and hover when safe mode starts so
+    /// non-panel displays become click-through immediately.
+    pub(super) fn sync_safe_mode_interaction(&mut self) {
+        let paused = self.is_safe_mode_active();
+        if std::mem::replace(&mut self.state.safe_mode_was_active, paused) || !paused {
+            return;
+        }
+        let s = &mut self.state;
+        let ids: Vec<_> = s
+            .input_processor
+            .drag_states
+            .drain()
+            .map(|(_, d)| d.element_id)
+            .collect();
+        s.primary_drag_gesture = None;
+        s.portal_resize_states.clear();
+        s.input_processor.output_reading.cancel_press();
+        s.reading_cursor = None;
+        s.pending_pointer_move = false;
+        s.pending_pointer_buttons.clear();
+        s.notification_reveal.hover = None;
+        s.notification_reveal.pending = None;
+        s.widget_hover_trackers
+            .values_mut()
+            .for_each(|t| t.hover_started_at = None);
+        if !ids.is_empty()
+            && let Ok(shared) = s.shared_state.try_lock()
+            && let Ok(mut scene) = shared.scene.try_lock()
+        {
+            ids.into_iter().for_each(|id| scene.clear_drag_active(id));
+        }
+        if s.panel_input.pressed.is_none() && s.system_card_input.press.is_none() {
+            s.left_button_down = false;
+            s.press_window = None;
+            end_os_mouse_capture();
+        }
+        self.cancel_chrome_feedback();
+        self.invalidate_dock_cursor();
+        self.update_overlay_cursor_hittest();
+        self.update_portal_cursor_icon();
+    }
+
     /// Route a delivered mouse edge through the reveal panel, panel ownership
     /// and native chrome authorization before ordinary scene input.
     pub(super) fn handle_mouse_button(
@@ -2695,8 +2737,10 @@ impl WinitApp {
         window_id: winit::window::WindowId,
         secondary: Option<usize>,
     ) {
+        let paused = self.is_safe_mode_active();
         // The reveal panel swallows its own clicks.
-        let revealed = self.notification_reveal_panel_under_cursor().is_some()
+        let revealed = !paused
+            && self.notification_reveal_panel_under_cursor().is_some()
             && (pressed || !self.state.left_button_down);
         if button == winit::event::MouseButton::Left {
             // Every delivered left edge owes its native receipt, including
@@ -2708,6 +2752,7 @@ impl WinitApp {
             if self.system_card_button(button, pressed, secondary)
                 || revealed
                 || self.panel_left_button(pressed, secondary)
+                || paused
             {
                 return;
             }
@@ -2717,6 +2762,7 @@ impl WinitApp {
         } else if !self.system_card_button(button, pressed, secondary)
             && !revealed
             && !self.panel_other_button(button, pressed, secondary)
+            && !paused
             && button == winit::event::MouseButton::Right
             && !pressed
         {

@@ -741,3 +741,87 @@ async fn panel_follows_each_theme_and_survives_invisible_text() {
     ])));
     assert!(yellow != classic, "a readable override is drawn as given");
 }
+
+/// REQ-safe-mode-single-002/003: safe mode dims only the open panel's display
+/// across three monitors (live scrim + admin screenshot overlay) and dims none
+/// when no panel is open.
+#[tokio::test]
+async fn safe_mode_dims_only_open_panel_display_across_three_monitors() {
+    let (w, h) = (320, 200);
+    let (mut c, p_surf) = require_gpu!(make_compositor_and_surface(w, h).await);
+    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    c.init_text_renderer(fmt);
+    let ft = |x, primary| crate::FrameTarget {
+        x,
+        y: 0.0,
+        width: w,
+        height: h,
+        primary,
+    };
+    let (p, a, b) = (
+        ft(0.0, true),
+        ft(w as f32, false),
+        ft((w * 2) as f32, false),
+    );
+    let (a_surf, b_surf) = (
+        HeadlessSurface::new(&c.device, w, h),
+        HeadlessSurface::new(&c.device, w, h),
+    );
+    let dr = |name: &str, primary, x| crate::DisplayRect {
+        name: name.into(),
+        primary,
+        rect: Rect::new(x, 0.0, w as f32, h as f32),
+    };
+    c.set_display_layout(crate::DisplayLayout::new(
+        vec![
+            dr("DISPLAY1", true, 0.0),
+            dr("DISPLAY2", false, a.x),
+            dr("DISPLAY3", false, b.x),
+        ],
+        &Default::default(),
+    ));
+    let mut scene = red_scene((w * 3) as f32, h as f32);
+    c.prime_markdown_cache(&scene);
+    c.prime_truncation_cache(&scene);
+    c.render_frame_headless(&mut scene, &p_surf);
+    c.portal_tile_anim_states.clear();
+
+    let draw = |c: &mut Compositor,
+                bld: &super::super::frame::WindowedFrameBuild,
+                t,
+                s: &HeadlessSurface| {
+        assert!(c.present_windowed_frame_to(bld, t, s).gpu_submitted);
+        let mut enc = c.device.create_command_encoder(&Default::default());
+        s.copy_to_buffer(&mut enc);
+        c.queue.submit([enc.finish()]);
+        s.read_pixels(&c.device)
+    };
+    let base = c.build_windowed_frame(&mut scene, w, h);
+    let (bp, ba, bb) = (
+        draw(&mut c, &base, &p, &p_surf),
+        draw(&mut c, &base, &a, &a_surf),
+        draw(&mut c, &base, &b, &b_surf),
+    );
+    let sig_b = c.frame_signature(&base, &b);
+
+    c.set_safe_mode_overlay(true);
+    c.set_control_panel_on_display(Some(panel()), Some("DISPLAY2".into()));
+    let paused = c.build_windowed_frame(&mut scene, w, h);
+    assert_eq!(draw(&mut c, &paused, &p, &p_surf), bp);
+    assert_ne!(draw(&mut c, &paused, &a, &a_surf), ba);
+    assert_eq!(draw(&mut c, &paused, &b, &b_surf), bb);
+    assert_eq!(c.frame_signature(&paused, &b), sig_b);
+
+    assert_eq!(c.capture_windowed_frame(&paused, &p, fmt).unwrap().rgba, bp);
+    assert_eq!(c.capture_windowed_frame(&paused, &b, fmt).unwrap().rgba, bb);
+    let cap_a = c.capture_windowed_frame(&paused, &a, fmt).unwrap();
+    let top = crate::test_pixels::pixel_at(&cap_a.rgba, w, w / 2, 1);
+    let mid = crate::test_pixels::pixel_at(&cap_a.rgba, w, w / 2, h / 2);
+    assert!(top[0] > 150 && top[1] > 80 && !is_red(mid) && mid[0] < 160);
+
+    c.set_control_panel(None);
+    let none = c.build_windowed_frame(&mut scene, w, h);
+    assert_eq!(draw(&mut c, &none, &p, &p_surf), bp);
+    assert_eq!(draw(&mut c, &none, &a, &a_surf), ba);
+    assert_eq!(draw(&mut c, &none, &b, &b_surf), bb);
+}

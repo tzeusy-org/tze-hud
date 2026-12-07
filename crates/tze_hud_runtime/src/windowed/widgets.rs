@@ -541,6 +541,12 @@ impl WinitApp {
         if self.state.widget_hover_trackers.is_empty() {
             return;
         }
+        if self.is_safe_mode_active() {
+            for tracker in self.state.widget_hover_trackers.values_mut() {
+                tracker.hover_started_at = None;
+            }
+            return;
+        }
         let mutations = tick_hover_trackers(
             &mut self.state.widget_hover_trackers,
             self.state.cursor_x,

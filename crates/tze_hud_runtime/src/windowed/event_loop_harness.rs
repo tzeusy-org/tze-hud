@@ -109,6 +109,7 @@ impl WindowedRuntimeState {
             _runtime_widget_store: None,
             shared_state,
             safe_mode_atomic,
+            safe_mode_was_active: false,
             active_tab_mirror,
             chrome_state: Arc::new(std::sync::RwLock::new(crate::shell::ChromeState::new())),
             system_card: crate::shell::system_card::SystemCardHandle::default(),

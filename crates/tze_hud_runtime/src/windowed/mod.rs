@@ -320,6 +320,7 @@ struct WindowedRuntimeState {
     /// Writers (`shell::safe_mode::enter_safe_mode` / `exit_safe_mode`) store
     /// it under the `SharedState` mutex with `Ordering::Release`.
     safe_mode_atomic: Arc<std::sync::atomic::AtomicBool>,
+    safe_mode_was_active: bool,
     /// Lock-free mirror of `scene.active_tab` for the winit event thread.
     ///
     /// Cloned from `SharedState.active_tab_mirror` at construction.  The
@@ -1146,6 +1147,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
             return;
         }
         self.sync_panel_focus();
+        self.sync_safe_mode_interaction();
         self.sync_notification_reply();
         self.sync_answer_focus();
         self.sync_design_tokens();
@@ -2606,12 +2608,16 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 self.state.cursor_y = y;
                 self.state.cursor_window = Some(window_id);
                 self.state.cursor_left_window = false;
-                if own_window {
+                let paused = self.is_safe_mode_active();
+                if own_window && !paused {
                     self.observe_dock_cursor((x, y), window_id);
                 }
-                if self.system_card_pointer_moved(secondary) || self.panel_pointer_moved(secondary)
+                if self.system_card_pointer_moved(secondary)
+                    || self.panel_pointer_moved(secondary)
+                    || paused
                 {
                     self.update_overlay_cursor_hittest();
+                    self.update_portal_cursor_icon();
                     return;
                 }
 
@@ -2679,7 +2685,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                     }
                     _ => step.to_px(delta_y, tze_hud_input::WHEEL_LINE_PX, 0.0),
                 };
-                if self.panel_wheel(panel_dy, secondary) {
+                if self.panel_wheel(panel_dy, secondary) || self.is_safe_mode_active() {
                     return;
                 }
                 self.enqueue_scroll_event(delta_x, delta_y, step);
@@ -3512,6 +3518,7 @@ impl WindowedRuntime {
             _runtime_widget_store: runtime_widget_store,
             shared_state,
             safe_mode_atomic,
+            safe_mode_was_active: false,
             active_tab_mirror,
             chrome_state,
             system_card,

@@ -61,6 +61,7 @@ impl PauseControl {
                 "control panel: agents paused (safe mode entered)"
             );
             if result.entered {
+                self.main_work.notify();
                 self.render_wake.notify();
             }
         } else {
