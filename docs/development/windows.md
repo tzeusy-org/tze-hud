@@ -211,8 +211,9 @@ prints redacted discovery information without launching another window.
   asleep or occluded is retried on a backoff (100 ms doubling to 2 s), so it
   does not keep the HUD rendering.
   Tiles, portals and widgets stay on the primary. Plugging, unplugging or
-  rescaling a monitor opens or closes its window; no restart needed (changing
-  `[displays]` itself does need one). The overlays are not resizable or
+  rescaling a monitor opens or closes its window; no restart needed (editing
+  `[displays]` in the config file needs a restart, while the control panel's
+  Layout card applies zone-to-monitor changes live). The overlays are not resizable or
   maximizable, so Windows cannot re-maximize them; if it still moves or
   resizes one during the change, each one, the primary included, is pinned
   back to its monitor's bounds afterwards (at most 5 times per 10 s if Windows keeps
