@@ -1537,3 +1537,190 @@ fn dock_roster_collapse_settle_summary_and_session_hue() {
         Some(3)
     );
 }
+
+#[test]
+fn dock_roster_hook_marks_precedence_blocked_expand_same_state_noop_and_done_expiry() {
+    use crate::dock::{
+        DockBlockedReason, DockPointer, DockReportedState, DockRosterMode, DockRowMark,
+        ROSTER_DONE_EXPIRY_US,
+    };
+    use crate::scope::scoped_namespace;
+    use crate::types::{
+        ContentionPolicy, GeometryPolicy, LayerAttachment, NotificationAction, NotificationPayload,
+        RenderingPolicy, ZoneContent, ZoneDefinition, ZoneMediaType,
+    };
+
+    let (mut scene, clock) = setup(4);
+    scene.register_zone(ZoneDefinition {
+        id: crate::SceneId::new(),
+        name: "notification-area".into(),
+        description: String::new(),
+        geometry_policy: GeometryPolicy::Relative {
+            x_pct: 0.6,
+            y_pct: 0.0,
+            width_pct: 0.35,
+            height_pct: 0.3,
+        },
+        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
+        rendering_policy: RenderingPolicy::default(),
+        contention_policy: ContentionPolicy::Stack { max_depth: 4 },
+        max_publishers: 8,
+        auto_clear_ms: None,
+        layer_attachment: LayerAttachment::Chrome,
+        ephemeral: false,
+    });
+    let proj = named_projection(&scene, 1080.0);
+    let display = proj.layout.display;
+    place(&mut scene, Some(proj));
+    assert!(scene.set_dock_roster_mode(DockRosterMode::Collapsed));
+
+    let widget_ns = scoped_namespace("claude", "w");
+    let a = scoped_namespace("claude", "a");
+    let b = scoped_namespace("claude", "b");
+    for (ns, label) in [(&widget_ns, "wid"), (&a, "alpha"), (&b, "beta")] {
+        scene.register_scope(
+            ns,
+            None,
+            Some(crate::scope::SessionLabel {
+                caption: label.into(),
+                window_token: None,
+            }),
+            None,
+        );
+    }
+    scene
+        .publish_to_dock(PROGRESS, level(0.5), &widget_ns, None, 0, 0)
+        .unwrap();
+    scene.certify_dock_passive_column("DOCK", display);
+    let col = scene.dock_passive_column().unwrap().clone();
+    col.observe(DockPointer::Outside);
+
+    let mark_of = |s: &SceneGraph, ns: &str| {
+        s.dock_roster_view()
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|r| r.namespace == ns)
+            .and_then(|r| r.mark)
+    };
+
+    // Widget row turning blocked does NOT expand the collapsed roster (only folded rows do).
+    assert!(scene.set_scope_presence(
+        &widget_ns,
+        DockReportedState::Blocked(DockBlockedReason::Input),
+        1_000
+    ));
+    assert_eq!(
+        mark_of(&scene, &widget_ns),
+        Some(DockRowMark::Blocked(DockBlockedReason::Input))
+    );
+    assert!(!scene.dock_roster_view().unwrap().expanded);
+
+    // R10.11 S1 & S5: working -> Working mark, roster stays collapsed; duplicate same state is a no-op.
+    assert!(scene.set_scope_presence(&a, DockReportedState::Working, 1_000));
+    assert_eq!(mark_of(&scene, &a), Some(DockRowMark::Working));
+    assert!(!scene.dock_roster_view().unwrap().expanded);
+    let version_before_dup = scene.version;
+    assert!(!scene.set_scope_presence(&a, DockReportedState::Working, 2_000));
+    assert_eq!(scene.version, version_before_dup);
+
+    // R10.11 S1: folded caption-only row turning blocked expands collapsed roster in same frame.
+    assert!(scene.set_scope_presence(
+        &a,
+        DockReportedState::Blocked(DockBlockedReason::Permission),
+        2_000
+    ));
+    let view = scene.dock_roster_view().unwrap();
+    assert!(view.expanded, "folded blocked row must expand roster");
+    assert_eq!(
+        mark_of(&scene, &a),
+        Some(DockRowMark::Blocked(DockBlockedReason::Permission))
+    );
+    assert!(mark_of(&scene, &a).unwrap().is_amber());
+
+    // R10.11 S3: precedence — waiting overrides blocked in the mark slot; once card clears, blocked returns.
+    let card = ZoneContent::Notification(NotificationPayload {
+        text: "Approve?".into(),
+        actions: vec![NotificationAction {
+            label: "Yes".into(),
+            callback_id: Some("yes".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    scene
+        .publish_to_zone("notification-area", card, &a, Some("q".into()), None, None)
+        .unwrap();
+    let row_both = scene
+        .dock_roster_view()
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|r| r.namespace == a)
+        .unwrap();
+    assert_eq!(row_both.mark, Some(DockRowMark::Waiting));
+    assert_eq!(
+        row_both.reported.map(|p| p.state),
+        Some(DockReportedState::Blocked(DockBlockedReason::Permission))
+    );
+    scene
+        .clear_zone_for_publisher("notification-area", &a)
+        .unwrap();
+    assert_eq!(
+        mark_of(&scene, &a),
+        Some(DockRowMark::Blocked(DockBlockedReason::Permission))
+    );
+
+    // R10.11 S2: done is never amber, settles collapse after 3 s, and clears 10 min after since via one wake.
+    assert!(scene.set_scope_presence(&a, DockReportedState::Done, 3_000));
+    assert_eq!(mark_of(&scene, &a), Some(DockRowMark::Done));
+    assert!(!mark_of(&scene, &a).unwrap().is_amber());
+    let done_due = scene
+        .next_dock_roster_done_due_us()
+        .expect("done schedules one expiry deadline");
+    assert_eq!(done_due, scene.now_monotonic_us() + ROSTER_DONE_EXPIRY_US);
+    // Clearing blocked starts the 3 s collapse settle timer.
+    assert!(!scene.reconcile_dock_roster_collapse(true));
+    clock.advance(3_000);
+    assert!(scene.reconcile_dock_roster_collapse(true));
+    assert!(!scene.dock_roster_view().unwrap().expanded);
+
+    // Still Done 1 ms before 10 min (599,999 ms total since Done), then clears at exact 10 min.
+    clock.advance(596_999);
+    assert!(!scene.expire_dock_roster_done());
+    assert_eq!(mark_of(&scene, &a), Some(DockRowMark::Done));
+    clock.advance(1);
+    assert!(scene.expire_dock_roster_done());
+    assert_eq!(mark_of(&scene, &a), None);
+    assert_eq!(scene.next_dock_roster_done_due_us(), None);
+
+    // Next state before 10 min clears the pending Done deadline immediately.
+    assert!(scene.set_scope_presence(&b, DockReportedState::Done, 603_000));
+    assert!(scene.next_dock_roster_done_due_us().is_some());
+    assert!(scene.set_scope_presence(&b, DockReportedState::Working, 604_000));
+    assert_eq!(mark_of(&scene, &b), Some(DockRowMark::Working));
+    assert_eq!(scene.next_dock_roster_done_due_us(), None);
+
+    // R10.11 S4: releasing scope removes its mark; re-registered scope starts with no mark.
+    scene.release_scope(&b);
+    let b2 = scoped_namespace("claude", "b2");
+    scene.register_scope(
+        &b2,
+        None,
+        Some(crate::scope::SessionLabel {
+            caption: "beta".into(),
+            window_token: None,
+        }),
+        None,
+    );
+    assert_eq!(mark_of(&scene, &b2), None);
+
+    // When roster is Off, set_scope_presence records state without bumping scene.version,
+    // and toggling roster back on displays the recorded mark immediately.
+    assert!(scene.set_dock_roster_mode(DockRosterMode::Off));
+    let version_off = scene.version;
+    assert!(!scene.set_scope_presence(&b2, DockReportedState::Working, 605_000));
+    assert_eq!(scene.version, version_off);
+    assert!(scene.set_dock_roster_mode(DockRosterMode::Expanded));
+    assert_eq!(mark_of(&scene, &b2), Some(DockRowMark::Working));
+}

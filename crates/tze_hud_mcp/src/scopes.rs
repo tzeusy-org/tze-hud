@@ -73,6 +73,14 @@ impl Scope {
     pub fn last_call_ms_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.last_call_ms)
     }
+
+    /// Current reported session state while the scope is live.
+    pub(crate) fn current_presence(&self) -> Option<ScopePresence> {
+        if self.is_released() {
+            return None;
+        }
+        *self.presence.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 /// A live scope as `/admin/status` reports it.
@@ -141,9 +149,13 @@ impl Scopes {
             .fetch_max(self.clock.now_millis(), Ordering::Relaxed);
     }
 
-    pub(crate) fn report_presence(&self, scope: &Scope, params: &serde_json::Value) {
+    pub(crate) fn report_presence(
+        &self,
+        scope: &Scope,
+        params: &serde_json::Value,
+    ) -> Option<ScopePresence> {
         if scope.parent.is_some() {
-            return;
+            return None;
         }
         let (state, reason) = match (
             params.get("state").and_then(serde_json::Value::as_str),
@@ -155,20 +167,23 @@ impl Scopes {
                 Some("question") => ("blocked", Some("question")),
                 Some("permission") => ("blocked", Some("permission")),
                 Some("input") => ("blocked", Some("input")),
-                _ => return,
+                _ => return None,
             },
-            _ => return,
+            _ => return None,
         };
         let mut current = scope.presence.lock().unwrap_or_else(|p| p.into_inner());
         if !scope.is_released()
             && !current.is_some_and(|presence| presence.state == state && presence.reason == reason)
         {
-            *current = Some(ScopePresence {
+            let next = ScopePresence {
                 state,
                 reason,
                 since_ms: self.clock.now_millis(),
-            });
+            };
+            *current = Some(next);
+            return Some(next);
         }
+        None
     }
 
     /// Open an ordinary scope with a sanitized, de-duplicated label.

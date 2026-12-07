@@ -3304,13 +3304,16 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
     // R10.7 S7: live change of color.caution updates waiting dot without restart.
     token_map.insert("color.caution".into(), "#00FF66".into());
     token_map.insert("color.session.1".into(), "#0088FF".into());
-    gpu.compositor.set_token_map(token_map);
+    gpu.compositor.set_token_map(token_map.clone());
     let (_, retokened) = render(&mut gpu, &mut scene);
     let px2 = &retokened[(dot_center.1 * 640 + dot_center.0) * 4..][..4];
     assert!(
         px2[0] < 30 && px2[1] > 230 && px2[2] > 70 && px2[3] > 230,
         "updated caution dot {px2:?}"
     );
+    // Restore canonical amber #FFAA00 for the hook-fed mark glyph checks below.
+    token_map.insert("color.caution".into(), "#FFAA00".into());
+    gpu.compositor.set_token_map(token_map);
 
     // R10.9 S1 & R10.10 S6: hovering A paints trailing × at close_rect, and session_hue = true
     // paints a 3 dp color.session.1 swatch inside A's caption (absent when false).
@@ -3337,10 +3340,86 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
     assert!(scene.set_dock_hovered_row(None));
     assert!(scene.set_dock_session_hue(false));
 
-    // R10.10 S1: collapsed mode draws summary line "2 sessions · 1 unread" when no folded row waits.
+    // R10.11 S1–S2: render ring-caution (blocked), ring-secondary (working), and
+    // check-secondary (done, never caution-coloured) in the mark slot.
+    let c = scoped_namespace("claude", "c");
+    reg(&mut scene, &c, "gamma");
     scene
         .clear_zone_for_publisher("notification-area", &a)
         .unwrap();
+    assert!(scene.set_scope_presence(
+        &a,
+        tze_hud_scene::dock::DockReportedState::Blocked(
+            tze_hud_scene::dock::DockBlockedReason::Permission,
+        ),
+        1_000,
+    ));
+    assert!(scene.set_scope_presence(&b, tze_hud_scene::dock::DockReportedState::Working, 1_000,));
+    assert!(scene.set_scope_presence(&c, tze_hud_scene::dock::DockReportedState::Done, 1_000,));
+    let rect_c = scene.dock_roster_view().unwrap().rows[2]
+        .caption_rect
+        .unwrap();
+    let (_, hook_pixels) = render(&mut gpu, &mut scene);
+    let mark_box = |r: Rect| Rect::new(r.x, r.y + (r.height - 10.0) * 0.5, 10.0, 10.0);
+    let pixel_at = |buf: &[u8], x: f32, y: f32| -> [u8; 4] {
+        let idx = (y as usize * 640 + x as usize) * 4;
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    };
+    let is_caution = |p: &[u8; 4]| p[0] > 180 && p[1] > 100 && p[2] < 60;
+    let is_secondary = |p: &[u8; 4]| !is_blank(p) && !is_caution(p) && p[2] >= p[0];
+    // Blocked: hollow caution ring (blank background at center, caution perimeter).
+    let blocked_center = pixel_at(&hook_pixels, rect_a.x + 5.0, rect_a.y + rect_a.height * 0.5);
+    assert!(
+        is_blank(&blocked_center),
+        "blocked ring must be hollow at center, got {blocked_center:?}"
+    );
+    assert!(
+        patch(&hook_pixels, mark_box(rect_a)).iter().any(is_caution),
+        "blocked ring must draw caution perimeter pixels"
+    );
+    // Working: hollow secondary ring (blank background at center, secondary perimeter, zero caution).
+    let working_center = pixel_at(&hook_pixels, rect_b.x + 5.0, rect_b.y + rect_b.height * 0.5);
+    assert!(
+        is_blank(&working_center),
+        "working ring must be hollow at center, got {working_center:?}"
+    );
+    let working_patch = patch(&hook_pixels, mark_box(rect_b));
+    assert!(
+        working_patch.iter().any(is_secondary),
+        "working ring must draw secondary perimeter pixels"
+    );
+    assert!(
+        !working_patch.iter().any(is_caution),
+        "working ring must never be caution-coloured"
+    );
+    // Done: secondary check glyph (not ellipsized into "…"), never caution-coloured.
+    let done_box = mark_box(rect_c);
+    let done_patch = patch(&hook_pixels, done_box);
+    assert!(
+        done_patch.iter().any(is_secondary),
+        "done check glyph must paint secondary pixels"
+    );
+    let done_upper_half = patch(
+        &hook_pixels,
+        Rect::new(
+            done_box.x,
+            done_box.y,
+            done_box.width,
+            done_box.height * 0.5,
+        ),
+    );
+    assert!(
+        done_upper_half.iter().any(is_secondary),
+        "done check glyph must paint in upper half of mark slot (not ellipsized to '…')"
+    );
+    assert!(
+        !done_patch.iter().any(is_caution),
+        "done check glyph must never be caution-coloured"
+    );
+    scene.release_scope(&c);
+    assert!(scene.set_scope_presence(&a, tze_hud_scene::dock::DockReportedState::Working, 2_000,));
+
+    // R10.10 S1: collapsed mode draws summary line "2 sessions · 1 unread" when no folded row waits.
     assert!(scene.set_dock_roster_mode(tze_hud_scene::dock::DockRosterMode::Collapsed));
     let collapsed = scene.dock_roster_view().unwrap();
     assert!(!collapsed.expanded);

@@ -19,6 +19,8 @@ use crate::validation::ValidationError;
 /// Settle delay before a collapsed-mode roster folds back after waits clear and
 /// the pointer leaves the dock column (R10.10 S3).
 pub const ROSTER_COLLAPSE_SETTLE_US: u64 = 3_000_000;
+/// Duration a reported `done` mark stays shown before clearing (10 min, R10.11 S2).
+pub const ROSTER_DONE_EXPIRY_US: u64 = 10 * 60 * 1_000_000;
 /// Logical-pixel size of the dock row close button (`×`, matching card `×`).
 pub const CLOSE_BUTTON_DP: f32 = 20.0;
 /// Minimum logical width of a roster summary line so `"9 sessions · 2 unread"`
@@ -402,6 +404,71 @@ struct DockMotion {
     hold_edge: u64,
 }
 
+/// Why a session reported `blocked` in its terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockBlockedReason {
+    Question,
+    Permission,
+    Input,
+}
+
+impl DockBlockedReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Permission => "permission",
+            Self::Input => "input",
+        }
+    }
+}
+
+/// Hook-fed session state stored per primary scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockReportedState {
+    Working,
+    Blocked(DockBlockedReason),
+    Done,
+}
+
+impl DockReportedState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Blocked(_) => "blocked",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// Stored reported session state with its wall-clock `since` (for tooltip age)
+/// and monotonic `since` (for the 10-minute `Done` expiry wake).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockScopePresence {
+    pub state: DockReportedState,
+    pub since_wall_ms: u64,
+    pub since_mono_us: u64,
+}
+
+/// Resolved single-slot mark for a scoped dock row.
+/// Precedence: `Waiting` overrides any reported state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockRowMark {
+    /// Unanswered HUD question card (filled dot, `color.caution`).
+    Waiting,
+    /// Reported terminal wait (ring, `color.caution`).
+    Blocked(DockBlockedReason),
+    /// Reported active work (ring, `color.on_surface.variant`, static).
+    Working,
+    /// Reported finished turn (check, `color.on_surface.variant`, expires after 10 min).
+    Done,
+}
+
+impl DockRowMark {
+    pub const fn is_amber(self) -> bool {
+        matches!(self, Self::Waiting | Self::Blocked(_))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct LiveScope {
     pub namespace: String,
@@ -409,6 +476,7 @@ pub(crate) struct LiveScope {
     pub arrival_order: u64,
     pub last_call_ms: Arc<AtomicU64>,
     pub hue_index: Option<u8>,
+    pub presence: Option<DockScopePresence>,
 }
 
 /// Owner mode for caption-only session rows in the dock.
@@ -444,6 +512,8 @@ pub struct DockRosterRowView {
     pub session: Option<String>,
     pub section: DockRowSection,
     pub waiting: bool,
+    pub mark: Option<DockRowMark>,
+    pub reported: Option<DockScopePresence>,
     pub unread: usize,
     pub drawn: bool,
     pub caption_rect: Option<Rect>,
@@ -963,9 +1033,9 @@ impl SceneGraph {
         }
         self.sync_dock_roster();
         if mode == DockRosterMode::Collapsed {
-            let any_waiting = self.any_folded_roster_row_waiting();
+            let any_amber = self.any_folded_roster_row_amber();
             if let Some(dock) = &mut self.dock {
-                dock.roster_expanded = any_waiting;
+                dock.roster_expanded = any_amber;
             }
         }
         self.version += 1;
@@ -1024,16 +1094,123 @@ impl SceneGraph {
         true
     }
 
-    fn any_folded_roster_row_waiting(&self) -> bool {
-        self.dock.as_ref().is_some_and(|dock| {
-            dock.roster_rows
-                .iter()
-                .any(|row| self.scope_is_waiting(&row.namespace))
+    fn presence_expired(presence: DockScopePresence, now_mono_us: u64) -> bool {
+        presence.state == DockReportedState::Done
+            && now_mono_us >= presence.since_mono_us.saturating_add(ROSTER_DONE_EXPIRY_US)
+    }
+
+    fn active_scope_presence(&self, namespace: &str) -> Option<DockScopePresence> {
+        let now_mono = self.now_monotonic_us();
+        self.live_scopes
+            .iter()
+            .find(|s| s.namespace == namespace && s.parent_namespace.is_none())
+            .and_then(|s| s.presence)
+            .filter(|p| !Self::presence_expired(*p, now_mono))
+    }
+
+    fn resolve_row_mark(waiting: bool, reported: Option<DockScopePresence>) -> Option<DockRowMark> {
+        if waiting {
+            return Some(DockRowMark::Waiting);
+        }
+        reported.map(|p| match p.state {
+            DockReportedState::Working => DockRowMark::Working,
+            DockReportedState::Blocked(reason) => DockRowMark::Blocked(reason),
+            DockReportedState::Done => DockRowMark::Done,
         })
     }
 
-    /// Reconcile collapsed-mode auto-expand and 3 s settle timer (R10.10 S2–S4).
-    /// Returns true when the visible expanded state changed.
+    /// Record a hook-fed reported session state (`working | blocked | done`) on
+    /// a primary live scope (R10.11). Storing the same active
+    /// state again is a no-op and does not bump `scene.version`.
+    pub fn set_scope_presence(
+        &mut self,
+        namespace: &str,
+        state: DockReportedState,
+        since_wall_ms: u64,
+    ) -> bool {
+        let now_mono = self.now_monotonic_us();
+        let Some(scope) = self
+            .live_scopes
+            .iter_mut()
+            .find(|s| s.namespace == namespace && s.parent_namespace.is_none())
+        else {
+            return false;
+        };
+        if scope
+            .presence
+            .is_some_and(|p| p.state == state && !Self::presence_expired(p, now_mono))
+        {
+            return false;
+        }
+        scope.presence = Some(DockScopePresence {
+            state,
+            since_wall_ms,
+            since_mono_us: now_mono,
+        });
+        if matches!(state, DockReportedState::Blocked(_))
+            && let Some(dock) = self.dock.as_mut()
+            && dock.roster_mode == DockRosterMode::Collapsed
+            && dock.roster_rows.iter().any(|r| r.namespace == namespace)
+        {
+            dock.roster_expanded = true;
+            dock.roster_collapse_due_us = None;
+        }
+        if !self.dock_roster_enabled() {
+            return false;
+        }
+        self.version += 1;
+        true
+    }
+
+    /// Clear any reported `done` mark whose 10-minute lifetime has elapsed
+    /// (R10.11 S2). Returns `true` when at least one mark cleared.
+    pub fn expire_dock_roster_done(&mut self) -> bool {
+        let now_mono = self.now_monotonic_us();
+        let mut changed = false;
+        for scope in &mut self.live_scopes {
+            if scope
+                .presence
+                .is_some_and(|p| Self::presence_expired(p, now_mono))
+            {
+                scope.presence = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.version += 1;
+        }
+        changed
+    }
+
+    /// Earliest scheduled monotonic deadline for expiring a live `done` mark.
+    pub fn next_dock_roster_done_due_us(&self) -> Option<u64> {
+        if !self.dock_roster_enabled() {
+            return None;
+        }
+        self.live_scopes
+            .iter()
+            .filter_map(|scope| {
+                let presence = scope.presence?;
+                (presence.state == DockReportedState::Done)
+                    .then(|| presence.since_mono_us.saturating_add(ROSTER_DONE_EXPIRY_US))
+            })
+            .min()
+    }
+
+    fn any_folded_roster_row_amber(&self) -> bool {
+        self.dock.as_ref().is_some_and(|dock| {
+            dock.roster_rows.iter().any(|row| {
+                self.scope_is_waiting(&row.namespace)
+                    || matches!(
+                        self.active_scope_presence(&row.namespace).map(|p| p.state),
+                        Some(DockReportedState::Blocked(_))
+                    )
+            })
+        })
+    }
+
+    /// Reconcile collapsed-mode auto-expand and 3 s settle timer (R10.10 S2–S4,
+    /// R10.11 S1). Returns true when the visible expanded state changed.
     pub fn reconcile_dock_roster_collapse(&mut self, windowed: bool) -> bool {
         let Some(dock) = self.dock.as_ref() else {
             return false;
@@ -1051,10 +1228,10 @@ impl SceneGraph {
             dock.roster_collapse_due_us = None;
             return false;
         }
-        let any_waiting = self.any_folded_roster_row_waiting();
+        let any_amber = self.any_folded_roster_row_amber();
         let now = self.now_monotonic_us();
         let dock = self.dock.as_mut().expect("checked");
-        if any_waiting {
+        if any_amber {
             dock.roster_collapse_due_us = None;
             if !dock.roster_expanded {
                 dock.roster_expanded = true;
@@ -1276,11 +1453,16 @@ impl SceneGraph {
                 }
                 _ => (None, None),
             };
+            let waiting = self.scope_is_waiting(&row.namespace);
+            let reported = self.active_scope_presence(&row.namespace);
+            let mark = Self::resolve_row_mark(waiting, reported);
             rows.push(DockRosterRowView {
                 agent: crate::scope::owner_agent(&row.namespace).to_owned(),
                 session: self.dock_caption(&row.namespace).map(str::to_owned),
                 section: DockRowSection::Widget,
-                waiting: self.scope_is_waiting(&row.namespace),
+                waiting,
+                mark,
+                reported,
                 unread: self.scope_unread_count(&row.namespace),
                 drawn: caption_rect.is_some(),
                 caption_rect,
@@ -1303,10 +1485,10 @@ impl SceneGraph {
             }
             None => (0.0, 0),
         };
-        let any_folded_waiting = self.any_folded_roster_row_waiting();
+        let any_folded_amber = self.any_folded_roster_row_amber();
         let expanded = match dock.roster_mode {
             DockRosterMode::Expanded => true,
-            DockRosterMode::Collapsed => dock.roster_expanded || any_folded_waiting,
+            DockRosterMode::Collapsed => dock.roster_expanded || any_folded_amber,
             DockRosterMode::Off => false,
         };
         if !expanded {
@@ -1316,11 +1498,15 @@ impl SceneGraph {
                 if unread > 0 {
                     unread_rows += 1;
                 }
+                let reported = self.active_scope_presence(&slot_row.namespace);
+                let mark = Self::resolve_row_mark(false, reported);
                 rows.push(DockRosterRowView {
                     agent: crate::scope::owner_agent(&slot_row.namespace).to_owned(),
                     session: self.dock_caption(&slot_row.namespace).map(str::to_owned),
                     section: DockRowSection::Roster,
                     waiting: false,
+                    mark,
+                    reported,
                     unread,
                     drawn: false,
                     caption_rect: None,
@@ -1390,11 +1576,15 @@ impl SceneGraph {
                 }
                 (None, None, None)
             };
+            let reported = self.active_scope_presence(&slot_row.namespace);
+            let mark = Self::resolve_row_mark(waiting, reported);
             rows.push(DockRosterRowView {
                 agent: crate::scope::owner_agent(&slot_row.namespace).to_owned(),
                 session: self.dock_caption(&slot_row.namespace).map(str::to_owned),
                 section: DockRowSection::Roster,
                 waiting,
+                mark,
+                reported,
                 unread,
                 drawn,
                 caption_rect,

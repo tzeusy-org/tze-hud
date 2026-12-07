@@ -401,6 +401,7 @@ impl SceneGraph {
             arrival_order,
             last_call_ms,
             hue_index,
+            presence: None,
         });
         if is_primary && self.sync_dock_roster() {
             self.version += 1;

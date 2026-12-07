@@ -1057,6 +1057,7 @@ impl WinitApp {
             });
             changed |= scene.set_dock_hovered_row(hovered);
         }
+        changed |= scene.expire_dock_roster_done();
         changed |= scene.reconcile_dock_roster_collapse(true);
         changed
     }
@@ -1322,6 +1323,13 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 ));
             }
             if let Some(due_mono_us) = scene.next_dock_roster_collapse_due_us() {
+                let remaining_us = due_mono_us.saturating_sub(scene.now_monotonic_us());
+                deadlines.push(Deadline::new(
+                    now + std::time::Duration::from_micros(remaining_us),
+                    crate::idle_efficiency::RuntimeWakeupSource::TtlDeadline,
+                ));
+            }
+            if let Some(due_mono_us) = scene.next_dock_roster_done_due_us() {
                 let remaining_us = due_mono_us.saturating_sub(scene.now_monotonic_us());
                 deadlines.push(Deadline::new(
                     now + std::time::Duration::from_micros(remaining_us),
