@@ -517,3 +517,33 @@ signed_at = "2026-11-10"
 decision = "hud-3n24e.32"
 target = "integration"
 rust_test = 214
+
+# hud-rf026.2.3 roster slice (c) (hook-fed working/blocked/done marks,
+# blocked collapse trigger, 10-min done expiry wake, tooltip words):
+# measured growth against origin/main 7305fbdc.
+[[inflight_allowances]]
+feature = "hud-rf026.2.3"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "core"
+rust = 188
+rust_test = 178
+
+[[inflight_allowances]]
+feature = "hud-rf026.2.3"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "render"
+rust = 48
+rust_test = 68
+
+[[inflight_allowances]]
+feature = "hud-rf026.2.3"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "ui_and_shell"
+rust = 43
+rust_test = 234

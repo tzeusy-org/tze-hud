@@ -749,23 +749,37 @@ declares a widget instance in config.
   - **Collapse.** In `"collapsed"` mode, caption-only rows fold into one
     summary line (`"<N> sessions"` plus `" · <M> unread"` when any folded row
     has unread portal output); widget rows never fold. The roster section
-    expands in the same frame whenever a folded caption-only row turns waiting
-    (a widget row waiting never expands it) or when the owner presses the
-    summary line, and collapses 3 s after the last folded wait clears and the
-    pointer is outside the dock column (one scheduled wake; a new folded wait
-    within the 3 s cancels collapse).
+    expands in the same frame whenever a folded caption-only row turns amber
+    (`waiting` or reported `blocked`; a widget row turning amber never expands
+    it) or when the owner presses the summary line, and collapses 3 s after the
+    last folded amber state clears and the pointer is outside the dock column
+    (one scheduled wake; a new folded wait or block within the 3 s cancels
+    collapse).
   - **Marks, swatches and tooltips.** Each scoped row reserves a
-    `dock.mark.size` (default 10 dp) slot inside `dock.caption.width`: an
-    unanswered callback or reply-field card draws a filled `color.caution`
-    waiting dot (reusing the notification stack's unanswered-question
-    predicate; URL-only cards and attached portals never count), and unread
-    portal output draws the caption in `color.on_surface` instead of
-    `color.on_surface.variant`. With `[dock] session_hue = true` (default
-    `false`), each captioned row also draws a 3 dp swatch in `color.session.N`
-    (`N` = lowest free slot `1..8`, stable while the scope lives and reused
-    after it ends). Hovering a caption shows a tooltip with the full label,
-    active marks and unread count in words, and `last call <age>` computed at
-    hover.
+    `dock.mark.size` (default 10 dp) slot inside `dock.caption.width`:
+    - `waiting` (derived by the runtime): filled `color.caution` dot when the
+      scope or its linked sibling holds an unanswered callback or reply-field
+      card (reusing the notification stack's unanswered-question predicate;
+      URL-only cards and attached portals never count).
+    - `blocked` (reported via `notifications/tze/session_state` with reason
+      `question | permission | input`): hollow `color.caution` ring; amber
+      means "needs you" (covering `waiting` and `blocked` only).
+    - `working` (reported): static hollow `color.on_surface.variant` ring.
+    - `done` (reported): calm `color.on_surface.variant` check (`✓`, never
+      caution-coloured), clearing 10 minutes after its `since` timestamp or on
+      the next state change through one scheduled wake.
+    - Precedence: `waiting` overrides any reported state in the mark slot;
+      storing the same active state again schedules no frame, and a scope
+      ending clears its mark until a re-initialized session reports state
+      again.
+    - Unread portal output draws the caption in `color.on_surface` instead of
+      `color.on_surface.variant`. With `[dock] session_hue = true` (default
+      `false`), each captioned row also draws a 3 dp swatch in `color.session.N`
+      (`N` = lowest free slot `1..8`, stable while the scope lives and reused
+      after it ends). Hovering a caption shows a tooltip with the full label,
+      active marks and unread count in words (e.g.
+      `waiting · blocked: permission 4 min · 3 unread`), and `last call <age>`
+      computed at hover.
   - **Row close (`×`).** Hovering any scoped row reveals a 20 dp scaled `×` at
     its trailing end (not on unscoped rows). Pressing and releasing on `×`
     (release-on-origin, works even when the adapter is hung or safe mode is
