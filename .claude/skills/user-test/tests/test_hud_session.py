@@ -200,3 +200,34 @@ def test_held_zone_extends_only_the_due_waiters():
     assert permission.deadline == 7
     assert cards.observe_zone(cards.due(6.25), 6.25, False, None) == [question]
     assert list(cards.live.values()) == [permission]
+
+
+def test_permission_card_omits_reject_clipped_and_ttl_from_publish_arguments():
+    request = {"kind": "permission", "title": "Allow Bash?", "body": "git status",
+               "actions": ["Allow", "Deny"], "reject_clipped": True}
+    waiter = CardWait(request, object(), "nonce123", 1)
+    arguments = waiter.publish_arguments()
+    assert "reject_clipped" not in arguments
+    assert "ttl_ms" not in arguments
+    assert arguments["key"] == "permission"
+    assert [a["label"] for a in arguments["content"]["actions"]] == ["Allow", "Deny"]
+
+
+@pytest.mark.parametrize("stale_dismiss", [False, True])
+def test_permission_option_d_isolates_replacement_generations(stale_dismiss):
+    cards = HookCards()
+    old_req = {"kind": "permission", "title": "Allow Bash?", "body": "echo a", "actions": ["Allow", "Deny"]}
+    new_req = {"kind": "permission", "title": "Allow Bash?", "body": "echo b", "actions": ["Allow", "Deny"]}
+    old, new = CardWait(old_req, object(), "oldperm", 1), CardWait(new_req, object(), "newperm", 1)
+    cards.admit(old, 0, 60_000)
+    assert cards.admit(new, 1, 60_000) is old
+    stale_allow = {"s": CARD_SURFACE, "key": "permission", "id": "p1", "action": "oldperm.0"}
+    assert cards.input([stale_allow]) == (["p1"], [])
+    if stale_dismiss:
+        event = {"s": CARD_SURFACE, "key": "permission", "id": "p2", "action": "dismiss", "kind": "dismiss"}
+        expected = {"end": "dismissed"}
+    else:
+        event = {"s": CARD_SURFACE, "key": "permission", "id": "p2", "action": "newperm.1"}
+        expected = {"end": "answer", "index": 1}
+    assert cards.input([event]) == (["p2"], [(new, expected)])
+    assert not cards.live

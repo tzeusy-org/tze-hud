@@ -43,6 +43,8 @@ class FakeHud(BaseHTTPRequestHandler):
     card_encoded_gate = None
     card_inspect_gate = None
     card_delayed_clears = None
+    card_clipped = None
+    card_default_ttl_ms = 60_000
     no_session = False
 
     def do_DELETE(self):
@@ -203,10 +205,13 @@ class FakeHud(BaseHTTPRequestHandler):
                 if self.card_refusal:
                     return None
                 assert args["content"]["type"] == "notification"
-                ttl_ms = args.get("ttl_ms", 60_000)
+                ttl_ms = args.get("ttl_ms", self.card_default_ttl_ms)
                 slots[args["key"]] = {**args, "ttl_ms": ttl_ms}
                 self.condition.notify_all()
-                return {"ok": True, "expires_in_ms": ttl_ms}
+                response = {"ok": True, "expires_in_ms": ttl_ms}
+                if self.card_clipped is not None:
+                    response["clipped"] = self.card_clipped
+                return response
             if name == "hud_clear":
                 if self.card_delayed_clears is None:
                     slots.pop(args["key"], None)
@@ -240,6 +245,8 @@ def hud(tmp_path):
     FakeHud.parents, FakeHud.card_slots, FakeHud.card_refusal = {}, {}, False
     FakeHud.card_encoded_gate, FakeHud.card_delayed_clears = None, None
     FakeHud.card_inspect_gate = None
+    FakeHud.card_clipped = None
+    FakeHud.card_default_ttl_ms = 60_000
     FakeHud.no_session = False
     FakeHud.release = threading.Event()
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHud)
@@ -493,13 +500,18 @@ def deliver_card_action(session, key, item_id, action, **fields):
         FakeHud.condition.notify_all()
 
 
-def card_peer(adapter, *, kind="question", ttl_ms=4000):
+def card_peer(adapter, *, kind="question", ttl_ms=4000, reject_clipped=None):
     runtime = Path(adapter.env["XDG_RUNTIME_DIR"])
     peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     peer.settimeout(2)
     peer.connect(str(runtime / "tze-hud" / f"claude-{os.getpid()}.sock"))
-    peer.sendall(json.dumps({"v":1, "op":"card", "kind":kind, "title":"fixture",
-                             "body":"", "actions":["Continue"], "ttl_ms":ttl_ms}).encode())
+    packet = {"v": 1, "op": "card", "kind": kind, "title": "fixture",
+              "body": "", "actions": ["Continue"]}
+    if ttl_ms is not None:
+        packet["ttl_ms"] = ttl_ms
+    if reject_clipped is not None:
+        packet["reject_clipped"] = reject_clipped
+    peer.sendall(json.dumps(packet).encode())
     return peer
 
 
@@ -757,6 +769,77 @@ def test_two_adapters_isolate_cards_and_keep_all_four_model_slots(hud):
                     assert receive_card(a) == {"end":"answer", "index":0}
             FakeHud.release.set()
             assert {second.receive()["id"] for _ in range(4)} == set(range(50, 54))
+
+
+@pytest.mark.parametrize("clipped", [{"body": 42}, {"title": 10}, {"actions": 3}, ["body"]])
+def test_reject_clipped_clears_supersedes_and_flushes_final_ack(hud, clipped):
+    host, home = hud
+    assert pair(host, home).returncode == 0
+    with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            with card_peer(adapter, kind="permission", reject_clipped=True) as prior:
+                assert receive_card(prior)["ok"] is True
+                sibling, prior_card = wait_card("permission")
+                # Deliver a stale callback so Poll #1 populates CardLane.ack and Poll #2 blocks with it.
+                deliver_card_action(sibling, "permission", "stale-ack-id", "deadbeef.0")
+                wait_call(
+                    lambda entry: entry["session"] == sibling
+                    and entry["body"].get("params", {}).get("name") == "hud_input"
+                    and entry["body"]["params"]["arguments"].get("ack") == ["stale-ack-id"]
+                    and entry["body"]["params"]["arguments"].get("wait_ms", 0) > 0
+                )
+                FakeHud.card_clipped = clipped
+                with card_peer(adapter, kind="permission", reject_clipped=True) as next_peer:
+                    assert receive_card(next_peer) == {"end": "clipped"}
+                    assert receive_card(prior) == {"end": "superseded"}
+                    clipped_action = card_calls("hud_publish")[-1]["body"]["params"]["arguments"]["content"]["actions"][0]["callback_id"]
+                clear = wait_call(lambda entry: entry["body"].get("params", {}).get("name") == "hud_clear")
+                assert clear["body"]["params"]["arguments"] == {
+                    "surface": "zone:notification-area", "key": "permission",
+                }
+                # Pending ACK is flushed via final_ack (max_items=0, wait_ms=0) once no live waiters remain.
+                ack_call = wait_call(
+                    lambda entry: entry["session"] == sibling
+                    and entry["body"].get("params", {}).get("name") == "hud_input"
+                    and entry["body"]["params"]["arguments"] == {
+                        "wait_ms": 0, "max_items": 0, "ack": ["stale-ack-id"],
+                    }
+                )
+                assert ack_call["session"] == sibling
+                # A late callback carrying the clipped card's nonce is ACKed and dropped on the next sibling poll.
+                deliver_card_action(sibling, "permission", "late-clipped", clipped_action)
+                FakeHud.card_clipped = None
+                with card_peer(adapter, kind="question") as other:
+                    assert receive_card(other)["ok"] is True
+                    dropped = wait_call(
+                        lambda entry: "late-clipped" in entry["body"].get("params", {}).get("arguments", {}).get("ack", [])
+                    )
+                    assert dropped["session"] == sibling
+                    q_card = wait_card("question")[1]
+                    deliver_card_action(sibling, "question", "q-ok", q_card["content"]["actions"][0]["callback_id"])
+                    assert receive_card(other) == {"end": "answer", "index": 0}
+
+
+@pytest.mark.parametrize(("reject_clipped", "clipped"), [
+    (None, {"body": 42}),
+    (False, ["body"]),
+    (True, {}),
+    (True, []),
+])
+def test_non_reject_or_empty_clipped_admits_card_normally(hud, reject_clipped, clipped):
+    host, home = hud
+    assert pair(host, home).returncode == 0
+    with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            FakeHud.card_clipped = clipped
+            with card_peer(adapter, kind="permission", reject_clipped=reject_clipped) as peer:
+                assert receive_card(peer)["ok"] is True
+                sibling, card = wait_card("permission")
+                deliver_card_action(sibling, "permission", "ok-1", card["content"]["actions"][0]["callback_id"])
+                assert receive_card(peer) == {"end": "answer", "index": 0}
+            assert not card_calls("hud_clear")
 
 
 def test_live_hook_state_and_mirror_share_the_primary_scope(hud):

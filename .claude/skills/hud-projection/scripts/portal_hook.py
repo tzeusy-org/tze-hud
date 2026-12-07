@@ -87,13 +87,14 @@ def hook_transport():
     return hud_hook_socket
 
 
-def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None):
+def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None, reject_clipped=False):
     """Request a local hook card and return its terminal IPC result."""
     import socket
     import time
 
     error = {"end": "error"}
-    if sys.platform != "linux" or type(timeout_ms) is not int or timeout_ms <= 0:
+    if (sys.platform != "linux" or type(timeout_ms) is not int or timeout_ms <= 0
+            or type(reject_clipped) is not bool):
         return error
     try:
         transport = hook_transport()
@@ -101,6 +102,8 @@ def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None):
                    "body": body, "actions": actions}
         if ttl_ms is not None:
             request["ttl_ms"] = ttl_ms
+        if reject_clipped:
+            request["reject_clipped"] = True
         if not transport.valid_card(request):
             return error
         start = time.monotonic()
@@ -110,6 +113,8 @@ def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None):
                 return error
             peer.settimeout(max(0.001, min(start + 1, deadline) - time.monotonic()))
             reply = json.loads(peer.recv(transport.MAX_PACKET))
+            if isinstance(reply, dict) and reply.get("end") == "clipped":
+                return {"end": "clipped"}
             if (not isinstance(reply, dict) or reply.get("ok") is not True
                     or type(reply.get("expires_in_ms")) is not int or reply["expires_in_ms"] < 0):
                 return error
@@ -128,7 +133,7 @@ def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None):
             index = result.get("index")
             if type(index) is int and 0 <= index < len(actions):
                 return {"end": end, "index": index}
-        elif end in ("dismissed", "expired", "cancelled", "superseded", "error"):
+        elif end in ("dismissed", "expired", "cancelled", "superseded", "clipped", "error"):
             return {"end": end}
     except (ImportError, OSError, ValueError, TypeError, OverflowError, RecursionError):
         pass

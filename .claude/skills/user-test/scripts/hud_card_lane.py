@@ -194,6 +194,15 @@ class CardLane:
                 self.log_failure(op)
                 self.finish(waiter, {"end": "error"})
                 return
+            if waiter.request.get("reject_clipped") is True and result.get("clipped"):
+                prior = self.cards.live.get(waiter.kind)
+                if prior is not None and self.cards.pop(prior):
+                    self.finish(prior, {"end": "superseded"})
+                if self.ack and not self.cards.live:
+                    self.final_ack = True
+                self.clears[waiter.kind] = None
+                self.finish(waiter, {"end": "clipped"})
+                return
             prior = self.cards.admit(waiter, now, expires)
             if prior is not None:
                 self.finish(prior, {"end": "superseded"})

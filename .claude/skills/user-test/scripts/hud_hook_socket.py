@@ -80,7 +80,7 @@ def valid_card(message):
     if message["kind"] not in CARD_KINDS:
         return False
     required = {"v", "op", "kind", "title", "body", "actions"}
-    if message.keys() not in (required, required | {"ttl_ms"}):
+    if not (required <= message.keys() <= required | {"ttl_ms", "reject_clipped"}):
         return False
     title, body, actions = message["title"], message["body"], message["actions"]
     if not isinstance(title, str) or not isinstance(body, str) or not (title.strip() or body.strip()):
@@ -90,7 +90,8 @@ def valid_card(message):
     if not all(isinstance(label, str) and label.strip() for label in actions):
         return False
     ttl_ms = message.get("ttl_ms", CARD_TTL_MS)
-    return type(ttl_ms) is int and 1 <= ttl_ms <= CARD_TTL_MS
+    reject_clipped = message.get("reject_clipped", False)
+    return type(ttl_ms) is int and 1 <= ttl_ms <= CARD_TTL_MS and type(reject_clipped) is bool
 
 
 def packet_bytes(message):
