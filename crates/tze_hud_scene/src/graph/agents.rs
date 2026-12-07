@@ -163,10 +163,12 @@ impl SceneGraph {
                 wait.notified = false;
             }
         }
+        self.live_scopes.retain(|s| s.namespace != namespace);
         let reclaim = self.reclaim_where(|ns| ns == namespace);
         self.pending_actions.remove(namespace);
         self.pending_action_notifiers.remove(namespace);
         self.session_labels.remove(namespace);
+        self.sync_dock_roster();
         reclaim
     }
 

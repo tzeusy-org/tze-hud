@@ -4,14 +4,57 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tze_hud_compositor::renderer::{
-    DockHoverCard, DockTooltipHandle, DockTooltipRequest, PresentedDockHover,
+    DockCaptionHover, DockHoverCard, DockTooltipHandle, DockTooltipRequest, DockTooltipTarget,
+    PresentedDockHover,
 };
 use tze_hud_scene::{Rect, dock::DockPassiveColumn};
 
 use crate::pipeline::HitTestSnapshot;
+
+pub(crate) fn format_last_call_age(age_ms: u64) -> String {
+    let secs = age_ms / 1_000;
+    if secs < 60 {
+        format!("{secs} s ago")
+    } else if secs < 3_600 {
+        format!("{} min ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} h ago", secs / 3_600)
+    } else {
+        format!("{} d ago", secs / 86_400)
+    }
+}
+
+pub(crate) fn format_caption_tooltip(
+    label: &str,
+    waiting: bool,
+    unread: usize,
+    age_ms: Option<u64>,
+) -> String {
+    let mut lines = vec![label.to_owned()];
+    let mut status = Vec::new();
+    if waiting {
+        status.push("waiting".to_owned());
+    }
+    if unread > 0 {
+        status.push(format!("{unread} unread"));
+    }
+    if !status.is_empty() {
+        lines.push(status.join(" · "));
+    }
+    if let Some(age_ms) = age_ms {
+        lines.push(format!("last call {}", format_last_call_age(age_ms)));
+    }
+    lines.join("\n")
+}
+
+fn current_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 #[derive(Default)]
 pub(super) struct DockTooltipVisit {
@@ -22,10 +65,16 @@ pub(super) struct DockTooltipVisit {
     pub(super) output: DockTooltipHandle,
 }
 
+#[derive(Clone)]
+enum VisitTarget {
+    Card(Arc<DockHoverCard>),
+    Caption(Arc<DockCaptionHover>),
+}
+
 struct Visit {
     column: DockPassiveColumn,
-    /// Last exact confirmed card. Keep it while the next raster is pending.
-    card: Arc<DockHoverCard>,
+    /// Last exact confirmed target. Keep it while the next raster is pending.
+    target: VisitTarget,
     surface_epoch: Arc<AtomicBool>,
     exact: bool,
     due: Option<Instant>,
@@ -52,39 +101,84 @@ impl DockTooltipVisit {
             if !sampled.shares_attachment(&current.column) {
                 return None;
             }
-            let card = current
+            if let Some(card) = current
                 .cards
                 .iter()
-                .find(|card| card.bounds.contains_point(*x, *y))?;
-            Some((&current.column, card, proof))
-        });
-        if let Some((column, card, proof)) = candidate {
-            let exact = proof.frame.presented_equivalent(column, card);
-            if let Some(active) = &mut self.visit
-                && active.column.shares_attachment(column)
-                && Arc::ptr_eq(&active.surface_epoch, &proof.surface_epoch)
-                && active.card.same_visit(card)
-                && (exact || proof.frame.retains_visit(column, &active.card))
+                .find(|card| card.bounds.contains_point(*x, *y))
             {
-                self.deadline_changed |=
-                    active.exact != exact || (exact && !active.card.same_pixels(card));
-                active.exact = exact;
-                if exact && !active.card.same_pixels(card) {
-                    active.card = card.clone();
-                }
-                return;
+                return Some((&current.column, VisitTarget::Card(card.clone()), proof));
             }
-            if exact {
-                self.clear_visit();
-                self.deadline_changed = true;
-                self.visit = Some(Visit {
-                    column: column.clone(),
-                    card: card.clone(),
-                    surface_epoch: proof.surface_epoch.clone(),
-                    exact: true,
-                    due: Some(now + card.delay),
-                });
-                return;
+            let caption = current
+                .captions
+                .iter()
+                .find(|caption| caption.bounds.contains_point(*x, *y))?;
+            Some((
+                &current.column,
+                VisitTarget::Caption(caption.clone()),
+                proof,
+            ))
+        });
+        if let Some((column, target, proof)) = candidate {
+            match target {
+                VisitTarget::Card(card) => {
+                    let exact = proof.frame.presented_equivalent(column, &card);
+                    if let Some(active) = &mut self.visit
+                        && active.column.shares_attachment(column)
+                        && Arc::ptr_eq(&active.surface_epoch, &proof.surface_epoch)
+                        && let VisitTarget::Card(active_card) = &mut active.target
+                        && active_card.same_visit(&card)
+                        && (exact || proof.frame.retains_visit(column, active_card))
+                    {
+                        self.deadline_changed |=
+                            active.exact != exact || (exact && !active_card.same_pixels(&card));
+                        active.exact = exact;
+                        if exact && !active_card.same_pixels(&card) {
+                            *active_card = card;
+                        }
+                        return;
+                    }
+                    if exact {
+                        let delay = card.delay;
+                        self.clear_visit();
+                        self.deadline_changed = true;
+                        self.visit = Some(Visit {
+                            column: column.clone(),
+                            target: VisitTarget::Card(card),
+                            surface_epoch: proof.surface_epoch.clone(),
+                            exact: true,
+                            due: Some(now + delay),
+                        });
+                        return;
+                    }
+                }
+                VisitTarget::Caption(caption) => {
+                    let exact = proof.frame.presented_caption(column, &caption);
+                    if let Some(active) = &mut self.visit
+                        && active.column.shares_attachment(column)
+                        && Arc::ptr_eq(&active.surface_epoch, &proof.surface_epoch)
+                        && let VisitTarget::Caption(active_caption) = &mut active.target
+                        && active_caption.same_visit(&caption)
+                        && exact
+                    {
+                        self.deadline_changed |= active.exact != exact;
+                        active.exact = exact;
+                        *active_caption = caption;
+                        return;
+                    }
+                    if exact {
+                        let delay = caption.delay;
+                        self.clear_visit();
+                        self.deadline_changed = true;
+                        self.visit = Some(Visit {
+                            column: column.clone(),
+                            target: VisitTarget::Caption(caption),
+                            surface_epoch: proof.surface_epoch.clone(),
+                            exact: true,
+                            due: Some(now + delay),
+                        });
+                        return;
+                    }
+                }
             }
         }
         self.clear_visit();
@@ -104,18 +198,23 @@ impl DockTooltipVisit {
     pub(super) fn next_due(&self) -> Option<Instant> {
         let visit = self.visit.as_ref().filter(|visit| visit.exact)?;
         let due = visit.due?;
-        if self
-            .output
-            .load()
-            .as_ref()
-            .is_some_and(|request| request.is_presented() || request.card.same_pixels(&visit.card))
-        {
+        if self.output.load().as_ref().is_some_and(|request| {
+            request.is_presented()
+                || match (&request.target, &visit.target) {
+                    (DockTooltipTarget::Card(req), VisitTarget::Card(cur)) => req.same_pixels(cur),
+                    (
+                        DockTooltipTarget::Caption { caption: req, .. },
+                        VisitTarget::Caption(cur),
+                    ) => req.same_visit(cur),
+                    _ => false,
+                }
+        }) {
             return None;
         }
         Some(due)
     }
 
-    fn expire_dwell(&mut self, now: Instant, work_area: Option<Rect>) -> bool {
+    fn expire_dwell(&mut self, now: Instant, work_area: Option<Rect>, now_wall_ms: u64) -> bool {
         if self.next_due().is_none_or(|due| now < due) {
             return false;
         }
@@ -128,14 +227,32 @@ impl DockTooltipVisit {
             }
             return false;
         };
+        let request = match &visit.target {
+            VisitTarget::Card(card) => DockTooltipRequest::new(
+                visit.column.clone(),
+                card.clone(),
+                visit.surface_epoch.clone(),
+                work_area,
+            ),
+            VisitTarget::Caption(caption) => {
+                let age_ms = caption
+                    .last_call_ms
+                    .as_ref()
+                    .map(|last| now_wall_ms.saturating_sub(last.load(Ordering::Relaxed)));
+                let text =
+                    format_caption_tooltip(&caption.label, caption.waiting, caption.unread, age_ms);
+                DockTooltipRequest::new_caption(
+                    visit.column.clone(),
+                    caption.clone(),
+                    Arc::from(text),
+                    visit.surface_epoch.clone(),
+                    work_area,
+                )
+            }
+        };
         // The deadline stays with the visit. An unshown request can be
         // reissued against new exact pixels without another 180 ms wait.
-        self.output.store(Some(Arc::new(DockTooltipRequest::new(
-            visit.column.clone(),
-            visit.card.clone(),
-            visit.surface_epoch.clone(),
-            work_area,
-        ))));
+        self.output.store(Some(Arc::new(request)));
         true
     }
 }
@@ -171,7 +288,10 @@ impl super::WinitApp {
             {
                 contact_changed = self.refresh_dock_cursor_for_activation();
             }
-            contact_changed |= self.state.dock_tooltip.expire_dwell(now, area);
+            contact_changed |= self
+                .state
+                .dock_tooltip
+                .expire_dwell(now, area, current_wall_ms());
         }
         self.state.dock_tooltip.deadline_changed = false;
         std::mem::take(&mut self.state.dock_tooltip.repaint_owed) || contact_changed
@@ -245,6 +365,7 @@ mod tests {
                 column: column.clone(),
                 cards: vec![a, b],
                 runtime_targets: Vec::new(),
+                captions: Vec::new(),
             })
         };
         let old_frame = frame(a.clone(), b.clone());
@@ -286,7 +407,7 @@ mod tests {
         assert_eq!(hover.next_due(), Some(entered_b + dwell));
         assert!(!hover.repaint_owed);
         let due_b = entered_b + dwell;
-        assert!(!hover.expire_dwell(due_b - Duration::from_millis(1), Some(target)));
+        assert!(!hover.expire_dwell(due_b - Duration::from_millis(1), Some(target), 0));
         let tick_b = card(b.instance, "Full B", 60.0, [4; 32]);
         snapshot.dock_hover = Some(frame(a.clone(), tick_b.clone()));
         hover.reconcile(&snapshot, Some(&receipt), due_b - Duration::from_millis(1));
@@ -296,7 +417,7 @@ mod tests {
             None,
             "a pending tick does not spin an expired deadline"
         );
-        assert!(!hover.expire_dwell(due_b, Some(target)));
+        assert!(!hover.expire_dwell(due_b, Some(target), 0));
         let mut current_receipt = PresentedDockHover {
             frame: snapshot.dock_hover.clone().unwrap(),
             surface_epoch: receipt.surface_epoch.clone(),
@@ -316,25 +437,25 @@ mod tests {
         assert_eq!(left_during_present.next_due(), Some(due_b));
         left_during_present.remember(None, None);
         left_during_present.reconcile(&snapshot, Some(&current_receipt), after_present);
-        assert!(!left_during_present.expire_dwell(after_present, Some(target)));
+        assert!(!left_during_present.expire_dwell(after_present, Some(target), 0));
         assert!(left_during_present.output.load().is_none());
 
-        assert!(hover.expire_dwell(after_present, Some(target)));
+        assert!(hover.expire_dwell(after_present, Some(target), 0));
         let issued = hover.output.load_full().unwrap();
-        assert_eq!(issued.card.pixels, tick_b.pixels);
-        assert_eq!(issued.card.label.as_ref(), "Full B");
+        assert_eq!(issued.card().unwrap().pixels, tick_b.pixels);
+        assert_eq!(issued.card().unwrap().label.as_ref(), "Full B");
         assert!(!issued.is_presented());
 
         let tick_again = card(b.instance, "Full B", 60.0, [5; 32]);
         snapshot.dock_hover = Some(frame(a.clone(), tick_again.clone()));
         hover.reconcile(&snapshot, Some(&current_receipt), after_present);
-        assert!(!hover.expire_dwell(after_present, Some(target)));
+        assert!(!hover.expire_dwell(after_present, Some(target), 0));
         current_receipt.frame = snapshot.dock_hover.clone().unwrap();
         hover.reconcile(&snapshot, Some(&current_receipt), after_present);
-        assert!(hover.expire_dwell(after_present, Some(target)));
+        assert!(hover.expire_dwell(after_present, Some(target), 0));
         let confirmed = hover.output.load_full().unwrap();
         assert!(!Arc::ptr_eq(&confirmed, &issued));
-        assert_eq!(confirmed.card.pixels, tick_again.pixels);
+        assert_eq!(confirmed.card().unwrap().pixels, tick_again.pixels);
         confirmed.acknowledge_for_testing();
 
         let further_tick = card(b.instance, "Full B", 60.0, [6; 32]);
@@ -367,9 +488,17 @@ mod tests {
             Some(recovered_at + dwell),
             "drawable recovery retires old dwell"
         );
-        assert!(hover.expire_dwell(recovered_at + dwell, Some(target)));
+        assert!(hover.expire_dwell(recovered_at + dwell, Some(target), 0));
         assert_eq!(
-            hover.output.load().as_ref().unwrap().card.label.as_ref(),
+            hover
+                .output
+                .load()
+                .as_ref()
+                .unwrap()
+                .card()
+                .unwrap()
+                .label
+                .as_ref(),
             "B's new full label"
         );
 
@@ -404,6 +533,7 @@ mod tests {
             column: visible_again.clone(),
             cards: vec![a.clone()],
             runtime_targets: Vec::new(),
+            captions: Vec::new(),
         });
         let second_present = PresentedDockHover {
             frame: same_geometry.clone(),
@@ -433,6 +563,7 @@ mod tests {
             column: recreated.clone(),
             cards: vec![card(replacement, "Full A", 0.0, a.pixels)],
             runtime_targets: Vec::new(),
+            captions: Vec::new(),
         });
         snapshot.dock_hover = Some(new_frame.clone());
         let new_present = PresentedDockHover {
@@ -444,6 +575,93 @@ mod tests {
             hover.next_due(),
             None,
             "remove/recreate cannot replay dwell"
+        );
+    }
+
+    #[test]
+    fn caption_hover_tooltip_computes_marks_unread_and_last_call_age_at_hover() {
+        use std::sync::atomic::AtomicU64;
+        use tze_hud_compositor::renderer::{DockCaptionHover, DockHoverFrame};
+        use tze_hud_scene::{
+            dock::{DockLayout, DockMetrics, DockProjection},
+            graph::SceneGraph,
+            scope::scoped_namespace,
+        };
+
+        let mut scene = SceneGraph::new(1920.0, 1080.0);
+        let display = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let layout = DockLayout::new(
+            display,
+            16,
+            DockMetrics {
+                row_height: 52.0,
+                caption_width: 96.0,
+                gap: 8.0,
+            },
+            [],
+        );
+        scene.set_dock_projection(
+            &[],
+            Some(DockProjection {
+                target: Some("PRIMARY".into()),
+                layout,
+                pixels_per_dp: 1.0,
+                aspect_ratios: Vec::new(),
+            }),
+            std::num::NonZeroU64::new(60_000).unwrap(),
+        );
+        scene.set_dock_roster_enabled(true);
+        let ns = scoped_namespace("claude", "s1");
+        let last_call = Arc::new(AtomicU64::new(1_000_000));
+        scene.register_scope(
+            &ns,
+            None,
+            Some(tze_hud_scene::scope::SessionLabel {
+                caption: "very-long-session-label".into(),
+                window_token: None,
+            }),
+            Some(Arc::clone(&last_call)),
+        );
+        scene.certify_dock_passive_column("PRIMARY", display);
+        let column = scene.dock_passive_column().unwrap().clone();
+        let bounds = scene.dock_roster_view().unwrap().rows[0]
+            .caption_rect
+            .unwrap();
+        let dwell = std::time::Duration::from_millis(180);
+        let caption = Arc::new(DockCaptionHover {
+            namespace: Arc::from(ns),
+            label: Arc::from("very-long-session-label"),
+            bounds,
+            waiting: true,
+            unread: 3,
+            last_call_ms: Some(Arc::clone(&last_call)),
+            delay: dwell,
+        });
+        let frame = Arc::new(DockHoverFrame {
+            column: column.clone(),
+            cards: Vec::new(),
+            runtime_targets: Vec::new(),
+            captions: vec![caption],
+        });
+        let mut snapshot = HitTestSnapshot::from_scene(&scene);
+        snapshot.dock_hover = Some(frame.clone());
+        let proof = PresentedDockHover {
+            frame,
+            surface_epoch: Arc::new(AtomicBool::new(true)),
+        };
+
+        let start = Instant::now();
+        let mut hover = DockTooltipVisit::default();
+        hover.remember(Some(&column), Some((bounds.x + 4.0, bounds.y + 4.0)));
+        hover.reconcile(&snapshot, Some(&proof), start);
+        assert_eq!(hover.next_due(), Some(start + dwell));
+        // 2 hours after last_call_ms, computed at hover dwell expiry without redrawing.
+        let two_hours_later = 1_000_000 + 2 * 3_600 * 1_000;
+        assert!(hover.expire_dwell(start + dwell, Some(display), two_hours_later));
+        let request = hover.output.load_full().unwrap();
+        assert_eq!(
+            request.target.text(),
+            "very-long-session-label\nwaiting · 3 unread\nlast call 2 h ago"
         );
     }
 }

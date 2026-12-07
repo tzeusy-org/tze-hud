@@ -33,7 +33,7 @@ pub struct Scope {
     pub parent: Option<String>,
     label: Mutex<Option<SessionLabel>>,
     last_call: AtomicU64,
-    last_call_ms: AtomicU64,
+    last_call_ms: Arc<AtomicU64>,
     presence: Mutex<Option<ScopePresence>>,
     released: AtomicBool,
 }
@@ -67,6 +67,11 @@ impl Scope {
     /// True once DELETE or the table bound has released this session.
     pub fn is_released(&self) -> bool {
         self.released.load(Ordering::SeqCst)
+    }
+
+    /// Shared wall-clock timestamp (ms) of this scope's last MCP call.
+    pub fn last_call_ms_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.last_call_ms)
     }
 }
 
@@ -233,7 +238,7 @@ impl Scopes {
             parent: parent.map(|p| p.id.clone()),
             label: Mutex::new(label),
             last_call: AtomicU64::new(self.tick()),
-            last_call_ms: AtomicU64::new(self.clock.now_millis()),
+            last_call_ms: Arc::new(AtomicU64::new(self.clock.now_millis())),
             presence: Mutex::new(None),
             released: AtomicBool::new(false),
         });

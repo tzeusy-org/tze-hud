@@ -480,6 +480,7 @@ pub(super) mod tests {
             column: scene.dock_passive_column().unwrap().clone(),
             cards: Vec::new(),
             runtime_targets,
+            captions: Vec::new(),
         });
         (scene, clock, frame)
     }
@@ -503,6 +504,7 @@ pub(super) mod tests {
         Arc::new(DockHoverFrame {
             column: frame.column.clone(),
             cards: Vec::new(),
+            captions: Vec::new(),
             runtime_targets: frame
                 .runtime_targets
                 .iter()
@@ -636,6 +638,7 @@ pub(super) mod tests {
         let fresh = Arc::new(DockHoverFrame {
             column: frame.column.clone(),
             cards: Vec::new(),
+            captions: Vec::new(),
             runtime_targets: vec![DockRuntimeHoverTarget {
                 instance: old.instance,
                 instance_name: old.instance_name.clone(),

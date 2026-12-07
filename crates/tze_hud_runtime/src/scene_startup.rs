@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use tze_hud_config::dock::{
-    CAPTION_WIDTH_TOKEN, DEFAULT_CAPTION_WIDTH_DP, DEFAULT_ROW_HEIGHT_DP, DockConfig,
-    DockValidationErrors, ROW_HEIGHT_TOKEN,
+    CAPTION_WIDTH_TOKEN, DEFAULT_CAPTION_WIDTH_DP, DEFAULT_MARK_SIZE_DP,
+    DEFAULT_ROSTER_ROW_HEIGHT_DP, DEFAULT_ROW_HEIGHT_DP, DockConfig, DockRosterMode,
+    DockValidationErrors, MARK_SIZE_TOKEN, ROSTER_ROW_HEIGHT_TOKEN, ROW_HEIGHT_TOKEN,
 };
 use tze_hud_config::raw::RawConfig;
 use tze_hud_config::themes::resolve_config_tokens;
@@ -110,12 +111,24 @@ impl DockPolicy {
                     self.extents[name].map(|(w, h)| (name.clone(), f64::from(w) / f64::from(h)))
                 })
                 .collect();
+            let roster_height = number(ROSTER_ROW_HEIGHT_TOKEN)
+                .filter(|value| *value > 0.0)
+                .unwrap_or(DEFAULT_ROSTER_ROW_HEIGHT_DP)
+                * px;
+            let mark_size = number(MARK_SIZE_TOKEN)
+                .filter(|value| *value > 0.0)
+                .unwrap_or(DEFAULT_MARK_SIZE_DP)
+                * px;
+            if !roster_height.is_finite() || !mark_size.is_finite() {
+                return None;
+            }
             let layout = DockLayout::new(
                 display.rect,
                 self.config.max_rows,
                 metrics,
                 aspect_ratios.iter().map(|(_, ratio)| *ratio),
-            );
+            )
+            .with_roster_metrics(roster_height, mark_size);
             Some(DockProjection {
                 target: Some(display.target.clone()),
                 layout,
@@ -123,7 +136,10 @@ impl DockPolicy {
                 aspect_ratios,
             })
         });
-        scene.set_dock_projection(&self.config.accepts, projection, auto_clear)
+        let changed = scene.set_dock_projection(&self.config.accepts, projection, auto_clear);
+        let roster_changed =
+            scene.set_dock_roster_enabled(self.config.roster == DockRosterMode::Expanded);
+        changed || roster_changed
     }
 }
 

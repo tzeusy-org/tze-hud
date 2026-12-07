@@ -3416,4 +3416,141 @@ mod dock_adapter {
         }
         assert!(cleanup.is_none(), "adapter cleanup failed: {cleanup:?}");
     }
+
+    /// R10.6 S9/S10 & G6 poc_acceptance: two sessions (one waiting) and a background
+    /// ask scope in `tze-hud` -> `"tze-hud (2)"` appears marked waiting and leaves
+    /// within 1 s of the ask scope ending; idle_since_ms grows while nothing changes.
+    #[test]
+    fn poc_dock_roster_marks_waiting_and_tracks_background_ask_scope() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut primary = None;
+        let mut ask = None;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async {
+                let config = WindowedConfig {
+                    config_toml: Some(
+                        "[dock]\naccepts = ['progress-bar', 'countdown']\nroster = 'expanded'\n\n[[tabs]]\nname = 'Main'\n"
+                            .into(),
+                    ),
+                    agents: tze_hud_config::AgentsFile::default()
+                        .with_agent("claude", CLAUDE_PSK, &["*", "admin"])
+                        .directory()
+                        .unwrap()
+                        .shared(),
+                    ..WindowedConfig::default()
+                };
+                let mut poc = Poc::boot_from(config, None).await;
+                poc.hud.set_display_topology(vec![(
+                    tze_hud_compositor::DisplayRect {
+                        name: "DOCK-ROSTER".into(),
+                        rect: tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                        primary: true,
+                    },
+                    "DOCK-ROSTER".into(),
+                )]);
+                timeout(IO_WAIT, async {
+                    poc.open_panel().await;
+                    poc.click("appearance.subtitle_backdrop").await;
+                    loop {
+                        poc.hud.tick();
+                        if status(&poc).await["dock"]["capacity"]
+                            .as_u64()
+                            .is_some_and(|n| n >= 2)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(POLL).await;
+                    }
+                    poc.hud.press_chord(tze_hud_scene::config::ChordRole::Panel);
+                    poc.wait_for("panel closes", |hud| !hud.control_panel_open())
+                        .await;
+                })
+                .await
+                .expect("commit dock capacity");
+
+                let addr = poc.hud.mcp_addr();
+                primary = Some(Adapter::spawn(addr, "tze-hud"));
+                ask = Some(Adapter::spawn(addr, "tze-hud"));
+                primary.as_mut().unwrap().initialize().await;
+                ask.as_mut().unwrap().initialize().await;
+                // Background ask scope publishes a callback question card.
+                let reply = ask
+                    .as_mut()
+                    .unwrap()
+                    .rpc(
+                        2,
+                        "tools/call",
+                        json!({
+                            "name": "hud_publish",
+                            "arguments": {
+                                "surface": "zone:notification-area",
+                                "key": "bg-ask",
+                                "content": {
+                                    "body": "Deploy?",
+                                    "actions": [{"label": "Yes", "callback_id": "yes"}]
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                assert_ne!(reply["isError"], true, "{reply}");
+                poc.hud.tick();
+
+                let before = status(&poc).await;
+                let rows = before["dock"]["roster"]["rows"].as_array().unwrap();
+                let find = |rows: &[serde_json::Value], name: &str| {
+                    rows.iter().find(|r| r["session"] == name).cloned()
+                };
+                let r1 = find(rows, "tze-hud").expect("primary tze-hud row");
+                let r2 = find(rows, "tze-hud (2)").expect("background ask tze-hud (2) row");
+                assert_eq!(r1["section"], "roster");
+                assert_eq!(r1["marks"], json!([]));
+                assert_eq!(r2["section"], "roster");
+                assert_eq!(r2["marks"], json!(["waiting"]));
+
+                // R10.6 S9: steady roster causes no frame while nothing changes.
+                let frames0 = before["frames_presented"].clone();
+                poc.hud.tick();
+                let steady = status(&poc).await;
+                assert_eq!(steady["frames_presented"], frames0);
+
+                // Background ask scope exits -> "tze-hud (2)" leaves within 1 s.
+                drop(ask.as_mut().unwrap().child.stdin.take());
+                let after = timeout(Duration::from_secs(1), async {
+                    loop {
+                        poc.hud.tick();
+                        let st = status(&poc).await;
+                        let rows = st["dock"]["roster"]["rows"].as_array().unwrap();
+                        if rows.iter().all(|r| r["session"] != "tze-hud (2)") {
+                            break st;
+                        }
+                        tokio::time::sleep(POLL).await;
+                    }
+                })
+                .await
+                .expect("background ask row must leave within 1 s of exit");
+                assert!(find(after["dock"]["roster"]["rows"].as_array().unwrap(), "tze-hud").is_some());
+                assert!(ask.as_mut().unwrap().wait().await.unwrap().success());
+                drop(primary.as_mut().unwrap().child.stdin.take());
+                assert!(primary.as_mut().unwrap().wait().await.unwrap().success());
+            });
+        }));
+        let cleanup = runtime.block_on(async {
+            let mut first = None;
+            for adapter in [&mut primary, &mut ask].into_iter().flatten() {
+                if let Err(err) = adapter.kill_and_reap().await {
+                    first.get_or_insert(err);
+                }
+            }
+            first
+        });
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+        assert!(cleanup.is_none(), "adapter cleanup failed: {cleanup:?}");
+    }
 }

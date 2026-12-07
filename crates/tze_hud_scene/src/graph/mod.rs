@@ -153,6 +153,11 @@ pub struct SceneGraph {
     /// Caption for each labeled MCP session's new publications, by namespace.
     #[serde(skip, default)]
     session_labels: HashMap<String, crate::scope::SessionLabel>,
+    /// Live scoped MCP sessions in arrival order (primary and linked sibling).
+    #[serde(skip, default)]
+    pub(crate) live_scopes: Vec<crate::dock::LiveScope>,
+    #[serde(skip, default)]
+    next_scope_arrival: u64,
     #[serde(skip, default)]
     notification_waits: HashMap<SceneId, notification_wait::NotificationWait>,
     /// Readiness owed for displaced receipts; drained with the wait debt.
@@ -312,6 +317,8 @@ impl SceneGraph {
             pending_actions: HashMap::new(),
             pending_action_notifiers: HashMap::new(),
             session_labels: HashMap::new(),
+            live_scopes: Vec::new(),
+            next_scope_arrival: 0,
             notification_waits: HashMap::new(),
             pending_input_wakes: Vec::new(),
             registered_resources: HashMap::new(),
@@ -337,10 +344,59 @@ impl SceneGraph {
         namespace: &str,
         label: Option<crate::scope::SessionLabel>,
     ) {
+        let changed = self
+            .session_labels
+            .get(namespace)
+            .map(|l| l.caption.as_str())
+            != label.as_ref().map(|l| l.caption.as_str());
         match label {
             Some(label) => self.session_labels.insert(namespace.to_owned(), label),
             None => self.session_labels.remove(namespace),
         };
+        if changed
+            && self.dock.as_ref().is_some_and(|dock| {
+                dock.rows.iter().any(|r| r.namespace == namespace)
+                    || (dock.roster_enabled
+                        && dock.roster_rows.iter().any(|r| r.namespace == namespace))
+            })
+        {
+            self.version += 1;
+        }
+    }
+
+    /// Record a live scoped MCP session in arrival order. Linked siblings carry
+    /// `parent_namespace` and fold onto their parent instead of taking a row.
+    pub fn register_scope(
+        &mut self,
+        namespace: &str,
+        parent_namespace: Option<String>,
+        label: Option<crate::scope::SessionLabel>,
+        last_call_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        if !namespace.contains(crate::scope::SCOPE_SEPARATOR) {
+            return;
+        }
+        self.set_scoped_session_label(namespace, label);
+        if self.live_scopes.iter().any(|s| s.namespace == namespace) {
+            return;
+        }
+        let arrival_order = self.next_scope_arrival;
+        self.next_scope_arrival = self.next_scope_arrival.saturating_add(1);
+        let last_call_ms = last_call_ms.unwrap_or_else(|| {
+            Arc::new(std::sync::atomic::AtomicU64::new(
+                self.now_wall_us() / 1_000,
+            ))
+        });
+        let is_primary = parent_namespace.is_none();
+        self.live_scopes.push(crate::dock::LiveScope {
+            namespace: namespace.to_owned(),
+            parent_namespace,
+            arrival_order,
+            last_call_ms,
+        });
+        if is_primary && self.sync_dock_roster() {
+            self.version += 1;
+        }
     }
 
     /// Current scoped session caption. Unscoped dock rows reserve the same space without text.

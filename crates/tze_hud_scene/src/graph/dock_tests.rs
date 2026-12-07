@@ -778,3 +778,496 @@ fn dock_revokes_stale_samples_and_keeps_existing_rows_on_display_loss() {
         "headless has no pointer"
     );
 }
+
+#[test]
+fn dock_roster_rows_order_section_moves_compaction_and_killed_adapter() {
+    use crate::dock::{DockPointer, DockRowSection};
+    use crate::scope::scoped_namespace;
+
+    let (mut scene, clock) = setup(16);
+    let projection = named_projection(&scene, 1080.0);
+    place(&mut scene, Some(projection.clone()));
+
+    let a = scoped_namespace("claude", "s-a");
+    let b = scoped_namespace("claude", "s-b");
+    let c = scoped_namespace("claude", "s-c");
+    let d = scoped_namespace("claude", "s-d");
+    let reg = |scene: &mut SceneGraph, ns: &str, name: &str| {
+        scene.register_scope(
+            ns,
+            None,
+            Some(crate::scope::SessionLabel {
+                caption: name.into(),
+                window_token: None,
+            }),
+            None,
+        );
+    };
+
+    // R10.6 S7: roster = off keeps dock_roster_view None and behaves as signed .10.
+    reg(&mut scene, &a, "alpha");
+    assert!(scene.dock_roster_view().is_none());
+
+    // Enable roster: A, B, C initialize in order -> caption-only rows A, B, C.
+    assert!(scene.set_dock_roster_enabled(true));
+    reg(&mut scene, &b, "beta");
+    reg(&mut scene, &c, "gamma");
+    let labels = |scene: &SceneGraph| -> Vec<(Option<String>, DockRowSection)> {
+        scene
+            .dock_roster_view()
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| (r.session, r.section))
+            .collect()
+    };
+    assert_eq!(
+        labels(&scene),
+        vec![
+            (Some("alpha".into()), DockRowSection::Roster),
+            (Some("beta".into()), DockRowSection::Roster),
+            (Some("gamma".into()), DockRowSection::Roster),
+        ]
+    );
+
+    // R10.6 S2: B ends while pointer is inside -> C holds its slot; D appends below C;
+    // when pointer leaves, C and D compact up once.
+    scene.certify_dock_passive_column("DOCK", projection.layout.display);
+    let column = scene.dock_passive_column().unwrap().clone();
+    column.observe(DockPointer::Inside);
+    let gamma_y_before = scene.dock_roster_view().unwrap().rows[2]
+        .caption_rect
+        .unwrap()
+        .y;
+    scene.release_scope(&b);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    let after_b = scene.dock_roster_view().unwrap();
+    assert_eq!(after_b.rows.len(), 2);
+    assert_eq!(after_b.rows[1].caption_rect.unwrap().y, gamma_y_before);
+    reg(&mut scene, &d, "delta");
+    let after_d = scene.dock_roster_view().unwrap();
+    assert!(after_d.rows[2].caption_rect.unwrap().y > gamma_y_before);
+    column.observe(DockPointer::Outside);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    let compacted = scene.dock_roster_view().unwrap();
+    let expected_gamma_y = projection
+        .layout
+        .roster_caption_at(projection.layout.column.y, 1.0)
+        .y;
+    assert_eq!(compacted.rows[1].caption_rect.unwrap().y, expected_gamma_y);
+    assert_eq!(
+        compacted.rows[2].caption_rect.unwrap().y,
+        projection
+            .layout
+            .roster_caption_at(projection.layout.column.y, 2.0)
+            .y
+    );
+
+    // R10.6 S3: A publishes a widget (top of widget section), then C publishes a widget
+    // (appends to bottom of widget section; A stays put). Clearing C returns C to its
+    // arrival slot between A (if cleared) and D.
+    scene
+        .publish_to_dock(PROGRESS, level(0.5), &a, None, 0, 0)
+        .unwrap();
+    let a_widget_y = scene.dock_caption_rect(0).unwrap().y;
+    scene
+        .publish_to_dock(PROGRESS, level(0.7), &c, None, 0, 0)
+        .unwrap();
+    assert_eq!(scene.dock_caption_rect(0).unwrap().y, a_widget_y);
+    assert_eq!(
+        labels(&scene),
+        vec![
+            (Some("alpha".into()), DockRowSection::Widget),
+            (Some("gamma".into()), DockRowSection::Widget),
+            (Some("delta".into()), DockRowSection::Roster),
+        ]
+    );
+    // Compact after alpha and gamma leave roster so delta sits at roster slot 0.
+    column.observe(DockPointer::Outside);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    // Deferred compaction across sections: while the pointer is inside, removing the bottom
+    // widget row (gamma) while alpha remains must hold the roster section top until the
+    // pointer leaves.
+    column.observe(DockPointer::Inside);
+    let roster_top_under_two_widgets = scene.dock_roster_view().unwrap().rows[2]
+        .caption_rect
+        .unwrap()
+        .y;
+    scene.clear_dock_widget(&c, PROGRESS);
+    assert_eq!(
+        labels(&scene),
+        vec![
+            (Some("alpha".into()), DockRowSection::Widget),
+            (Some("gamma".into()), DockRowSection::Roster),
+            (Some("delta".into()), DockRowSection::Roster),
+        ]
+    );
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert_eq!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y,
+        roster_top_under_two_widgets,
+        "roster section top must stay held under pointer when bottom widget row leaves"
+    );
+    column.observe(DockPointer::Outside);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y
+            < roster_top_under_two_widgets,
+        "roster section compacts up once pointer leaves"
+    );
+    // Also verify when the departing bottom widget row (delta) returns AFTER an existing
+    // roster row (gamma): gamma keeps the exact same y while pointer is inside.
+    scene
+        .publish_to_dock(PROGRESS, level(0.8), &d, None, 0, 0)
+        .unwrap();
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    let gamma_y_under_two_widgets = scene.dock_roster_view().unwrap().rows[2]
+        .caption_rect
+        .unwrap()
+        .y;
+    column.observe(DockPointer::Inside);
+    scene.clear_dock_widget(&d, PROGRESS);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert_eq!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y,
+        gamma_y_under_two_widgets,
+        "existing roster row must not snap upward under pointer when bottom widget row leaves"
+    );
+    column.observe(DockPointer::Outside);
+    assert!(!scene.advance_dock_compaction(true, 0, |t| t));
+    assert!(
+        scene.dock_roster_view().unwrap().rows[1]
+            .caption_rect
+            .unwrap()
+            .y
+            < gamma_y_under_two_widgets
+    );
+
+    // R10.2 S2 (amended): A's adapter killed -> A's widget expires after auto_clear_ms,
+    // and A stays as a caption-only row at its arrival slot until release_scope ends it.
+    clock.advance(10_001);
+    scene.drain_expired_widget_publications();
+    assert!(scene.dock_rows().is_empty());
+    assert_eq!(
+        labels(&scene),
+        vec![
+            (Some("alpha".into()), DockRowSection::Roster),
+            (Some("gamma".into()), DockRowSection::Roster),
+            (Some("delta".into()), DockRowSection::Roster),
+        ]
+    );
+    scene.release_scope(&a);
+    assert_eq!(
+        labels(&scene),
+        vec![
+            (Some("gamma".into()), DockRowSection::Roster),
+            (Some("delta".into()), DockRowSection::Roster),
+        ]
+    );
+
+    // R10.6 S4: display_name updates caption and bumps version.
+    let before_v = scene.version;
+    scene.set_session_label(&c, Some("release bot".into()));
+    assert!(scene.version > before_v);
+    assert_eq!(
+        scene.dock_roster_view().unwrap().rows[0].session.as_deref(),
+        Some("release bot")
+    );
+
+    // R10.6 S5: unscoped widget row has no roster entry and no caption.
+    scene
+        .publish_to_dock(PROGRESS, level(0.2), "unscoped-agent", None, 0, 0)
+        .unwrap();
+    assert_eq!(scene.dock_rows().len(), 1);
+    assert!(scene.dock_caption("unscoped-agent").is_none());
+    assert!(
+        scene
+            .dock_roster_view()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|r| r.namespace != "unscoped-agent")
+    );
+}
+
+#[test]
+fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
+    use crate::dock::DockRowSection;
+    use crate::scope::scoped_namespace;
+    use crate::types::{
+        ContentionPolicy, GeometryPolicy, LayerAttachment, NotificationAction, NotificationPayload,
+        PortalDisplayState, PortalIdentity, PortalLifecycleState, PortalPeerClass, PortalSurface,
+        RenderingPolicy, ZoneContent, ZoneDefinition, ZoneMediaType,
+    };
+
+    let (mut scene, clock) = setup(2);
+    scene.register_zone(ZoneDefinition {
+        id: crate::SceneId::new(),
+        name: "notification-area".into(),
+        description: String::new(),
+        geometry_policy: GeometryPolicy::Relative {
+            x_pct: 0.6,
+            y_pct: 0.0,
+            width_pct: 0.35,
+            height_pct: 0.3,
+        },
+        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
+        rendering_policy: RenderingPolicy::default(),
+        contention_policy: ContentionPolicy::Stack { max_depth: 2 },
+        max_publishers: 8,
+        auto_clear_ms: None,
+        layer_attachment: LayerAttachment::Chrome,
+        ephemeral: false,
+    });
+    let proj_1080 = named_projection(&scene, 1080.0);
+    place(&mut scene, Some(proj_1080));
+    assert!(scene.set_dock_roster_enabled(true));
+
+    let a = scoped_namespace("claude", "s-a");
+    let sib = scoped_namespace("claude", "s-sib");
+    scene.register_scope(
+        &a,
+        None,
+        Some(crate::scope::SessionLabel {
+            caption: "tze-hud".into(),
+            window_token: None,
+        }),
+        None,
+    );
+    // R10.6 S12: linked sibling gets no row; its unanswered card marks A waiting.
+    scene.register_scope(&sib, Some(a.clone()), None, None);
+    let view = scene.dock_roster_view().unwrap();
+    assert_eq!(view.rows.len(), 1);
+    assert!(!view.rows[0].waiting);
+
+    let card = |actions: Vec<NotificationAction>| {
+        ZoneContent::Notification(NotificationPayload {
+            text: "Confirm?".into(),
+            actions,
+            ..Default::default()
+        })
+    };
+    let cb_action = NotificationAction {
+        label: "Yes".into(),
+        callback_id: Some("yes".into()),
+        url: None,
+        copy: None,
+        reply: None,
+        role: None,
+    };
+    let url_action = NotificationAction {
+        label: "Open".into(),
+        callback_id: None,
+        url: Some("https://example.invalid/pr".into()),
+        copy: None,
+        reply: None,
+        role: None,
+    };
+    let reply_action = NotificationAction {
+        label: "Reply".into(),
+        callback_id: None,
+        url: None,
+        copy: None,
+        reply: Some("Type...".into()),
+        role: None,
+    };
+
+    // Sibling callback card marks parent A waiting; clearing clears it.
+    scene
+        .publish_to_zone(
+            "notification-area",
+            card(vec![cb_action.clone()]),
+            &sib,
+            Some("sib-q".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(scene.scope_is_waiting(&a));
+    scene
+        .clear_zone_for_publisher("notification-area", &sib)
+        .unwrap();
+    assert!(!scene.scope_is_waiting(&a));
+
+    // R10.7 S2: URL-only card -> not waiting.
+    scene
+        .publish_to_zone(
+            "notification-area",
+            card(vec![url_action]),
+            &a,
+            Some("url".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!scene.scope_is_waiting(&a));
+
+    // R10.7 S3: reply-field card (.11) -> waiting; replacing with action-less card clears it.
+    scene
+        .publish_to_zone(
+            "notification-area",
+            card(vec![reply_action]),
+            &a,
+            Some("q1".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(scene.scope_is_waiting(&a));
+    scene
+        .publish_to_zone(
+            "notification-area",
+            card(vec![]),
+            &a,
+            Some("q1".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!scene.scope_is_waiting(&a));
+
+    // R10.7 S1: callback card -> waiting; answered, expired, displaced all clear it.
+    scene
+        .publish_to_zone(
+            "notification-area",
+            card(vec![cb_action.clone()]),
+            &a,
+            Some("exp".into()),
+            Some(clock.now_us() + 5_000_000),
+            None,
+        )
+        .unwrap();
+    let exp_id = scene
+        .zone_registry
+        .active_publishes
+        .get("notification-area")
+        .unwrap()
+        .iter()
+        .find(|r| r.merge_key.as_deref() == Some("exp"))
+        .unwrap()
+        .publication_id;
+    assert!(scene.scope_is_waiting(&a));
+    scene
+        .overlay
+        .notification_choices
+        .insert(exp_id, "yes".into());
+    assert!(!scene.scope_is_waiting(&a));
+    scene.overlay.notification_choices.remove(&exp_id);
+    assert!(scene.scope_is_waiting(&a));
+    clock.advance(5_001);
+    assert!(!scene.scope_is_waiting(&a));
+    scene.drain_expired_zone_publications();
+
+    // R10.7 S2 & S4: attached portal -> not waiting; unread > 0 reflects and resets to 0.
+    let tab = scene.active_tab.unwrap();
+    let lease = scene.grant_lease(&a, 60_000);
+    let tile = scene
+        .create_tile(tab, &a, lease, Rect::new(0.0, 0.0, 400.0, 300.0), 1)
+        .unwrap();
+    scene
+        .set_portal_surface(
+            tile,
+            PortalSurface {
+                identity: PortalIdentity {
+                    session_id: format!("text-stream://portal/{a}/main"),
+                    display_name: "tze-hud".into(),
+                    peer_class: PortalPeerClass::ResidentLlm,
+                },
+                lifecycle: PortalLifecycleState::Active,
+                display_state: PortalDisplayState::Expanded,
+                parts: Vec::new(),
+            },
+            &a,
+        )
+        .unwrap();
+    assert!(!scene.scope_is_waiting(&a));
+    scene.set_tile_unread_count(tile, 3);
+    assert_eq!(scene.scope_unread_count(&a), 3);
+    scene.set_tile_unread_count(tile, 0);
+    assert_eq!(scene.scope_unread_count(&a), 0);
+
+    // R10.8 S2: 12 caption-only sessions on 1920x1080/100% -> all 12 draw (424 <= 788 dp).
+    for i in 1..12 {
+        let ns = scoped_namespace("claude", &format!("s-{i}"));
+        scene.register_scope(
+            &ns,
+            None,
+            Some(crate::scope::SessionLabel {
+                caption: format!("sess-{i}"),
+                window_token: None,
+            }),
+            None,
+        );
+    }
+    let view12 = scene.dock_roster_view().unwrap();
+    assert_eq!(view12.rows.len(), 12);
+    assert!(
+        view12
+            .rows
+            .iter()
+            .all(|r| r.drawn && r.section == DockRowSection::Roster)
+    );
+    assert!(view12.summary.is_none());
+
+    // R10.4 clarification & R10.8 S1: 12 caption-only rows never block widget publishes
+    // while widget rows < max_rows (3 in named_projection), and 4th widget row fails Full.
+    let w1 = scoped_namespace("claude", "s-1");
+    let w2 = scoped_namespace("claude", "s-2");
+    let w3 = scoped_namespace("claude", "s-3");
+    let w4 = scoped_namespace("claude", "s-4");
+    for w in [&w1, &w2, &w3] {
+        scene
+            .publish_to_dock(PROGRESS, level(0.5), w, None, 0, 0)
+            .unwrap();
+    }
+    assert_eq!(
+        scene.publish_to_dock(PROGRESS, level(0.5), &w4, None, 0, 0),
+        Err(DockPublishError::Full)
+    );
+    assert_eq!(scene.dock_rows().len(), 3);
+
+    // R10.8 S3: clear widgets and keep 9 roster rows with height for 4 slots ->
+    // first 3 draw, 4th slot reads "+6 sessions · k waiting", nothing removed.
+    for w in [&w1, &w2, &w3] {
+        scene.clear_dock_widget(w, PROGRESS);
+    }
+    for i in 9..12 {
+        scene.release_scope(&scoped_namespace("claude", &format!("s-{i}")));
+    }
+    // 4 roster rows = 4*28 + 3*8 = 136 dp; column height = 73% of display -> 136 / 0.73 = 187 px.
+    // Make two of the undrawn rows (indices 4 and 7) waiting.
+    let wait_a = scoped_namespace("claude", "s-4");
+    let wait_b = scoped_namespace("claude", "s-7");
+    for ns in [&wait_a, &wait_b] {
+        scene
+            .publish_to_zone(
+                "notification-area",
+                card(vec![cb_action.clone()]),
+                ns,
+                Some("w".into()),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let short = named_projection(&scene, 190.0);
+    assert_eq!(short.layout.roster_capacity_below(0.0), 4);
+    place(&mut scene, Some(short));
+    let overflow_view = scene.dock_roster_view().unwrap();
+    assert_eq!(overflow_view.rows.len(), 9, "nothing removed on overflow");
+    assert_eq!(overflow_view.rows.iter().filter(|r| r.drawn).count(), 3);
+    assert_eq!(overflow_view.rows.iter().filter(|r| !r.drawn).count(), 6);
+    assert_eq!(
+        overflow_view.summary.as_ref().map(|s| s.text.as_str()),
+        Some("+6 sessions · 2 waiting")
+    );
+}

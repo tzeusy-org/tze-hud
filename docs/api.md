@@ -730,6 +730,33 @@ declares a widget instance in config.
   the pointer leaves, the label fits, or the dock is hidden. Any bundle may
   ship such an alternate as `[[dock.layers]]` in its `widget.toml`, sharing
   its schema; the row-shape rule then measures it.
+- **Session roster.** With `[dock] roster = "expanded"` (default `"off"` keeps
+  the widget-only dock above), every live scoped MCP session that is not a
+  linked sibling (`_meta["tze.hud/parent"]`) gets exactly one row: its widget
+  row while it holds a dock instance, else a compact `dock.roster.row.height`
+  (default 28 dp) caption-only row in a roster section below the widget rows,
+  ordered by scope start. Short-lived non-session scopes such as background
+  `ask` and per-PR cards get their own row while live; a linked sibling has no
+  row and folds its unanswered questions onto its parent's row. Unscoped calls
+  never get a caption-only row, and an unscoped widget row keeps no caption or
+  mark. Publishing a dock widget moves a caption-only row to the bottom of the
+  widget section; clearing or expiring its last widget while the scope lives
+  (including after an adapter crash) returns it to its arrival slot in the
+  roster section. Each scoped row reserves a `dock.mark.size` (default 10 dp)
+  slot inside `dock.caption.width`: an unanswered callback or reply-field card
+  draws a filled `color.caution` waiting dot (reusing the notification stack's
+  unanswered-question predicate; URL-only cards and attached portals never
+  count), and unread portal output draws the caption in `color.on_surface`
+  instead of `color.on_surface.variant`. Hovering a caption shows a tooltip
+  with the full label, active marks and unread count in words, and
+  `last call <age>` computed at hover. Caption-only rows never count toward
+  `max_rows` or dock-full refusals (invariant 7). When the roster section
+  exceeds the height left below the widget rows, the first fitting rows draw
+  by arrival and the last fitting slot reads `+<N> sessions · <k> waiting`;
+  nothing is removed (invariant 6). Hiding the widgets class or Hide all hides
+  all rows, marks and summaries while marks keep updating underneath
+  (invariant 10). No model-visible tool, parameter, reply field or token budget
+  changes.
 
 ### Identity and permissions
 
@@ -994,10 +1021,15 @@ agents until one is paired.
   and `tooltip_visible` (the current runtime parameter is at least 0.5).
   A dock instance's entry also has `session` (its row's caption, or `null`
   when unscoped or unlabeled). With a `[dock]` table, top-level `dock` is
-  `{rows, capacity, overflow, scale}`: live rows, rows the column can draw
-  (0 with no display), the undrawn rows as `{agent, session}`, and the
-  uniform scale factor (`null` with no display). Owner hiding does not change
-  it.
+  `{rows, capacity, overflow, scale}`: live widget rows, rows the column can
+  draw (0 with no display), the undrawn widget rows as `{agent, session}`, and
+  the uniform scale factor (`null` with no display). When `[dock] roster` is
+  not `"off"`, `dock.roster` adds `{expanded, summary, rows}` where `summary`
+  is the overflow line (or `null`) and each entry in `rows` is
+  `{agent, session, section, marks, unread, drawn, rect}` (`section` is
+  `"widget"` or `"roster"`, `marks` lists active marks such as `"waiting"`,
+  `rect` is the caption block or `null` when undrawn). Owner hiding does not
+  change `dock` or `dock.roster`.
   Rects use `{x, y, w, h}` in scene pixels, and `display` indexes `displays`.
   `cursor` (top level) is the pointer shape the runtime last applied:
   `arrow`, `hand`, `ibeam`, `grab`, `grabbing`, `ew-resize`, `ns-resize`,
@@ -1322,15 +1354,18 @@ keys no longer style subtitles. Owner policy overrides still win.
 
 The optional `[dock]` table turns on the [widget dock](#widget-dock):
 `accepts` (widget bundle type ids, at most 6), `max_rows` (default 16,
-1–32; a hard cap on session rows, invariant 7) and `auto_clear_ms` (1 ms
-to 1 h, default 900000 = 15 min). Each accepted type must load from
+1–32; a hard cap on widget rows, invariant 7), `auto_clear_ms` (1 ms
+to 1 h, default 900000 = 15 min) and `roster` (`"off"` default or `"expanded"`
+for caption-only session rows). Each accepted type must load from
 a bundle and pass the row-shape rule: its natural height (its dock
 presentation's, if it has one) is at most 4/3 of `dock.row.height`, so it
 draws at 75% or more of its designed size. An unknown type, a seventh entry
 or a failing type (the gauge or status-indicator) is a config error naming it
 and, for the shape rule, the height limit. So is a countdown whose type
 tokens or `space.s` leave its two dock text lines no room to draw.
-`dock.row.height` (default 52) and `dock.caption.width` (default 96) are logical-pixel tokens; the gaps use
+`dock.row.height` (default 52), `dock.caption.width` (default 96),
+`dock.roster.row.height` (default 28) and `dock.mark.size` (default 10) are
+logical-pixel tokens; the gaps use
 `space.s`. `[displays."<key>"] zones = ["dock"]` moves the column to that
 display like a zone (it stays on the primary when the key matches no
 monitor), but `dock` is not a zone: `hud_surfaces` never lists `zone:dock`.

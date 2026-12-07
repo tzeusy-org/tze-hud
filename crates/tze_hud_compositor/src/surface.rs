@@ -1432,6 +1432,7 @@ mod tests {
                 column: column.clone(),
                 cards: vec![card],
                 runtime_targets: Vec::new(),
+                captions: Vec::new(),
             });
             (
                 popup.clone(),

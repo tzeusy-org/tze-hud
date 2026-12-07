@@ -970,6 +970,9 @@ impl WinitApp {
         // content is refreshed.  Uses try_lock on the scene to avoid blocking
         // the main thread (deferred to next about_to_wait if busy).
         let portal_drain = self.drain_portal_projection();
+        if matches!(portal_drain, PortalProjectionDrain::Completed { .. }) {
+            self.sync_portal_tile_owners();
+        }
         // Prune stale portal_resize_states entries for tiles removed from the
         // scene. Retain the availability wake if its lock is busy.
         let pruned_drag = self.prune_portal_resize_states();
@@ -1014,6 +1017,32 @@ impl WinitApp {
                 PortalProjectionDrain::Deferred
             }
         }
+    }
+    fn sync_portal_tile_owners(&mut self) {
+        let Ok(state) = self.state.shared_state.try_lock() else {
+            return;
+        };
+        let Ok(mut scene) = state.scene.try_lock() else {
+            return;
+        };
+        sync_portal_tile_owners(&self.state.portal_projection_driver, &mut scene);
+    }
+}
+
+pub(crate) fn sync_portal_tile_owners(
+    driver: &crate::portal::PortalDriver,
+    scene: &mut SceneGraph,
+) {
+    let missing: Vec<(tze_hud_scene::SceneId, String)> = scene
+        .overlay
+        .portal_surfaces
+        .keys()
+        .copied()
+        .filter(|tile_id| !scene.overlay.tile_portal_owners.contains_key(tile_id))
+        .filter_map(|tile_id| driver.key_for_tile(tile_id).map(|key| (tile_id, key.agent)))
+        .collect();
+    for (tile_id, owner) in missing {
+        scene.overlay.tile_portal_owners.insert(tile_id, owner);
     }
 }
 

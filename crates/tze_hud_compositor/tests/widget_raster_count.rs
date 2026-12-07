@@ -3049,3 +3049,297 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
     assert_eq!(fit_cards.len(), 1);
     assert_ne!(fit_cards[0].instance, card.instance);
 }
+
+/// R10.6 S5/S6, R10.7 S4/S5/S7, R10.8 S2/S3: two sections (widget + compact 28 dp
+/// roster rows), caption block inside 96 dp with reserved mark slot, waiting dot
+/// in `color.caution` following token changes live without restart, bright unread
+/// caption (`color.on_surface` vs `color.on_surface.variant`), waiting + unread
+/// together without moving rows or re-rasterizing widgets, overflow summary slot,
+/// unscoped widget row without caption/mark, and widgets-class hide drawing nothing.
+#[tokio::test]
+async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widgets() {
+    use tze_hud_compositor::{DisplayLayout, DisplayRect};
+    use tze_hud_scene::Rect;
+    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
+    use tze_hud_scene::graph::SurfaceClasses;
+    use tze_hud_scene::scope::{SessionLabel, scoped_namespace};
+    use tze_hud_scene::types::{
+        ContentionPolicy, GeometryPolicy, LayerAttachment, NotificationAction, NotificationPayload,
+        PortalDisplayState, PortalIdentity, PortalLifecycleState, PortalPeerClass, PortalSurface,
+        RenderingPolicy, ZoneContent, ZoneDefinition, ZoneMediaType,
+    };
+
+    let Some(mut gpu) = Gpu::with_widgets(640, 360).await else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let display = Rect::new(0.0, 0.0, 640.0, 360.0);
+    gpu.compositor.set_display_layout(DisplayLayout::new(
+        vec![DisplayRect {
+            name: "PRIMARY".into(),
+            rect: display,
+            primary: true,
+        }],
+        &HashMap::new(),
+    ));
+    let mut token_map = tokens();
+    token_map.insert("color.caution".into(), "#FFAA00".into());
+    token_map.insert("color.on_surface".into(), "#FFFFFF".into());
+    token_map.insert("color.on_surface.variant".into(), "#667080".into());
+    gpu.compositor.set_token_map(token_map.clone());
+    gpu.compositor.init_text_renderer(format);
+
+    let mut scene = SceneGraph::new(640.0, 360.0);
+    let tab = scene.create_tab("Main", 0).unwrap();
+    scene.register_zone(ZoneDefinition {
+        id: SceneId::new(),
+        name: "notification-area".into(),
+        description: String::new(),
+        geometry_policy: GeometryPolicy::Relative {
+            x_pct: 0.6,
+            y_pct: 0.0,
+            width_pct: 0.35,
+            height_pct: 0.3,
+        },
+        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
+        rendering_policy: RenderingPolicy::default(),
+        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
+        max_publishers: 8,
+        auto_clear_ms: None,
+        layer_attachment: LayerAttachment::Chrome,
+        ephemeral: false,
+    });
+    let bar = register_bundle(
+        &mut gpu.compositor,
+        &mut scene,
+        bundle!("progress-bar", ["track.svg", "fill.svg"]),
+    );
+    let layout = DockLayout::new(
+        display,
+        16,
+        DockMetrics {
+            row_height: 52.0,
+            caption_width: 96.0,
+            gap: 8.0,
+        },
+        [100.0 / 52.0],
+    )
+    .with_roster_metrics(28.0, 10.0);
+    scene.set_dock_projection(
+        std::slice::from_ref(&bar),
+        Some(DockProjection {
+            target: Some("PRIMARY".into()),
+            layout,
+            pixels_per_dp: 1.0,
+            aspect_ratios: vec![(bar.clone(), 100.0 / 52.0)],
+        }),
+        std::num::NonZeroU64::new(60_000).unwrap(),
+    );
+    scene.set_dock_roster_enabled(true);
+
+    let a = scoped_namespace("claude", "a");
+    let b = scoped_namespace("claude", "b");
+    let reg = |scene: &mut SceneGraph, ns: &str, name: &str| {
+        scene.register_scope(
+            ns,
+            None,
+            Some(SessionLabel {
+                caption: name.into(),
+                window_token: None,
+            }),
+            None,
+        );
+    };
+    reg(&mut scene, &a, "alpha");
+    reg(&mut scene, &b, "beta");
+    // Unscoped widget row (top of widget section): no caption and no mark (R10.6 S5).
+    scene
+        .publish_to_dock(&bar, HashMap::new(), "unscoped", None, 0, 0)
+        .unwrap();
+    // Publish a callback card from unscoped to prove it never gets a mark.
+    let cb_card = ZoneContent::Notification(NotificationPayload {
+        text: "Confirm?".into(),
+        actions: vec![NotificationAction {
+            label: "Yes".into(),
+            callback_id: Some("ok".into()),
+            url: None,
+            copy: None,
+            reply: None,
+            role: None,
+        }],
+        ..Default::default()
+    });
+    scene
+        .publish_to_zone(
+            "notification-area",
+            cb_card.clone(),
+            "unscoped",
+            Some("u".into()),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let render = |gpu: &mut Gpu, s: &mut SceneGraph| {
+        gpu.compositor.prime_truncation_cache(s);
+        let tel = gpu.draw(s);
+        (tel, gpu.pixels())
+    };
+
+    // Render baseline: unscoped widget row + caption-only A and B (28 dp tall).
+    let (tel0, base_pixels) = render(&mut gpu, &mut scene);
+    assert_eq!(tel0.widget_rasterized.len(), 1);
+
+    let view = scene.dock_roster_view().unwrap();
+    assert_eq!(view.rows.len(), 2);
+    let rect_a = view.rows[0].caption_rect.unwrap();
+    let rect_b = view.rows[1].caption_rect.unwrap();
+    assert_eq!(rect_a.height, 28.0);
+    assert_eq!(rect_a.width, 96.0);
+    assert!(rect_b.y > rect_a.y);
+
+    let patch = |pixels: &[u8], r: Rect| {
+        widget_region(
+            pixels,
+            640,
+            (0, 0),
+            (
+                r.x.floor() as u32,
+                r.y.floor() as u32,
+                r.width.ceil() as u32,
+                r.height.ceil() as u32,
+            ),
+        )
+    };
+    let dot_rect = |r: Rect| Rect::new(r.x, r.y + (r.height - 10.0) * 0.5, 10.0, 10.0);
+    let text_rect = |r: Rect| Rect::new(r.x + 14.0, r.y, r.width - 14.0, r.height);
+    let max_rgb = |pixels: &[[u8; 4]]| -> [u8; 3] {
+        pixels.iter().fold([0u8; 3], |acc, px| {
+            [acc[0].max(px[0]), acc[1].max(px[1]), acc[2].max(px[2])]
+        })
+    };
+
+    let bg = pixel_at(&base_pixels, 640, 0, 0);
+    let is_blank = |px: &[u8; 4]| *px == bg;
+
+    // Unscoped row's caption box (96 dp wide at widget row 0) must stay blank.
+    let unscoped_caption = scene.dock_caption_rect(0).unwrap();
+    assert!(
+        patch(&base_pixels, unscoped_caption).iter().all(is_blank),
+        "unscoped widget row must draw no caption or mark"
+    );
+    // A's mark slot is initially blank; A and B's captions draw in secondary color.
+    assert!(patch(&base_pixels, dot_rect(rect_a)).iter().all(is_blank));
+    let b_text_before = patch(&base_pixels, text_rect(rect_b));
+    let a_secondary_max = max_rgb(&patch(&base_pixels, text_rect(rect_a)));
+    assert!(
+        a_secondary_max[0] > 40 && a_secondary_max[0] < 160,
+        "secondary caption max rgb {a_secondary_max:?}"
+    );
+
+    // R10.7 S1/S4/S5: A gets waiting card AND 3 unread portal lines -> both show,
+    // no row moves, zero widgets re-rasterized, B's caption pixels unchanged.
+    scene
+        .publish_to_zone(
+            "notification-area",
+            cb_card.clone(),
+            &a,
+            Some("qa".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    let lease = scene.grant_lease(&a, 60_000);
+    let tile = scene
+        .create_tile(tab, &a, lease, Rect::new(400.0, 200.0, 200.0, 120.0), 1)
+        .unwrap();
+    scene
+        .set_portal_surface(
+            tile,
+            PortalSurface {
+                identity: PortalIdentity {
+                    session_id: format!("text-stream://portal/{a}/p"),
+                    display_name: "alpha".into(),
+                    peer_class: PortalPeerClass::ResidentLlm,
+                },
+                lifecycle: PortalLifecycleState::Active,
+                display_state: PortalDisplayState::Expanded,
+                parts: Vec::new(),
+            },
+            &a,
+        )
+        .unwrap();
+    scene.set_tile_unread_count(tile, 3);
+
+    let (tel1, marked_pixels) = render(&mut gpu, &mut scene);
+    assert!(
+        tel1.widget_rasterized.is_empty(),
+        "mark change must not re-raster widgets"
+    );
+    let view_after = scene.dock_roster_view().unwrap();
+    assert_eq!(view_after.rows[0].caption_rect, Some(rect_a));
+    assert_eq!(view_after.rows[1].caption_rect, Some(rect_b));
+    assert_eq!(
+        patch(&marked_pixels, text_rect(rect_b)),
+        b_text_before,
+        "B's caption pixels must not change when only A's marks change"
+    );
+    // Center of A's waiting dot matches color.caution (#FFAA00).
+    let dot_center = (
+        (rect_a.x + 5.0) as usize,
+        (rect_a.y + rect_a.height * 0.5) as usize,
+    );
+    let px = &marked_pixels[(dot_center.1 * 640 + dot_center.0) * 4..][..4];
+    assert!(
+        px[0] > 230 && px[1] > 140 && px[1] < 200 && px[2] < 30 && px[3] > 230,
+        "amber dot {px:?}"
+    );
+    // A's unread caption is brighter than secondary (#FFFFFF vs #667080).
+    let a_primary_max = max_rgb(&patch(&marked_pixels, text_rect(rect_a)));
+    assert!(
+        a_primary_max[0] > 220,
+        "unread caption must use primary color {a_primary_max:?}"
+    );
+
+    // R10.7 S7: live change of color.caution updates waiting dot without restart.
+    token_map.insert("color.caution".into(), "#00FF66".into());
+    gpu.compositor.set_token_map(token_map);
+    let (_, retokened) = render(&mut gpu, &mut scene);
+    let px2 = &retokened[(dot_center.1 * 640 + dot_center.0) * 4..][..4];
+    assert!(
+        px2[0] < 30 && px2[1] > 230 && px2[2] > 70 && px2[3] > 230,
+        "updated caution dot {px2:?}"
+    );
+
+    // R10.8 S3: add enough sessions to overflow the 360 px display -> overflow summary draws.
+    for i in 0..8 {
+        reg(
+            &mut scene,
+            &scoped_namespace("claude", &format!("extra-{i}")),
+            &format!("s-{i}"),
+        );
+    }
+    let overflow_view = scene.dock_roster_view().unwrap();
+    let summary = overflow_view
+        .summary
+        .expect("overflow summary must exist on 360px display");
+    assert!(summary.text.starts_with('+'));
+    let (_, overflow_pixels) = render(&mut gpu, &mut scene);
+    assert!(
+        patch(&overflow_pixels, summary.rect)
+            .iter()
+            .any(|p| !is_blank(p)),
+        "overflow summary slot must paint pixels"
+    );
+
+    // R10.6 S6: hiding widgets class draws no row, mark or summary while marks keep updating.
+    scene.set_owner_hidden(SurfaceClasses {
+        widgets: true,
+        ..SurfaceClasses::NONE
+    });
+    scene.set_tile_unread_count(tile, 0);
+    assert_eq!(scene.scope_unread_count(&a), 0);
+    let (_, hidden_pixels) = render(&mut gpu, &mut scene);
+    assert!(patch(&hidden_pixels, rect_a).iter().all(is_blank));
+    assert!(patch(&hidden_pixels, summary.rect).iter().all(is_blank));
+}
