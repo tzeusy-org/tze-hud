@@ -137,9 +137,14 @@ impl DockPolicy {
             })
         });
         let changed = scene.set_dock_projection(&self.config.accepts, projection, auto_clear);
-        let roster_changed =
-            scene.set_dock_roster_enabled(self.config.roster == DockRosterMode::Expanded);
-        changed || roster_changed
+        let roster_mode = match self.config.roster {
+            DockRosterMode::Off => tze_hud_scene::dock::DockRosterMode::Off,
+            DockRosterMode::Collapsed => tze_hud_scene::dock::DockRosterMode::Collapsed,
+            DockRosterMode::Expanded => tze_hud_scene::dock::DockRosterMode::Expanded,
+        };
+        let roster_changed = scene.set_dock_roster_mode(roster_mode);
+        let hue_changed = scene.set_dock_session_hue(self.config.session_hue);
+        changed || roster_changed || hue_changed
     }
 }
 

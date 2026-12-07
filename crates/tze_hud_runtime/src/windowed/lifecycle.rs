@@ -3496,6 +3496,41 @@ impl WinitApp {
                 {
                     super::notification_hold::cancel_hold(&mut scene, &self.state.global_tokens);
                 }
+                if pointer_event.kind == PointerEventKind::Move {
+                    let pt = (!self.state.cursor_left_window)
+                        .then_some((pointer_event.x, pointer_event.y));
+                    let dock_column = scene.dock_passive_column();
+                    let dock_pt = pt.filter(|(x, y)| {
+                        dock_column
+                            .as_ref()
+                            .is_some_and(|column| column.column.contains_point(*x, *y))
+                    });
+                    self.state.dock_pointer_point = dock_pt;
+                    self.state.dock_hovered_row_dirty = false;
+                    if let Some(column) = dock_column {
+                        let contact = match pt {
+                            Some((x, y)) if column.column.contains_point(x, y) => {
+                                tze_hud_scene::dock::DockPointer::Inside
+                            }
+                            Some(_) => tze_hud_scene::dock::DockPointer::Outside,
+                            None => tze_hud_scene::dock::DockPointer::Unknown,
+                        };
+                        column.observe(contact);
+                    }
+                    let hovered = pt.and_then(|(x, y)| {
+                        scene.dock_roster_view().and_then(|roster| {
+                            roster
+                                .rows
+                                .into_iter()
+                                .find(|row| {
+                                    row.drawn
+                                        && row.row_rect.is_some_and(|r| r.contains_point(x, y))
+                                })
+                                .map(|row| row.namespace)
+                        })
+                    });
+                    scene.set_dock_hovered_row(hovered);
+                }
                 // A card an agent just put under a resting pointer ignores
                 // presses on its controls; the keyboard never passes here.
                 let guard_ended = self.state.press_guard.observe(
@@ -3708,6 +3743,24 @@ impl WinitApp {
                                     tile_id = ?tile_id,
                                     changed,
                                     "jump-to-latest: pill clicked, scroll reset to tail"
+                                );
+                            }
+                            ZoneInteractionKind::DockCloseSession { namespace } => {
+                                scene.overlay.dock_hovered_row = None;
+                                if !self.state.scope_closer.close(namespace.clone()) {
+                                    // Fallback when no MCP server is attached (unit harnesses).
+                                    scene.release_scope(namespace);
+                                }
+                                tracing::debug!(
+                                    namespace = %namespace,
+                                    "dock row close: scope release requested"
+                                );
+                            }
+                            ZoneInteractionKind::DockExpandRoster => {
+                                let expanded = scene.expand_dock_roster();
+                                tracing::debug!(
+                                    expanded,
+                                    "dock roster summary pressed: expand requested"
                                 );
                             }
                         }

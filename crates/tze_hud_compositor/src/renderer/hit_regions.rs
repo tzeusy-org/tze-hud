@@ -276,6 +276,57 @@ impl Compositor {
                 },
             );
         }
+
+        // ── Dock roster close (`×`) and collapsed summary hit regions ──
+        populate_dock_hit_regions(scene);
+    }
+}
+
+/// Append runtime-owned dock roster hit regions (`×` on the currently hovered
+/// row, and the collapsed summary line when expandable) onto `zone_hit_regions`.
+/// Dock controls are pointer-only and never participate in keyboard focus.
+pub fn populate_dock_hit_regions(scene: &mut SceneGraph) {
+    if !scene.widgets_shown() {
+        return;
+    }
+    let Some(roster) = scene.dock_roster_view() else {
+        return;
+    };
+    if let Some(hovered_ns) = scene.overlay.dock_hovered_row.as_deref()
+        && let Some(row) = roster
+            .rows
+            .iter()
+            .find(|r| r.drawn && r.namespace == hovered_ns)
+        && let Some(bounds) = row.close_rect
+    {
+        scene.overlay.zone_hit_regions.push(ZoneHitRegion {
+            publication_id: tze_hud_scene::SceneId::null(),
+            zone_name: "__chrome_dock_close__".to_string(),
+            published_at_wall_us: 0,
+            publisher_namespace: row.namespace.clone(),
+            bounds,
+            kind: ZoneInteractionKind::DockCloseSession {
+                namespace: row.namespace.clone(),
+            },
+            interaction_id: format!("dock-close:{}", row.namespace),
+            tab_order: u32::MAX,
+        });
+    }
+    if let Some(summary) = &roster.summary
+        && summary.expandable
+        && summary.rect.width >= 1.0
+        && summary.rect.height >= 1.0
+    {
+        scene.overlay.zone_hit_regions.push(ZoneHitRegion {
+            publication_id: tze_hud_scene::SceneId::null(),
+            zone_name: "__chrome_dock_expand__".to_string(),
+            published_at_wall_us: 0,
+            publisher_namespace: "runtime".to_string(),
+            bounds: summary.rect,
+            kind: ZoneInteractionKind::DockExpandRoster,
+            interaction_id: "dock-roster-expand".to_string(),
+            tab_order: u32::MAX,
+        });
     }
 }
 
@@ -640,6 +691,7 @@ pub(super) fn notification_action_interaction_id(
 /// (a dismissed notification, a removed tile's drag handle), so stale
 /// feedback never outlives its control.
 fn prune_chrome_states(scene: &mut SceneGraph) {
+    let widgets_shown = scene.widgets_shown();
     let overlay = &mut scene.overlay;
     overlay.chrome_states.retain(|k, _| {
         overlay
@@ -654,5 +706,8 @@ fn prune_chrome_states(scene: &mut SceneGraph) {
                 .zone_hit_regions
                 .iter()
                 .any(|r| &r.interaction_id == k)
+            || (widgets_shown
+                && k.strip_prefix("dock-close:")
+                    .is_some_and(|ns| overlay.dock_hovered_row.as_deref() == Some(ns)))
     });
 }

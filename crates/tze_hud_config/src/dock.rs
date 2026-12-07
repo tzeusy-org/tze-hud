@@ -43,8 +43,21 @@ impl std::error::Error for DockValidationErrors {}
 #[serde(rename_all = "lowercase")]
 pub enum DockRosterMode {
     #[default]
-    Off,
+    Collapsed,
     Expanded,
+    Off,
+}
+
+impl DockRosterMode {
+    pub const ALL: [Self; 3] = [Self::Collapsed, Self::Expanded, Self::Off];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Collapsed => "collapsed",
+            Self::Expanded => "expanded",
+            Self::Off => "off",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,6 +67,7 @@ pub struct DockConfig {
     pub max_rows: usize,
     pub auto_clear_ms: u64,
     pub roster: DockRosterMode,
+    pub session_hue: bool,
 }
 
 impl Default for DockConfig {
@@ -62,7 +76,8 @@ impl Default for DockConfig {
             accepts: Vec::new(),
             max_rows: 16,
             auto_clear_ms: DEFAULT_AUTO_CLEAR_MS,
-            roster: DockRosterMode::Off,
+            roster: DockRosterMode::Collapsed,
+            session_hue: false,
         }
     }
 }
@@ -213,7 +228,8 @@ mod tests {
         assert_eq!(dock.accepts, ["progress-bar", "countdown"]);
         assert_eq!(dock.max_rows, 16);
         assert_eq!(dock.auto_clear_ms, DEFAULT_AUTO_CLEAR_MS);
-        assert_eq!(dock.roster, DockRosterMode::Off);
+        assert_eq!(dock.roster, DockRosterMode::Collapsed);
+        assert!(!dock.session_hue);
         assert_eq!(
             crate::tokens::canonical_token(ROW_HEIGHT_TOKEN)
                 .unwrap()
@@ -238,11 +254,25 @@ mod tests {
                 .default_value,
             "10",
         );
+        for n in 1..=8 {
+            let key = format!("color.session.{n}");
+            assert!(
+                crate::tokens::canonical_token(&key).is_some(),
+                "missing canonical session hue token {key}"
+            );
+        }
         let expanded: RawConfig = toml::from_str(&format!(
-            "{base}[dock]\naccepts = ['progress-bar']\nroster = 'expanded'\n"
+            "{base}[dock]\naccepts = ['progress-bar']\nroster = 'expanded'\nsession_hue = true\n"
         ))
         .unwrap();
-        assert_eq!(expanded.dock.unwrap().roster, DockRosterMode::Expanded);
+        let expanded_dock = expanded.dock.unwrap();
+        assert_eq!(expanded_dock.roster, DockRosterMode::Expanded);
+        assert!(expanded_dock.session_hue);
+        let off: RawConfig = toml::from_str(&format!(
+            "{base}[dock]\naccepts = ['progress-bar']\nroster = 'off'\n"
+        ))
+        .unwrap();
+        assert_eq!(off.dock.unwrap().roster, DockRosterMode::Off);
         assert!(toml::from_str::<RawConfig>(&format!("{base}[dock]\nroster = 'bogus'\n")).is_err());
     }
 

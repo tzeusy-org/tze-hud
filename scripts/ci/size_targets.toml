@@ -470,3 +470,50 @@ signed_at = "2026-11-10"
 decision = "hud-3n24e.32"
 target = "integration"
 rust_test = 137
+
+# hud-rf026.2.2 roster slice (b) (row close ×, collapsed summary default with 3 s settle,
+# Layout row "Session rows", optional session_hue swatches color.session.1..8):
+# measured growth against origin/main d94013b0.
+[[inflight_allowances]]
+feature = "hud-rf026.2.2"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "core"
+rust = 375
+rust_test = 272
+
+[[inflight_allowances]]
+feature = "hud-rf026.2.2"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "config"
+rust = 86
+rust_test = 37
+
+[[inflight_allowances]]
+feature = "hud-rf026.2.2"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "render"
+rust = 145
+rust_test = 44
+
+[[inflight_allowances]]
+feature = "hud-rf026.2.2"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "ui_and_shell"
+rust = 322
+rust_test = 548
+
+[[inflight_allowances]]
+feature = "hud-rf026.2.2"
+approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster-resign = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "integration"
+rust_test = 214

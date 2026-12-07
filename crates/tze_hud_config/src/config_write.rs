@@ -583,6 +583,35 @@ fn apply_dock_auto_clear(src: &str, ms: Option<u64>) -> Result<String, ConfigWri
     apply_table(src, "dock", &[("auto_clear_ms", value)])
 }
 
+/// Save the dock roster mode (`collapsed`, `expanded`, `off`), or remove the
+/// override (`None`) so the dock uses its default (`collapsed`).
+pub fn set_dock_roster(
+    config_path: &Path,
+    mode: Option<crate::dock::DockRosterMode>,
+) -> Result<(), ConfigWriteError> {
+    edit_with(
+        config_path,
+        |src| apply_dock_roster(src, mode),
+        |from, to| std::fs::rename(from, to),
+    )
+}
+
+fn apply_dock_roster(
+    src: &str,
+    mode: Option<crate::dock::DockRosterMode>,
+) -> Result<String, ConfigWriteError> {
+    let raw: RawConfig = toml::from_str(src).map_err(|e| ConfigWriteError::Parse(e.to_string()))?;
+    if raw.dock.is_none() {
+        return Err(ConfigWriteError::InvalidValue {
+            key: "dock".into(),
+            expected: "an existing dock table".into(),
+            got: "no dock table".into(),
+        });
+    }
+    let value = mode.map(|mode| Value::from(mode.as_str()));
+    apply_table(src, "dock", &[("roster", value)])
+}
+
 /// Move one zone to an exact display key, or remove its assignment so it uses
 /// the primary display. Other zones, tables and comments are retained; writes
 /// use the same serialized atomic replacement as the other panel settings.
@@ -727,6 +756,28 @@ mod tests {
         assert!(apply_dock_auto_clear(original, Some(crate::dock::MAX_AUTO_CLEAR_MS)).is_ok());
         assert!(apply_dock_auto_clear(original, Some(crate::dock::MAX_AUTO_CLEAR_MS + 1)).is_err());
         assert!(apply_dock_auto_clear("[runtime]\n", Some(300_000)).is_err());
+
+        let expanded =
+            apply_dock_roster(original, Some(crate::dock::DockRosterMode::Expanded)).unwrap();
+        assert!(expanded.contains("accepts = ['progress-bar'] # owner choice"));
+        let raw: RawConfig = toml::from_str(&expanded).unwrap();
+        assert_eq!(
+            raw.dock.unwrap().roster,
+            crate::dock::DockRosterMode::Expanded
+        );
+        let off = apply_dock_roster(&expanded, Some(crate::dock::DockRosterMode::Off)).unwrap();
+        let raw: RawConfig = toml::from_str(&off).unwrap();
+        assert_eq!(raw.dock.unwrap().roster, crate::dock::DockRosterMode::Off);
+        let reset = apply_dock_roster(&off, None).unwrap();
+        assert_eq!(reset, original);
+        let raw: RawConfig = toml::from_str(&reset).unwrap();
+        assert_eq!(
+            raw.dock.unwrap().roster,
+            crate::dock::DockRosterMode::Collapsed
+        );
+        assert!(
+            apply_dock_roster("[runtime]\n", Some(crate::dock::DockRosterMode::Expanded)).is_err()
+        );
     }
 
     use super::*;

@@ -561,6 +561,11 @@ for those tasks to end, then clears.
 
 - `tze_hud_scene` [`reclaim_agent_clears_everything_it_holds_and_nothing_else`](../crates/tze_hud_scene/src/graph/agents.rs);
   `tze_hud_portal` [`reclaim_agent_reclaims_only_that_agents_portals`](../crates/tze_hud_portal/src/hub.rs)
+- The dock row × is the same override at session scope: it releases what that scope holds as .4's scope release does, revokes no lease and ends the scope:
+  `tze_hud_scene` [`release_scope_ends_only_that_session`](../crates/tze_hud_scene/src/graph/agents.rs);
+  `tze_hud_runtime` [`dock_close_handle_ends_scope_and_sibling_and_reinit_serves`](../crates/tze_hud_runtime/src/mcp.rs),
+  [`dock_roster_row_close_release_on_origin_collapse_settle_and_summary_press`](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs);
+  `integration` [`poc_dock_roster_close_reinit_and_collapsed_expand`](../tests/integration/poc_acceptance.rs)
 - `integration` [`poc_override_clear_and_unpair_with_hung_grpc_agent`](../tests/integration/poc_acceptance.rs),
   [`poc_panel_clear_reattaches_and_grants_apply_to_the_next_request`](../tests/integration/poc_acceptance.rs),
   [`poc_panel_roster_updates_live_without_moving_focus`](../tests/integration/poc_acceptance.rs);

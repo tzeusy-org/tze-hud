@@ -3303,6 +3303,7 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
 
     // R10.7 S7: live change of color.caution updates waiting dot without restart.
     token_map.insert("color.caution".into(), "#00FF66".into());
+    token_map.insert("color.session.1".into(), "#0088FF".into());
     gpu.compositor.set_token_map(token_map);
     let (_, retokened) = render(&mut gpu, &mut scene);
     let px2 = &retokened[(dot_center.1 * 640 + dot_center.0) * 4..][..4];
@@ -3310,6 +3311,49 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         px2[0] < 30 && px2[1] > 230 && px2[2] > 70 && px2[3] > 230,
         "updated caution dot {px2:?}"
     );
+
+    // R10.9 S1 & R10.10 S6: hovering A paints trailing × at close_rect, and session_hue = true
+    // paints a 3 dp color.session.1 swatch inside A's caption (absent when false).
+    let close_a = scene.dock_roster_view().unwrap().rows[0]
+        .close_rect
+        .expect("drawn row has close_rect");
+    assert!(
+        patch(&retokened, close_a).iter().all(is_blank),
+        "× must not paint while unhovered"
+    );
+    assert!(scene.set_dock_hovered_row(Some(a.clone())));
+    assert!(scene.set_dock_session_hue(true));
+    let (_, hovered_hue) = render(&mut gpu, &mut scene);
+    assert!(
+        patch(&hovered_hue, close_a).iter().any(|p| !is_blank(p)),
+        "hovering A must paint trailing × at close_rect"
+    );
+    let swatch_px = &hovered_hue
+        [((rect_a.y + rect_a.height * 0.5) as usize * 640 + (rect_a.x + 1.0) as usize) * 4..][..4];
+    assert!(
+        swatch_px[2] > 220 && swatch_px[0] < 40,
+        "session_hue swatch must paint color.session.1 (#0088FF), got {swatch_px:?}"
+    );
+    assert!(scene.set_dock_hovered_row(None));
+    assert!(scene.set_dock_session_hue(false));
+
+    // R10.10 S1: collapsed mode draws summary line "2 sessions · 1 unread" when no folded row waits.
+    scene
+        .clear_zone_for_publisher("notification-area", &a)
+        .unwrap();
+    assert!(scene.set_dock_roster_mode(tze_hud_scene::dock::DockRosterMode::Collapsed));
+    let collapsed = scene.dock_roster_view().unwrap();
+    assert!(!collapsed.expanded);
+    let collapsed_summary = collapsed.summary.expect("collapsed summary");
+    assert_eq!(collapsed_summary.text, "2 sessions · 1 unread");
+    let (_, collapsed_pixels) = render(&mut gpu, &mut scene);
+    assert!(
+        patch(&collapsed_pixels, collapsed_summary.rect)
+            .iter()
+            .any(|p| !is_blank(p)),
+        "collapsed summary must paint pixels"
+    );
+    assert!(scene.set_dock_roster_mode(tze_hud_scene::dock::DockRosterMode::Expanded));
 
     // R10.8 S3: add enough sessions to overflow the 360 px display -> overflow summary draws.
     for i in 0..8 {

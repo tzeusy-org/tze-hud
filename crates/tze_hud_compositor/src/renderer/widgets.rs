@@ -542,6 +542,7 @@ impl super::Compositor {
     /// exit motion. Headless has no pointer and can always settle.
     pub fn advance_dock_compaction(&self, scene: &mut SceneGraph, windowed: bool) -> bool {
         use super::easing::Easing;
+        let _ = scene.reconcile_dock_roster_collapse(windowed);
         let ease: fn(f32) -> f32 = match self.zone_motion.exit {
             Easing::Linear => |t| Easing::Linear.apply(t),
             Easing::EaseInOut => |t| Easing::EaseInOut.apply(t),
@@ -765,9 +766,21 @@ impl super::Compositor {
         let primary_policy = base_policy(primary_color);
         let caution_color = resolve_token_color(tokens, "color.caution")
             .or_else(|| canonical_color("color.caution"));
+        let session_hue_enabled = scene.dock_session_hue();
+        let swatch_w = 3.0 * scale;
+        let swatch_gap = 2.0 * scale;
+        let swatch_reserve = if session_hue_enabled {
+            swatch_w + swatch_gap
+        } else {
+            0.0
+        };
         let mark_size = projection.layout.mark_size();
         let mark_gap = number("space.xs") * scale;
-        let slot_reserve = mark_size + mark_gap;
+        let slot_reserve = swatch_reserve + mark_size + mark_gap;
+        let hovered_row = scene.overlay.dock_hovered_row.as_deref();
+        let hover_opacity = number("state.hover.opacity").clamp(0.0, 1.0);
+        let pressed_opacity = number("state.pressed.opacity").clamp(0.0, 1.0);
+        let close_radius = number("shape.s") * scale;
         let mut items = Vec::new();
         let mut marks = Vec::new();
         for row in &roster.rows {
@@ -794,12 +807,35 @@ impl super::Compositor {
             let local_x = bounds.x - display.rect.x;
             let local_top = bounds.y - display.rect.y;
             if !for_cache
+                && let Some(hue_n) = row.hue_index
+                && swatch_w >= 1.0
+            {
+                let key = format!("color.session.{hue_n}");
+                if let Some(hue_color) =
+                    resolve_token_color(tokens, &key).or_else(|| canonical_color(&key))
+                {
+                    let swatch_h = (bounds.height - 8.0 * scale)
+                        .max(mark_size)
+                        .min(bounds.height);
+                    marks.push(RoundedRectDrawCmd {
+                        x: local_x,
+                        y: local_top + (bounds.height - swatch_h) * 0.5,
+                        width: swatch_w,
+                        height: swatch_h,
+                        radius: (swatch_w * 0.5).min(swatch_h * 0.5),
+                        color: self.gpu_color(hue_color),
+                        border: None,
+                        clip: None,
+                    });
+                }
+            }
+            if !for_cache
                 && row.waiting
                 && mark_size >= 1.0
                 && let Some(caution) = caution_color
             {
                 marks.push(RoundedRectDrawCmd {
-                    x: local_x,
+                    x: local_x + swatch_reserve,
                     y: local_top + (bounds.height - mark_size) * 0.5,
                     width: mark_size,
                     height: mark_size,
@@ -826,6 +862,60 @@ impl super::Compositor {
                         policy,
                     ));
                 }
+            }
+            if row.drawn
+                && hovered_row == Some(row.namespace.as_str())
+                && let Some(close_rect) = row.close_rect
+                && close_rect.width >= 1.0
+                && close_rect.height >= 1.0
+            {
+                let close_x = close_rect.x - display.rect.x;
+                let close_y = close_rect.y - display.rect.y;
+                let interaction_id = format!("dock-close:{}", row.namespace);
+                let chrome = scene
+                    .overlay
+                    .chrome_states
+                    .get(&interaction_id)
+                    .copied()
+                    .unwrap_or_default();
+                if !for_cache && let Some(base) = primary_color {
+                    let alpha = if chrome.pressed {
+                        pressed_opacity
+                    } else if chrome.hovered {
+                        hover_opacity
+                    } else {
+                        hover_opacity * 0.5
+                    };
+                    if alpha > 0.0 {
+                        let bg = tze_hud_scene::Rgba::new(base.r, base.g, base.b, base.a * alpha);
+                        marks.push(RoundedRectDrawCmd {
+                            x: close_x,
+                            y: close_y,
+                            width: close_rect.width,
+                            height: close_rect.height,
+                            radius: close_radius.min(close_rect.height * 0.5),
+                            color: self.gpu_color(bg),
+                            border: None,
+                            clip: None,
+                        });
+                    }
+                }
+                let glyph_policy = RenderingPolicy {
+                    text_align: Some(tze_hud_scene::types::TextAlign::Center),
+                    ..if chrome.hovered || chrome.pressed {
+                        primary_policy.clone()
+                    } else {
+                        secondary_policy.clone()
+                    }
+                };
+                items.push(make_text(
+                    super::notification_style::DISMISS_GLYPH,
+                    close_x,
+                    close_y,
+                    close_rect.width,
+                    close_rect.height,
+                    &glyph_policy,
+                ));
             }
         }
         if let Some(summary) = &roster.summary

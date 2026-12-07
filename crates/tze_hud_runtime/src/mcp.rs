@@ -36,6 +36,39 @@ use tze_hud_scene::graph::SceneGraph;
 use crate::operator::status::StatusSource;
 use crate::threads::ShutdownToken;
 
+type ScopeCloseCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Runtime handle that ends one MCP session scope (and any linked sibling)
+/// through `.4`'s `McpServer::release_session`, used by the dock row `×`.
+#[derive(Clone, Default)]
+pub struct ScopeCloseHandle(Arc<std::sync::OnceLock<ScopeCloseCallback>>);
+
+impl std::fmt::Debug for ScopeCloseHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeCloseHandle")
+            .field("installed", &self.0.get().is_some())
+            .finish()
+    }
+}
+
+impl ScopeCloseHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn close(&self, namespace: String) -> bool {
+        let Some(handler) = self.0.get() else {
+            return false;
+        };
+        handler(namespace);
+        true
+    }
+
+    pub(crate) fn install(&self, handler: Arc<dyn Fn(String) + Send + Sync>) {
+        let _ = self.0.set(handler);
+    }
+}
+
 // ─── MCP lifecycle ────────────────────────────────────────────────────────────
 
 /// Configuration for the runtime MCP HTTP server.
@@ -150,6 +183,30 @@ pub async fn start_mcp_http_server_with_render_wake(
     portal_ingress_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
     safe_mode: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<(tokio::task::JoinHandle<()>, Vec<SocketAddr>)> {
+    start_mcp_http_server_with_scope_closer(
+        scene,
+        config,
+        shutdown,
+        portals,
+        render_wake,
+        portal_ingress_wake,
+        safe_mode,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_mcp_http_server_with_scope_closer(
+    scene: Arc<Mutex<SceneGraph>>,
+    config: McpServerConfig,
+    shutdown: ShutdownToken,
+    portals: Option<tze_hud_mcp::PortalHandle>,
+    render_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
+    portal_ingress_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
+    safe_mode: Arc<std::sync::atomic::AtomicBool>,
+    scope_closer: Option<ScopeCloseHandle>,
+) -> std::io::Result<(tokio::task::JoinHandle<()>, Vec<SocketAddr>)> {
     start_mcp_http_server_inner(
         scene,
         config,
@@ -158,13 +215,14 @@ pub async fn start_mcp_http_server_with_render_wake(
         render_wake,
         portal_ingress_wake,
         safe_mode,
+        scope_closer,
         #[cfg(test)]
         None,
     )
     .await
 }
 
-#[cfg_attr(test, allow(clippy::too_many_arguments))] // Test-only address source injection.
+#[allow(clippy::too_many_arguments)]
 async fn start_mcp_http_server_inner(
     scene: Arc<Mutex<SceneGraph>>,
     config: McpServerConfig,
@@ -173,6 +231,7 @@ async fn start_mcp_http_server_inner(
     render_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
     portal_ingress_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
     safe_mode: Arc<std::sync::atomic::AtomicBool>,
+    scope_closer: Option<ScopeCloseHandle>,
     #[cfg(test)] mut tailnet_fixture: Option<crate::net_addrs::TailnetFixture>,
 ) -> std::io::Result<(tokio::task::JoinHandle<()>, Vec<SocketAddr>)> {
     // The first address is loopback and must bind; a Tailscale address that
@@ -231,6 +290,22 @@ async fn start_mcp_http_server_inner(
         server_builder = server_builder.with_text_fit(fit);
     }
     let server = Arc::new(server_builder);
+    if let Some(closer) = scope_closer {
+        let mcp = Arc::clone(&server);
+        let handle = tokio::runtime::Handle::current();
+        closer.install(Arc::new(move |namespace: String| {
+            let Some((agent, id)) = namespace.split_once(tze_hud_scene::scope::SCOPE_SEPARATOR)
+            else {
+                return;
+            };
+            let agent = agent.to_owned();
+            let id = id.to_owned();
+            let mcp = Arc::clone(&mcp);
+            handle.spawn(async move {
+                mcp.release_session(&agent, &id).await;
+            });
+        }));
+    }
     let admin = Arc::new(StatusSource {
         scene: Some(Arc::clone(&admin_scene)),
         sessions: Some(Arc::clone(server.scopes())),
@@ -2145,6 +2220,7 @@ mod tests {
             tze_hud_scene::render_wake::RenderWakeNotifier::default(),
             tze_hud_scene::render_wake::RenderWakeNotifier::default(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
             Some(fixture),
         )
         .await
@@ -2232,6 +2308,7 @@ mod tests {
             tze_hud_scene::render_wake::RenderWakeNotifier::default(),
             tze_hud_scene::render_wake::RenderWakeNotifier::default(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
             Some(fixture),
         )
         .await
@@ -2665,5 +2742,163 @@ mod tests {
         result
             .unwrap()
             .expect("MCP server task panicked during shutdown");
+    }
+
+    /// R10.9 S1–S3 + sibling folding `×` clause: `ScopeCloseHandle::close` ends
+    /// the target scope and its linked sibling via `.4`'s `release_session` even
+    /// while safe mode is active; the ended id then receives HTTP 404, re-inits
+    /// cleanly, appends at the end, and reports `reattached: true` on its next
+    /// portal publish, while sibling session B stays untouched.
+    #[tokio::test]
+    async fn dock_close_handle_ends_scope_and_sibling_and_reinit_serves() {
+        let scene = make_scene();
+        scene.lock().await.zone_registry = tze_hud_scene::types::ZoneRegistry::with_defaults();
+        let clock = Arc::new(tze_hud_scene::TestClock::new(1_000));
+        let portals =
+            tze_hud_mcp::PortalHandle::new(tze_hud_portal::hub::PortalHub::default(), clock);
+        let safe_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closer = ScopeCloseHandle::new();
+        let config = make_config(0, "test-key");
+        let config_agent_id = config
+            .agents
+            .load()
+            .resolve("test-key", "")
+            .unwrap()
+            .agent_id;
+        let shutdown = ShutdownToken::new();
+
+        let (handle, addrs) = start_mcp_http_server_with_scope_closer(
+            Arc::clone(&scene),
+            config,
+            shutdown.clone(),
+            Some(portals.clone()),
+            tze_hud_scene::render_wake::RenderWakeNotifier::default(),
+            tze_hud_scene::render_wake::RenderWakeNotifier::default(),
+            Arc::clone(&safe_mode),
+            Some(closer.clone()),
+        )
+        .await
+        .expect("bind");
+        let addr = addrs[0];
+        let post = |body: &str, sid: Option<&str>| {
+            let sid_hdr = sid
+                .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            async move { http_raw(addr, &req).await }
+        };
+        let extract_sid = |resp: &str| -> String {
+            resp.lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("mcp-session-id")
+                        .then(|| v.trim().to_owned())
+                })
+                .expect("Mcp-Session-Id header")
+        };
+
+        // Initialize A, linked sibling S (parent = A), and independent B.
+        let init_a = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"tze-hud/label":"a"}}}"#;
+        let sid_a = extract_sid(&post(init_a, None).await);
+        let init_s = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"_meta":{{"tze.hud/parent":"{sid_a}"}}}}}}"#
+        );
+        let sid_s = extract_sid(&post(&init_s, None).await);
+        let init_b = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"tze-hud/label":"b"}}}"#;
+        let sid_b = extract_sid(&post(init_b, None).await);
+
+        let pub_note = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"zone:notification-area","key":"k","content":{"body":"hi","actions":[{"label":"Ok","callback_id":"ok"}]}}}}"#;
+        let pub_portal_main = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"portal:main","content":"hello"}}}"#;
+        let pub_portal_b = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"portal:b-log","content":"b-live"}}}"#;
+        let clear_portal_main = r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"hud_clear","arguments":{"surface":"portal:main"}}}"#;
+        assert!(post(pub_note, Some(&sid_a)).await.contains("HTTP/1.1 200"));
+        assert!(
+            post(pub_portal_main, Some(&sid_a))
+                .await
+                .contains("HTTP/1.1 200")
+        );
+        assert!(post(pub_note, Some(&sid_s)).await.contains("HTTP/1.1 200"));
+        assert!(post(pub_note, Some(&sid_b)).await.contains("HTTP/1.1 200"));
+        assert!(
+            post(pub_portal_b, Some(&sid_b))
+                .await
+                .contains("HTTP/1.1 200")
+        );
+
+        // R10.9 S3: close A while safe mode is active; must end A and linked sibling S.
+        safe_mode.store(true, std::sync::atomic::Ordering::Release);
+        let agent_id = config_agent_id.as_str();
+        let ns_a = tze_hud_scene::scope::scoped_namespace(agent_id, &sid_a);
+        let ns_s = tze_hud_scene::scope::scoped_namespace(agent_id, &sid_s);
+        let ns_b = tze_hud_scene::scope::scoped_namespace(agent_id, &sid_b);
+        assert_eq!(scene.lock().await.scope_holdings(&ns_a).zones, 1);
+        assert_eq!(scene.lock().await.scope_holdings(&ns_s).zones, 1);
+        assert_eq!(scene.lock().await.scope_holdings(&ns_b).zones, 1);
+        assert!(closer.close(ns_a.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let s = scene.lock().await;
+                if s.scope_holdings(&ns_a).is_empty() && s.scope_holdings(&ns_s).is_empty() {
+                    break;
+                }
+                drop(s);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("close handle releases A and linked sibling S");
+        assert!(portals.hub.lock().unwrap().list(&ns_a).is_empty());
+        assert_eq!(scene.lock().await.scope_holdings(&ns_b).zones, 1);
+
+        // R10.9 S2: old ids of A and S get HTTP 404; B stays live and neither
+        // updating B's live portal nor B attaching portal:main may steal A's
+        // reattached:true marker; then A re-inits and gets reattached:true once.
+        safe_mode.store(false, std::sync::atomic::Ordering::Release);
+        let ping = r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#;
+        assert!(post(ping, Some(&sid_a)).await.starts_with("HTTP/1.1 404"));
+        assert!(post(ping, Some(&sid_s)).await.starts_with("HTTP/1.1 404"));
+        assert!(post(ping, Some(&sid_b)).await.starts_with("HTTP/1.1 200"));
+
+        let b_update = post(pub_portal_b, Some(&sid_b)).await;
+        assert!(b_update.starts_with("HTTP/1.1 200"), "{b_update}");
+        assert!(
+            b_update.contains(r#"\"reattached\":false"#)
+                || b_update.contains(r#""reattached":false"#),
+            "updating B's live portal must report reattached:false: {b_update}"
+        );
+        let b_main = post(pub_portal_main, Some(&sid_b)).await;
+        assert!(b_main.starts_with("HTTP/1.1 200"), "{b_main}");
+        assert!(
+            b_main.contains(r#"\"reattached\":false"#) || b_main.contains(r#""reattached":false"#),
+            "different session B attaching portal:main must not steal A's reattached flag: {b_main}"
+        );
+        assert!(
+            post(clear_portal_main, Some(&sid_b))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        let sid_a2 = extract_sid(&post(init_a, None).await);
+        assert_ne!(sid_a2, sid_a);
+        let reattach = post(pub_portal_main, Some(&sid_a2)).await;
+        assert!(reattach.starts_with("HTTP/1.1 200"), "{reattach}");
+        assert!(
+            reattach.contains(r#""reattached":true"#)
+                || reattach.contains(r#"\"reattached\":true"#),
+            "re-init portal publish must report reattached:true: {reattach}"
+        );
+        let second_a = post(pub_portal_main, Some(&sid_a2)).await;
+        assert!(second_a.starts_with("HTTP/1.1 200"), "{second_a}");
+        assert!(
+            second_a.contains(r#"\"reattached\":false"#)
+                || second_a.contains(r#""reattached":false"#),
+            "second publish on live portal must report reattached:false: {second_a}"
+        );
+
+        shutdown.trigger(crate::threads::ShutdownReason::Clean);
+        handle.await.expect("task");
     }
 }

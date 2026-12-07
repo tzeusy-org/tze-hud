@@ -1674,11 +1674,13 @@ impl InputProcessor {
             }
         };
         // Runtime chrome controls with local hover/press feedback: drag
-        // handles and notification buttons.
+        // handles, dock close buttons and notification buttons.
         let hit_chrome_id: Option<String> = match &hit {
             HitResult::ZoneInteraction {
                 interaction_id: iid,
-                kind: ZoneInteractionKind::DragHandle { .. },
+                kind:
+                    ZoneInteractionKind::DragHandle { .. }
+                    | ZoneInteractionKind::DockCloseSession { .. },
                 ..
             } => Some(iid.clone()),
             HitResult::ZoneInteraction {

@@ -239,6 +239,36 @@ impl Appearance {
         Ok(())
     }
 
+    /// Apply a live `[dock] roster` mode change and keep it across future display/token updates.
+    pub(crate) async fn set_dock_roster_mode(
+        &self,
+        mode: tze_hud_config::dock::DockRosterMode,
+    ) -> Result<(), String> {
+        let mut applied = self.applying.lock().await;
+        let dock = applied.dock.as_mut().ok_or("Dock is not configured")?;
+        let scene_mode = match mode {
+            tze_hud_config::dock::DockRosterMode::Off => tze_hud_scene::dock::DockRosterMode::Off,
+            tze_hud_config::dock::DockRosterMode::Collapsed => {
+                tze_hud_scene::dock::DockRosterMode::Collapsed
+            }
+            tze_hud_config::dock::DockRosterMode::Expanded => {
+                tze_hud_scene::dock::DockRosterMode::Expanded
+            }
+        };
+        let changed = {
+            let mut scene = self.scene.lock().await;
+            if scene.dock_roster_mode().is_none() {
+                return Err("Dock is not configured".into());
+            }
+            scene.set_dock_roster_mode(scene_mode)
+        };
+        dock.config.roster = mode;
+        if changed {
+            self.live.compositor_wake.notify();
+        }
+        Ok(())
+    }
+
     /// Restyle the HUD with `table` as its `[design_tokens]`. Refuses invalid
     /// proposals before changing the committed tokens or artwork.
     pub(crate) async fn apply(&self, table: DesignTokenMap) -> Result<bool, String> {
