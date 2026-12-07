@@ -324,18 +324,30 @@ impl WinitApp {
                 && column
                     .is_some_and(|column| self.dock_cursor_mapping_current(column, source, origin))
         });
-        let contact_changed =
-            column.is_some_and(|column| observe_dock_point(column, point, || true));
         let tooltip_point = point.filter(|_| {
             source.is_none_or(|id| {
                 column.is_some_and(|column| self.dock_cursor_source_matches(column, id))
             })
         });
+        self.apply_dock_pointer_sample(snapshot, point, tooltip_point)
+    }
+
+    pub(super) fn apply_dock_pointer_sample(
+        &mut self,
+        snapshot: &crate::pipeline::HitTestSnapshot,
+        point: Option<(f32, f32)>,
+        tooltip_point: Option<(f32, f32)>,
+    ) -> bool {
+        let column = snapshot.dock_passive_column.as_ref();
+        let contact_changed =
+            column.is_some_and(|column| observe_dock_point(column, point, || true));
         self.state.dock_tooltip.remember(column, tooltip_point);
         self.state.dock_param_hover.remember(column, tooltip_point);
-        let point_changed = self.state.dock_pointer_point != tooltip_point;
+        let dock_point = tooltip_point
+            .filter(|(x, y)| column.is_some_and(|column| column.column.contains_point(*x, *y)));
+        let point_changed = self.state.dock_pointer_point != dock_point;
         if point_changed {
-            self.state.dock_pointer_point = tooltip_point;
+            self.state.dock_pointer_point = dock_point;
             self.state.dock_hovered_row_dirty = true;
         }
         self.reconcile_dock_param_hover(snapshot, std::time::Instant::now());

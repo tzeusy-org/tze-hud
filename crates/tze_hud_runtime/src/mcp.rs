@@ -2801,25 +2801,32 @@ mod tests {
         };
 
         // Initialize A, linked sibling S (parent = A), and independent B.
-        let init_a = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"a"}}}"#;
+        let init_a = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"tze-hud/label":"a"}}}"#;
         let sid_a = extract_sid(&post(init_a, None).await);
         let init_s = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"_meta":{{"tze.hud/parent":"{sid_a}"}}}}}}"#
         );
         let sid_s = extract_sid(&post(&init_s, None).await);
-        let init_b = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"b"}}}"#;
+        let init_b = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"tze-hud/label":"b"}}}"#;
         let sid_b = extract_sid(&post(init_b, None).await);
 
         let pub_note = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"zone:notification-area","key":"k","content":{"body":"hi","actions":[{"label":"Ok","callback_id":"ok"}]}}}}"#;
-        let pub_portal = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"portal:main","content":"hello"}}}"#;
+        let pub_portal_main = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"portal:main","content":"hello"}}}"#;
+        let pub_portal_b = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"portal:b-log","content":"b-live"}}}"#;
+        let clear_portal_main = r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"hud_clear","arguments":{"surface":"portal:main"}}}"#;
         assert!(post(pub_note, Some(&sid_a)).await.contains("HTTP/1.1 200"));
         assert!(
-            post(pub_portal, Some(&sid_a))
+            post(pub_portal_main, Some(&sid_a))
                 .await
                 .contains("HTTP/1.1 200")
         );
         assert!(post(pub_note, Some(&sid_s)).await.contains("HTTP/1.1 200"));
         assert!(post(pub_note, Some(&sid_b)).await.contains("HTTP/1.1 200"));
+        assert!(
+            post(pub_portal_b, Some(&sid_b))
+                .await
+                .contains("HTTP/1.1 200")
+        );
 
         // R10.9 S3: close A while safe mode is active; must end A and linked sibling S.
         safe_mode.store(true, std::sync::atomic::Ordering::Release);
@@ -2846,22 +2853,49 @@ mod tests {
         assert!(portals.hub.lock().unwrap().list(&ns_a).is_empty());
         assert_eq!(scene.lock().await.scope_holdings(&ns_b).zones, 1);
 
-        // R10.9 S2: old ids of A and S get HTTP 404; re-init is served and next portal
-        // publish reports reattached: true; B stays live.
+        // R10.9 S2: old ids of A and S get HTTP 404; B stays live and neither
+        // updating B's live portal nor B attaching portal:main may steal A's
+        // reattached:true marker; then A re-inits and gets reattached:true once.
         safe_mode.store(false, std::sync::atomic::Ordering::Release);
         let ping = r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#;
         assert!(post(ping, Some(&sid_a)).await.starts_with("HTTP/1.1 404"));
         assert!(post(ping, Some(&sid_s)).await.starts_with("HTTP/1.1 404"));
         assert!(post(ping, Some(&sid_b)).await.starts_with("HTTP/1.1 200"));
 
+        let b_update = post(pub_portal_b, Some(&sid_b)).await;
+        assert!(b_update.starts_with("HTTP/1.1 200"), "{b_update}");
+        assert!(
+            b_update.contains(r#"\"reattached\":false"#)
+                || b_update.contains(r#""reattached":false"#),
+            "updating B's live portal must report reattached:false: {b_update}"
+        );
+        let b_main = post(pub_portal_main, Some(&sid_b)).await;
+        assert!(b_main.starts_with("HTTP/1.1 200"), "{b_main}");
+        assert!(
+            b_main.contains(r#"\"reattached\":false"#) || b_main.contains(r#""reattached":false"#),
+            "different session B attaching portal:main must not steal A's reattached flag: {b_main}"
+        );
+        assert!(
+            post(clear_portal_main, Some(&sid_b))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
         let sid_a2 = extract_sid(&post(init_a, None).await);
         assert_ne!(sid_a2, sid_a);
-        let reattach = post(pub_portal, Some(&sid_a2)).await;
+        let reattach = post(pub_portal_main, Some(&sid_a2)).await;
         assert!(reattach.starts_with("HTTP/1.1 200"), "{reattach}");
         assert!(
             reattach.contains(r#""reattached":true"#)
                 || reattach.contains(r#"\"reattached\":true"#),
             "re-init portal publish must report reattached:true: {reattach}"
+        );
+        let second_a = post(pub_portal_main, Some(&sid_a2)).await;
+        assert!(second_a.starts_with("HTTP/1.1 200"), "{second_a}");
+        assert!(
+            second_a.contains(r#"\"reattached\":false"#)
+                || second_a.contains(r#""reattached":false"#),
+            "second publish on live portal must report reattached:false: {second_a}"
         );
 
         shutdown.trigger(crate::threads::ShutdownReason::Clean);

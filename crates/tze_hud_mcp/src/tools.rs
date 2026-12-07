@@ -81,14 +81,21 @@ struct AgentState {
     delivered: Vec<ActionItem>,
 }
 
+/// Maximum remembered `(agent, scope_label, portal_id)` reclaimed-portal
+/// markers retained across owner row-close (`×`) overrides so dead sessions
+/// that never reconnect cannot grow memory unboundedly.
+const MAX_RECLAIMED_PORTALS: usize = 256;
+
 /// Server-side MCP state, keyed by owner (agent id, or a session scope's
 /// namespace).
 #[derive(Default, Debug)]
 pub struct McpState {
     agents: std::sync::Mutex<HashMap<String, AgentState>>,
-    /// Portals reclaimed by an owner override (`×`) for `(agent_id, portal_id)`
-    /// so the session's next publish after 404 re-init reports `reattached: true`.
-    reclaimed_portals: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// Portals reclaimed by an owner override (`×`) for
+    /// `(agent_id, scope_label, portal_id)` so only that session's first
+    /// re-attach publish after 404 re-init reports `reattached: true`.
+    reclaimed_portals:
+        std::sync::Mutex<std::collections::VecDeque<(String, Option<String>, String)>>,
 }
 
 impl McpState {
@@ -125,18 +132,45 @@ impl McpState {
         agents.remove(owner);
     }
 
-    pub(crate) fn mark_portal_reclaimed(&self, agent: &str, portal_id: &str) {
-        self.reclaimed_portals
+    pub(crate) fn mark_portal_reclaimed(
+        &self,
+        agent: &str,
+        scope_label: Option<String>,
+        portal_id: &str,
+    ) {
+        let key = (agent.to_owned(), scope_label, portal_id.to_owned());
+        let mut guard = self
+            .reclaimed_portals
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert((agent.to_owned(), portal_id.to_owned()));
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard.iter().position(|entry| entry == &key) {
+            guard.remove(pos);
+        }
+        if guard.len() >= MAX_RECLAIMED_PORTALS {
+            guard.pop_front();
+        }
+        guard.push_back(key);
     }
 
-    pub(crate) fn take_portal_reclaimed(&self, agent: &str, portal_id: &str) -> bool {
-        self.reclaimed_portals
+    pub(crate) fn take_portal_reclaimed(
+        &self,
+        agent: &str,
+        scope_label: Option<&str>,
+        portal_id: &str,
+    ) -> bool {
+        let mut guard = self
+            .reclaimed_portals
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(agent.to_owned(), portal_id.to_owned()))
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard
+            .iter()
+            .position(|(a, l, p)| a == agent && l.as_deref() == scope_label && p == portal_id)
+        {
+            guard.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     #[cfg(test)]
@@ -1428,7 +1462,7 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
         .map(PortalStatus::parse)
         .transpose()
         .map_err(|_| invalid("portal status must be active or degraded; hud_clear detaches"))?;
-    let outcome = with_portals(ctx, |hub, now| {
+    let (was_live, outcome) = with_portals(ctx, |hub, now| {
         if let Err(error) = check_not_safe_mode(ctx).and_then(|()| check_scope_live(ctx)) {
             return (Err(error), false);
         }
@@ -1436,10 +1470,10 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
             return (Err(error), false);
         }
         let key = PortalKey::new(ctx.owner, pid);
+        let was_live = hub.get(&key).is_some();
         // A session's portal is titled with its label until it names one.
         let display_name = p.display_name.or_else(|| {
-            hub.get(&key)
-                .is_none()
+            (!was_live)
                 .then(|| ctx.scope.and_then(crate::scopes::Scope::label))
                 .flatten()
         });
@@ -1456,13 +1490,18 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
                 p.ttl_ms,
                 now,
             )
+            .map(|outcome| (was_live, outcome))
             .map_err(|e| portal_err(e, &p.surface)),
             true,
         )
     })?;
     let mut result = ok_with_expiry(p.ttl_ms.filter(|ms| *ms > 0));
-    let reattached =
-        outcome.reattached || ctx.state.take_portal_reclaimed(&ctx.agent.agent_id, pid);
+    let scope_label = ctx.scope.and_then(crate::scopes::Scope::label);
+    let reattached = outcome.reattached
+        || (!was_live
+            && ctx
+                .state
+                .take_portal_reclaimed(&ctx.agent.agent_id, scope_label.as_deref(), pid));
     result["reattached"] = json!(reattached);
     result["pending_input"] = json!(outcome.pending_input);
     if outcome.unread > 0 {

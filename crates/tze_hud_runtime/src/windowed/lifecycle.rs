@@ -3499,9 +3499,15 @@ impl WinitApp {
                 if pointer_event.kind == PointerEventKind::Move {
                     let pt = (!self.state.cursor_left_window)
                         .then_some((pointer_event.x, pointer_event.y));
-                    self.state.dock_pointer_point = pt;
+                    let dock_column = scene.dock_passive_column();
+                    let dock_pt = pt.filter(|(x, y)| {
+                        dock_column
+                            .as_ref()
+                            .is_some_and(|column| column.column.contains_point(*x, *y))
+                    });
+                    self.state.dock_pointer_point = dock_pt;
                     self.state.dock_hovered_row_dirty = false;
-                    if let Some(column) = scene.dock_passive_column() {
+                    if let Some(column) = dock_column {
                         let contact = match pt {
                             Some((x, y)) if column.column.contains_point(x, y) => {
                                 tze_hud_scene::dock::DockPointer::Inside

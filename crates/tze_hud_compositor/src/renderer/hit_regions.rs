@@ -691,6 +691,7 @@ pub(super) fn notification_action_interaction_id(
 /// (a dismissed notification, a removed tile's drag handle), so stale
 /// feedback never outlives its control.
 fn prune_chrome_states(scene: &mut SceneGraph) {
+    let widgets_shown = scene.widgets_shown();
     let overlay = &mut scene.overlay;
     overlay.chrome_states.retain(|k, _| {
         overlay
@@ -705,5 +706,8 @@ fn prune_chrome_states(scene: &mut SceneGraph) {
                 .zone_hit_regions
                 .iter()
                 .any(|r| &r.interaction_id == k)
+            || (widgets_shown
+                && k.strip_prefix("dock-close:")
+                    .is_some_and(|ns| overlay.dock_hovered_row.as_deref() == Some(ns)))
     });
 }

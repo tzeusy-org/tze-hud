@@ -12761,8 +12761,25 @@ mod tests {
             (row.row_rect.unwrap(), row.close_rect.unwrap())
         };
 
-        // R10.9 S1: hover alpha -> × hit region appears; press Down on × and release Up outside
-        // must NOT close alpha (release-on-origin).
+        // R10.9 S1/S3: hover alpha -> × hit region appears and updates chrome_states
+        // (even while safe mode is active); press Down on × and release Up outside
+        // must clear pressed and NOT close alpha (release-on-origin).
+        let alpha_close_id = {
+            let scene = harness.scene();
+            let row = scene
+                .dock_roster_view()
+                .unwrap()
+                .rows
+                .into_iter()
+                .find(|r| r.session.as_deref() == Some("alpha"))
+                .unwrap();
+            format!("dock-close:{}", row.namespace)
+        };
+        harness
+            .app
+            .state
+            .safe_mode_atomic
+            .store(true, std::sync::atomic::Ordering::Release);
         harness.move_pointer(
             alpha_row_rect.x + 10.0,
             alpha_row_rect.y + alpha_row_rect.height * 0.5,
@@ -12772,21 +12789,48 @@ mod tests {
         let close_cy = alpha_close_rect.y + alpha_close_rect.height * 0.5;
         harness.move_pointer(close_cx, close_cy);
         harness.tick();
+        {
+            let scene = harness.scene();
+            let chrome = scene
+                .overlay
+                .chrome_states
+                .get(&alpha_close_id)
+                .expect("dock-close chrome state set on hover");
+            assert!(chrome.hovered, "hovering × must set chrome hovered");
+            assert!(!chrome.pressed);
+        }
         harness.pointer_down(close_cx, close_cy);
+        {
+            let scene = harness.scene();
+            let chrome = scene
+                .overlay
+                .chrome_states
+                .get(&alpha_close_id)
+                .expect("dock-close chrome state set on press");
+            assert!(chrome.pressed, "pressing × must set chrome pressed");
+        }
         harness.pointer_up(close_cx + 100.0, close_cy + 100.0);
         harness.tick();
-        assert!(
-            harness
-                .scene()
-                .dock_roster_view()
-                .unwrap()
-                .rows
-                .iter()
-                .any(|r| r.session.as_deref() == Some("alpha")),
-            "release off × must not close session"
-        );
+        {
+            let scene = harness.scene();
+            let pressed = scene
+                .overlay
+                .chrome_states
+                .get(&alpha_close_id)
+                .is_some_and(|s| s.pressed);
+            assert!(!pressed, "releasing off × must clear chrome pressed");
+            assert!(
+                scene
+                    .dock_roster_view()
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .any(|r| r.session.as_deref() == Some("alpha")),
+                "release off × must not close session"
+            );
+        }
 
-        // Press Down + Up on × -> ends alpha AND its linked sibling while beta remains!
+        // Press Down + Up on × while safe mode is active -> ends alpha AND its linked sibling while beta remains!
         harness.move_pointer(close_cx, close_cy);
         harness.tick();
         harness.click(close_cx, close_cy);
@@ -12806,6 +12850,11 @@ mod tests {
         })
         .await
         .expect("pressing × closes alpha");
+        harness
+            .app
+            .state
+            .safe_mode_atomic
+            .store(false, std::sync::atomic::Ordering::Release);
         // Verify alpha and its sibling S both get 404, while beta stays 200.
         let ping = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#.to_owned();
         assert!(
@@ -12819,5 +12868,96 @@ mod tests {
                 .starts_with("HTTP/1.1 404")
         );
         assert!(rpc(ping, Some(sid_b)).await.starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn dock_pointer_outside_column_stays_quiet_with_zero_compositor_wakes() {
+        use super::super::wake::CursorEntryTurn;
+        use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection, DockRosterMode};
+
+        let mut harness = HeadlessEventLoopHarness::new();
+        harness.app.state.effective_mode = crate::window::WindowMode::Overlay;
+        let display = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let column = {
+            let shared = harness.shared_state();
+            let guard = shared.try_lock().expect(BUSY);
+            let mut scene = guard.scene.try_lock().expect(BUSY);
+            crate::scene_startup::run_scene_startup(
+                &Default::default(),
+                None,
+                &mut scene,
+                tze_hud_config::tokens::OsPreferences::default(),
+            )
+            .unwrap();
+            let metrics = DockMetrics {
+                row_height: 52.0,
+                caption_width: 96.0,
+                gap: 8.0,
+            };
+            let layout = DockLayout::new(display, 3, metrics, [2.0]);
+            scene.set_dock_projection(
+                &["progress-bar".into()],
+                Some(DockProjection {
+                    target: Some("PRIMARY".into()),
+                    layout,
+                    pixels_per_dp: 1.0,
+                    aspect_ratios: vec![("progress-bar".into(), 2.0)],
+                }),
+                std::num::NonZeroU64::new(5_000).unwrap(),
+            );
+            scene.set_dock_roster_mode(DockRosterMode::Expanded);
+            scene.register_scope(
+                "dev\x1fs1",
+                None,
+                Some(tze_hud_scene::scope::SessionLabel {
+                    caption: "alpha".into(),
+                    window_token: None,
+                }),
+                None,
+            );
+            scene.certify_dock_passive_column("PRIMARY", display);
+            let snap = Arc::new(crate::pipeline::HitTestSnapshot::from_scene(&scene));
+            harness.app.state.pipeline.hit_test_snapshot.store(snap);
+            scene.dock_passive_column().unwrap().clone()
+        };
+        let snapshot = harness.app.state.pipeline.hit_test_snapshot.load_full();
+        let outside_a = (column.column.x + column.column.width + 200.0, 400.0);
+        let outside_b = (column.column.x + column.column.width + 350.0, 420.0);
+        assert!(!column.column.contains_point(outside_a.0, outside_a.1));
+        assert!(!column.column.contains_point(outside_b.0, outside_b.1));
+
+        // First observation outside transitions Unknown -> Outside once; dock_pointer_point stays None.
+        assert!(
+            harness
+                .app
+                .apply_dock_pointer_sample(&snapshot, Some(outside_a), Some(outside_a))
+        );
+        assert!(harness.app.state.dock_pointer_point.is_none());
+
+        harness.app.state.cursor_entry.signature = Some(harness.app.cursor_entry_signature());
+        let wake = harness.app.state.wake.clone();
+        let compositor_before = wake.compositor().checkpoint();
+        let main_before = wake.main_work_generation();
+        let counters_before = wake.counters().snapshot();
+
+        // Moving between distinct desktop points outside the dock column must return false
+        // and stay on CursorEntryTurn::Quiet with zero wakes.
+        for pt in [outside_b, outside_a, (outside_b.0 + 1.0, outside_b.1 + 1.0)] {
+            let changed = harness
+                .app
+                .apply_dock_pointer_sample(&snapshot, Some(pt), Some(pt));
+            assert!(
+                !changed,
+                "motion outside dock column must not report change"
+            );
+            assert!(harness.app.state.dock_pointer_point.is_none());
+            assert_eq!(
+                harness.app.cursor_entry_turn_after_refresh(changed),
+                CursorEntryTurn::Quiet { next: None }
+            );
+        }
+        assert_eq!(wake.compositor().checkpoint(), compositor_before);
+        assert_eq!(wake.main_work_generation(), main_before);
+        assert_eq!(wake.counters().snapshot(), counters_before);
     }
 }

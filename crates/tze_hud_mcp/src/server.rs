@@ -567,7 +567,8 @@ impl McpServer {
                     let key = PortalKey::new(ns, id.as_str());
                     if reclaim_portals {
                         hub.reclaim(&key);
-                        self.state.mark_portal_reclaimed(&scope.agent, id);
+                        self.state
+                            .mark_portal_reclaimed(&scope.agent, scope.label(), id);
                     } else {
                         let _ = hub.clear(&key);
                     }

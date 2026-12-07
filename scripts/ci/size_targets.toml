@@ -498,7 +498,7 @@ approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster
 signed_at = "2026-11-10"
 decision = "hud-3n24e.32"
 target = "render"
-rust = 141
+rust = 145
 rust_test = 44
 
 [[inflight_allowances]]
@@ -507,8 +507,8 @@ approval = "hud-rf026.2 design owner re-signed 2026-11-10 (funnel-rf026-2-roster
 signed_at = "2026-11-10"
 decision = "hud-3n24e.32"
 target = "ui_and_shell"
-rust = 302
-rust_test = 374
+rust = 322
+rust_test = 548
 
 [[inflight_allowances]]
 feature = "hud-rf026.2.2"
