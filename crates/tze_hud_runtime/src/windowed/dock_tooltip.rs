@@ -14,29 +14,54 @@ use tze_hud_scene::{Rect, dock::DockPassiveColumn};
 
 use crate::pipeline::HitTestSnapshot;
 
-pub(crate) fn format_last_call_age(age_ms: u64) -> String {
+fn format_duration_short(age_ms: u64) -> String {
     let secs = age_ms / 1_000;
     if secs < 60 {
-        format!("{secs} s ago")
+        format!("{secs} s")
     } else if secs < 3_600 {
-        format!("{} min ago", secs / 60)
+        format!("{} min", secs / 60)
     } else if secs < 86_400 {
-        format!("{} h ago", secs / 3_600)
+        format!("{} h", secs / 3_600)
     } else {
-        format!("{} d ago", secs / 86_400)
+        format!("{} d", secs / 86_400)
     }
+}
+
+pub(crate) fn format_last_call_age(age_ms: u64) -> String {
+    format!("{} ago", format_duration_short(age_ms))
 }
 
 pub(crate) fn format_caption_tooltip(
     label: &str,
     waiting: bool,
+    reported: Option<tze_hud_scene::dock::DockScopePresence>,
     unread: usize,
+    now_wall_ms: u64,
     age_ms: Option<u64>,
 ) -> String {
     let mut lines = vec![label.to_owned()];
     let mut status = Vec::new();
     if waiting {
         status.push("waiting".to_owned());
+    }
+    if let Some(presence) = reported {
+        let state_age_ms = now_wall_ms.saturating_sub(presence.since_wall_ms);
+        let expired_done = presence.state == tze_hud_scene::dock::DockReportedState::Done
+            && state_age_ms >= tze_hud_scene::dock::ROSTER_DONE_EXPIRY_US / 1_000;
+        if !expired_done {
+            let age = format_duration_short(state_age_ms);
+            match presence.state {
+                tze_hud_scene::dock::DockReportedState::Working => {
+                    status.push(format!("working {age}"));
+                }
+                tze_hud_scene::dock::DockReportedState::Blocked(reason) => {
+                    status.push(format!("blocked: {} {age}", reason.as_str()));
+                }
+                tze_hud_scene::dock::DockReportedState::Done => {
+                    status.push(format!("done {age}"));
+                }
+            }
+        }
     }
     if unread > 0 {
         status.push(format!("{unread} unread"));
@@ -239,8 +264,14 @@ impl DockTooltipVisit {
                     .last_call_ms
                     .as_ref()
                     .map(|last| now_wall_ms.saturating_sub(last.load(Ordering::Relaxed)));
-                let text =
-                    format_caption_tooltip(&caption.label, caption.waiting, caption.unread, age_ms);
+                let text = format_caption_tooltip(
+                    &caption.label,
+                    caption.waiting,
+                    caption.reported,
+                    caption.unread,
+                    now_wall_ms,
+                    age_ms,
+                );
                 DockTooltipRequest::new_caption(
                     visit.column.clone(),
                     caption.clone(),
@@ -628,11 +659,20 @@ mod tests {
             .caption_rect
             .unwrap();
         let dwell = std::time::Duration::from_millis(180);
+        let two_hours_later = 1_000_000 + 2 * 3_600 * 1_000;
+        let blocked_four_min_ago = tze_hud_scene::dock::DockScopePresence {
+            state: tze_hud_scene::dock::DockReportedState::Blocked(
+                tze_hud_scene::dock::DockBlockedReason::Permission,
+            ),
+            since_wall_ms: two_hours_later - 4 * 60 * 1_000,
+            since_mono_us: 0,
+        };
         let caption = Arc::new(DockCaptionHover {
             namespace: Arc::from(ns),
             label: Arc::from("very-long-session-label"),
             bounds,
             waiting: true,
+            reported: Some(blocked_four_min_ago),
             unread: 3,
             last_call_ms: Some(Arc::clone(&last_call)),
             delay: dwell,
@@ -656,12 +696,39 @@ mod tests {
         hover.reconcile(&snapshot, Some(&proof), start);
         assert_eq!(hover.next_due(), Some(start + dwell));
         // 2 hours after last_call_ms, computed at hover dwell expiry without redrawing.
-        let two_hours_later = 1_000_000 + 2 * 3_600 * 1_000;
         assert!(hover.expire_dwell(start + dwell, Some(display), two_hours_later));
         let request = hover.output.load_full().unwrap();
         assert_eq!(
             request.target.text(),
-            "very-long-session-label\nwaiting · 3 unread\nlast call 2 h ago"
+            "very-long-session-label\nwaiting · blocked: permission 4 min · 3 unread\nlast call 2 h ago"
+        );
+        // Working and active done include age; done >= 10 min is omitted.
+        let working = tze_hud_scene::dock::DockScopePresence {
+            state: tze_hud_scene::dock::DockReportedState::Working,
+            since_wall_ms: two_hours_later - 2 * 60 * 1_000,
+            since_mono_us: 0,
+        };
+        assert_eq!(
+            format_caption_tooltip("repo", false, Some(working), 0, two_hours_later, None),
+            "repo\nworking 2 min"
+        );
+        let active_done = tze_hud_scene::dock::DockScopePresence {
+            state: tze_hud_scene::dock::DockReportedState::Done,
+            since_wall_ms: two_hours_later - 5 * 60 * 1_000,
+            since_mono_us: 0,
+        };
+        assert_eq!(
+            format_caption_tooltip("repo", false, Some(active_done), 0, two_hours_later, None),
+            "repo\ndone 5 min"
+        );
+        let expired_done = tze_hud_scene::dock::DockScopePresence {
+            state: tze_hud_scene::dock::DockReportedState::Done,
+            since_wall_ms: two_hours_later - 10 * 60 * 1_000,
+            since_mono_us: 0,
+        };
+        assert_eq!(
+            format_caption_tooltip("repo", false, Some(expired_done), 0, two_hours_later, None),
+            "repo"
         );
     }
 }

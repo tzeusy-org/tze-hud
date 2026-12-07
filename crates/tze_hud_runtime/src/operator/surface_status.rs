@@ -299,6 +299,9 @@ fn dock_json(scene: &SceneGraph) -> Option<Value> {
                 if row.waiting {
                     marks.push("waiting");
                 }
+                if let Some(reported) = row.reported {
+                    marks.push(reported.state.as_str());
+                }
                 let close_rect = scene
                     .overlay
                     .zone_hit_regions
@@ -827,6 +830,27 @@ instance_id = "dock"
         assert!(hovered_status["roster"]["rows"][0]["close_rect"].is_object());
         assert!(hovered_status["roster"]["rows"][1]["close_rect"].is_null());
         assert_eq!(hovered_status["roster"]["rows"][0]["hue"], 1);
+        // Hook-fed presence appears in dock.roster marks without leaking session ids.
+        let second_ns = scoped_namespace("claude", "secret-1");
+        assert!(scene.set_scope_presence(
+            &scoped_namespace("claude", "secret-0"),
+            tze_hud_scene::dock::DockReportedState::Blocked(
+                tze_hud_scene::dock::DockBlockedReason::Permission,
+            ),
+            1_000,
+        ));
+        assert!(scene.set_scope_presence(
+            &second_ns,
+            tze_hud_scene::dock::DockReportedState::Done,
+            1_000,
+        ));
+        let marked_status = dock_json(&scene).unwrap();
+        assert_eq!(
+            marked_status["roster"]["rows"][0]["marks"],
+            json!(["blocked"])
+        );
+        assert_eq!(marked_status["roster"]["rows"][1]["marks"], json!(["done"]));
+        assert!(!marked_status.to_string().contains("secret-"));
     }
 
     #[test]

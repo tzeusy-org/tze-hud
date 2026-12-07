@@ -1116,6 +1116,7 @@ impl HeadlessEventLoopHarness {
                 height as f32,
                 &std::collections::HashMap::new(),
             );
+            scene.expire_dock_roster_done();
             scene.reconcile_dock_roster_collapse(true);
             tze_hud_compositor::renderer::hit_regions::populate_dock_hit_regions(&mut scene);
         }
@@ -12959,5 +12960,182 @@ mod tests {
         assert_eq!(wake.compositor().checkpoint(), compositor_before);
         assert_eq!(wake.main_work_generation(), main_before);
         assert_eq!(wake.counters().snapshot(), counters_before);
+    }
+
+    /// R10.11 S1–S5 end-to-end through `notifications/tze/session_state`:
+    /// working/blocked/done marks, same-state no-op (zero version/compositor wake),
+    /// folded blocked expansion, waiting-over-blocked precedence, 10-minute done
+    /// expiry via a single scheduled deadline (`TestClock`), and scope end/re-init.
+    #[tokio::test]
+    async fn dock_roster_hook_marks_session_state_wire_same_state_noop_and_done_expiry_wake() {
+        use tze_hud_scene::config::AgentDirectory;
+        use tze_hud_scene::dock::{DockBlockedReason, DockRowMark, ROSTER_DONE_EXPIRY_US};
+
+        let clock = Arc::new(tze_hud_scene::TestClock::new(10_000));
+        let cfg = super::super::WindowedConfig {
+            agents: AgentDirectory::unrestricted("psk-hooks").shared(),
+            config_toml: Some(
+                "[dock]\naccepts = [\"progress-bar\"]\n[[tabs]]\nname = \"Main\"\n".into(),
+            ),
+            ..Default::default()
+        };
+        let mut harness =
+            HeadlessEventLoopHarness::with_network(cfg, Arc::clone(&clock) as Arc<dyn Clock>)
+                .await
+                .expect("start harness");
+        harness.apply_primary_display(1920, 1080).await;
+        harness.tick();
+
+        let addr = harness.mcp_addr();
+        let send_http = |method: &'static str, body: String, sid: Option<String>| async move {
+            let sid_hdr = sid
+                .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "{method} /mcp HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer psk-hooks\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        };
+        let init = |label: &str| {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"_meta":{{"tze-hud/label":"{label}"}}}}}}"#
+            );
+            async move {
+                let resp = send_http("POST", body, None).await;
+                resp.lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("mcp-session-id")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .expect("session id")
+            }
+        };
+        let notify_state = |sid: &str, params: &str| {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/tze/session_state","params":{params}}}"#
+            );
+            send_http("POST", body, Some(sid.to_owned()))
+        };
+
+        let sid_a = init("alpha").await;
+        harness.tick();
+        assert!(!harness.scene().dock_roster_view().unwrap().expanded);
+
+        // R10.11 S1 + S5: working sets Working mark, keeps collapsed, duplicate sends schedule no frame.
+        assert!(
+            notify_state(&sid_a, r#"{"state":"working"}"#)
+                .await
+                .starts_with("HTTP/1.1 200 ")
+        );
+        assert_eq!(
+            harness.scene().dock_roster_view().unwrap().rows[0].mark,
+            Some(DockRowMark::Working)
+        );
+        assert!(!harness.scene().dock_roster_view().unwrap().expanded);
+
+        let version_before = harness.scene().version;
+        let wake = harness.app.state.wake.clone();
+        let comp_before = wake.compositor().checkpoint();
+        assert!(
+            notify_state(&sid_a, r#"{"state":"working"}"#)
+                .await
+                .starts_with("HTTP/1.1 200 ")
+        );
+        assert_eq!(harness.scene().version, version_before);
+        assert_eq!(wake.compositor().checkpoint(), comp_before);
+
+        // R10.11 S1: caption-only row turning blocked expands collapsed roster immediately.
+        assert!(
+            notify_state(&sid_a, r#"{"state":"blocked","reason":"permission"}"#)
+                .await
+                .starts_with("HTTP/1.1 200 ")
+        );
+        {
+            let scene = harness.scene();
+            let view = scene.dock_roster_view().unwrap();
+            assert!(view.expanded, "blocked caption-only row must expand roster");
+            assert_eq!(
+                view.rows[0].mark,
+                Some(DockRowMark::Blocked(DockBlockedReason::Permission))
+            );
+        }
+
+        // R10.11 S3: waiting card overrides blocked; clearing card restores blocked.
+        let pub_wait = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"zone:notification-area","key":"q","content":{"body":"Wait?","actions":[{"label":"Ok","callback_id":"ok"}]}}}}"#.to_owned();
+        let clear_wait = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hud_clear","arguments":{"surface":"zone:notification-area"}}}"#.to_owned();
+        assert!(
+            send_http("POST", pub_wait, Some(sid_a.clone()))
+                .await
+                .contains("200")
+        );
+        assert_eq!(
+            harness.scene().dock_roster_view().unwrap().rows[0].mark,
+            Some(DockRowMark::Waiting)
+        );
+        assert!(
+            send_http("POST", clear_wait, Some(sid_a.clone()))
+                .await
+                .contains("200")
+        );
+        assert_eq!(
+            harness.scene().dock_roster_view().unwrap().rows[0].mark,
+            Some(DockRowMark::Blocked(DockBlockedReason::Permission))
+        );
+
+        // R10.11 S2: done schedules one 10-minute wake; stays at 599,999 ms and clears at 600,000 ms.
+        assert!(
+            notify_state(&sid_a, r#"{"state":"done"}"#)
+                .await
+                .starts_with("HTTP/1.1 200 ")
+        );
+        {
+            let scene = harness.scene();
+            assert_eq!(
+                scene.dock_roster_view().unwrap().rows[0].mark,
+                Some(DockRowMark::Done)
+            );
+            assert_eq!(
+                scene.next_dock_roster_done_due_us(),
+                Some(scene.now_monotonic_us() + ROSTER_DONE_EXPIRY_US)
+            );
+        }
+        clock.advance(599_999);
+        harness.tick();
+        assert_eq!(
+            harness.scene().dock_roster_view().unwrap().rows[0].mark,
+            Some(DockRowMark::Done)
+        );
+        clock.advance(1);
+        harness.tick();
+        {
+            let scene = harness.scene();
+            assert_eq!(scene.dock_roster_view().unwrap().rows[0].mark, None);
+            assert_eq!(scene.next_dock_roster_done_due_us(), None);
+        }
+
+        // R10.11 S4: DELETE ends scope; fresh re-init starts with no reported mark.
+        assert!(
+            notify_state(&sid_a, r#"{"state":"working"}"#)
+                .await
+                .starts_with("HTTP/1.1 200 ")
+        );
+        assert!(
+            send_http("DELETE", String::new(), Some(sid_a))
+                .await
+                .starts_with("HTTP/1.1 202")
+        );
+        let _sid_a2 = init("alpha").await;
+        harness.tick();
+        assert_eq!(
+            harness.scene().dock_roster_view().unwrap().rows[0].mark,
+            None
+        );
     }
 }

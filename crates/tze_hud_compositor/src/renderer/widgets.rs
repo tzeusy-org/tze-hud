@@ -67,6 +67,7 @@ pub struct DockCaptionHover {
     pub label: Arc<str>,
     pub bounds: Rect,
     pub waiting: bool,
+    pub reported: Option<tze_hud_scene::dock::DockScopePresence>,
     pub unread: usize,
     pub last_call_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub delay: Duration,
@@ -78,6 +79,7 @@ impl DockCaptionHover {
             && self.bounds == other.bounds
             && self.label == other.label
             && self.waiting == other.waiting
+            && self.reported == other.reported
             && self.unread == other.unread
     }
 }
@@ -422,6 +424,7 @@ impl WidgetDraws {
                     label: Arc::from(label),
                     bounds,
                     waiting: row.waiting,
+                    reported: row.reported,
                     unread: row.unread,
                     last_call_ms: row.last_call_ms,
                     delay: Duration::from_millis(180),
@@ -542,6 +545,7 @@ impl super::Compositor {
     /// exit motion. Headless has no pointer and can always settle.
     pub fn advance_dock_compaction(&self, scene: &mut SceneGraph, windowed: bool) -> bool {
         use super::easing::Easing;
+        let _ = scene.expire_dock_roster_done();
         let _ = scene.reconcile_dock_roster_collapse(windowed);
         let ease: fn(f32) -> f32 = match self.zone_motion.exit {
             Easing::Linear => |t| Easing::Linear.apply(t),
@@ -829,21 +833,65 @@ impl super::Compositor {
                     });
                 }
             }
-            if !for_cache
-                && row.waiting
-                && mark_size >= 1.0
-                && let Some(caution) = caution_color
-            {
-                marks.push(RoundedRectDrawCmd {
-                    x: local_x + swatch_reserve,
-                    y: local_top + (bounds.height - mark_size) * 0.5,
-                    width: mark_size,
-                    height: mark_size,
-                    radius: mark_size * 0.5,
-                    color: self.gpu_color(caution),
-                    border: None,
-                    clip: None,
-                });
+            if mark_size >= 1.0 {
+                let mark_rect = Rect::new(
+                    local_x + swatch_reserve,
+                    local_top + (bounds.height - mark_size) * 0.5,
+                    mark_size,
+                    mark_size,
+                );
+                let ring_stroke = (1.5 * scale).max(1.0).min(mark_size * 0.3);
+                match row.mark {
+                    Some(tze_hud_scene::dock::DockRowMark::Waiting) => {
+                        if !for_cache && let Some(caution) = caution_color {
+                            marks.push(RoundedRectDrawCmd {
+                                x: mark_rect.x,
+                                y: mark_rect.y,
+                                width: mark_rect.width,
+                                height: mark_rect.height,
+                                radius: mark_size * 0.5,
+                                color: self.gpu_color(caution),
+                                border: None,
+                                clip: None,
+                            });
+                        }
+                    }
+                    Some(tze_hud_scene::dock::DockRowMark::Blocked(_)) => {
+                        if !for_cache && let Some(caution) = caution_color {
+                            marks.push(self.border_only_cmd(
+                                mark_rect,
+                                mark_size * 0.5,
+                                ring_stroke,
+                                caution,
+                            ));
+                        }
+                    }
+                    Some(tze_hud_scene::dock::DockRowMark::Working) => {
+                        if !for_cache && let Some(secondary) = secondary_color {
+                            marks.push(self.border_only_cmd(
+                                mark_rect,
+                                mark_size * 0.5,
+                                ring_stroke,
+                                secondary,
+                            ));
+                        }
+                    }
+                    Some(tze_hud_scene::dock::DockRowMark::Done) => {
+                        let check_policy = RenderingPolicy {
+                            text_align: Some(tze_hud_scene::types::TextAlign::Center),
+                            ..secondary_policy.clone()
+                        };
+                        items.push(make_text(
+                            "\u{2713}",
+                            mark_rect.x,
+                            local_top,
+                            mark_rect.width,
+                            bounds.height,
+                            &check_policy,
+                        ));
+                    }
+                    None => {}
+                }
             }
             if let Some(caption) = row.session.as_deref() {
                 let text_w = bounds.width - slot_reserve;

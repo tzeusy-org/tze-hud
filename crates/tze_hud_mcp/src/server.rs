@@ -757,8 +757,37 @@ impl McpServer {
             SESSION_STATE_METHOD => {
                 if id.is_none()
                     && let Some(scope) = scope
+                    && let Some(presence) = self.scopes.report_presence(scope, &request.params)
                 {
-                    self.scopes.report_presence(scope, &request.params);
+                    let reported = match (presence.state, presence.reason) {
+                        ("working", _) => Some(tze_hud_scene::dock::DockReportedState::Working),
+                        ("done", _) => Some(tze_hud_scene::dock::DockReportedState::Done),
+                        ("blocked", Some("question")) => {
+                            Some(tze_hud_scene::dock::DockReportedState::Blocked(
+                                tze_hud_scene::dock::DockBlockedReason::Question,
+                            ))
+                        }
+                        ("blocked", Some("permission")) => {
+                            Some(tze_hud_scene::dock::DockReportedState::Blocked(
+                                tze_hud_scene::dock::DockBlockedReason::Permission,
+                            ))
+                        }
+                        ("blocked", Some("input")) => {
+                            Some(tze_hud_scene::dock::DockReportedState::Blocked(
+                                tze_hud_scene::dock::DockBlockedReason::Input,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if let Some(reported) = reported {
+                        let changed = {
+                            let mut scene = self.scene.lock().await;
+                            scene.set_scope_presence(&scope.namespace, reported, presence.since_ms)
+                        };
+                        if changed {
+                            self.render_wake.notify();
+                        }
+                    }
                 }
                 String::new()
             }
