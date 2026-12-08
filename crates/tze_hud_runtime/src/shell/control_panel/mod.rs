@@ -704,7 +704,6 @@ struct PanelTask {
 
 struct PendingClipboard {
     id: u64,
-    target: state::ClipTarget,
     from: state::ClipSnapshot,
     copy: Option<(String, bool)>,
     cancelled: bool,
@@ -859,7 +858,6 @@ impl PanelTask {
         let handle = self.handle.clone();
         self.clipboard = Some(PendingClipboard {
             id,
-            target,
             from,
             copy,
             cancelled: false,
@@ -890,19 +888,19 @@ impl PanelTask {
             return;
         }
         let open = self.open.as_mut().expect("matching open field");
+        let target = pending.from.target();
         match result {
             Ok(text) => match pending.copy {
-                Some((text, cut)) => state::copied(open, &pending.target, &text, cut),
+                Some((text, cut)) => state::copied(open, &target, &text, cut),
                 None => {
                     if let Some(text) = text {
-                        state::on_paste(open, &self.nav, &pending.target, &text);
+                        state::on_paste(open, &self.nav, &target, &text);
                     }
                 }
             },
             Err(error) => {
-                if let Some(edit) = &mut open.editing {
-                    edit.clipboard_error(error);
-                }
+                tracing::warn!(?target, %error, "control panel: clipboard failed");
+                state::clipboard_failed(open, &target, error);
             }
         }
     }

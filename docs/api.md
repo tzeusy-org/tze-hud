@@ -1638,6 +1638,14 @@ returns focus to the prior app if the HUD still owns focus. Typing searches
 every row; Space continues the query after automatic
 result focus. Arrows and Tab navigate, Enter acts on the best match, and Space
 acts on an explicitly selected control. Esc clears the search, then closes.
+The search text edits like a value field (below): Ctrl+A and Shift+arrows or
+Shift+Home/End select, typing and Backspace replace the selection, Delete
+deletes forward, and Ctrl+C/X/V use the clipboard, also while typing onto an
+automatic result, which they leave unchanged. There, plain Left/Right still
+change the result and Home/End still jump; in the focused search field with
+text they move the caret. Paste converts line breaks and tabs to spaces;
+search text is capped at 256 UTF-8 bytes, and text left as only spaces clears.
+A failed search clipboard shortcut shows in the search field.
 A row whose value differs from
 its default (an override that matches the theme does not) shows Reset:
 clicking it, or Delete on the row (not while typing in a field or the

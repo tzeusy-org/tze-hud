@@ -2644,6 +2644,69 @@ mod tests {
         }
     }
 
+    /// The search draws its selection under the text and its caret at the
+    /// cursor, not at the end of the query.
+    #[test]
+    fn search_caret_and_selection_follow_the_cursor() {
+        let style = PanelStyle::resolve(&HashMap::new(), 1.0);
+        let query = "pause agents";
+        let drawn = |cursor: usize, anchor: usize| {
+            let mut m = model(PanelBody::Sections(Vec::new()));
+            m.query = query.into();
+            m.search_caret = Some(PanelCaret { cursor, anchor });
+            let l = layout(&m, 1000.0, 600.0);
+            let field = l
+                .geometry
+                .hits
+                .iter()
+                .find(|h| h.target == PanelHitTarget::Search)
+                .unwrap()
+                .rect;
+            let inside = |r: &PanelRect| r.y >= field.y && r.y + r.h <= field.y + field.h;
+            let caret = l
+                .shapes
+                .iter()
+                .find(|s| {
+                    s.fill == style.primary
+                        && s.border.is_none()
+                        && s.rect.w <= style.ring.max(1.0) + 0.01
+                        && inside(&s.rect)
+                })
+                .expect("caret drawn")
+                .rect;
+            let selection = l
+                .shapes
+                .iter()
+                .find(|s| s.fill == style.primary_container && inside(&s.rect))
+                .map(|s| s.rect);
+            let text_x = l
+                .texts
+                .iter()
+                .find(|t| t.text.as_ref() == query)
+                .expect("query drawn")
+                .pixel_x;
+            (caret.x, selection, text_x)
+        };
+        let (start, none, text_x) = drawn(0, 0);
+        let (middle, _, _) = drawn(5, 5);
+        let (end, _, _) = drawn(query.len(), query.len());
+        assert!(none.is_none(), "no selection without an anchor apart");
+        assert!(start < middle && middle < end, "{start} {middle} {end}");
+        let (caret, selection, _) = drawn(5, 0);
+        let selection = selection.expect("selection drawn");
+        assert!((caret - middle).abs() < 0.01);
+        assert!(
+            (selection.x - text_x).abs() <= 1.0,
+            "selection starts at the text"
+        );
+        assert!(
+            (selection.x + selection.w + 1.0 - middle).abs() <= 1.0,
+            "selection ends at the cursor"
+        );
+        let (_, reversed, _) = drawn(0, 5);
+        assert_eq!(reversed, Some(selection), "anchor and cursor order agree");
+    }
+
     /// A changed row draws a `Reset` link left of its control, with its own
     /// hit; an unchanged row has none.
     #[test]

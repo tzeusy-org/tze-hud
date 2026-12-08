@@ -2634,7 +2634,8 @@ pub(super) mod panel_task_tests {
 
         // Under automatic result focus a clipboard shortcut belongs to the
         // query still being typed: it pastes there, never into the field.
-        clipboard.lock().unwrap().text = Some(" name".into());
+        // A trailing space keeps the field the automatic result.
+        clipboard.lock().unwrap().text = Some(" ".into());
         panel.send(PanelEvent::Click(PanelHitTarget::Search));
         key(
             &mut app,
@@ -2646,6 +2647,11 @@ pub(super) mod panel_task_tests {
             panel.current_model().is_some_and(|m| m.query == "field")
         })
         .await;
+        assert_eq!(
+            panel.current_model().unwrap().focus,
+            PanelFocus::Row("text.field".into()),
+            "the field is the automatic result"
+        );
         let reads = clipboard.lock().unwrap().reads;
         key(
             &mut app,
@@ -2654,12 +2660,19 @@ pub(super) mod panel_task_tests {
             ModifiersState::CONTROL,
         );
         wait("pasted into the search", || {
-            panel
-                .current_model()
-                .is_some_and(|m| m.query == "field name")
+            panel.current_model().is_some_and(|m| m.query == "field ")
         })
         .await;
         assert_eq!(clipboard.lock().unwrap().reads, reads + 1);
+        assert_eq!(
+            panel.current_model().unwrap().focus,
+            PanelFocus::Row("text.field".into())
+        );
+        assert_eq!(
+            field_value(),
+            Some(("value".into(), None)),
+            "the field has no draft and keeps its value"
+        );
         assert_eq!(text_edits.load(Ordering::SeqCst), applied_before + 1);
         panel.send(PanelEvent::Chord(ChordRole::Panel));
         wait("editor closed", || !panel.is_open()).await;
