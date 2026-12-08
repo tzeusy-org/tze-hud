@@ -2632,8 +2632,9 @@ pub(super) mod panel_task_tests {
         );
         assert_eq!(text_edits.load(Ordering::SeqCst), applied_before + 1);
 
-        // Automatic result focus must not turn a clipboard shortcut into an
-        // edit or even a clipboard read. A focus event provides a queue barrier.
+        // Under automatic result focus a clipboard shortcut belongs to the
+        // query still being typed: it pastes there, never into the field.
+        clipboard.lock().unwrap().text = Some(" name".into());
         panel.send(PanelEvent::Click(PanelHitTarget::Search));
         key(
             &mut app,
@@ -2652,13 +2653,13 @@ pub(super) mod panel_task_tests {
             Key::Character("v".into()),
             ModifiersState::CONTROL,
         );
-        panel.send(PanelEvent::WindowFocus(false));
-        wait("shortcut drained", || {
-            panel.current_model().is_some_and(|m| m.notice.is_some())
+        wait("pasted into the search", || {
+            panel
+                .current_model()
+                .is_some_and(|m| m.query == "field name")
         })
         .await;
-        assert_eq!(clipboard.lock().unwrap().reads, reads);
-        assert_eq!(panel.current_model().unwrap().query, "field");
+        assert_eq!(clipboard.lock().unwrap().reads, reads + 1);
         assert_eq!(text_edits.load(Ordering::SeqCst), applied_before + 1);
         panel.send(PanelEvent::Chord(ChordRole::Panel));
         wait("editor closed", || !panel.is_open()).await;

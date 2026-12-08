@@ -704,22 +704,15 @@ struct PanelTask {
 
 struct PendingClipboard {
     id: u64,
-    row: String,
-    draft: state::FieldEdit,
+    target: state::ClipTarget,
+    from: state::ClipSnapshot,
     copy: Option<(String, bool)>,
     cancelled: bool,
 }
 
 impl PendingClipboard {
     fn matches(&self, open: Option<&Open>) -> bool {
-        !self.cancelled
-            && open.is_some_and(|open| {
-                open.focus == tze_hud_compositor::PanelFocus::Row(self.row.clone())
-                    && open
-                        .editing
-                        .as_ref()
-                        .is_some_and(|edit| edit.same_input(&self.draft))
-            })
+        !self.cancelled && open.is_some_and(|open| self.from.matches(open))
     }
 }
 
@@ -800,8 +793,10 @@ impl PanelTask {
             match effect {
                 Effect::Close => self.close().await,
                 Effect::Apply { row, edit } => self.apply(&row, edit).await,
-                Effect::Copy { row, text, cut } => self.start_clipboard(row, Some((text, cut))),
-                Effect::Paste { row } => self.start_clipboard(row, None),
+                Effect::Copy { target, text, cut } => {
+                    self.start_clipboard(target, Some((text, cut)))
+                }
+                Effect::Paste { target } => self.start_clipboard(target, None),
             }
         }
         if let Some(pending) = &mut self.clipboard
@@ -838,13 +833,17 @@ impl PanelTask {
         }
     }
 
-    fn start_clipboard(&mut self, row: String, copy: Option<(String, bool)>) {
+    fn start_clipboard(&mut self, target: state::ClipTarget, copy: Option<(String, bool)>) {
         // Keep one in-flight job even after close/reopen. Repeated shortcuts
         // cannot accumulate blocking OS calls or delayed edits.
         if self.clipboard.is_some() {
             return;
         }
-        let Some(draft) = self.open.as_ref().and_then(|open| open.editing.clone()) else {
+        let Some(from) = self
+            .open
+            .as_ref()
+            .and_then(|open| state::ClipSnapshot::of(open, &target))
+        else {
             return;
         };
         let Ok(previous) = self.handle.shared.clipboard_sequence.fetch_update(
@@ -860,8 +859,8 @@ impl PanelTask {
         let handle = self.handle.clone();
         self.clipboard = Some(PendingClipboard {
             id,
-            row,
-            draft,
+            target,
+            from,
             copy,
             cancelled: false,
         });
@@ -893,10 +892,10 @@ impl PanelTask {
         let open = self.open.as_mut().expect("matching open field");
         match result {
             Ok(text) => match pending.copy {
-                Some((text, cut)) => state::copied(open, &pending.row, &text, cut),
+                Some((text, cut)) => state::copied(open, &pending.target, &text, cut),
                 None => {
                     if let Some(text) = text {
-                        state::on_paste(open, &self.nav, &pending.row, &text);
+                        state::on_paste(open, &self.nav, &pending.target, &text);
                     }
                 }
             },

@@ -38,6 +38,9 @@ use crate::pipeline::{RoundedRectBorder, RoundedRectClip};
 pub struct ControlPanelModel {
     /// Search text typed so far (empty: the sections show).
     pub query: String,
+    /// The search caret and selection (UTF-8 byte offsets into `query`),
+    /// while typing goes to the search.
+    pub search_caret: Option<PanelCaret>,
     /// Shown in the search field while `query` is empty.
     pub placeholder: String,
     /// A short notice in the search field, e.g. that Windows refused focus.
@@ -1377,6 +1380,40 @@ pub(super) fn control_panel_layout(
         text_right = p.badge(&badge, text_right, cy, None) - s.space_m;
     }
     let text_w = (text_right - text_x).max(1.0);
+    // Selection and caret go under the text, as in row fields.
+    if let Some(caret) = model.search_caret {
+        let x_at = |p: &mut Painter<'_, '_>, byte: usize| {
+            (text_x + p.width(field_prefix(&model.query, byte), s.search, false)).min(text_right)
+        };
+        let (start, end) = (
+            caret.cursor.min(caret.anchor),
+            caret.cursor.max(caret.anchor),
+        );
+        if start != end {
+            let (x0, x1) = (x_at(&mut p, start), x_at(&mut p, end));
+            p.shape(
+                PanelRect {
+                    x: x0,
+                    y: cy - s.search.line / 2.0,
+                    w: (x1 - x0).max(1.0),
+                    h: s.search.line,
+                },
+                0.0,
+                s.primary_container,
+                None,
+                None,
+            );
+        }
+        // A steady caret: no blink, so an idle panel draws nothing.
+        let at = x_at(&mut p, caret.cursor);
+        let caret = PanelRect {
+            x: (at + 1.0).min(text_right),
+            y: cy - s.search.size * 0.6,
+            w: (s.ring).max(1.0),
+            h: s.search.size * 1.2,
+        };
+        p.shape(caret, 0.0, s.primary, None, None);
+    }
     if model.query.is_empty() {
         p.text(
             &model.placeholder,
@@ -1401,21 +1438,6 @@ pub(super) fn control_panel_layout(
             Align::Start,
             None,
         );
-    }
-    if search_focused {
-        // A steady caret: no blink, so an idle panel draws nothing.
-        let at = if model.query.is_empty() {
-            0.0
-        } else {
-            p.width(&model.query, s.search, false)
-        };
-        let caret = PanelRect {
-            x: (text_x + at + 1.0).min(text_right),
-            y: cy - s.search.size * 0.6,
-            w: (s.ring).max(1.0),
-            h: s.search.size * 1.2,
-        };
-        p.shape(caret, 0.0, s.primary, None, None);
     }
     p.hit(PanelHitTarget::Search, field, None);
     y += search_h + s.space_m;
@@ -2315,6 +2337,7 @@ mod tests {
     fn model(body: PanelBody) -> ControlPanelModel {
         ControlPanelModel {
             query: String::new(),
+            search_caret: None,
             placeholder: "Search every HUD setting".into(),
             notice: None,
             tiles: vec![

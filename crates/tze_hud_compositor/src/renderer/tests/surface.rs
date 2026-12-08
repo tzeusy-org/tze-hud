@@ -1191,6 +1191,10 @@ fn display_rect(name: &str, primary: bool, x: f32, w: f32, h: f32) -> crate::Dis
 fn empty_test_panel() -> crate::ControlPanelModel {
     crate::ControlPanelModel {
         query: String::new(),
+        search_caret: Some(crate::PanelCaret {
+            cursor: 0,
+            anchor: 0,
+        }),
         placeholder: String::new(),
         notice: None,
         tiles: vec![],
