@@ -117,9 +117,13 @@ pub(crate) fn prompt(
         "Connect to my tze_hud HUD, a screen overlay on my Windows PC{on}."
     )];
     if reach.tailnet {
+        let or = (reach
+            .other
+            .map(|o| format!(" (IPv4) or {o} (IPv6); the steps use the first")))
+        .unwrap_or_default();
         lines.extend([
-            format!("It is reachable ONLY inside my Tailscale tailnet at {at}."),
-            "There is no public or LAN access. If you cannot reach that address from".to_owned(),
+            format!("It is reachable ONLY inside my Tailscale tailnet at {at}{or}."),
+            "There is no public or LAN access. If you cannot reach it from".to_owned(),
             "your tailnet, stop and tell me; do not look for another route.".to_owned(),
         ]);
     } else {
@@ -356,14 +360,17 @@ impl ConnectControl {
                 },
             )
             .detail(code_detail),
-            Row::new(
-                REACH,
-                "Reachable at",
-                Control::ReadOnly {
-                    text: reach.endpoint.to_string(),
-                    mono: true,
-                },
-            ),
+            Row {
+                detail: reach.other.map(|o| format!("or {o}")),
+                ..Row::new(
+                    REACH,
+                    "Reachable at",
+                    Control::ReadOnly {
+                        text: reach.endpoint.to_string(),
+                        mono: true,
+                    },
+                )
+            },
             Row::new(
                 NETWORK,
                 "Network",
@@ -438,6 +445,9 @@ mod tests {
         Reach {
             endpoint: endpoint.parse::<std::net::SocketAddr>().unwrap(),
             tailnet,
+            other: endpoint
+                .starts_with("100.")
+                .then(|| "[fd7a:115c:a1e0::7]:9290".parse().unwrap()),
             firewall: Some(TailnetInbound::Allowed),
         }
     }
@@ -458,7 +468,7 @@ mod tests {
         .join("\n");
         for needle in [
             "(windows-pc)",
-            "reachable ONLY inside my Tailscale tailnet at 100.100.1.2:9290",
+            "tailnet at 100.100.1.2:9290 (IPv4) or [fd7a:115c:a1e0::7]:9290 (IPv6); the steps",
             "stop and tell me; do not look for another route",
             "expires within 5 minutes",
             "curl -s http://100.100.1.2:9290/pair",

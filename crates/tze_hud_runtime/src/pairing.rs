@@ -328,6 +328,8 @@ pub(crate) struct Reach {
     pub endpoint: SocketAddr,
     /// `endpoint` is a Tailscale address.
     pub tailnet: bool,
+    /// The other IP family's tailnet bind: some clients route only one.
+    pub other: Option<SocketAddr>,
     /// Windows Firewall's verdict for the tailnet address; `None` while it
     /// is being checked.
     pub firewall: Option<crate::firewall::TailnetInbound>,
@@ -411,11 +413,12 @@ impl Pairing {
         Arc::clone(&self.grpc_binds)
     }
 
-    /// The address to hand out: the Tailscale one if bound, else the first.
+    /// The address to hand out: a Tailscale one if bound, IPv4 first, else the first.
     fn endpoint(binds: &[SocketAddr]) -> Option<SocketAddr> {
         binds
             .iter()
-            .find(|a| !crate::net_addrs::tailnet_addrs(&[a.ip()]).is_empty())
+            .filter(|a| !crate::net_addrs::tailnet_addrs(&[a.ip()]).is_empty())
+            .min_by_key(|a| a.is_ipv6())
             .or(binds.first())
             .copied()
     }
@@ -670,9 +673,12 @@ impl Pairing {
         } else {
             Some(crate::firewall::TailnetInbound::NotApplicable)
         };
+        // Binds are loopback plus tailnet addresses, so a non-loopback IPv6 one is tailnet.
+        let other = |a: &SocketAddr| endpoint.is_ipv4() && a.is_ipv6() && !a.ip().is_loopback();
         Reach {
             endpoint,
             tailnet,
+            other: binds.iter().copied().find(other).filter(|_| tailnet),
             firewall,
         }
     }
@@ -1339,6 +1345,7 @@ pub(crate) mod tests {
         {
             let mut binds = rig.pairing.binds.lock().unwrap();
             binds.clear();
+            binds.push("[fd7a:115c:a1e0::7]:9090".parse().unwrap());
             binds.push("100.100.1.2:9090".parse().unwrap());
             binds.push("127.0.0.1:9090".parse().unwrap());
         }
@@ -1347,12 +1354,13 @@ pub(crate) mod tests {
         let up = rig.pairing.reach();
         assert!(up.tailnet);
         assert_eq!(up.endpoint, "100.100.1.2:9090".parse().unwrap());
+        assert_eq!(up.other, Some("[fd7a:115c:a1e0::7]:9090".parse().unwrap()));
 
         let pairing = Arc::get_mut(&mut rig.pairing).unwrap();
         pairing.local_ips = || vec!["127.0.0.1".parse().unwrap()];
         *pairing.endpoint_seen.lock().unwrap() = None;
         let down = rig.pairing.reach();
-        assert!(!down.tailnet);
+        assert!(!down.tailnet && down.other.is_none());
         assert_eq!(down.endpoint, "127.0.0.1:9090".parse().unwrap());
         assert_eq!(
             down.firewall,
