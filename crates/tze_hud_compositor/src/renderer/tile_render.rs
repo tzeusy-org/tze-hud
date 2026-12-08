@@ -1072,22 +1072,34 @@ impl Compositor {
     ///
     /// Returns `None` when the tile's rounded root node should be solely
     /// responsible for its own backdrop shape.
+    /// Corner radius of a tile's rounded `SolidColor` root node when SDF
+    /// rounded-rect rendering is active (returns `None` for unrounded roots or
+    /// under `DegradationLevel::Simplified` and above).
+    pub(super) fn tile_root_corner_radius(&self, tile: &Tile, scene: &SceneGraph) -> Option<f32> {
+        if self.degradation_policy.level >= DegradationLevel::Simplified {
+            return None;
+        }
+        let root_id = tile.root_node?;
+        match &scene.nodes.get(&root_id)?.data {
+            NodeData::SolidColor(sc) => sc.radius.filter(|r| *r > 0.0),
+            _ => None,
+        }
+    }
+
     pub(super) fn tile_background_color(
         &self,
         tile: &Tile,
         scene: &SceneGraph,
     ) -> Option<[f32; 4]> {
+        if self.tile_root_corner_radius(tile, scene).is_some() {
+            return None;
+        }
         let opacity = self.tile_effective_opacity(tile, scene);
         if let Some(root_id) = tile.root_node
             && let Some(node) = scene.nodes.get(&root_id)
         {
             match &node.data {
                 NodeData::SolidColor(sc) => {
-                    if self.degradation_policy.level < DegradationLevel::Simplified
-                        && sc.radius.is_some_and(|r| r > 0.0)
-                    {
-                        return None;
-                    }
                     // Apply combined opacity to the solid color alpha.
                     let mut c = sc.color.to_array();
                     c[3] *= opacity;

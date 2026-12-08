@@ -238,3 +238,99 @@ async fn production_config_rejects_unpaired_psk() {
         "rejected authentication must not register a session"
     );
 }
+
+#[tokio::test]
+async fn default_main_status_does_not_overlap_alert_banner_strip() {
+    use tze_hud_scene::types::resolve_zone_geometry;
+
+    let runtime =
+        gpu_init::serialized_headless_init(HeadlessRuntime::new(canonical_headless_config()))
+            .await
+            .expect("runtime must start with canonical app production config");
+    let scene_handle = runtime.shared_state().lock().await.scene.clone();
+    let scene = scene_handle.lock().await;
+
+    let status = scene
+        .widget_registry
+        .instances
+        .get("main-status")
+        .expect("main-status registered");
+    let status_geom = scene
+        .widget_registry
+        .drawn_geometry(status)
+        .expect("main-status geometry resolved");
+    let alert_geom = scene
+        .zone_registry
+        .zones
+        .get("alert-banner")
+        .expect("alert-banner registered")
+        .geometry_policy;
+
+    for (sw, sh) in [(1920.0_f32, 1080.0_f32), (3840.0_f32, 2160.0_f32)] {
+        let (_, ay, _, ah) = resolve_zone_geometry(&alert_geom, sw, sh);
+        let (_, sy, _, sh_px) = resolve_zone_geometry(&status_geom, sw, sh);
+        let alert_bottom = ay + ah;
+        assert!(
+            sy >= alert_bottom,
+            "main-status top ({sy}) must sit at or below alert-banner bottom ({alert_bottom}) at {sw}x{sh}"
+        );
+        assert!(
+            sy + sh_px <= sh,
+            "main-status bottom ({}) must stay inside display height {sh}",
+            sy + sh_px
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_main_gauge_is_4x_area_across_themes_and_respects_overrides() {
+    use tze_hud_config::themes::builtin_theme_names;
+    use tze_hud_scene::types::resolve_zone_geometry;
+
+    for theme in builtin_theme_names() {
+        let cfg =
+            PRODUCTION_CONFIG.replace("theme = \"tonal-glass\"", &format!("theme = \"{theme}\""));
+        let runtime = gpu_init::serialized_headless_init(HeadlessRuntime::new(HeadlessConfig {
+            config_toml: Some(cfg),
+            ..canonical_headless_config()
+        }))
+        .await
+        .expect("runtime must start for every built-in theme");
+        let scene_handle = runtime.shared_state().lock().await.scene.clone();
+        let scene = scene_handle.lock().await;
+        let gauge = scene
+            .widget_registry
+            .instances
+            .get("main-gauge")
+            .expect("main-gauge registered");
+        let geom = scene
+            .widget_registry
+            .drawn_geometry(gauge)
+            .expect("main-gauge geometry");
+        let (_, _, gw, gh) = resolve_zone_geometry(&geom, 3840.0, 2160.0);
+        assert!(
+            (gw - 384.0).abs() < 0.5 && (gh - 396.0).abs() < 0.5,
+            "theme={theme}: expected 2x wider & 2x taller gauge (384x396 at 4K), got {gw}x{gh}"
+        );
+    }
+
+    // Saved Layout geometry override retains priority over defaults.
+    let overridden = PRODUCTION_CONFIG
+        .replace("width_pct  = 0.10", "width_pct  = 0.06")
+        .replace("height_pct = 0.1833333", "height_pct = 0.11");
+    let runtime = gpu_init::serialized_headless_init(HeadlessRuntime::new(HeadlessConfig {
+        config_toml: Some(overridden),
+        ..canonical_headless_config()
+    }))
+    .await
+    .expect("overridden config must start");
+    let scene_handle = runtime.shared_state().lock().await.scene.clone();
+    let scene = scene_handle.lock().await;
+    let gauge = &scene.widget_registry.instances["main-gauge"];
+    let geom = scene.widget_registry.drawn_geometry(gauge).unwrap();
+    let (_, _, gw, gh) = resolve_zone_geometry(&geom, 3840.0, 2160.0);
+    assert!(
+        (gw - 230.4).abs() < 0.5 && (gh - 237.6).abs() < 0.5,
+        "saved Layout override must keep priority, got {gw}x{gh}"
+    );
+}

@@ -1046,8 +1046,8 @@ mod tests {
             system_manifest["config_sha256"]
         );
         let system = image::open(&system_args.output).unwrap().to_rgba8();
-        let changed = (22..51)
-            .flat_map(|y| (1660..1900).map(move |x| (x, y)))
+        let changed = (97..127)
+            .flat_map(|y| (840..1080).map(move |x| (x, y)))
             .filter(|&(x, y)| minimal.get_pixel(x, y) != system.get_pixel(x, y))
             .count();
         assert!(

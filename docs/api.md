@@ -1362,8 +1362,9 @@ replacement for a unique usable connected identity, otherwise reports
 replacement is supplied, and keep nonlegacy OS fallback keys unchanged.
 
 Built-in zone placement, as fractions of the display (1% margins):
-`notification-area` is the top-right column (x 75–99%, from y 5.5%, below
-the production `main-status` badge in the top-right corner);
+`notification-area` is the top-right column (x 75–99%, from y 5.5%);
+the production `main-status` badge sits top-centre at x 43.75–56.25%, from y 9%,
+clear of the top `alert-banner` strip (nominal y 0–6%) and the left dock;
 `pip` sits below it (x 75–97%, y 40–66%). The `status-bar` is a content-sized
 horizontal pill at bottom-right, inset by `space.status.margin` (16 dp),
 with `size.status.height` (36 dp), `space.status.horizontal` side padding
@@ -1386,8 +1387,9 @@ display dimensions, rather than the intersection with the translated region.
 Text, dividers, icons and drag bounds share that final rectangle. Geometry and
 styling remain runtime-owned. `subtitle` and
 `alert-banner` are bottom- and top-anchored zones. The subtitle draws a centered,
-content-hugging pill within its zone: at most `size.subtitle.max_width` (760 dp
-in Tonal Glass and Blueprint), with `space.subtitle.horizontal` / `.vertical`
+content-hugging pill within its zone: at most `size.subtitle.max_width` (1280 dp
+in Tonal Glass and Blueprint — 50% width at 4K/150% and 67% at 1080p, clamped to
+the 80% zone), with `space.subtitle.horizontal` / `.vertical`
 padding (20 / 10 dp), `shape.l` corners, `color.surface` at `opacity.scrim`,
 and the `color.outline.variant` hairline (`stroke.border.width`).
 `type.caption.display` drives size, line height and weight; text uses
@@ -2130,16 +2132,16 @@ under a `stroke.border.width` `color.alert.outline` hairline, with
 `space.alert.vertical` padding. The title uses `type.alert.title.*` in
 `color.on_alert`, the body under it `type.alert.body.*` in
 `color.on_alert.variant`; a banner without a title shows its message in
-the title role. Urgency 3 text is `color.on_alert.error`. Severity shows
-as a mark in the icon column: a `space.xl` hairline ring with an `i`
-(urgency 0-1) or `!` (2-3) in the title role, tinted
-`color.severity.info`, `.warning` or `.critical`; a transparent tint draws
-no mark and the text keeps the full width, and an agent icon takes the
-column instead. The dismiss ×, actions and states are the card's. Tonal
-Glass and Blueprint set an inset `surface.container.high` card (the error
-container at urgency 3) with on-surface text and primary, caution and
-error marks; Classic sets its legacy banner (a flush, square strip filled
-#4A9EFF, #FFB800 or #FF0000 at 0.90, black text, no hairline or mark,
+the title role. Urgency 3 text is `color.on_alert.error`. Severity shows as a `space.xs` left accent bar and a mark in the icon column:
+a `space.xl` ring (`focus.ring.width` stroke) with an `i` (urgency 0-1) or `!`
+(2-3) in the title role, tinted `color.severity.info`, `.warning` or
+`.critical`; a transparent tint draws neither accent bar nor mark and the text
+keeps the full width, and an agent icon replaces the mark while keeping the
+accent bar. The dismiss ×, actions and states are the card's. Tonal Glass and
+Blueprint set severity-tinted inset banners (primary/info, caution and error
+containers) with bold 18 dp titles, >= 4.5:1 contrast text roles, and primary,
+caution and error accents; Classic sets its legacy banner (a flush, square strip
+filled #4A9EFF, #FFB800 or #FF0000 at 0.90, black text, no hairline or mark,
 8 dp side padding, a 24/700 title over a 21.6/400 body). The alert
 banner's older keys are retired and ignored like the card's:
 `color.on_severity.*`, `color.severity.error`, `color.backdrop.default`,

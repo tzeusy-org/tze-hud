@@ -426,7 +426,9 @@ impl Compositor {
             // without per-republish `AddNode` work. Geometry-only; carries no transcript content (redaction
             // is enforced at the producer: a redacted viewer gets no accent). The
             // color is token-resolved upstream — no literal visual value here.
-            if let Some(accent) = scene.tile_lifecycle_accent(tile.id) {
+            if self.tile_root_corner_radius(tile, scene).is_none()
+                && let Some(accent) = scene.tile_lifecycle_accent(tile.id)
+            {
                 // Fold the tile's effective + portal-transition opacity so the
                 // accent fades with the tile (matches the tile background).
                 let opacity = self.tile_effective_opacity(tile, scene);

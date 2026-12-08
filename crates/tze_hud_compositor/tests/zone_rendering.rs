@@ -186,14 +186,14 @@ struct AlertThemePixels {
 const ALERT_THEMES: [AlertThemePixels; 3] = [
     AlertThemePixels {
         name: "tonal-glass",
-        tones: [[37, 42, 55, 255], [37, 42, 55, 255], [90, 31, 34, 255]],
-        centers_y: [40, 104, 168],
+        tones: [[34, 59, 101, 255], [73, 58, 30, 255], [90, 31, 34, 255]],
+        centers_y: [41, 107, 173],
         inset: true,
     },
     AlertThemePixels {
         name: "blueprint",
-        tones: [[48, 52, 61, 255], [48, 52, 61, 255], [140, 42, 47, 255]],
-        centers_y: [38, 98, 158],
+        tones: [[27, 74, 142, 255], [117, 69, 23, 255], [140, 42, 47, 255]],
+        centers_y: [40, 104, 168],
         inset: true,
     },
     AlertThemePixels {

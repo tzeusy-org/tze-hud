@@ -80,31 +80,32 @@ default_tab = true
 # The control panel's Layout card rewrites an entry's geometry and
 # `auto_clear_ms` (each publication clears that long after it is published).
 # Widget sizes are fractions of the display: the compositor draws physical px,
-# so on the owner's 3840x2160 panel each widget is 1.5x its SVG viewBox
-# (matching tonal-glass's 1.5x tile classes). Gauge: 128x132 -> 192x198.
+# so on the owner's 3840x2160 panel the default gauge is 384x396 (3x its
+# 128x132 SVG viewBox: 2x wider and 2x taller, 4x area).
 [[tabs.widgets]]
 widget_type = "gauge"
 instance_id  = "main-gauge"
 
 [tabs.widgets.geometry]
 x_pct      = 0.0125
-y_pct      = 0.4541667
-width_pct  = 0.05
-height_pct = 0.0916667
+y_pct      = 0.4083333
+width_pct  = 0.10
+height_pct = 0.1833333
 
 # ── Status-indicator widget instance ─────────────────────────────────────────
 # MCP widget_name: "main-status"
 # Parameters: status (enum), label (string), reason (string)
-# Position: top-right 320x124 canvas; the status pill spans its full width
-# and the first 40 logical dp. The tooltip opens below within the same canvas.
-# 320x124 -> 240x93 at 1080p, 480x186 at 4K. Notifications begin below the pill.
+# Position: top-centre, below the alert-banner strip; 320x124 canvas where the
+# status pill spans its full width and the first 40 logical dp. The tooltip
+# opens below within the same canvas.
+# 320x124 -> 240x93 at 1080p, 480x186 at 4K. Clear of alert-banner and dock.
 [[tabs.widgets]]
 widget_type = "status-indicator"
 instance_id  = "main-status"
 
 [tabs.widgets.geometry]
-x_pct      = 0.865
-y_pct      = 0.02
+x_pct      = 0.4375
+y_pct      = 0.09
 width_pct  = 0.125
 height_pct = 0.0861111
 

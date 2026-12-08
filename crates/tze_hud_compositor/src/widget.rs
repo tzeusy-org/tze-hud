@@ -2568,18 +2568,147 @@ fn bound_widget_svg(
     bound
 }
 
-/// Whether text element `element` runs past the canvas edges.
+struct SvgTextExtents {
+    clip: Option<(f32, f32)>,
+    left: f32,
+    right: f32,
+}
+
+/// Horizontal clip bounds `(left, right)` and text extents `(left, right)`
+/// (taking the widest of advance metrics and flattened glyph ink) for `element`.
+fn svg_text_clip_and_extents(tree: &resvg::usvg::Tree, element: &str) -> Option<SvgTextExtents> {
+    fn walk(
+        group: &resvg::usvg::Group,
+        element: &str,
+        clip: Option<(f32, f32)>,
+    ) -> Option<SvgTextExtents> {
+        let clip = match group.clip_path() {
+            Some(cp) => {
+                let bbox = cp
+                    .root()
+                    .bounding_box()
+                    .transform(group.abs_transform())
+                    .unwrap_or_else(|| cp.root().bounding_box());
+                let next = (bbox.left(), bbox.right());
+                Some(match clip {
+                    Some((l, r)) => (l.max(next.0), r.min(next.1)),
+                    None => next,
+                })
+            }
+            None => clip,
+        };
+        for child in group.children() {
+            match child {
+                resvg::usvg::Node::Text(text) if text.id() == element => {
+                    let metrics = text.abs_bounding_box();
+                    let ink = text
+                        .flattened()
+                        .bounding_box()
+                        .transform(text.abs_transform())
+                        .unwrap_or(metrics);
+                    return Some(SvgTextExtents {
+                        clip,
+                        left: metrics.left().min(ink.left()),
+                        right: metrics.right().max(ink.right()),
+                    });
+                }
+                resvg::usvg::Node::Group(sub) => {
+                    if let Some(found) = walk(sub, element, clip) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    walk(tree.root(), element, None)
+}
+
+/// Whether text element `element` runs past its active clip path or canvas edges.
 fn text_past_canvas(tree: &resvg::usvg::Tree, element: &str) -> bool {
     /// Antialiasing slack: a glyph ending on the edge is not cut.
     const EDGE_SLACK: f32 = 0.5;
-    let width = tree.size().width();
-    match tree.node_by_id(element) {
-        Some(resvg::usvg::Node::Text(text)) => {
-            let bbox = text.abs_bounding_box();
-            bbox.left() < -EDGE_SLACK || bbox.right() > width + EDGE_SLACK
-        }
-        _ => false,
+    let Some(ext) = svg_text_clip_and_extents(tree, element) else {
+        return false;
+    };
+    let (min_x, max_x) = ext.clip.unwrap_or((0.0, tree.size().width()));
+    ext.left < min_x - EDGE_SLACK || ext.right > max_x + EDGE_SLACK
+}
+
+/// Truncate any bound `text-content` element that overflows its SVG `clip-path`
+/// at a grapheme-cluster boundary with an ellipsis (`…`), reusing the shared
+/// `overflow::longest_fitting_prefix` binary search. Unclipped elements (such as
+/// hover tooltips) keep their full text.
+fn ellipsize_clipped_svg_text(
+    svg: &str,
+    bindings: &[WidgetBinding],
+    param_constraints: &HashMap<String, (f32, f32)>,
+    params: &HashMap<String, WidgetParameterValue>,
+) -> String {
+    if !svg.contains("clip-path") {
+        return svg.to_owned();
     }
+    let Some(tree) = resvg::usvg::Tree::from_str(svg, &widget_usvg_options()).ok() else {
+        return svg.to_owned();
+    };
+    let mut out = svg.to_owned();
+    for binding in bindings {
+        if binding.target_attribute != "text-content" {
+            continue;
+        }
+        let Some(raw) = resolve_binding_value(binding, params, param_constraints) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(SvgTextExtents {
+            clip: Some((clip_left, clip_right)),
+            left,
+            right,
+        }) = svg_text_clip_and_extents(&tree, &binding.target_element)
+        else {
+            continue;
+        };
+        if left >= clip_left - 0.5 && right <= clip_right + 0.5 {
+            continue;
+        }
+        let boundaries: Vec<usize> =
+            unicode_segmentation::UnicodeSegmentation::grapheme_indices(raw.as_str(), true)
+                .map(|(i, _)| i)
+                .chain(std::iter::once(raw.len()))
+                .collect();
+        let max_prefix = boundaries.len().saturating_sub(2);
+        let candidate_for = |n: usize| -> String {
+            format!(
+                "{}{}",
+                raw[..boundaries[n]].trim_end(),
+                crate::overflow::ELLIPSIS
+            )
+        };
+        let best = crate::overflow::longest_fitting_prefix(max_prefix, |n| {
+            let candidate = candidate_for(n);
+            let probe = apply_svg_attribute(
+                &out,
+                &binding.target_element,
+                "text-content",
+                &escape_text(&candidate),
+            );
+            resvg::usvg::Tree::from_str(&probe, &widget_usvg_options())
+                .ok()
+                .and_then(|t| svg_text_clip_and_extents(&t, &binding.target_element))
+                .is_some_and(|e| e.left >= clip_left - 0.5 && e.right <= clip_right)
+        });
+        let truncated = candidate_for(best);
+        out = apply_svg_attribute(
+            &out,
+            &binding.target_element,
+            "text-content",
+            &escape_text(&truncated),
+        );
+    }
+    out
 }
 
 fn rasterize_single_svg_layer(
@@ -2873,18 +3002,12 @@ pub fn rasterize_widget_render_plan(
             continue;
         }
 
-        // Apply parameter bindings to the SVG source for unsupported layers.
-        let mut modified_svg = layer.svg_text.clone();
-        for binding in &layer.bindings {
-            if let Some(attr_val) = resolve_binding_value(binding, params, param_constraints) {
-                modified_svg = apply_svg_attribute(
-                    &modified_svg,
-                    &binding.target_element,
-                    &binding.target_attribute,
-                    &attr_val,
-                );
-            }
-        }
+        // Apply parameter bindings to the SVG source for unsupported layers,
+        // ellipsizing any clip-path-bounded text at a grapheme boundary.
+        let bound_svg =
+            bound_widget_svg(&layer.svg_text, &layer.bindings, param_constraints, params);
+        let modified_svg =
+            ellipsize_clipped_svg_text(&bound_svg, &layer.bindings, param_constraints, params);
 
         if let Some(pixmap) = rasterize_single_svg_layer(&modified_svg, pixel_width, pixel_height) {
             let cached = insert_bound_layer(cache_key, pixmap);
@@ -4736,5 +4859,104 @@ mod text_fit_tests {
             ("value".to_string(), string("<ok & fine>")),
         ]);
         assert!(clipped_text_params(&layers, &HashMap::new(), &fits).is_empty());
+    }
+
+    #[test]
+    fn status_indicator_ellipsizes_overflowing_reason_and_keeps_full_tooltip() {
+        let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+        let bundle_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/widget_bundles/status-indicator");
+        let tze_hud_widget::loader::BundleScanResult::Ok(loaded) =
+            tze_hud_widget::loader::load_bundle_dir_with_tokens(&bundle_dir, &tokens)
+        else {
+            panic!("status-indicator bundle must load");
+        };
+        let layer = &loaded.definition.layers[0];
+        let svg_text = std::str::from_utf8(&loaded.svg_contents[&layer.svg_file]).unwrap();
+        let extract_text = |svg: &str, id: &str| -> String {
+            let needle = format!("id=\"{id}\"");
+            let pos = svg.find(&needle).unwrap();
+            let open_end = svg[pos..].find('>').unwrap() + pos + 1;
+            let close = svg[open_end..].find("</").unwrap() + open_end;
+            svg[open_end..close].to_owned()
+        };
+
+        for reason in [
+            "Restyle capture: status indicator",
+            "café 🚀 status indicator overflow test",
+        ] {
+            let params = HashMap::from([
+                (
+                    "status".to_owned(),
+                    WidgetParameterValue::Enum("busy".into()),
+                ),
+                (
+                    "label".to_owned(),
+                    WidgetParameterValue::String("Capture".into()),
+                ),
+                (
+                    "reason".to_owned(),
+                    WidgetParameterValue::String(reason.into()),
+                ),
+                ("tooltip_visible".to_owned(), WidgetParameterValue::F32(1.0)),
+            ]);
+            let bound = bound_widget_svg(svg_text, &layer.bindings, &HashMap::new(), &params);
+            let prepared =
+                ellipsize_clipped_svg_text(&bound, &layer.bindings, &HashMap::new(), &params);
+
+            let inline = extract_text(&prepared, "inline-reason");
+            let tooltip = extract_text(&prepared, "tooltip-reason");
+            assert!(
+                inline.ends_with(crate::overflow::ELLIPSIS),
+                "overflowing inline-reason must end with ellipsis, got {inline:?}"
+            );
+            let prefix = inline.strip_suffix(crate::overflow::ELLIPSIS).unwrap();
+            assert!(
+                reason.starts_with(prefix) && !prefix.is_empty(),
+                "truncated prefix {prefix:?} must be a non-empty prefix of {reason:?}"
+            );
+            assert!(
+                reason.is_char_boundary(prefix.len()),
+                "truncation must land on a valid glyph/grapheme boundary"
+            );
+            assert_eq!(
+                tooltip, reason,
+                "hover tooltip must retain the full untruncated reason"
+            );
+            let tree = resvg::usvg::Tree::from_str(&prepared, &widget_usvg_options()).unwrap();
+            let Some(SvgTextExtents {
+                clip: Some((clip_left, clip_right)),
+                left,
+                right,
+            }) = svg_text_clip_and_extents(&tree, "inline-reason")
+            else {
+                panic!("inline-reason must carry reason-clip bounds");
+            };
+            assert!(
+                left >= clip_left - 0.5 && right <= clip_right,
+                "ellipsized inline-reason [{left}, {right}] must fit inside reason-clip [{clip_left}, {clip_right}]"
+            );
+        }
+
+        // Short reason fits without adding an ellipsis.
+        let short_params = HashMap::from([
+            (
+                "status".to_owned(),
+                WidgetParameterValue::Enum("online".into()),
+            ),
+            (
+                "reason".to_owned(),
+                WidgetParameterValue::String("Ready".into()),
+            ),
+        ]);
+        let short_bound =
+            bound_widget_svg(svg_text, &layer.bindings, &HashMap::new(), &short_params);
+        let short_prepared = ellipsize_clipped_svg_text(
+            &short_bound,
+            &layer.bindings,
+            &HashMap::new(),
+            &short_params,
+        );
+        assert_eq!(extract_text(&short_prepared, "inline-reason"), "Ready");
     }
 }

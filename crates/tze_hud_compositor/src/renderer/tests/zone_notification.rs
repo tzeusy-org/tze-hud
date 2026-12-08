@@ -144,7 +144,7 @@ async fn test_zone_subtitle_pill_layout_and_streaming() {
                     item.pixel_y + item.bounds_height <= pill.rect.y + pill.rect.height + 0.001
                 );
                 if theme != "classic" {
-                    assert!(pill.rect.width <= 760.0 * physical);
+                    assert!(pill.rect.width <= 1280.0 * physical);
                 }
                 let key = crate::text::effective_truncation_key(item).unwrap();
                 let truncation = compositor
@@ -194,6 +194,60 @@ async fn test_zone_subtitle_pill_layout_and_streaming() {
                     .is_empty()
             );
         }
+    }
+
+    // Widened default subtitle width (1280 dp) fits cleanly at 1080p and 4K,
+    // expands beyond the old 760 dp cap, and preserves saved overrides.
+    let wide_line = "Restyle capture: subtitle zone, a sentence long enough to span past the previous 760 dp cap without wrapping early on wide displays.";
+    for (sw, sh, scale) in [(1920.0_f32, 1080.0_f32, 1.0_f32), (3840.0, 2160.0, 1.5)] {
+        let mut scene = SceneGraph::new(sw, sh);
+        scene.zone_registry = ZoneRegistry::with_defaults();
+        let zone = scene.zone_registry.zones["subtitle"].clone();
+        let (zx, zy, zw, zh) = Compositor::resolve_zone_geometry(&zone.geometry_policy, sw, sh);
+        let zone_rect = Rect::new(zx, zy, zw, zh);
+        for theme in ["tonal-glass", "blueprint", "classic"] {
+            let mut tokens =
+                tze_hud_config::themes::resolve_config_tokens(&std::collections::HashMap::from([
+                    ("theme".to_owned(), theme.to_owned()),
+                ]));
+            tze_hud_config::tokens::set_px_scale(&mut tokens, f64::from(scale));
+            compositor.set_token_map(tokens);
+            let pill = compositor
+                .subtitle_layout("subtitle", wide_line, &zone.rendering_policy, zone_rect)
+                .unwrap();
+            assert!(
+                pill.rect.x >= 0.0 && pill.rect.x + pill.rect.width <= sw,
+                "theme={theme} at {sw}x{sh}: subtitle pill {:?} exceeds display bounds",
+                pill.rect
+            );
+            assert!(
+                pill.rect.width > 760.0 * scale,
+                "theme={theme} at {sw}x{sh}: expected widened subtitle > {} px, got {}",
+                760.0 * scale,
+                pill.rect.width
+            );
+            if theme != "classic" {
+                assert!(
+                    pill.rect.width <= 1280.0 * scale + 0.5,
+                    "theme={theme} at {sw}x{sh}: subtitle width {} exceeded 1280 dp cap",
+                    pill.rect.width
+                );
+            }
+        }
+        let mut custom =
+            tze_hud_config::themes::resolve_config_tokens(&std::collections::HashMap::from([
+                ("theme".to_owned(), "tonal-glass".to_owned()),
+                ("size.subtitle.max_width".to_owned(), "600".to_owned()),
+            ]));
+        tze_hud_config::tokens::set_px_scale(&mut custom, f64::from(scale));
+        compositor.set_token_map(custom);
+        let overridden = compositor
+            .subtitle_layout("subtitle", wide_line, &zone.rendering_policy, zone_rect)
+            .unwrap();
+        assert!(
+            overridden.rect.width <= 600.0 * scale + 0.5,
+            "saved size.subtitle.max_width override must keep priority"
+        );
     }
 
     let tokens =
@@ -1188,10 +1242,10 @@ async fn notification_backdrops_follow_zone_policy_and_urgency() {
     );
 
     // The urgency-2 tone is the alert caution container (canonical: Tonal
-    // Glass's surface.container.high; the severity mark carries caution).
+    // Glass's caution.container, #4A3A10).
     let style =
         NotificationStyle::for_zone("alert-banner", &HashMap::new(), &RenderingPolicy::default());
-    let caution = parse_hex_color("#222833").unwrap();
+    let caution = parse_hex_color("#4A3A10").unwrap();
     let fill = style.tone(2).fill;
     assert_eq!((fill.r, fill.g, fill.b), (caution.r, caution.g, caution.b));
     assert!(
@@ -1984,12 +2038,12 @@ fn test_alert_role_tokens_override_or_fall_back() {
             [1.0, 0.0, 1.0],
         ),
         (&[0, 1], "color.alert.container", "#FF0000", [1.0, 0.0, 0.0]),
-        // Canonical #222833: linear ~(0.016, 0.021, 0.033).
+        // Canonical #4A3A10: linear ~(0.068, 0.042, 0.005).
         (
             &[2],
             "color.alert.caution.container",
             "not-a-color",
-            [0.016, 0.021, 0.033],
+            [0.068, 0.042, 0.005],
         ),
     ];
     for (urgencies, key, value, expected) in cases {

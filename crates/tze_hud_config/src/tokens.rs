@@ -298,7 +298,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "size.subtitle.max_width",
         description: "Maximum subtitle pill outer width (dp), bounded by its zone; 0 uses zone width",
-        default_value: "760",
+        default_value: "1280",
     },
     CanonicalToken {
         key: "stroke.subtitle.text",
@@ -1527,12 +1527,12 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "color.alert.container",
         description: "Alert banner fill at urgency 0-1",
-        default_value: "#222833",
+        default_value: "#1E3A66",
     },
     CanonicalToken {
         key: "color.alert.caution.container",
         description: "Alert banner fill at urgency 2",
-        default_value: "#222833",
+        default_value: "#4A3A10",
     },
     CanonicalToken {
         key: "color.alert.error.container",
@@ -1552,7 +1552,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "color.on_alert.variant",
         description: "Alert banner body under a title at urgency 0-2",
-        default_value: "#A9B1BE",
+        default_value: "#D2DAE6",
     },
     CanonicalToken {
         key: "color.on_alert.error",
@@ -1587,17 +1587,17 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "type.alert.title.size",
         description: "Alert banner title (and a lone message line): font size (dp)",
-        default_value: "16",
+        default_value: "18",
     },
     CanonicalToken {
         key: "type.alert.title.line_height",
         description: "Alert banner title: line height (dp)",
-        default_value: "24",
+        default_value: "26",
     },
     CanonicalToken {
         key: "type.alert.title.weight",
         description: "Alert banner title: font weight (CSS numeric)",
-        default_value: "600",
+        default_value: "700",
     },
     CanonicalToken {
         key: "type.alert.body.size",

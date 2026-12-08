@@ -2006,7 +2006,7 @@ async fn poc_panel_layout_moves_widgets_and_saves_their_entry() {
 
     poc.wait_for("the gauge's box shows", |hud| {
         hud.control_panel_row(row).is_some_and(|item| {
-            matches!(item.control, PanelControl::Field { ref text, .. } if text == "1.25%, 45.42% · 5×9.17%")
+            matches!(item.control, PanelControl::Field { ref text, .. } if text == "1.25%, 40.83% · 10×18.33%")
         })
     })
     .await;

@@ -124,15 +124,14 @@
 "type.notification.body.weight"       = "400"
 "type.gauge.readout.size"             = "18"
 
-# Alert banner roles: an inset surface card; the severity mark (a ringed
-# glyph tinted color.severity.*) carries info and caution, the error
-# container critical.
-"color.alert.container"          = "#222833"   # surface.container.high
-"color.alert.caution.container"  = "#222833"   # surface.container.high: the mark carries caution
-"color.alert.error.container"    = "#5C1A17"   # error.container
+# Alert banner roles: severity-tinted inset banner with a bold title, left
+# severity accent bar and ringed severity mark (color.severity.*).
+"color.alert.container"          = "#1E3A66"   # primary.container (info)
+"color.alert.caution.container"  = "#4A3A10"   # caution.container (warning)
+"color.alert.error.container"    = "#5C1A17"   # error.container (critical)
 "color.alert.outline"            = "#343B47"   # outline.variant
-"color.on_alert"                 = "#E8EBF0"   # on_surface
-"color.on_alert.variant"         = "#A9B1BE"   # on_surface.variant
+"color.on_alert"                 = "#E8EBF0"   # on_surface (>= 8.9:1 on info/caution)
+"color.on_alert.variant"         = "#D2DAE6"   # body on tinted alert surfaces (>= 7.2:1)
 "color.on_alert.error"           = "#FFDAD6"   # on_error.container
 "color.severity.info"            = "#8AB4FF"   # primary
 "color.severity.warning"         = "#F2C14E"   # caution
@@ -142,9 +141,9 @@
 "space.alert.margin"             = "16"        # space.l
 "space.alert.horizontal"         = "16"        # space.l
 "space.alert.vertical"           = "12"        # space.m
-"type.alert.title.size"          = "16"        # type.title.m
-"type.alert.title.line_height"   = "24"
-"type.alert.title.weight"        = "600"
+"type.alert.title.size"          = "18"
+"type.alert.title.line_height"   = "26"
+"type.alert.title.weight"        = "700"
 "type.alert.body.size"           = "14"        # type.body.m
 "type.alert.body.line_height"    = "20"
 "type.alert.body.weight"         = "400"
@@ -226,7 +225,7 @@
 "opacity.subtitle" = "1"
 "space.subtitle.horizontal" = "20"
 "space.subtitle.vertical" = "10"
-"size.subtitle.max_width" = "760"
+"size.subtitle.max_width" = "1280"
 "stroke.subtitle.text" = "0"
 "color.subtitle.outline" = "#000000"
 "space.subtitle.bottom" = "48"
