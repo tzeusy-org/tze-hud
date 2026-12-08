@@ -172,6 +172,26 @@ target = "client_skills"
 python = 531
 markdown = 28
 
+# hud-lirh2.17 + hud-lirh2.18 (portal cascade, z-order text occlusion, and
+# Shift+Enter trailing newline layout/caret/IME): measured growth against
+# origin/main a2843f70 is render +442 rust / +334 rust_test and ui_and_shell
+# +154 rust (+152 grant after #1822 2-line headroom) / +304 rust_test (+303
+# grant after #1822 1-line headroom), with core 0, integration 0, and T7
+# 14,777 (<= 15,000). Each permanent allowance pins effective == landed_current.
+[[allowances]]
+feature = "hud-lirh2.17 + hud-lirh2.18"
+approval = "owner chat sign-off 2026-12-08T14:20Z approving PR #1824 (hud-lirh2.17 + hud-lirh2.18) honest render +442/+334 and ui_and_shell +154/+304 deltas"
+target = "render"
+rust = 442
+rust_test = 334
+
+[[allowances]]
+feature = "hud-lirh2.17 + hud-lirh2.18"
+approval = "owner chat sign-off 2026-12-08T14:20Z approving PR #1824 (hud-lirh2.17 + hud-lirh2.18) honest render +442/+334 and ui_and_shell +154/+304 deltas"
+target = "ui_and_shell"
+rust = 152
+rust_test = 303
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section
