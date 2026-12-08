@@ -1733,11 +1733,14 @@ panel is open. Opening an agent's row shows:
 pairing chord) opens pairing with a fresh one-time code and shows a setup
 prompt to paste into any agent session, beside the agent's name (typing
 replaces the suggested free name; lower case, digits and dashes), the code
-and its countdown, the address agents should use, whether it is reachable
+and its countdown, the address agents should use (the tailnet IPv4 address
+first, with the IPv6 one beside it when both are bound), whether it is reachable
 (Tailscale up, Windows Firewall), and the grants (`*`, not admin). The prompt
-says the HUD is reachable only inside the tailnet at that address (only from
-this PC, at its loopback address, when Tailscale is down) and that an agent
-that cannot reach it must stop and say so; it gives the `POST /pair` call
+says the HUD is reachable only inside the tailnet at that address, or at
+either labelled address when both families are bound, its steps using the IPv4
+one (only from this PC, at its loopback address, when Tailscale is down), and
+that an agent that cannot reach it must stop and say so; it gives the
+`POST /pair` call
 piped into a `python3` step that saves the key to
 `~/.config/tze-hud/<host>.psk` (mode 0600) and prints only the rest of the
 reply, so the key never reaches the agent's output; then the MCP URL and

@@ -209,6 +209,17 @@ approval = "owner chat sign-off 2026-12-08T14:20Z approving PR #1826 (pkg:restyl
 target = "app"
 rust_test = 588
 
+# Tailnet pairing prompt names both IP families (IPv4 first): measured growth
+# against origin/main 806febaa is ui_and_shell +13 rust / +5 rust_test, with no
+# headroom. Same-target offsets were declined. This permanent allowance pins
+# effective == landed_current (zero spare headroom).
+[[allowances]]
+feature = "tailnet pairing prompt: IPv4 and IPv6"
+approval = "owner chat sign-off 2026-12-08 (AskUserQuestion: Approve allowance) for the measured ui_and_shell growth; owner must confirm before merge"
+target = "ui_and_shell"
+rust = 13
+rust_test = 5
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section
