@@ -21,7 +21,9 @@ Use absolute interpreter and repository paths. The separate `command` and
 `args` make Claude exec the hook directly. Trust the workspace explicitly.
 Keep the SessionStart matcher restricted to startup, resume and clear. Use an
 ordinary hook configuration without `asyncRewake`, decision output or new
-model calls.
+model calls, except that one synchronous main-session PostToolBatch entry may
+return the owner's HUD replies, presses and dismisses as `additionalContext`
+(see Reply delivery).
 
 For an existing hand-pasted hook block, copy the Notification entry to pick
 up permission, input and idle signals. Set `TZE_HUD_MIRROR=1` in the
@@ -108,6 +110,14 @@ workspace's `env` to keep the earlier visible portal mirror.
         "matcher": "*"
       }
     ],
+    "PostToolBatch": [{
+      "hooks": [{
+        "type": "command",
+        "command": "/absolute/path/to/python3",
+        "args": ["-I", "-S", "/absolute/path/to/tze-hud/.claude/skills/hud-projection/scripts/reply_hook.py"],
+        "timeout": 2
+      }]
+    }],
     "Notification": [
       {
         "hooks": [
@@ -169,8 +179,10 @@ workspace's `env` to keep the earlier visible portal mirror.
 | SessionEnd and SessionStart during /clear | Clear the old mirrored portal and keep the MCP scope |
 | SessionEnd on exit, EOF, or a clean shutdown signal | Release the MCP scope and its owned content |
 
-The hook accepts up to 64 KiB of JSON on stdin and emits one normalized
-packet of at most 16 KiB. It drops raw tool inputs and results, command
+The mirroring hook accepts up to 64 KiB of JSON on stdin and emits one
+normalized packet of at most 16 KiB. The PostToolBatch reply entry reads stdin
+to EOF without parsing it, refuses any payload containing `"agent_id":`, and
+copies nothing from it. It drops raw tool inputs and results, command
 descriptions, cwd, transcript names, and notification message text. Known
 tool names become fixed labels. The optional mirror displays main-session
 tool events and the final reply. It removes escape and control characters from
@@ -185,14 +197,17 @@ The path is `$XDG_RUNTIME_DIR/tze-hud/claude-<pid>.sock` when the runtime
 directory belongs to the user, with `~/.cache/tze-hud/run` as the fallback.
 The adapter checks ownership and private modes. Both ends verify that the
 peer has the same Unix UID. State and mirror events use one nonblocking
-connect and send, then exit silently. Only the adapter worker uses the
-paired credential for a HUD request. The design uses one adapter per session
-and leaves idle connections alone.
+connect and send, then exit silently. The main-session PostToolBatch hook asks
+once for owner replies and waits at most 15 ms. Only the adapter worker uses
+the paired credential for a HUD request. The design uses one adapter per
+session and leaves idle connections alone: the reply lane reads only during an
+active main turn.
 
 The adapter keeps prompt boundaries, activity and mirror ordering in memory.
 It drops late tool events for closed prompts and replaces a running tool
 stage only with a terminal stage. It coalesces queued updates on a bounded
-HTTP lane beside the four model-call slots and the independent card lane.
+HTTP lane beside the four model-call slots, the independent card lane and the
+reply lane.
 The mirror renews
 a finite `hud_hold(ttl_ms=600000)` after a successful publish when the last
 acknowledged hold is at least 60 seconds old. A failed delivery can leave an
@@ -226,6 +241,17 @@ pending behind another live kind until the zone empties or the caller times
 out. Once the zone empties, the adapter checks for an already accepted press
 before reporting expiry. Cancelled questions fall through to the terminal and cancelled nudges
 stay silent.
+
+## Reply delivery
+
+Verified on Claude Code 2.1.332: the synchronous main-session `PostToolBatch`
+hook (`reply_hook.py` under `python3 -I -S`) delivers pending portal replies,
+typed card answers, card presses (`(pressed)`) and human × dismisses
+(`(dismissed)`) inline (up to 2 KiB / 8 items per batch; replies over 2 KiB
+arrive once as a 512-byte preview and stay in `hud_input`; displaced receipts
+stay in `hud_input`). Confirmed items are ACKed by the adapter; subagents,
+unscoped sessions and idle sessions get nothing. `SKILL.md:66` ("A silent
+portal degrades after 30 s") stays true outside an armed reply-lane wait.
 
 ## Verification and remaining acceptance
 

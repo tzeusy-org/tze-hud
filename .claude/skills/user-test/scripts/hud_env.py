@@ -278,7 +278,39 @@ def session_path(owner: int) -> Path:
     return config_dir() / "sessions" / f"{owner}.json"
 
 
-def write_session(owner: int, endpoint: dict, session: str) -> None:
+def waiter_path(owner: int) -> Path:
+    """The background waiter lease file for client process `owner`."""
+    return config_dir() / "sessions" / f"{owner}.waiter"
+
+
+def waiter_live(owner: int) -> bool:
+    """True when `owner`'s waiter lease names a live process."""
+    path = waiter_path(owner)
+    if not os.path.lexists(path):
+        return False
+    try:
+        pid = int(_private_bytes(path, 64).decode("ascii").strip())
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (HudEnvError, OSError, ValueError, UnicodeError):
+        return False
+
+
+def read_session_unacked(owner: int) -> list[str]:
+    """Return confirmed-but-unacked reply ids from `owner`'s session record."""
+    try:
+        record = json.loads(_private_bytes(session_path(owner), 16384))
+        items = record.get("unacked") if isinstance(record, dict) else None
+        return [i for i in items if isinstance(i, str)] if isinstance(items, list) else []
+    except (HudEnvError, ValueError, UnicodeError):
+        return []
+
+
+def write_session(owner: int, endpoint: dict, session: str, unacked: list[str] | None = None) -> None:
     """Record `session` for processes started under `owner` (mode 0600,
     replaced atomically). Never model-visible: only the session id and the
     nonsecret endpoint, never a key."""
@@ -291,6 +323,8 @@ def write_session(owner: int, endpoint: dict, session: str) -> None:
         path.parent.chmod(0o700)  # Readers reject a loose directory.
     record = {"schema": 1, "host": endpoint["host"], "url": endpoint["url"],
               "session": session, "adapter": os.getpid()}
+    if unacked:
+        record["unacked"] = list(unacked)
     temp = path.with_name(f".{owner}.{os.getpid()}.tmp")
     temp.unlink(missing_ok=True)
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -318,7 +352,7 @@ def inherited_session() -> dict | None:
         path = session_path(pid)
         if os.path.lexists(path):
             try:
-                record = json.loads(_private_bytes(path, 4096))
+                record = json.loads(_private_bytes(path, 16384))
                 session, adapter = record["session"], record["adapter"]
                 host, url = _adapter_url(record["url"])
                 if host != record["host"] or not isinstance(session, str) or type(adapter) is not int:
@@ -326,7 +360,7 @@ def inherited_session() -> dict | None:
             except (HudEnvError, ValueError, TypeError, KeyError, UnicodeError):
                 return None
             # A crashed adapter's record, or a reused pid, is not a session.
-            return {"host": host, "url": url, "session": session} if _parent(adapter) == pid else None
+            return {"host": host, "url": url, "session": session, "owner": pid} if _parent(adapter) == pid else None
         pid = _parent(pid)
     return None
 

@@ -451,24 +451,73 @@ def cmd_status(args):
     emit(call_tool("hud_publish", {"surface": f"portal:{args.id}", "status": args.state}))
 
 
+@contextmanager
+def waiter_lease(record):
+    """Hold sessions/<owner>.waiter while polling a joined session, then return unacked ids."""
+    owner = record.get("owner") if record else None
+    if owner is None:
+        yield []
+        return
+    path, owned, payload = hud_env.waiter_path(owner), None, f"{os.getpid()}\n".encode()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for attempt in range(2):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            owned = path
+            break
+        except FileExistsError:
+            if attempt == 0 and not hud_env.waiter_live(owner):
+                try:
+                    path.unlink()
+                except OSError:
+                    break
+                continue
+            break
+        except OSError:
+            break
+    previous = {}
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+    try:
+        for name in ("SIGTERM", "SIGINT"):
+            signum = getattr(signal, name, None)
+            if signum is not None:
+                previous[signum] = signal.signal(signum, stop)
+        time.sleep(0.07)
+        yield hud_env.read_session_unacked(owner)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        if owned is not None:
+            try:
+                owned.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def cmd_poll(args):
     """Long-poll input; print each new item as one NDJSON line."""
     got = 0
-    ack = []
-    for _ in range(max(1, args.rounds)):
-        arguments = {"wait_ms": args.wait_ms, "max_items": args.max_items}
+    with waiter_lease(session()) as ack:
+        ack = list(ack)
+        for _ in range(max(1, args.rounds)):
+            arguments = {"wait_ms": args.wait_ms, "max_items": args.max_items}
+            if ack:
+                arguments["ack"] = ack
+            result = call_tool("hud_input", arguments)
+            items = result.get("items", [])
+            for item in items:
+                emit(item)
+            got += len(items)
+            ack = [item["id"] for item in items] if args.ack else []
+            if items:
+                break
         if ack:
-            arguments["ack"] = ack
-        result = call_tool("hud_input", arguments)
-        items = result.get("items", [])
-        for item in items:
-            emit(item)
-        got += len(items)
-        ack = [item["id"] for item in items] if args.ack else []
-        if items:
-            break
-    if ack:
-        call_tool("hud_input", {"ack": ack})
+            call_tool("hud_input", {"ack": ack})
     if got == 0:
         sys.exit(3)
 

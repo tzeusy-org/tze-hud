@@ -624,6 +624,10 @@ The gRPC `Hold` and `Clear` behave the same on zones. An internal scene
   `max_items` limits the result and `remaining` reports the retained backlog;
   zero returns the backlog without consuming it. Notification FIFO items precede
   portal replies in their existing chronological order.
+- The paired stdio adapter may hand a main Claude Code session's owner answers
+  (portal replies, typed card answers, presses and human dismisses on its cards;
+  not displaced receipts) to its PostToolBatch hook and ACK them as that
+  session; that session's `hud_input` then never returns them.
 - `wait_ms` defaults to 0 and caps at 55000. The caller's armed readiness wait
   wakes on committed input and uses one absolute deadline with a final queue
   check. It neither polls every 150 ms nor changes the stdio adapter's 60 s cap.
