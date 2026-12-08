@@ -101,6 +101,39 @@ def test_documented_hooks_are_direct_exec():
     assert command["timeout"] == 2
 
 
+def test_documented_opt_in_permission_hook_is_direct_exec():
+    guide = SCRIPTS.parents[1] / "hud-projection" / "references" / "claude-code-hooks.md"
+    blocks = guide.read_text(encoding="utf-8").split("```json\n")[1:]
+    assert len(blocks) >= 2
+    events = json.loads(blocks[1].split("```", 1)[0])["hooks"]
+    assert set(events) == {"PermissionRequest"}
+    rule, = events["PermissionRequest"]
+    command, = rule["hooks"]
+    assert command["type"] == "command"
+    assert Path(command["command"]).is_absolute()
+    assert Path(command["args"][0]).is_absolute()
+    assert command["args"][0].endswith("/permission_hook.py")
+    assert command["timeout"] == 120
+    assert command["statusMessage"]
+
+
+@pytest.mark.parametrize(("extra", "expected"), [
+    ({}, True),
+    ({"reject_clipped": True}, True),
+    ({"reject_clipped": False}, True),
+    ({"ttl_ms": 5000, "reject_clipped": True}, True),
+    ({"reject_clipped": 1}, False),
+    ({"reject_clipped": 0}, False),
+    ({"reject_clipped": "true"}, False),
+    ({"reject_clipped": None}, False),
+    ({"reject_clipped": True, "unknown": 1}, False),
+])
+def test_valid_card_reject_clipped_option(extra, expected):
+    card = {"v": 1, "op": "card", "kind": "permission", "title": "Allow Bash?",
+            "body": "git status", "actions": ["Allow", "Deny"], **extra}
+    assert hooks.valid_card(card) is expected
+
+
 def test_production_hook_strips_credential_and_ignores_raw_fields(runtime):
     hook = SCRIPTS.parents[1] / "hud-projection" / "scripts" / "portal_hook.py"
     listener = hooks.HookListener.open(os.getpid())

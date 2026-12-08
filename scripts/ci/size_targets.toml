@@ -102,6 +102,18 @@ approval = "hud-ywji8.7 spec owner-signed 2026-12-07T16:48Z (Choice A, packet tz
 target = "api"
 rust_test = 12192
 
+# hud-x38zn.2 opt-in Claude Code PermissionRequest HUD card hook: measured
+# growth against origin/main 7a94a5a1 is client_skills +189 python (<= +200)
+# and +43 markdown (<= +50; 2 lines absorbed by #1815 headroom, net +41 grant).
+# A permanent allowance raises a ceiling, so each value pins its effective
+# ceiling at this landing's exact measured size (zero spare headroom).
+[[allowances]]
+feature = "hud-x38zn.2"
+approval = "hud-x38zn.2 spec owner-signed Choice A 2026-12-07T16:48Z (tze-hud-2026-12-07-specs; trust signoff-2026-12-07-permission-prompt-trust = A; G6 grants client_skills python <= +200, markdown <= +50)"
+target = "client_skills"
+python = 189
+markdown = 41
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

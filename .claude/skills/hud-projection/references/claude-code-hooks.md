@@ -201,13 +201,16 @@ already accepted request visible until its hold expires or the scope ends.
 ## Hook cards
 
 Hook consumers can call
-`portal_hook.request_card(kind, title, body, actions, timeout_ms=..., ttl_ms=...)`
+`portal_hook.request_card(kind, title, body, actions, timeout_ms=..., ttl_ms=..., reject_clipped=False)`
 from the same Claude session. Use `question`, `permission`, or `nudge` and one
 to four action labels. The call has a one-second acceptance window, including
 the first card's sibling initialization, and returns a dictionary with `end`.
 Leave `ttl_ms` out to use the HUD's configured answer window.
 An `answer` includes the zero-based action `index`. Other outcomes are
-`dismissed`, `expired`, `cancelled`, `superseded`, and `error`. A caller that
+`dismissed`, `expired`, `cancelled`, `superseded`, `clipped`, and `error`.
+Setting `reject_clipped=True` skips waiter admission, supersedes any prior
+waiter of that kind, queues an immediate keyed clear, and returns `clipped`
+whenever `hud_publish` reports any clipped field. A caller that
 disconnects before an answer requests one keyed clear. The caller owns its
 terminal fallback and timeout. Hook cards fall back to the terminal until the
 adapter holds a session scope.
@@ -233,6 +236,46 @@ PreToolUse, subagent PreToolUse and a permission Notification in both launcher
 forms. The overhead gate times 200 invocations per event on the hook host,
 with p95 below 50 ms and a recorded maximum. Paired owner visualization still
 requires the separate mirrored portal acceptance.
+
+## Permission prompts (opt-in)
+
+Any paired Linux/WSL2 Claude Code session can opt in to answering single-line
+permission prompts from a HUD card (`TZE_HUD_MIRROR=1` not required). This hook
+holds two narrow owner-signed exceptions to the default rules above: it emits
+`PermissionRequest` decision JSON (`hud-bz9bv.3`/`hud-x38zn.2`) and reads
+`tool_input` solely for a bounded summary (`signoff-2026-12-07-permission-prompt-trust = A`);
+default presence hooks stay silent and drop `tool_input`. Verified on Claude
+Code `2.1.333` (Linux): stdin omits `tool_use_id`, stdout `hookSpecificOutput.decision`
+accepts `allow`/`deny`, empty stdout + exit `0` keeps the terminal prompt open,
+`timeout` is in seconds (`SIGTERM`), and `statusMessage` is accepted.
+
+<!-- example: partial -->
+```json
+{
+  "hooks": {
+    "PermissionRequest": [{
+      "hooks": [{
+        "type": "command",
+        "command": "/absolute/path/to/python3",
+        "args": ["/absolute/path/to/tze-hud/.claude/skills/hud-projection/scripts/permission_hook.py"],
+        "timeout": 120,
+        "statusMessage": "Waiting for HUD permission decision..."
+      }]
+    }]
+  }
+}
+```
+
+Cards offer one-shot `Allow`/`Deny` only (no persistent allow rules) and fail
+closed to the terminal on any error, `×`, timeout, or unsafe input. Before IPC,
+`permission_hook.py` rejects credentials anywhere in `tool_input` (strings, dict
+`k=v`, URL userinfo, `Authorization: Basic`), `Bash` `dangerouslyDisableSandbox`,
+multiline/ANSI/control/BiDi characters (no stripping), nested non-scalar MCP
+args, or text over `title <= 64`/`body <= 160`. It omits `ttl_ms` (inheriting
+the HUD `60 s` answer window, `+5 s` press grace, lock-freeze), sets
+`reject_clipped=True` to clear clipped cards, caps wall time via `--max-wait-s`
+or `TZE_HUD_PERMISSION_MAX_WAIT_S` (default `105 s`, `5..330 s`; keep `<= timeout - 15`),
+and traps `SIGTERM`/`SIGINT` to clear live cards. Remove `PermissionRequest` to disable.
 
 ## Disable
 
