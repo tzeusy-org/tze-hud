@@ -4516,6 +4516,11 @@ impl WinitApp {
             if !cards.is_empty() {
                 self.go_to_presented(cards);
             }
+            if primary_presented || secondary_presented {
+                // Re-anchor the portal composer IME area once the presented frame has
+                // published its fresh visual layout (e.g. immediately after Shift+Enter).
+                self.update_composer_ime_cursor_area();
+            }
             self.state.deferred_present |= !deferred.is_empty();
             for availability in deferred {
                 self.defer_present_until_available(availability);
@@ -5673,6 +5678,109 @@ mod tests {
         app.set_composer_preedit("x".into(), None);
         app.clear_local_composer_echo();
         assert!(app.state.composer_preedit.is_none());
+    }
+
+    #[test]
+    fn composer_ime_anchor_preserves_preedit_and_suppresses_redundant_updates() {
+        use tze_hud_input::{
+            ComposerInputBoxGeometry, ComposerVisualLayout, ComposerVisualLine, FocusManager,
+            InputProcessor,
+        };
+
+        let (scene, tab_id) = scene_with_pointer_composer();
+        let mut fm = FocusManager::new();
+        fm.add_tab(tab_id);
+        let mut app = make_windowed_keyboard_test_app(scene, fm, InputProcessor::new());
+        app.state.cursor_x = 200.0;
+        app.state.cursor_y = 50.0;
+        app.enqueue_pointer_event(PointerEventKind::Down);
+        app.enqueue_pointer_event(PointerEventKind::Up);
+        app.state.input_processor.route_character_to_composer("hi");
+
+        let layout_row0 = ComposerVisualLayout {
+            lines: vec![ComposerVisualLine {
+                start_byte: 0,
+                end_byte: 2,
+                glyph_x: vec![(0, 0.0), (2, 18.0)],
+            }],
+            text_len: 2,
+            input_box: Some(ComposerInputBoxGeometry {
+                box_top: 40.0,
+                box_height: 32.0,
+                row0_top: 46.0,
+                line_height: 20.0,
+                first_visible_row: 0,
+                visible_rows: 1,
+            }),
+            h_scroll_px: 0.0,
+        };
+        *app.state.composer_visual_layout.lock().unwrap() = Some(layout_row0);
+
+        let win = winit::window::WindowId::dummy();
+        let first = app
+            .next_composer_ime_anchor(win)
+            .expect("initial focus/layout emits IME anchor");
+        assert!(first.x > 0.0 && first.y > 0.0);
+
+        // Unchanged frames (500ms caret blink / streaming frames) suppress redundant OS IME calls.
+        assert_eq!(
+            app.next_composer_ime_anchor(win),
+            None,
+            "unchanged anchor must not spam set_ime_cursor_area"
+        );
+
+        // During active IME preedit composition, post-present refresh must bail out
+        // and preserve the pre-composition anchor instead of yanking the candidate window.
+        app.set_composer_preedit("かん".into(), Some((3, 3)));
+        *app.state.composer_visual_layout.lock().unwrap() = None;
+        let saved = app.state.composer_ime_anchor;
+        assert_eq!(
+            app.next_composer_ime_anchor(win),
+            None,
+            "active preedit must preserve the existing OS IME anchor"
+        );
+        assert_eq!(app.state.composer_ime_anchor, saved);
+
+        // Once preedit ends and a new trailing newline layout lands, anchor updates immediately.
+        app.set_composer_preedit(String::new(), None);
+        app.state
+            .input_processor
+            .route_key_down_to_composer("Enter", "Enter", true, false, false);
+        *app.state.composer_visual_layout.lock().unwrap() = Some(ComposerVisualLayout {
+            lines: vec![
+                ComposerVisualLine {
+                    start_byte: 0,
+                    end_byte: 2,
+                    glyph_x: vec![(0, 0.0), (2, 18.0)],
+                },
+                ComposerVisualLine {
+                    start_byte: 3,
+                    end_byte: 3,
+                    glyph_x: vec![(3, 0.0)],
+                },
+            ],
+            text_len: 3,
+            input_box: Some(ComposerInputBoxGeometry {
+                box_top: 20.0,
+                box_height: 52.0,
+                row0_top: 26.0,
+                line_height: 20.0,
+                first_visible_row: 0,
+                visible_rows: 2,
+            }),
+            h_scroll_px: 0.0,
+        });
+        let moved = app
+            .next_composer_ime_anchor(win)
+            .expect("trailing newline row emits updated IME anchor");
+        assert!(moved.x < first.x, "caret returned to column 0 on empty row");
+        assert_eq!(app.next_composer_ime_anchor(win), None);
+
+        // Focus/blur clears the cached anchor so refocus re-emits even at the same caret.
+        app.update_text_input_ime_focus(win, false);
+        assert_eq!(app.next_composer_ime_anchor(win), Some(moved));
+        app.clear_local_composer_echo();
+        assert!(app.state.composer_ime_anchor.is_none());
     }
 
     /// hud-ljhku.13 R13.2 S1 (review B2): while an IME composes, Backspace,

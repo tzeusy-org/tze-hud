@@ -872,6 +872,100 @@ fn assert_default_composer_resize(compositor: &mut Compositor) {
     assert!(height > base_height && lines > base_lines);
 }
 
+#[tokio::test]
+async fn trailing_newlines_grow_composer_and_advance_caret_immediately() {
+    let (mut compositor, _surface) = require_gpu!(make_text_compositor(400, 300).await);
+    let bounds = Rect::new(20.0, 20.0, 320.0, 220.0);
+    let hit = composer_hit_region(Rect::new(0.0, 0.0, bounds.width, bounds.height));
+    let composer_id = hit.id;
+    let (scene, _tile) = scene_with_node_at(hit, (400.0, 300.0), bounds);
+    let tokens = resolve_composer_overlay_tokens(&compositor.token_map);
+    let line_height =
+        tokens.font_size_px * crate::markdown::MarkdownTokens::default().line_height_multiplier;
+    let inset = tokens.content_inset_px;
+
+    let mut measure = |text: &str, cursor_byte: usize| {
+        compositor.local_composer = Some(composer_draft(composer_id, text, cursor_byte));
+        compositor.composer_caret_blink_start = std::time::Instant::now();
+        compositor.prime_composer_scroll_offset(&scene);
+        let layout = compositor.composer_layout;
+        let visual = compositor
+            .composer_visual_layout
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("multiline composer publishes visual layout");
+        let mut verts = Vec::new();
+        compositor.append_composer_caret_vertices(&scene, &mut verts, 400.0, 300.0);
+        let caret_rect = rect_vertex_bounds(&verts, 400.0, 300.0);
+        (layout, visual, caret_rect)
+    };
+
+    // Baseline single line without trailing newline.
+    let (l1, v1, c1) = measure("hello", 5);
+    assert_eq!((l1.total_lines, l1.visible_lines), (1.0, 1.0));
+    assert_eq!(v1.lines.len(), 1);
+    assert!(
+        c1.x > bounds.x + inset + 5.0,
+        "caret after 'hello' sits right of text"
+    );
+
+    // Shift+Enter: trailing '\n' immediately adds row 1 and moves caret to start of row 1.
+    let (l2, v2, c2) = measure("hello\n", 6);
+    assert_eq!((l2.total_lines, l2.visible_lines), (2.0, 2.0));
+    assert_eq!(v2.lines.len(), 2);
+    assert_eq!(v2.line_of(6), Some(1));
+    assert_eq!(v2.x_at_cursor(6), 0.0);
+    assert_eq!(v2.line_of(5), Some(0), "caret before '\\n' stays on row 0");
+    assert!(v2.x_at_cursor(5) > 5.0);
+    let box2 = v2.input_box.expect("input_box published");
+    assert!(box2.box_height > v1.input_box.unwrap().box_height + line_height * 0.5);
+    assert!(
+        (c2.x - (bounds.x + inset)).abs() < 0.5,
+        "caret starts at col 0 of empty row"
+    );
+    let expected_c2_y = bounds.y + box2.row0_top + line_height;
+    assert!(
+        (c2.y - expected_c2_y).abs() < 0.5,
+        "caret sits on row 1: c2={c2:?} expected_y={expected_c2_y}"
+    );
+
+    // Second Shift+Enter: two trailing '\n's grow to 3 visible rows, caret at row 2 col 0.
+    let (l3, v3, c3) = measure("hello\n\n", 7);
+    assert_eq!((l3.total_lines, l3.visible_lines), (3.0, 3.0));
+    assert_eq!(v3.lines.len(), 3);
+    assert_eq!(
+        v3.line_of(6),
+        Some(1),
+        "middle empty line resolves to row 1"
+    );
+    assert_eq!(
+        v3.line_of(7),
+        Some(2),
+        "trailing empty line resolves to row 2"
+    );
+    assert!((c3.x - (bounds.x + inset)).abs() < 0.5);
+    let box3 = v3.input_box.unwrap();
+    assert!((c3.y - (bounds.y + box3.row0_top + line_height * 2.0)).abs() < 0.5);
+
+    // Leading lone '\n' (Shift+Enter in an empty composer) grows to 2 rows.
+    let (ln, vn, _cn) = measure("\n", 1);
+    assert_eq!((ln.total_lines, ln.visible_lines), (2.0, 2.0));
+    assert_eq!(vn.line_of(0), Some(0));
+    assert_eq!(vn.line_of(1), Some(1));
+
+    // Trailing '\n' past max_lines (6) scrolls down by 1 row so caret stays in view.
+    let overflow = "1\n2\n3\n4\n5\n6\n";
+    let (lo, vo, co) = measure(overflow, overflow.len());
+    assert_eq!(lo.total_lines, 7.0);
+    assert_eq!(lo.visible_lines, 6.0);
+    assert!((lo.vscroll_px - line_height).abs() < 0.5);
+    let box_o = vo.input_box.unwrap();
+    assert_eq!(box_o.first_visible_row, 1);
+    assert!((co.x - (bounds.x + inset)).abs() < 0.5);
+    assert!((co.y - (bounds.y + box_o.row0_top + 6.0 * line_height)).abs() < 0.5);
+}
+
 fn composer_draft(node_id: SceneId, text: &str, cursor_byte: usize) -> LocalComposerState {
     LocalComposerState {
         text: text.into(),

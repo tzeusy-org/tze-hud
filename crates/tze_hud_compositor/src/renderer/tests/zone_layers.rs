@@ -1215,3 +1215,191 @@ async fn test_update_stream_reveals_resets_on_new_publish() {
         "initial reveal must show only text up to first breakpoint (\"The\")"
     );
 }
+
+#[tokio::test]
+async fn overlapping_portals_occlude_lower_tile_text_and_respect_chrome_zone_z_order() {
+    let (mut compositor, surface) = require_gpu!(make_text_compositor(512, 320).await);
+    let mut scene = SceneGraph::new(512.0, 320.0);
+    let tab = scene.create_tab("Main", 0).unwrap();
+    let lease = scene.grant_lease("portal-test", 60_000);
+
+    // Lower portal (z=160): rounded dark body filled with bright red text.
+    let lower_rect = Rect::new(20.0, 20.0, 320.0, 220.0);
+    let lower_tile = scene
+        .create_tile(tab, "portal-test", lease, lower_rect, 160)
+        .unwrap();
+    let lower_root = Node {
+        id: SceneId::new(),
+        children: vec![],
+        layout: Default::default(),
+        data: NodeData::SolidColor(SolidColorNode {
+            color: Rgba::new(0.0, 0.0, 0.0, 1.0),
+            bounds: Rect::new(0.0, 0.0, lower_rect.width, lower_rect.height),
+            radius: Some(14.0),
+        }),
+    };
+    let lower_text = Node {
+        id: SceneId::new(),
+        children: vec![],
+        layout: Default::default(),
+        data: NodeData::TextMarkdown(TextMarkdownNode {
+            content: "MMMMMMMMMMMMMMMMMMMM\nMMMMMMMMMMMMMMMMMMMM\nMMMMMMMMMMMMMMMMMMMM".into(),
+            bounds: Rect::new(4.0, 4.0, lower_rect.width - 8.0, lower_rect.height - 8.0),
+            font_size_px: 22.0,
+            font_family: FontFamily::SystemSansSerif,
+            alignment: TextAlign::Start,
+            color: Rgba::new(1.0, 0.0, 0.0, 1.0),
+            background: None,
+            color_runs: Box::default(),
+            overflow: TextOverflow::Clip,
+        }),
+    };
+    let mut lower_root = lower_root;
+    lower_root.children.push(lower_text.id);
+    scene
+        .set_tile_root_tree_checked(lower_tile, lower_root, vec![lower_text], "portal-test")
+        .unwrap();
+
+    // Baseline render: prove bright red text pixels exist inside the future overlap box.
+    compositor.prime_markdown_cache(&scene);
+    compositor.prime_truncation_cache(&scene);
+    compositor.render_frame_headless(&mut scene, &surface);
+    let baseline = surface.read_pixels(&compositor.device);
+    let count_red = |buf: &[u8], x0: usize, y0: usize, x1: usize, y1: usize| -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let o = (y * 512 + x) * 4;
+                if buf[o] > 140 && buf[o + 1] < 40 && buf[o + 2] < 40 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert!(
+        count_red(&baseline, 140, 50, 300, 140) > 50,
+        "baseline lower portal must draw bright red text inside the overlap region"
+    );
+
+    // Upper portal (z=161): rounded opaque blue body overlapping the lower portal's red text.
+    let upper_rect = Rect::new(120.0, 30.0, 320.0, 220.0);
+    let upper_tile = scene
+        .create_tile(tab, "portal-test", lease, upper_rect, 161)
+        .unwrap();
+    let upper_text = Node {
+        id: SceneId::new(),
+        children: vec![],
+        layout: Default::default(),
+        data: NodeData::TextMarkdown(TextMarkdownNode {
+            content: "UPPER PORTAL".into(),
+            bounds: Rect::new(10.0, 165.0, upper_rect.width - 20.0, 45.0),
+            font_size_px: 20.0,
+            font_family: FontFamily::SystemSansSerif,
+            alignment: TextAlign::Start,
+            color: Rgba::new(0.0, 1.0, 0.0, 1.0),
+            background: None,
+            color_runs: Box::default(),
+            overflow: TextOverflow::Clip,
+        }),
+    };
+    let upper_root = Node {
+        id: SceneId::new(),
+        children: vec![upper_text.id],
+        layout: Default::default(),
+        data: NodeData::SolidColor(SolidColorNode {
+            color: Rgba::new(0.0, 0.0, 1.0, 1.0),
+            bounds: Rect::new(0.0, 0.0, upper_rect.width, upper_rect.height),
+            radius: Some(14.0),
+        }),
+    };
+    scene
+        .set_tile_root_tree_checked(upper_tile, upper_root, vec![upper_text], "portal-test")
+        .unwrap();
+
+    // Also attach a Chrome zone (e.g. alert-banner) overlapping the top-right of the upper portal
+    // so both its rounded backdrop AND its text stay together above the portal tile.
+    scene.register_zone(ZoneDefinition {
+        id: SceneId::new(),
+        name: "chrome-banner".to_owned(),
+        description: "chrome zone above portals".to_owned(),
+        geometry_policy: GeometryPolicy::Relative {
+            x_pct: 340.0 / 512.0,
+            y_pct: 40.0 / 320.0,
+            width_pct: 140.0 / 512.0,
+            height_pct: 60.0 / 320.0,
+        },
+        accepted_media_types: vec![ZoneMediaType::SolidColor],
+        rendering_policy: RenderingPolicy {
+            backdrop: Some(Rgba::new(1.0, 1.0, 0.0, 1.0)),
+            backdrop_radius: Some(8.0),
+            ..Default::default()
+        },
+        contention_policy: ContentionPolicy::LatestWins,
+        max_publishers: 1,
+        auto_clear_ms: None,
+        ephemeral: false,
+        layer_attachment: LayerAttachment::Chrome,
+    });
+    scene
+        .publish_to_zone(
+            "chrome-banner",
+            ZoneContent::SolidColor(Rgba::new(1.0, 1.0, 0.0, 1.0)),
+            "agent",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    compositor.prime_markdown_cache(&scene);
+    compositor.prime_truncation_cache(&scene);
+    compositor.render_frame_headless(&mut scene, &surface);
+    let pixels = surface.read_pixels(&compositor.device);
+
+    // 1. Inside the upper portal's opaque body (overlapping lower portal's red text):
+    //    ZERO red lower-tile text pixels may bleed through; pixels must stay solid blue.
+    let bled_red = count_red(&pixels, 140, 50, 300, 140);
+    assert_eq!(
+        bled_red, 0,
+        "lower portal text must not bleed through upper portal opaque body"
+    );
+    for y in (50..140).step_by(5) {
+        for x in (140..300).step_by(5) {
+            let o = (y * 512 + x) * 4;
+            assert!(
+                pixels[o] <= 2 && pixels[o + 1] <= 2 && pixels[o + 2] >= 250,
+                "expected opaque blue upper body at ({x},{y}), got {:?}",
+                &pixels[o..o + 4]
+            );
+        }
+    }
+
+    // 2. Exposed left strip of the lower portal still displays its red text, and
+    //    the upper portal's own green text renders inside its lower strip.
+    assert!(
+        count_red(&pixels, 24, 24, 110, 140) > 20,
+        "uncovered lower portal strip must still render its red text"
+    );
+    let mut upper_green = 0usize;
+    for y in 195..240 {
+        for x in 130..360 {
+            let o = (y * 512 + x) * 4;
+            if pixels[o + 1] > 140 && pixels[o] < 40 {
+                upper_green += 1;
+            }
+        }
+    }
+    assert!(
+        upper_green > 20,
+        "upper portal must render its own green text in the same submission (got {upper_green} px)"
+    );
+
+    // 3. Chrome zone backdrop draws ABOVE the portal's rounded body (yellow, not blue).
+    let o = (70 * 512 + 390) * 4;
+    assert!(
+        pixels[o] >= 250 && pixels[o + 1] >= 250 && pixels[o + 2] <= 2,
+        "chrome zone rounded backdrop must draw above portal tile, got {:?}",
+        &pixels[o..o + 4]
+    );
+}

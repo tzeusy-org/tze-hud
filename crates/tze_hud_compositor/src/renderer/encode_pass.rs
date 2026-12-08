@@ -784,6 +784,54 @@ impl super::Compositor {
         }
     }
 
+    fn collect_tile_rounded_rect_cmds_for_tile(
+        &self,
+        tile: &Tile,
+        scene: &SceneGraph,
+        cmds: &mut Vec<crate::pipeline::RoundedRectDrawCmd>,
+    ) {
+        if let Some(root_id) = tile.root_node {
+            // Compute scroll offset once per tile rather than on every
+            // recursive node visit — it is constant across all nodes in
+            // the same tile.
+            let (scroll_x, scroll_y) = self.display_tile_scroll_offset(scene, tile.id);
+            // Compute the whole-tile fade once per tile (drag + portal
+            // transition) so a rounded backdrop fades with the rest of the tile
+            // instead of staying opaque while the flat backdrop/text fade.
+            let tile_opacity = self.tile_effective_opacity(tile, scene);
+            self.collect_tile_rounded_rect_cmds_from_node(
+                root_id,
+                tile,
+                scene,
+                scroll_x,
+                scroll_y,
+                tile_opacity,
+                cmds,
+            );
+            // OUTPUT selection / link underline (hud-ljhku.2).
+            self.collect_portal_reading_rects(tile, scene, scroll_y, tile_opacity, cmds);
+        }
+    }
+
+    pub(super) fn collect_per_tile_rounded_rect_cmds(
+        &self,
+        scene: &SceneGraph,
+    ) -> Vec<Vec<crate::pipeline::RoundedRectDrawCmd>> {
+        let tiles = Self::sort_tiles_with_drag_boost(self.policy_visible_tiles(scene), scene);
+        if self.degradation_policy.level >= tze_hud_scene::DegradationLevel::Simplified {
+            return vec![Vec::new(); tiles.len()];
+        }
+        tiles
+            .into_iter()
+            .map(|tile| {
+                let mut cmds = Vec::new();
+                self.collect_tile_rounded_rect_cmds_for_tile(tile, scene, &mut cmds);
+                cmds
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn collect_tile_rounded_rect_cmds(
         &self,
         scene: &SceneGraph,
@@ -793,27 +841,7 @@ impl super::Compositor {
         }
         let mut cmds = Vec::new();
         for tile in &Self::sort_tiles_with_drag_boost(self.policy_visible_tiles(scene), scene) {
-            if let Some(root_id) = tile.root_node {
-                // Compute scroll offset once per tile rather than on every
-                // recursive node visit — it is constant across all nodes in
-                // the same tile.
-                let (scroll_x, scroll_y) = self.display_tile_scroll_offset(scene, tile.id);
-                // Compute the whole-tile fade once per tile (drag + portal
-                // transition) so a rounded backdrop fades with the rest of the tile
-                // instead of staying opaque while the flat backdrop/text fade.
-                let tile_opacity = self.tile_effective_opacity(tile, scene);
-                self.collect_tile_rounded_rect_cmds_from_node(
-                    root_id,
-                    tile,
-                    scene,
-                    scroll_x,
-                    scroll_y,
-                    tile_opacity,
-                    &mut cmds,
-                );
-                // OUTPUT selection / link underline (hud-ljhku.2).
-                self.collect_portal_reading_rects(tile, scene, scroll_y, tile_opacity, &mut cmds);
-            }
+            self.collect_tile_rounded_rect_cmds_for_tile(tile, scene, &mut cmds);
         }
         cmds
     }

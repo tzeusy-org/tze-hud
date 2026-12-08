@@ -34,11 +34,12 @@ use super::image_cache::{
 use super::token_colors::{
     ComposerOverlayTokens, ComposerVerticalAnchor, TILE_BG_DEFAULT, TILE_BG_STATIC_IMAGE,
     TILE_BG_TEXT_MARKDOWN, linear_to_srgb, resolve_composer_overlay_tokens,
-    resolve_disconnect_badge_tokens, resolve_focus_ring_tokens, resolve_hit_region_tint,
-    resolve_resize_grip_tokens, resolve_section_gap_px, resolve_tile_bg_token,
-    resolve_tile_close_tokens, resolve_tile_spacing_tokens, srgb_to_linear,
+    resolve_focus_ring_tokens, resolve_hit_region_tint, resolve_section_gap_px,
+    resolve_tile_bg_token, resolve_tile_close_tokens, resolve_tile_spacing_tokens, srgb_to_linear,
     tile_close_button_bounds,
 };
+#[cfg(test)]
+use super::token_colors::{resolve_disconnect_badge_tokens, resolve_resize_grip_tokens};
 use super::{Compositor, CompositorDegradationPolicy, LocalComposerState};
 
 fn hit_region_tint(
@@ -853,6 +854,30 @@ impl Compositor {
     /// mark outside its bounds.
     ///
     /// [`resize_grip_hover`]: super::Compositor::resize_grip_hover
+    pub(super) fn append_tile_resize_grip_vertices(
+        &self,
+        tile: &Tile,
+        scene: &SceneGraph,
+        grip: &super::token_colors::ResizeGripTokens,
+        colors: ([f32; 4], [f32; 4]),
+        vertices: &mut Vec<RectVertex>,
+        surface: (f32, f32),
+    ) {
+        // Only portal (scrollable) tiles are resizable.
+        if grip.size_px <= 0.0 || scene.tile_scroll_config(tile.id).is_none() {
+            return;
+        }
+        let color = if self.resize_grip_hover == Some(tile.id) {
+            colors.1
+        } else {
+            colors.0
+        };
+        for dot in Self::resize_grip_dot_rects(tile.bounds, grip.size_px, (false, false)) {
+            Self::append_clipped_rect_vertices(tile, dot, surface.0, surface.1, color, vertices);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn append_resize_grip_vertices(
         &self,
         scene: &SceneGraph,
@@ -865,22 +890,43 @@ impl Compositor {
             return;
         }
         // Resolve both tints once; the per-tile hover slot selects between them.
-        let resting = self.gpu_color_raw(grip.mark_color(false));
-        let hover = self.gpu_color_raw(grip.mark_color(true));
+        let colors = (
+            self.gpu_color_raw(grip.mark_color(false)),
+            self.gpu_color_raw(grip.mark_color(true)),
+        );
         for tile in self.policy_visible_tiles(scene) {
-            // Only portal (scrollable) tiles are resizable.
-            if scene.tile_scroll_config(tile.id).is_none() {
-                continue;
-            }
-            let color = if self.resize_grip_hover == Some(tile.id) {
-                hover
-            } else {
-                resting
-            };
-            for dot in Self::resize_grip_dot_rects(tile.bounds, grip.size_px, (false, false)) {
-                Self::append_clipped_rect_vertices(tile, dot, sw, sh, color, vertices);
-            }
+            self.append_tile_resize_grip_vertices(tile, scene, &grip, colors, vertices, (sw, sh));
         }
+    }
+
+    pub(super) fn append_tile_disconnect_badge_vertices(
+        &self,
+        tile: &Tile,
+        badge: &super::token_colors::DisconnectBadgeTokens,
+        colors: ([f32; 4], [f32; 4]),
+        vertices: &mut Vec<RectVertex>,
+        surface: (f32, f32),
+    ) {
+        if tile.visual_hint != tze_hud_scene::lease::TileVisualHint::DisconnectionBadge {
+            return;
+        }
+        // A full-height bar just outside the left edge (the hover close
+        // button owns the top-right corner, and agent content keeps its
+        // padding), plus a strip along the bottom that says what it means.
+        let b = tile.bounds;
+        let bar_x = (b.x - badge.gap_px - badge.width_px).max(0.0);
+        vertices.extend_from_slice(&rect_vertices(
+            bar_x,
+            b.y,
+            badge.width_px,
+            b.height,
+            surface.0,
+            surface.1,
+            colors.0,
+        ));
+        let strip_h = badge.label_height_px().min(b.height);
+        let strip = Rect::new(b.x, b.y + b.height - strip_h, b.width, strip_h);
+        Self::append_clipped_rect_vertices(tile, strip, surface.0, surface.1, colors.1, vertices);
     }
 
     /// Emit the disconnection badge (invariant 4, "badge shown") for every
@@ -890,6 +936,7 @@ impl Compositor {
     /// The "Disconnected" text is collected separately by `collect_text_items`
     /// in `renderer/text.rs`. Geometry-only and redaction-safe; the scene clears
     /// the hint on resume.
+    #[cfg(test)]
     pub(super) fn append_disconnect_badge_vertices(
         &self,
         scene: &SceneGraph,
@@ -898,29 +945,12 @@ impl Compositor {
         sh: f32,
     ) {
         let badge = resolve_disconnect_badge_tokens(&self.token_map);
-        let color = self.gpu_color_raw(badge.color);
+        let colors = (
+            self.gpu_color_raw(badge.color),
+            self.gpu_color_raw(badge.label_background),
+        );
         for tile in self.policy_visible_tiles(scene) {
-            if tile.visual_hint != tze_hud_scene::lease::TileVisualHint::DisconnectionBadge {
-                continue;
-            }
-            // A full-height bar just outside the left edge (the hover close
-            // button owns the top-right corner, and agent content keeps its
-            // padding), plus a strip along the bottom that says what it means.
-            let b = tile.bounds;
-            let bar_x = (b.x - badge.gap_px - badge.width_px).max(0.0);
-            vertices.extend_from_slice(&rect_vertices(
-                bar_x,
-                b.y,
-                badge.width_px,
-                b.height,
-                sw,
-                sh,
-                color,
-            ));
-            let strip_h = badge.label_height_px().min(b.height);
-            let strip = Rect::new(b.x, b.y + b.height - strip_h, b.width, strip_h);
-            let strip_color = self.gpu_color_raw(badge.label_background);
-            Self::append_clipped_rect_vertices(tile, strip, sw, sh, strip_color, vertices);
+            self.append_tile_disconnect_badge_vertices(tile, &badge, colors, vertices, (sw, sh));
         }
     }
 
@@ -941,16 +971,13 @@ impl Compositor {
     /// (its x mark is a text item, `TILE_CLOSE_GLYPH`). Geometry comes from `tile_close_button_bounds`, the same
     /// function the hit region uses. Draws nothing unless a tile is hovered, so
     /// an idle HUD pays nothing.
-    pub(super) fn append_tile_close_button_vertices(
+    pub(super) fn append_tile_close_button_for_tile(
         &self,
-        scene: &SceneGraph,
+        tile: &Tile,
         vertices: &mut Vec<RectVertex>,
         sw: f32,
         sh: f32,
     ) {
-        let Some(tile) = self.tile_close_target(scene) else {
-            return;
-        };
         let tokens = resolve_tile_close_tokens(&self.token_map);
         let button = tile_close_button_bounds(tile.bounds, &tokens);
         vertices.extend_from_slice(&rect_vertices(
@@ -962,6 +989,20 @@ impl Compositor {
             sh,
             self.gpu_color(tokens.background),
         ));
+    }
+
+    #[cfg(test)]
+    pub(super) fn append_tile_close_button_vertices(
+        &self,
+        scene: &SceneGraph,
+        vertices: &mut Vec<RectVertex>,
+        sw: f32,
+        sh: f32,
+    ) {
+        let Some(tile) = self.tile_close_target(scene) else {
+            return;
+        };
+        self.append_tile_close_button_for_tile(tile, vertices, sw, sh);
     }
 
     fn clipped_textured_rect(
@@ -1428,17 +1469,21 @@ impl Compositor {
         }
 
         // ── Multi-line profile: wrap, grow upward, vscroll. ──
-        // Measure the RAW draft text: the caret is a chrome-layer
-        // quad now, not an inserted glyph, so the rendered text is always the raw
-        // draft and this measures the same string the render pass shapes — a
-        // zero-width caret at a wrap boundary clips harmlessly (no glyph there).
-        let (total_lines, caret_line) = tr.measure_composer_wrapped(
+        // Measure the RAW draft text once into the visual-line layout so
+        // box growth, vertical scroll, caret quad, soft-wrap Up/Down, and IME
+        // anchoring all share one single source of truth (including trailing '\n').
+        let mut visual_layout = tr.measure_composer_visual_layout(
             &text,
-            cursor_byte,
             window_width,
             font_size_px,
             line_height_multiplier,
         );
+        let mut caret = cursor_byte.min(text.len());
+        while caret > 0 && !text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        let total_lines = visual_layout.lines.len().max(1);
+        let caret_line = visual_layout.line_of(caret).unwrap_or(0);
         // Bound growth AND vertical scroll to what the composer REGION actually
         // fits, not just the `max_lines` token. A short composer pane
         // (e.g. the exemplar's top input strip, ~2 lines) would otherwise grow the
@@ -1463,17 +1508,6 @@ impl Compositor {
             total_lines: total_lines as f32,
             vscroll_px,
         };
-
-        // Publish the wrapped VISUAL-LINE layout for the input thread's soft-wrap
-        // vertical caret movement. Measured on the RAW draft (byte
-        // space the caret uses), same wrap width as the render, so the input layer
-        // maps caret byte ↔ visual row ↔ pixel x.
-        let mut visual_layout = tr.measure_composer_visual_layout(
-            &text,
-            window_width,
-            font_size_px,
-            line_height_multiplier,
-        );
 
         // Publish the RENDERED input-box vertical geometry alongside the rows so
         // the input layer's pointer hit-test maps pointer Y through the box the

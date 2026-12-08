@@ -368,6 +368,9 @@ pub(crate) struct TextRasterizer {
     viewport: Viewport,
     atlas: TextAtlas,
     renderer: TextRenderer,
+    /// Additional content-layer glyphon renderers sharing `atlas` and `shape_cache`,
+    /// allocated lazily so per-tile and per-zone z-layers draw in strict painter order.
+    extra_renderers: Vec<TextRenderer>,
     /// Second glyphon renderer sharing `atlas`, prepared and replayed AFTER every
     /// other pass so runtime chrome text (the system card) cannot be covered by
     /// content, widgets, focus rings, menus or the safe-mode overlay.
@@ -438,8 +441,8 @@ pub(crate) struct TextRasterizer {
 /// Which glyphon renderer (and shaped-buffer cache) a prepare call targets.
 #[derive(Clone, Copy)]
 enum TextLayer {
-    /// Scene content text, drawn in the main text pass.
-    Content,
+    /// Scene content text, drawn in the main text pass (slot 0 = `renderer`, >0 = `extra_renderers[slot - 1]`).
+    Content(usize),
     /// Runtime chrome text, drawn in the final pass above everything else.
     Overlay,
     Menu,
@@ -569,6 +572,17 @@ pub(crate) fn measure_wrapped_editor_layout(
         if wrap_width.is_none() {
             break;
         }
+    }
+    if wrap_width.is_some()
+        && text.ends_with('\n')
+        && lines.last().is_none_or(|l| l.start_byte < text.len())
+    {
+        let end = text.len();
+        lines.push(tze_hud_input::ComposerVisualLine {
+            start_byte: end,
+            end_byte: end,
+            glyph_x: vec![(end, 0.0)],
+        });
     }
     if lines.is_empty() {
         let end = if wrap_width.is_none() { text.len() } else { 0 };
@@ -877,6 +891,7 @@ impl TextRasterizer {
             viewport,
             atlas,
             renderer,
+            extra_renderers: Vec::new(),
             overlay_renderer,
             menu_renderer,
             affordance_renderer,
@@ -1088,76 +1103,6 @@ impl TextRasterizer {
         )
     }
 
-    /// Measure a composer draft under WORD WRAP for the multi-line profile.
-    ///
-    /// Shapes `text` wrapped to `wrap_width` (the composer's interior width) with
-    /// the sans-serif composer font and returns `(total_lines, caret_line)`:
-    /// - `total_lines` — number of wrapped visual lines (≥ 1, even for empty text).
-    /// - `caret_line`  — zero-based wrapped-line index the caret at `caret_byte`
-    ///   sits on (the line of the first glyph whose logical start is ≥ the caret
-    ///   byte; the last line when the caret is at or past the end).
-    ///
-    /// `caret_byte` is snapped down to a valid UTF-8 boundary, so agent-provided
-    /// offsets never panic. `text` is the RAW draft text: the caret is
-    /// a chrome-layer quad now, not an inserted glyph, so the rendered text is
-    /// always the raw draft and this measures the same string — the box sizing and
-    /// the render never disagree, and a zero-width caret at a wrap boundary clips
-    /// harmlessly (no glyph to clip).
-    ///
-    /// Same wrap parameters as the render path (`bounds_width = wrap_width`,
-    /// [`WRAPPED_TEXT_WRAP`]), so the line counts agree — including the
-    /// break-anywhere fallback that keeps an over-long unbreakable token on
-    /// multiple in-box lines instead of one clipped line. Runs once
-    /// per frame only while a multi-line composer is active — off the transcript
-    /// hot path.
-    pub(crate) fn measure_composer_wrapped(
-        &mut self,
-        text: &str,
-        caret_byte: usize,
-        wrap_width: f32,
-        font_size_px: f32,
-        line_height_multiplier: f32,
-    ) -> (usize, usize) {
-        // Snap the caret offset to a char boundary at or below the requested byte.
-        let mut caret = caret_byte.min(text.len());
-        while caret > 0 && !text.is_char_boundary(caret) {
-            caret -= 1;
-        }
-
-        let line_height = font_size_px * line_height_multiplier;
-        let mut buf = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(font_size_px, line_height),
-        );
-        // Bounded width + break-anywhere word wrap → the same multi-line layout
-        // the render path produces (collect_composer_text_item sets
-        // bounds_width = wrap_width; build_and_shape_buffer uses the same
-        // WRAPPED_TEXT_WRAP), so an over-long unbreakable token wraps here exactly
-        // as it paints and the box height / caret line stay in sync.
-        buf.set_size(&mut self.font_system, Some(wrap_width.max(1.0)), None);
-        buf.set_wrap(&mut self.font_system, WRAPPED_TEXT_WRAP);
-        let base_attrs = Attrs::new().family(Family::SansSerif).weight(Weight(400));
-        buf.set_text(&mut self.font_system, text, base_attrs, Shaping::Advanced);
-        buf.shape_until_scroll(&mut self.font_system, false);
-
-        // Walk the visual lines in top-to-bottom order. `total_lines` is the run
-        // count; `caret_line` is the first run holding a glyph at/after the caret
-        // byte (defaults to the last line when the caret is past every glyph).
-        let mut total_lines = 0usize;
-        let mut caret_line = 0usize;
-        let mut found = false;
-        for (line_idx, run) in buf.layout_runs().enumerate() {
-            total_lines = line_idx + 1;
-            if !found {
-                caret_line = line_idx;
-                if run.glyphs.iter().any(|g| g.start >= caret) {
-                    found = true;
-                }
-            }
-        }
-        (total_lines.max(1), caret_line)
-    }
-
     /// Mutable access to the rasterizer's `FontSystem` — the SAME font system the
     /// render path shapes glyphs with, so it carries any agent-uploaded fonts
     /// loaded via `load_font_data`. Exposed so the vertical-flow
@@ -1284,13 +1229,58 @@ impl TextRasterizer {
     /// Returns `Ok(quads)` on success where `quads` is the list of inline
     /// backdrop quads to render, or `Err(string)` on glyphon error (non-fatal —
     /// the frame continues with missing text rather than a crash).
+    #[cfg(test)]
     pub(crate) fn prepare_text_items(
         &mut self,
         device: &Device,
         queue: &Queue,
         items: &[TextItem],
     ) -> Result<Vec<InlineBackdropQuad>, String> {
-        self.prepare_layer(TextLayer::Content, device, queue, items)
+        self.prepare_layer(TextLayer::Content(0), device, queue, items)
+    }
+
+    /// Prepare multiple z-ordered content-layer text groups in one frame, sharing
+    /// `self.shape_cache` across all groups so cached buffers are never evicted
+    /// between passes and zero extra shaping occurs.
+    pub(crate) fn prepare_text_groups(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        groups: &[&[TextItem]],
+    ) -> Vec<Option<Result<Vec<InlineBackdropQuad>, String>>> {
+        if groups.iter().all(|g| g.is_empty()) {
+            return vec![None; groups.len()];
+        }
+        let needed_extra = groups.len().saturating_sub(1);
+        while self.extra_renderers.len() < needed_extra {
+            self.extra_renderers.push(TextRenderer::new(
+                &mut self.atlas,
+                device,
+                MultisampleState::default(),
+                None,
+            ));
+        }
+        let mut old_cache = std::mem::take(&mut self.shape_cache);
+        let mut rebuilt: HashMap<[u8; 32], Vec<Buffer>> = HashMap::new();
+        let mut results = Vec::with_capacity(groups.len());
+        for (idx, items) in groups.iter().enumerate() {
+            if items.is_empty() {
+                results.push(None);
+            } else {
+                let res = self.prepare_items_into(
+                    TextLayer::Content(idx),
+                    device,
+                    queue,
+                    items,
+                    &mut old_cache,
+                    &mut rebuilt,
+                );
+                results.push(Some(res));
+            }
+        }
+        drop(old_cache);
+        self.shape_cache = rebuilt;
+        results
     }
 
     /// Prepare runtime chrome text for the final overlay pass; replay
@@ -1329,6 +1319,47 @@ impl TextRasterizer {
         device: &Device,
         queue: &Queue,
         items: &[TextItem],
+    ) -> Result<Vec<InlineBackdropQuad>, String> {
+        // Phase 1 shaped-buffer cache: move the whole cache out and
+        // rebuild it from THIS frame's items. Each item's `ShapeKey` hashes every
+        // input that affects the shaped glyphs (original + effective/truncated
+        // text, bounds, font, weight, alignment, overflow, viewport, line-height,
+        // styled/color runs) but NOT the scroll offset — a Clip pane's shaped
+        // output is offset-independent, so a pure scroll hits every key and
+        // re-shapes zero buffers (the whole win). A key miss (content / geometry /
+        // font / runs changed) re-shapes exactly once. Buffers not reused this
+        // frame, including surplus buffers for a still-live key, are dropped
+        // with `old_cache`. Retain only this preparation's per-key multiplicity;
+        // duplicate items each need an owned buffer through glyphon preparation.
+        let mut old_cache = std::mem::take(match layer {
+            TextLayer::Content(_) => &mut self.shape_cache,
+            TextLayer::Overlay => &mut self.overlay_shape_cache,
+            TextLayer::Menu => &mut self.menu_shape_cache,
+            TextLayer::Affordance => &mut self.affordance_shape_cache,
+        });
+        let mut rebuilt: HashMap<[u8; 32], Vec<Buffer>> = HashMap::new();
+        let result =
+            self.prepare_items_into(layer, device, queue, items, &mut old_cache, &mut rebuilt);
+        // Stale buffers (content/geometry/font changed, or items no longer
+        // present this frame) are freed here.
+        drop(old_cache);
+        match layer {
+            TextLayer::Content(_) => self.shape_cache = rebuilt,
+            TextLayer::Overlay => self.overlay_shape_cache = rebuilt,
+            TextLayer::Menu => self.menu_shape_cache = rebuilt,
+            TextLayer::Affordance => self.affordance_shape_cache = rebuilt,
+        }
+        result
+    }
+
+    fn prepare_items_into(
+        &mut self,
+        layer: TextLayer,
+        device: &Device,
+        queue: &Queue,
+        items: &[TextItem],
+        old_cache: &mut HashMap<[u8; 32], Vec<Buffer>>,
+        rebuilt: &mut HashMap<[u8; 32], Vec<Buffer>>,
     ) -> Result<Vec<InlineBackdropQuad>, String> {
         // 8-direction offsets for outline rendering (cardinal + diagonal).
         const OUTLINE_DIRS: [(f32, f32); 8] = [
@@ -1398,23 +1429,6 @@ impl TextRasterizer {
         let mut effective_styled_runs_per_item: Vec<Vec<StyledRunItem>> =
             Vec::with_capacity(items.len());
 
-        // Phase 1 shaped-buffer cache: move the whole cache out and
-        // rebuild it from THIS frame's items. Each item's `ShapeKey` hashes every
-        // input that affects the shaped glyphs (original + effective/truncated
-        // text, bounds, font, weight, alignment, overflow, viewport, line-height,
-        // styled/color runs) but NOT the scroll offset — a Clip pane's shaped
-        // output is offset-independent, so a pure scroll hits every key and
-        // re-shapes zero buffers (the whole win). A key miss (content / geometry /
-        // font / runs changed) re-shapes exactly once. Buffers not reused this
-        // frame, including surplus buffers for a still-live key, are dropped
-        // with `old_cache`. Retain only this preparation's per-key multiplicity;
-        // duplicate items each need an owned buffer through glyphon preparation.
-        let mut old_cache = std::mem::take(match layer {
-            TextLayer::Content => &mut self.shape_cache,
-            TextLayer::Overlay => &mut self.overlay_shape_cache,
-            TextLayer::Menu => &mut self.menu_shape_cache,
-            TextLayer::Affordance => &mut self.affordance_shape_cache,
-        });
         let mut shape_keys: Vec<[u8; 32]> = Vec::with_capacity(items.len());
         let mut buffers: Vec<Buffer> = Vec::with_capacity(items.len());
 
@@ -1444,9 +1458,6 @@ impl TextRasterizer {
             };
             buffers.push(buf);
         }
-        // Stale buffers (content/geometry/font changed, or items no longer
-        // present this frame) are freed here.
-        drop(old_cache);
 
         // Inline backdrop quads (Phase 2): compute pixel-exact rects
         // from glyph layout data.  Must happen here, between buffer shaping and
@@ -1511,7 +1522,8 @@ impl TextRasterizer {
         }
 
         let renderer = match layer {
-            TextLayer::Content => &mut self.renderer,
+            TextLayer::Content(0) => &mut self.renderer,
+            TextLayer::Content(idx) => &mut self.extra_renderers[idx - 1],
             TextLayer::Overlay => &mut self.overlay_renderer,
             TextLayer::Menu => &mut self.menu_renderer,
             TextLayer::Affordance => &mut self.affordance_renderer,
@@ -1532,15 +1544,8 @@ impl TextRasterizer {
         // `TextArea` borrows of `buffers` have ended (prepare consumed them). Only
         // current per-item buffers are retained, including duplicate keys.
         // Rebuild on both Ok and Err, preserving the ordinary prepare retry path.
-        let mut rebuilt: HashMap<[u8; 32], Vec<Buffer>> = HashMap::new();
         for (key, buffer) in shape_keys.into_iter().zip(buffers) {
             rebuilt.entry(key).or_default().push(buffer);
-        }
-        match layer {
-            TextLayer::Content => self.shape_cache = rebuilt,
-            TextLayer::Overlay => self.overlay_shape_cache = rebuilt,
-            TextLayer::Menu => self.menu_shape_cache = rebuilt,
-            TextLayer::Affordance => self.affordance_shape_cache = rebuilt,
         }
 
         prepare_result.map(|()| inline_backdrop_quads)
@@ -1823,11 +1828,17 @@ impl TextRasterizer {
     ///
     /// The render pass must have been begun with `LoadOp::Load` so that prior
     /// geometry (rects, backgrounds) is preserved under the text.
-    pub(crate) fn render_text_pass<'rp>(
+    pub(crate) fn render_text_group_pass<'rp>(
         &'rp self,
+        group_idx: usize,
         render_pass: &mut wgpu::RenderPass<'rp>,
     ) -> Result<(), String> {
-        self.renderer
+        let renderer = if group_idx == 0 {
+            &self.renderer
+        } else {
+            &self.extra_renderers[group_idx - 1]
+        };
+        renderer
             .render(&self.atlas, &self.viewport, render_pass)
             .map_err(|e| format!("glyphon render: {e:?}"))
     }

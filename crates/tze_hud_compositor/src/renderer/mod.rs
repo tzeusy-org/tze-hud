@@ -701,22 +701,50 @@ pub(crate) struct LayerPartitionedRoundedRectCmds {
 /// windowed frame loop DROP the scene lock before the vsync-blocking
 /// `acquire_frame()` + submit + `device.poll(Wait)`: the whole encode tail now
 /// runs lock-free against this owned struct rather than borrowing `&SceneGraph`.
+/// Per-tile flat-rect vertex sub-ranges inside the shared frame vertex buffer.
+#[derive(Clone, Debug)]
+pub(crate) struct TileVertexRange {
+    /// Tile background and flat SolidColor nodes (drawn before tile rounded rects).
+    pub(crate) base_flat: std::ops::Range<usize>,
+    /// Tile overlays (lifecycle accent, scroll indicator, composer box, grip,
+    /// disconnect badge, close button — drawn above tile rounded rects, below tile text).
+    pub(crate) overlay_flat: std::ops::Range<usize>,
+}
+
+/// Scene text items partitioned by painter z-order.
+#[derive(Default)]
+pub(crate) struct LayeredTextItems {
+    pub(crate) background: Vec<TextItem>,
+    pub(crate) tiles: Vec<Vec<TextItem>>,
+    pub(crate) content: Vec<TextItem>,
+    pub(crate) chrome: Vec<TextItem>,
+}
+
+/// One prepared glyphon text pass (its renderer slot plus pre-converted inline
+/// code-span backdrop vertices).
+pub(crate) struct PreparedTextPass {
+    pub(crate) group_idx: usize,
+    pub(crate) inline_verts: Vec<RectVertex>,
+}
+
 pub(crate) struct EncodeInputs {
     /// Background-layer SDF rounded-rect commands (drawn between the Clear pass
     /// and the tile/content/chrome flat-rect pass).
     rr_background: Vec<RoundedRectDrawCmd>,
+    /// Background-layer text pass (occluded by tiles/content/chrome).
+    text_background: Option<PreparedTextPass>,
+    /// Per-tile SDF rounded-rect commands in drag-boosted z-order.
+    tile_rr: Vec<Vec<RoundedRectDrawCmd>>,
+    /// Per-tile prepared text passes in drag-boosted z-order.
+    tile_text: Vec<Option<PreparedTextPass>>,
     /// Content-layer SDF commands, drawn before Chrome flat geometry.
     rr_content: Vec<RoundedRectDrawCmd>,
-    /// Existing Chrome + per-tile SDF tail, drawn after Chrome flat geometry.
+    /// Content-layer text pass (above tiles, below Chrome).
+    text_content: Option<PreparedTextPass>,
+    /// Chrome SDF tail, drawn after Chrome flat geometry.
     rr_post: Vec<RoundedRectDrawCmd>,
-    /// Inline code-span backdrop vertices, already color-transformed through
-    /// `gpu_color_raw` (so the encode stage needs no `&self` method borrow).
-    inline_verts: Vec<RectVertex>,
-    /// Whether glyphon text was prepared this frame and the text pass should be
-    /// replayed. `false` when there is no rasterizer, no text items, or prepare
-    /// failed — in which case the text pass is skipped (but the atlas is still
-    /// trimmed) exactly as before the split.
-    render_text: bool,
+    /// Chrome-layer text pass (above tiles and Content zones).
+    text_chrome: Option<PreparedTextPass>,
     /// Whether the system card's text was prepared on the overlay text layer and
     /// must be replayed by [`Compositor::encode_system_card_pass`].
     render_card_text: bool,
@@ -729,9 +757,13 @@ pub(crate) struct EncodeInputs {
 /// map and prepare its own view after the scene lock is released.
 pub(crate) struct EncodeSources {
     pub(crate) rr_background: Vec<RoundedRectDrawCmd>,
+    pub(crate) text_background: Vec<TextItem>,
+    pub(crate) tile_rr: Vec<Vec<RoundedRectDrawCmd>>,
+    pub(crate) tile_text: Vec<Vec<TextItem>>,
     pub(crate) rr_content: Vec<RoundedRectDrawCmd>,
+    pub(crate) text_content: Vec<TextItem>,
     pub(crate) rr_post: Vec<RoundedRectDrawCmd>,
-    pub(crate) text_items: Vec<TextItem>,
+    pub(crate) text_chrome: Vec<TextItem>,
     pub(crate) affordance_items: Vec<TextItem>,
     pub(crate) affordance_rects: Vec<RoundedRectDrawCmd>,
     /// System card text (primary display only), led by the closed panel
@@ -741,9 +773,8 @@ pub(crate) struct EncodeSources {
     pub(crate) notice_items: usize,
 }
 
-/// The borrowed geometry plan consumed by the actual GPU encoder.
-/// Content SDF must finish before Chrome flat geometry; the legacy SDF tail
-/// and later text/image/widget passes retain their existing order.
+/// The borrowed geometry plan consumed by the layer-order regression tests.
+#[cfg(test)]
 enum GeometryPass<'a> {
     Flat {
         vertices: std::ops::Range<usize>,
@@ -751,10 +782,12 @@ enum GeometryPass<'a> {
     },
     RoundedRects {
         cmds: &'a [RoundedRectDrawCmd],
+        #[allow(dead_code)]
         layer: LayerAttachment,
     },
 }
 
+#[cfg(test)]
 fn geometry_pass_plan(
     inputs: &EncodeInputs,
     vertex_count: usize,
@@ -2883,9 +2916,8 @@ impl Compositor {
         let rr_all = self.collect_all_rounded_rect_cmds(scene, sw, sh);
         let rr_background = rr_all.background;
         let rr_content = rr_all.content;
-        let mut rr_post: Vec<crate::pipeline::RoundedRectDrawCmd> = Vec::new();
-        rr_post.extend(rr_all.chrome);
-        rr_post.extend(self.collect_tile_rounded_rect_cmds(scene));
+        let rr_post = rr_all.chrome;
+        let tile_rr = self.collect_per_tile_rounded_rect_cmds(scene);
 
         // ── Text pass inputs (Stage 6) ────────────────────────────────────────
         // The shared frame builder primes composer / viewer-echo layout before
@@ -2893,10 +2925,13 @@ impl Compositor {
         // rather than reflowing after the composer chrome has been staged.
         let has_text_rasterizer = self.text_rasterizer.is_some();
         let mut reveals = Vec::new();
-        let text_items: Vec<TextItem> = if has_text_rasterizer {
-            self.collect_text_items_with_reveal(scene, sw, sh, Some(&mut reveals))
+        let layered_text = if has_text_rasterizer {
+            self.collect_layered_text_items_with_reveal(scene, sw, sh, Some(&mut reveals))
         } else {
-            vec![]
+            LayeredTextItems {
+                tiles: vec![Vec::new(); tile_rr.len()],
+                ..Default::default()
+            }
         };
         let (card_items, notice_items) = if has_text_rasterizer {
             self.final_chrome_text_items(sw, sh, panel_on_primary)
@@ -2922,9 +2957,13 @@ impl Compositor {
             affordance_rects,
             affordance_items,
             rr_background,
+            text_background: layered_text.background,
+            tile_rr,
+            tile_text: layered_text.tiles,
             rr_content,
+            text_content: layered_text.content,
             rr_post,
-            text_items,
+            text_chrome: layered_text.chrome,
             card_items,
             notice_items,
         }
@@ -2939,9 +2978,13 @@ impl Compositor {
     ) -> EncodeInputs {
         let EncodeSources {
             rr_background,
+            text_background,
+            tile_rr,
+            tile_text,
             rr_content,
+            text_content,
             rr_post,
-            text_items,
+            text_chrome,
             card_items,
             affordance_rects,
             affordance_items,
@@ -2952,51 +2995,66 @@ impl Compositor {
         // Phase A: prepare glyphon buffers (requires mutable tr borrow). Drop the
         // borrow immediately after so Phase B can call self.gpu_color_raw.
         //
-        // When text_items is empty we return None — not Some(Ok([])) — so the
-        // encode stage skips render_text_pass entirely. Replaying glyphon's
+        // When a text group is empty we return None — not Some(Ok([])) — so the
+        // encode stage skips its text pass entirely. Replaying glyphon's
         // previously-prepared TextAreas from the last non-empty frame would leave
         // stale text on screen.
-        let prepare_result: Option<Result<Vec<crate::text::InlineBackdropQuad>, String>> =
+        // Groups are prepared in painter z-order sharing one shape_cache
+        // (group 0 = background, 1..=N = tiles, N+1 = content, N+2 = chrome).
+        let tile_count = tile_text.len();
+        let group_results: Vec<Option<Result<Vec<crate::text::InlineBackdropQuad>, String>>> =
             if let Some(ref mut tr) = self.text_rasterizer {
                 tr.update_viewport(&self.queue, surf_w, surf_h);
-                if text_items.is_empty() {
-                    None
-                } else {
-                    Some(tr.prepare_text_items(&self.device, &self.queue, &text_items))
+                let mut groups: Vec<&[TextItem]> = Vec::with_capacity(tile_count + 3);
+                groups.push(&text_background);
+                for items in &tile_text {
+                    groups.push(items);
                 }
+                groups.push(&text_content);
+                groups.push(&text_chrome);
+                tr.prepare_text_groups(&self.device, &self.queue, &groups)
             } else {
-                None
+                vec![None; tile_count + 3]
             };
-        // Phase B: convert inline backdrop quads to GPU vertices. `self` is no
-        // longer mutably borrowed here, so gpu_color_raw is available.
-        let inline_verts: Vec<crate::pipeline::RectVertex> =
-            if let Some(Ok(ref inline_quads)) = prepare_result {
-                inline_quads
-                    .iter()
-                    .flat_map(|q| {
-                        let color = self.gpu_color_raw([
-                            q.color[0] as f32 / 255.0,
-                            q.color[1] as f32 / 255.0,
-                            q.color[2] as f32 / 255.0,
-                            q.color[3] as f32 / 255.0,
-                        ]);
-                        rect_vertices(q.x, q.y, q.w, q.h, sw, sh, color)
+
+        // Phase B: convert inline backdrop quads per group to GPU vertices.
+        let to_pass = |group_idx: usize,
+                       res: Option<Result<Vec<crate::text::InlineBackdropQuad>, String>>|
+         -> Option<PreparedTextPass> {
+            match res {
+                Some(Ok(inline_quads)) => {
+                    let inline_verts = inline_quads
+                        .iter()
+                        .flat_map(|q| {
+                            let color = self.gpu_color_raw([
+                                q.color[0] as f32 / 255.0,
+                                q.color[1] as f32 / 255.0,
+                                q.color[2] as f32 / 255.0,
+                                q.color[3] as f32 / 255.0,
+                            ]);
+                            rect_vertices(q.x, q.y, q.w, q.h, sw, sh, color)
+                        })
+                        .collect();
+                    Some(PreparedTextPass {
+                        group_idx,
+                        inline_verts,
                     })
-                    .collect()
-            } else {
-                vec![]
-            };
-        // Determine whether the encode stage should replay the text pass. On a
-        // prepare error we warn HERE (once) and skip — matching the pre-split
-        // warn site's effect exactly.
-        let render_text = match &prepare_result {
-            Some(Ok(_)) => true,
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "text prepare failed — frame continues without text");
-                false
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "text prepare failed — frame continues without text");
+                    None
+                }
+                None => None,
             }
-            None => false,
         };
+        let mut res_iter = group_results.into_iter().enumerate();
+        let text_background = res_iter.next().and_then(|(idx, r)| to_pass(idx, r));
+        let mut prepared_tile_text = Vec::with_capacity(tile_count);
+        for _ in 0..tile_count {
+            prepared_tile_text.push(res_iter.next().and_then(|(idx, r)| to_pass(idx, r)));
+        }
+        let text_content = res_iter.next().and_then(|(idx, r)| to_pass(idx, r));
+        let text_chrome = res_iter.next().and_then(|(idx, r)| to_pass(idx, r));
 
         // System card text: prepared on its own glyphon layer so the final
         // `encode_system_card_pass` can draw it above every other pass. Empty
@@ -3025,11 +3083,133 @@ impl Compositor {
             affordance_rects,
             render_affordance_text,
             rr_background,
+            text_background,
+            tile_rr,
+            tile_text: prepared_tile_text,
             rr_content,
+            text_content,
             rr_post,
-            inline_verts,
-            render_text,
+            text_chrome,
             render_card_text,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_flat_range(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_view: &wgpu::TextureView,
+        vertex_buffer: Option<&wgpu::Buffer>,
+        vertices: std::ops::Range<usize>,
+        clear: bool,
+        use_overlay_pipeline: bool,
+        label: &str,
+    ) {
+        // The initial Clear pass always runs, including an empty frame.
+        // Empty later ranges need no pass or draw work.
+        if !clear && vertices.is_empty() {
+            return;
+        }
+        // All flat-rect geometry sub-passes use the same pipeline selector:
+        // in overlay mode, the clear_pipeline (no blending) is used for ALL
+        // flat-rect rendering. The first 6 vertices are a full-screen
+        // transparent quad that zeros out every pixel's alpha. Subsequent
+        // content overwrites specific regions with their own alpha.
+        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: frame_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(self.clear_color())
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        if use_overlay_pipeline || self.use_opaque_rect_pipeline() {
+            render_pass.set_pipeline(&self.clear_pipeline);
+        } else {
+            render_pass.set_pipeline(&self.pipeline);
+        }
+        if let Some(buffer) = vertex_buffer
+            && !vertices.is_empty()
+        {
+            render_pass.set_vertex_buffer(0, buffer.slice(..));
+            render_pass.draw(vertices.start as u32..vertices.end as u32, 0..1);
+        }
+    }
+
+    fn encode_prepared_text_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_view: &wgpu::TextureView,
+        prepared: Option<&PreparedTextPass>,
+        use_overlay_pipeline: bool,
+    ) {
+        let Some(prepared) = prepared else {
+            return;
+        };
+        let Some(ref tr) = self.text_rasterizer else {
+            return;
+        };
+        // ── Inline backdrop pass (Phase 2) ────────────────
+        // Render pixel-exact backdrop quads for inline code spans BEFORE
+        // the glyphon glyph pass so backdrops appear behind the glyphs.
+        // Uses LoadOp::Load to preserve geometry pixels.
+        if !prepared.inline_verts.is_empty() {
+            let inline_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("inline_backdrop_verts"),
+                    contents: bytemuck::cast_slice(&prepared.inline_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            let mut inline_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("inline_backdrop_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: frame_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if use_overlay_pipeline || self.use_opaque_rect_pipeline() {
+                inline_pass.set_pipeline(&self.clear_pipeline);
+            } else {
+                inline_pass.set_pipeline(&self.pipeline);
+            }
+            inline_pass.set_vertex_buffer(0, inline_buf.slice(..));
+            inline_pass.draw(0..prepared.inline_verts.len() as u32, 0..1);
+        }
+
+        let mut text_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("text_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: frame_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        if let Err(e) = tr.render_text_group_pass(prepared.group_idx, &mut text_pass) {
+            tracing::warn!(error = %e, "text render failed — frame continues without text");
         }
     }
 
@@ -3041,8 +3221,8 @@ impl Compositor {
     /// (plus GPU-owned state like the text-rasterizer atlas) — never `&SceneGraph`
     /// — so the windowed frame loop runs it AFTER dropping the scene lock.
     ///
-    /// `render_text` gating and the always-run `trim_atlas()` preserve the exact
-    /// glyph-eviction semantics of the pre-split code.
+    /// Passes interleave geometry and text in strict painter order:
+    /// Background → per-tile (back-to-front z-order) → Content zones → Chrome zones.
     #[allow(clippy::too_many_arguments)]
     fn encode_from_inputs(
         &mut self,
@@ -3054,6 +3234,8 @@ impl Compositor {
         surf_h: u32,
         use_overlay_pipeline: bool,
         bg_vertex_count: usize,
+        tile_spans: &[TileVertexRange],
+        tiles_vertex_end: usize,
         chrome_vertex_start: usize,
     ) -> (wgpu::CommandEncoder, u64, bool) {
         let encode_start = std::time::Instant::now();
@@ -3082,135 +3264,128 @@ impl Compositor {
 
         let sw = surf_w as f32;
         let sh = surf_h as f32;
+        let bg_end = bg_vertex_count.min(vertices.len());
+        let tiles_end = tiles_vertex_end.clamp(bg_end, vertices.len());
+        let chrome_start = chrome_vertex_start.clamp(tiles_end, vertices.len());
 
-        // All flat-rect geometry sub-passes use the same pipeline selector:
-        // in overlay mode, the clear_pipeline (no blending) is used for ALL
-        // flat-rect rendering. The first 6 vertices are a full-screen
-        // transparent quad that zeros out every pixel's alpha. Subsequent
-        // content overwrites specific regions with their own alpha.
+        // 1. Background layer (flat → SDF → resident images → text).
+        self.encode_flat_range(
+            &mut encoder,
+            frame_view,
+            vertex_buffer.as_ref(),
+            0..bg_end,
+            true,
+            use_overlay_pipeline,
+            "frame_pass_bg",
+        );
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, &inputs.rr_background, sw, sh);
+        signature_current &= self.encode_image_pass(
+            &mut encoder,
+            frame_view,
+            textured_cmds,
+            sw,
+            sh,
+            Some(LayerAttachment::Background),
+        );
+        self.encode_prepared_text_pass(
+            &mut encoder,
+            frame_view,
+            inputs.text_background.as_ref(),
+            use_overlay_pipeline,
+        );
 
-        for pass in geometry_pass_plan(inputs, vertices.len(), bg_vertex_count, chrome_vertex_start)
-        {
-            match pass {
-                GeometryPass::RoundedRects { cmds, layer } => {
-                    self.encode_rounded_rect_pass(&mut encoder, frame_view, cmds, sw, sh);
-                    signature_current &= self.encode_image_pass(
-                        &mut encoder,
-                        frame_view,
-                        textured_cmds,
-                        sw,
-                        sh,
-                        Some(layer),
-                    );
-                }
-                GeometryPass::Flat { vertices, clear } => {
-                    // The initial Clear pass always runs, including an empty frame.
-                    // Empty later ranges need no pass or draw work.
-                    if !clear && vertices.is_empty() {
-                        continue;
-                    }
-                    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some(if clear {
-                            "frame_pass_bg"
-                        } else {
-                            "frame_pass_tiles_content_chrome"
-                        }),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: frame_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: if clear {
-                                    wgpu::LoadOp::Clear(self.clear_color())
-                                } else {
-                                    wgpu::LoadOp::Load
-                                },
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    if use_overlay_pipeline || self.use_opaque_rect_pipeline() {
-                        render_pass.set_pipeline(&self.clear_pipeline);
-                    } else {
-                        render_pass.set_pipeline(&self.pipeline);
-                    }
-                    if let Some(ref buffer) = vertex_buffer {
-                        if !vertices.is_empty() {
-                            render_pass.set_vertex_buffer(0, buffer.slice(..));
-                            render_pass.draw(vertices.start as u32..vertices.end as u32, 0..1);
-                        }
-                    }
-                }
+        // 2. Tiles in drag-boosted z-order (per tile: base flat → SDF → overlay flat → text),
+        // so every upper tile's opaque/near-opaque body occludes lower tiles' text.
+        for (idx, span) in tile_spans.iter().enumerate() {
+            let base =
+                span.base_flat.start.min(vertices.len())..span.base_flat.end.min(vertices.len());
+            let overlay = span.overlay_flat.start.min(vertices.len())
+                ..span.overlay_flat.end.min(vertices.len());
+            self.encode_flat_range(
+                &mut encoder,
+                frame_view,
+                vertex_buffer.as_ref(),
+                base,
+                false,
+                use_overlay_pipeline,
+                "frame_pass_tile_base",
+            );
+            if let Some(cmds) = inputs.tile_rr.get(idx) {
+                self.encode_rounded_rect_pass(&mut encoder, frame_view, cmds, sw, sh);
             }
+            self.encode_flat_range(
+                &mut encoder,
+                frame_view,
+                vertex_buffer.as_ref(),
+                overlay,
+                false,
+                use_overlay_pipeline,
+                "frame_pass_tile_overlay",
+            );
+            let tile_text = inputs.tile_text.get(idx).and_then(|t| t.as_ref());
+            self.encode_prepared_text_pass(
+                &mut encoder,
+                frame_view,
+                tile_text,
+                use_overlay_pipeline,
+            );
         }
 
-        // ── Text pass (Stage 6) ───────────────────────────────────────────────
-        // The text items were collected and glyphon-prepared scene-side in
-        // `collect_encode_inputs` (Phase A/B). Here we only replay the prepared
-        // TextAreas (Phase C) and always trim the atlas — no scene access.
-        let inline_verts = &inputs.inline_verts;
-        let use_opaque_rect_pipeline = self.use_opaque_rect_pipeline();
-        if let Some(ref mut tr) = self.text_rasterizer {
-            if inputs.render_text {
-                // ── Inline backdrop pass (Phase 2) ────────────────
-                // Render pixel-exact backdrop quads for inline code spans BEFORE
-                // the glyphon glyph pass so backdrops appear behind the glyphs.
-                // Uses LoadOp::Load to preserve geometry pixels.
-                if !inline_verts.is_empty() {
-                    let inline_buf =
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("inline_backdrop_verts"),
-                                contents: bytemuck::cast_slice(inline_verts),
-                                usage: wgpu::BufferUsages::VERTEX,
-                            });
-                    let mut inline_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("inline_backdrop_pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: frame_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    if use_overlay_pipeline || use_opaque_rect_pipeline {
-                        inline_pass.set_pipeline(&self.clear_pipeline);
-                    } else {
-                        inline_pass.set_pipeline(&self.pipeline);
-                    }
-                    inline_pass.set_vertex_buffer(0, inline_buf.slice(..));
-                    inline_pass.draw(0..inline_verts.len() as u32, 0..1);
-                }
+        // 3. Content zones (flat → SDF → resident images → text).
+        self.encode_flat_range(
+            &mut encoder,
+            frame_view,
+            vertex_buffer.as_ref(),
+            tiles_end..chrome_start,
+            false,
+            use_overlay_pipeline,
+            "frame_pass_content",
+        );
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, &inputs.rr_content, sw, sh);
+        signature_current &= self.encode_image_pass(
+            &mut encoder,
+            frame_view,
+            textured_cmds,
+            sw,
+            sh,
+            Some(LayerAttachment::Content),
+        );
+        self.encode_prepared_text_pass(
+            &mut encoder,
+            frame_view,
+            inputs.text_content.as_ref(),
+            use_overlay_pipeline,
+        );
 
-                // ── Glyphon text pass ────────────────────────────────────────
-                let mut text_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("text_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: frame_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            // LoadOp::Load: preserve geometry pixels under the text.
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                if let Err(e) = tr.render_text_pass(&mut text_pass) {
-                    tracing::warn!(error = %e, "text render failed — frame continues without text");
-                }
-            }
-            // Trim every frame regardless of item count — glyphs from prior frames
-            // must be evicted even when the current frame has no text.
+        // 4. Chrome zones (flat → SDF → resident images → text).
+        self.encode_flat_range(
+            &mut encoder,
+            frame_view,
+            vertex_buffer.as_ref(),
+            chrome_start..vertices.len(),
+            false,
+            use_overlay_pipeline,
+            "frame_pass_chrome",
+        );
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, &inputs.rr_post, sw, sh);
+        signature_current &= self.encode_image_pass(
+            &mut encoder,
+            frame_view,
+            textured_cmds,
+            sw,
+            sh,
+            Some(LayerAttachment::Chrome),
+        );
+        self.encode_prepared_text_pass(
+            &mut encoder,
+            frame_view,
+            inputs.text_chrome.as_ref(),
+            use_overlay_pipeline,
+        );
+
+        // Trim every frame regardless of item count — glyphs from prior frames
+        // must be evicted even when the current frame has no text.
+        if let Some(ref mut tr) = self.text_rasterizer {
             tr.trim_atlas();
         }
 
@@ -3302,6 +3477,8 @@ impl Compositor {
         surf_h: u32,
         use_overlay_pipeline: bool,
         bg_vertex_count: usize,
+        tile_spans: &[TileVertexRange],
+        tiles_vertex_end: usize,
         chrome_vertex_start: usize,
         dock_captions: &[TextItem],
     ) -> (wgpu::CommandEncoder, u64, EncodeInputs, bool) {
@@ -3309,7 +3486,7 @@ impl Compositor {
             self.collect_encode_inputs(scene, surf_w, surf_h)
         } else {
             let mut sources = self.collect_encode_sources(scene, surf_w, surf_h, true);
-            sources.text_items.extend_from_slice(dock_captions);
+            sources.text_chrome.extend_from_slice(dock_captions);
             self.prepare_encode_inputs(sources, (surf_w, surf_h))
         };
         let (encoder, encode_us, signature_current) = self.encode_from_inputs(
@@ -3321,6 +3498,8 @@ impl Compositor {
             surf_h,
             use_overlay_pipeline,
             bg_vertex_count,
+            tile_spans,
+            tiles_vertex_end,
             chrome_vertex_start,
         );
         (encoder, encode_us, inputs, signature_current)

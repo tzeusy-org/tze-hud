@@ -212,36 +212,45 @@ impl WinitApp {
     /// to the composer node's interior as a safe fallback — still near the caret,
     /// never the window origin. Best-effort: a momentarily-contended scene lock
     /// skips this update and the next caret move refreshes it.
-    pub(super) fn update_composer_ime_cursor_area(&self) {
-        let Some(window) = self.state.window.as_ref() else {
-            return;
-        };
+    /// Resolve the next OS IME cursor anchor if one should be pushed to `window_id`.
+    ///
+    /// Returns `None` without mutating the cached anchor while an IME preedit
+    /// composition is active (`hud-ljhku.13`: the OS candidate popup keeps the
+    /// anchor it had when composition began), or when the resolved anchor is
+    /// unchanged for `(window_id, node_id)` (avoiding redundant OS IME calls on
+    /// caret-blink and streaming frames). Clears the cached anchor when no
+    /// composer is focused so the next focus re-anchors unconditionally.
+    pub(super) fn next_composer_ime_anchor(
+        &mut self,
+        window_id: WindowId,
+    ) -> Option<ImeCaretAnchor> {
+        if self.state.composer_preedit.is_some() {
+            return None;
+        }
         let Some((text, cursor_byte, _, _, node_id, _)) =
             self.state.input_processor.composer_draft_snapshot()
         else {
-            return;
+            self.state.composer_ime_anchor = None;
+            return None;
         };
         let Some(tile_id) = self.composer_focused_tile_id() else {
-            return;
+            self.state.composer_ime_anchor = None;
+            return None;
         };
 
         // Resolve the composer node's window-space region: tile origin + the
         // node's tile-local HitRegion bounds (the inverse of the pointer path's
         // `tile_local_pointer_xy`). Scene lock is best-effort — skip on contention.
         let Ok(state) = self.state.shared_state.try_lock() else {
-            return;
+            return None;
         };
         let Ok(scene) = state.scene.try_lock() else {
-            return;
+            return None;
         };
-        let Some(tile) = scene.tiles.get(&tile_id) else {
-            return;
-        };
-        let Some(node) = scene.nodes.get(&node_id) else {
-            return;
-        };
+        let tile = scene.tiles.get(&tile_id)?;
+        let node = scene.nodes.get(&node_id)?;
         let tze_hud_scene::NodeData::HitRegion(hr) = &node.data else {
-            return;
+            return None;
         };
         let region_x = tile.bounds.x + hr.bounds.x;
         let region_y = tile.bounds.y + hr.bounds.y;
@@ -272,10 +281,27 @@ impl WinitApp {
             layout.as_ref(),
             cursor_byte,
         );
-        window.set_ime_cursor_area(
-            winit::dpi::PhysicalPosition::new(anchor.x, anchor.y),
-            winit::dpi::PhysicalSize::new(1.0_f32, anchor.height),
-        );
+        let key = (window_id, node_id, anchor);
+        if self.state.composer_ime_anchor == Some(key) {
+            return None;
+        }
+        self.state.composer_ime_anchor = Some(key);
+        Some(anchor)
+    }
+
+    pub(super) fn update_composer_ime_cursor_area(&mut self) {
+        let Some(window_id) = self.state.window.as_ref().map(|w| w.id()) else {
+            return;
+        };
+        let Some(anchor) = self.next_composer_ime_anchor(window_id) else {
+            return;
+        };
+        if let Some(window) = self.state.window.as_ref() {
+            window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(anchor.x, anchor.y),
+                winit::dpi::PhysicalSize::new(1.0_f32, anchor.height),
+            );
+        }
     }
 
     /// Forward an IME composition (winit `Ime::Preedit`) to the focused
@@ -330,6 +356,7 @@ impl WinitApp {
     }
 
     pub(super) fn update_text_input_ime_focus(&mut self, window: WindowId, focused: bool) {
+        self.state.composer_ime_anchor = None;
         let ime_focus = &mut self.state.notification_reply.ime_focused_window;
         if focused {
             if let Some(previous) = ime_focus.replace(window)
@@ -485,6 +512,7 @@ impl WinitApp {
     /// compositor clears the overlay on the next frame.
     pub(super) fn clear_local_composer_echo(&mut self) {
         self.state.composer_preedit = None;
+        self.state.composer_ime_anchor = None;
         if let Ok(mut guard) = self.state.local_composer_state.lock() {
             *guard = Some(None);
         }
@@ -1024,6 +1052,86 @@ mod tests {
         let a = composer_ime_caret_anchor(100.0, 200.0, 400.0, 40.0, 8.0, Some(&layout), 1);
         // region_w 400, inset 8 → max x = region_x + (400 - 8) = 492.
         assert_eq!(a.x, 492.0);
+    }
+
+    #[test]
+    fn ime_anchor_follows_trailing_newline_empty_rows() {
+        let layout_one_nl = tze_hud_input::ComposerVisualLayout {
+            lines: vec![
+                tze_hud_input::ComposerVisualLine {
+                    start_byte: 0,
+                    end_byte: 5,
+                    glyph_x: vec![(0, 0.0), (5, 42.0)],
+                },
+                tze_hud_input::ComposerVisualLine {
+                    start_byte: 6,
+                    end_byte: 6,
+                    glyph_x: vec![(6, 0.0)],
+                },
+            ],
+            text_len: 6,
+            input_box: Some(tze_hud_input::ComposerInputBoxGeometry {
+                box_top: 100.0,
+                box_height: 52.0,
+                row0_top: 106.0,
+                line_height: 20.0,
+                first_visible_row: 0,
+                visible_rows: 2,
+            }),
+            h_scroll_px: 0.0,
+        };
+        let a_row0 =
+            composer_ime_caret_anchor(10.0, 20.0, 300.0, 160.0, 6.0, Some(&layout_one_nl), 5);
+        assert_eq!(
+            a_row0,
+            ImeCaretAnchor {
+                x: 58.0,
+                y: 126.0,
+                height: 20.0
+            }
+        );
+        let a_row1 =
+            composer_ime_caret_anchor(10.0, 20.0, 300.0, 160.0, 6.0, Some(&layout_one_nl), 6);
+        assert_eq!(
+            a_row1,
+            ImeCaretAnchor {
+                x: 16.0,
+                y: 146.0,
+                height: 20.0
+            }
+        );
+
+        let layout_two_nl = tze_hud_input::ComposerVisualLayout {
+            lines: vec![
+                layout_one_nl.lines[0].clone(),
+                layout_one_nl.lines[1].clone(),
+                tze_hud_input::ComposerVisualLine {
+                    start_byte: 7,
+                    end_byte: 7,
+                    glyph_x: vec![(7, 0.0)],
+                },
+            ],
+            text_len: 7,
+            input_box: Some(tze_hud_input::ComposerInputBoxGeometry {
+                box_top: 80.0,
+                box_height: 72.0,
+                row0_top: 86.0,
+                line_height: 20.0,
+                first_visible_row: 0,
+                visible_rows: 3,
+            }),
+            h_scroll_px: 0.0,
+        };
+        let a_row2 =
+            composer_ime_caret_anchor(10.0, 20.0, 300.0, 160.0, 6.0, Some(&layout_two_nl), 7);
+        assert_eq!(
+            a_row2,
+            ImeCaretAnchor {
+                x: 16.0,
+                y: 146.0,
+                height: 20.0
+            }
+        );
     }
 
     #[test]
