@@ -1521,6 +1521,7 @@ class WindowsGuardTests(unittest.TestCase):
                     self.assertEqual("card-reveal" in selected, mode == "fullscreen")
                     self.assertEqual("dock-roster" in selected, mode == "fullscreen")
                     self.assertEqual("reply-latency-poll" in selected, mode == "fullscreen")
+                    self.assertNotIn("reply-latency-push", selected)
                     self.assertEqual(len(selected), len(g.OVERLAY_SCENARIOS) if mode == "overlay" else 37)
                     # Real link handoffs can foreground a browser late, so they run
                     # after every other injecting scenario; MCP-only restart stays last.
@@ -2142,6 +2143,32 @@ class CardReplyScenarioTests(unittest.TestCase):
         self.assertEqual(len(typed), 3)
         take.assert_called_once_with(run, "gesture-card-reply", "use-database", reply_text="".join(typed))
         run.key.assert_called_once_with("Return")
+
+
+class ReplyLatencyPushTests(unittest.TestCase):
+    """hud-ywji8.8 Slice 3: push latency summary formatting and Tier-L-only registration."""
+
+    def test_reply_push_latency_payload_and_registration(self) -> None:
+        portal = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0]
+        card = [15.0, 25.0, 35.0, 45.0, 55.0]
+        hook_empty = [7.0, 8.0, 9.0]
+        hook_pending = [7.5, 8.5]
+        payload, line = g.reply_push_latency_payload("xtest", portal, card, hook_empty, hook_pending)
+        self.assertEqual(payload["injector"], "xtest")
+        self.assertEqual(payload["portal_push"]["p50_ms"], 50.0)
+        self.assertEqual(payload["portal_push"]["p95_ms"], 100.0)
+        self.assertEqual(payload["card_push"]["p50_ms"], 35.0)
+        self.assertEqual(payload["combined"]["n"], 15)
+        self.assertEqual(payload["hook_empty"]["max_ms"], 9.0)
+        self.assertEqual(payload["hook_pending"]["p95_ms"], 8.5)
+        self.assertTrue(line.startswith("reply-latency-push: portal_push n=10"))
+        self.assertIn("reply-latency-push", g.SCENARIOS)
+        self.assertIn("reply-latency-push", g.TIER_L_ONLY)
+        self.assertNotIn("reply-latency-push", g.TIER_W_ONLY)
+        with mock.patch.object(g, "WINDOWS", True), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as failure:
+            g.main(["--exe", "unused.exe", "--injector", "sendinput", "reply-latency-push"])
+        self.assertEqual(failure.exception.code, 2)
 
 
 if __name__ == "__main__":
