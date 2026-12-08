@@ -272,6 +272,10 @@ pub(super) struct NotificationStyle {
     pub(super) padding_h: f32,
     pub(super) padding_v: f32,
     pub(super) hairline: f32,
+    /// Left severity accent bar width & inset (alert banners with a visible mark).
+    pub(super) accent_edge: f32,
+    /// Ring stroke width for the alert severity mark.
+    pub(super) mark_stroke: f32,
     /// Between stacked cards.
     pub(super) stack_gap: f32,
     pub(super) icon_size: f32,
@@ -402,6 +406,8 @@ impl NotificationStyle {
                 .or(policy.margin_px)
                 .unwrap_or_else(|| dp(tokens, roles.padding_v)),
             hairline: dp(tokens, "stroke.border.width"),
+            accent_edge: dp(tokens, "space.xs"),
+            mark_stroke: dp(tokens, "focus.ring.width").max(dp(tokens, "stroke.border.width")),
             stack_gap: if roles.margin.is_some() {
                 margin
             } else {

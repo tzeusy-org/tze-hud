@@ -467,8 +467,25 @@ impl super::Compositor {
                             slot.width,
                             layout.reply_height(record.publication_id),
                         );
-                        // Alert banner severity mark: a hairline ring in the
-                        // icon column (its glyph is text).
+                        // Alert banner left severity accent bar & ringed mark
+                        // (drawn only when color.severity.* is non-transparent).
+                        if let Some(mut edge) = style.tone(payload.urgency).mark {
+                            let inset = style.accent_edge;
+                            let bar_h = (slot.height - 2.0 * inset).max(0.0);
+                            if inset > 0.0 && bar_h > 0.0 {
+                                edge.a *= opacity;
+                                out.push(RoundedRectDrawCmd {
+                                    x: slot.x + inset,
+                                    y: slot.y + inset,
+                                    width: inset,
+                                    height: bar_h,
+                                    radius: (inset * 0.5).min(bar_h * 0.5),
+                                    color: self.gpu_color(edge),
+                                    border: None,
+                                    clip: None,
+                                });
+                            }
+                        }
                         let agent_icon = super::icon::parse_notification_icon(&payload.icon)
                             .is_some_and(|id| self.image_texture_cache.contains_key(&id));
                         if let Some(mut mark) = style.mark(payload.urgency, agent_icon) {
@@ -482,7 +499,7 @@ impl super::Compositor {
                             out.push(self.border_only_cmd(
                                 icon,
                                 icon.width * 0.5,
-                                style.hairline,
+                                style.mark_stroke,
                                 mark,
                             ));
                         }

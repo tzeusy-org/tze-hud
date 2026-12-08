@@ -1242,10 +1242,10 @@ async fn notification_backdrops_follow_zone_policy_and_urgency() {
     );
 
     // The urgency-2 tone is the alert caution container (canonical: Tonal
-    // Glass's surface.container.high; the severity mark carries caution).
+    // Glass's caution.container, #4A3A10).
     let style =
         NotificationStyle::for_zone("alert-banner", &HashMap::new(), &RenderingPolicy::default());
-    let caution = parse_hex_color("#222833").unwrap();
+    let caution = parse_hex_color("#4A3A10").unwrap();
     let fill = style.tone(2).fill;
     assert_eq!((fill.r, fill.g, fill.b), (caution.r, caution.g, caution.b));
     assert!(
@@ -2038,12 +2038,12 @@ fn test_alert_role_tokens_override_or_fall_back() {
             [1.0, 0.0, 1.0],
         ),
         (&[0, 1], "color.alert.container", "#FF0000", [1.0, 0.0, 0.0]),
-        // Canonical #222833: linear ~(0.016, 0.021, 0.033).
+        // Canonical #4A3A10: linear ~(0.068, 0.042, 0.005).
         (
             &[2],
             "color.alert.caution.container",
             "not-a-color",
-            [0.016, 0.021, 0.033],
+            [0.068, 0.042, 0.005],
         ),
     ];
     for (urgencies, key, value, expected) in cases {

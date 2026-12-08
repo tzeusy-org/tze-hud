@@ -250,3 +250,85 @@ async fn test_alert_banner_is_an_inset_card_matching_its_hit_regions() {
         );
     }
 }
+
+#[tokio::test]
+async fn alert_banner_has_distinct_severity_surfaces_and_wcag_contrast_in_all_themes() {
+    use crate::renderer::control_panel::{MIN_TEXT_CONTRAST, contrast};
+    use tze_hud_config::themes::{THEME_KEY, builtin_theme_names, resolve_config_tokens};
+
+    let (mut compositor, _surface) = require_gpu!(make_text_compositor(1280, 720).await);
+
+    for theme in builtin_theme_names() {
+        let tokens =
+            resolve_config_tokens(&HashMap::from([(THEME_KEY.to_owned(), theme.to_owned())]));
+        let policy = RenderingPolicy::default();
+        let alert = NotificationStyle::for_zone("alert-banner", &tokens, &policy);
+        let card = NotificationStyle::for_zone("notification-area", &tokens, &policy);
+        let neutral_card_fill = Rgba {
+            a: 1.0,
+            ..card.tone(1).fill
+        };
+
+        let mut fills = Vec::new();
+        for urgency in [1_u32, 2, 3] {
+            let tone = alert.tone(urgency);
+            let bg = Rgba {
+                a: 1.0,
+                ..tone.fill
+            };
+            let title_ratio = contrast(tone.title, bg);
+            let body_ratio = contrast(tone.body, bg);
+            assert!(
+                title_ratio >= MIN_TEXT_CONTRAST,
+                "theme={theme} urgency={urgency}: alert title contrast {title_ratio:.2}:1 < {MIN_TEXT_CONTRAST}:1"
+            );
+            assert!(
+                body_ratio >= MIN_TEXT_CONTRAST,
+                "theme={theme} urgency={urgency}: alert body contrast {body_ratio:.2}:1 < {MIN_TEXT_CONTRAST}:1"
+            );
+            assert_ne!(
+                bg, neutral_card_fill,
+                "theme={theme} urgency={urgency}: alert banner fill must be distinct from neutral notification card"
+            );
+            fills.push(bg);
+        }
+        assert_ne!(
+            fills[0], fills[1],
+            "theme={theme}: urgency 1 and 2 fills must differ"
+        );
+        assert_ne!(
+            fills[1], fills[2],
+            "theme={theme}: urgency 2 and 3 fills must differ"
+        );
+        assert_ne!(
+            fills[0], fills[2],
+            "theme={theme}: urgency 1 and 3 fills must differ"
+        );
+
+        // Tonal Glass and Blueprint emit the token-driven severity accent bar + mark.
+        if theme != "classic" {
+            compositor.set_token_map(tokens.clone());
+            let mut scene = make_alert_banner_scene();
+            scene
+                .zone_registry
+                .zones
+                .get_mut("alert-banner")
+                .unwrap()
+                .rendering_policy = tze_hud_config::build_effective_policy(
+                "alert-banner",
+                &RenderingPolicy::default(),
+                &tokens,
+            );
+            publish_alert(&mut scene, "Disk pressure warning", 2, "agent-alert");
+            let cmds = compositor
+                .collect_all_rounded_rect_cmds(&scene, 1280.0, 720.0)
+                .chrome;
+            // Expect backdrop + left severity accent bar + ringed severity mark (>= 3 cmds).
+            assert!(
+                cmds.len() >= 3,
+                "theme={theme}: expected backdrop + left accent bar + severity mark, got {}",
+                cmds.len()
+            );
+        }
+    }
+}

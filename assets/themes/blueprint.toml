@@ -128,13 +128,14 @@
 "type.notification.body.weight"       = "400"
 "type.gauge.readout.size"             = "16"
 
-# Alert banner roles (as the notification card's, inset at the top edge).
-"color.alert.container"          = "#2F343C"   # surface.container.high
-"color.alert.caution.container"  = "#2F343C"   # surface.container.high: the mark carries caution
-"color.alert.error.container"    = "#8E292C"   # error.container
+# Alert banner roles: severity-tinted Blueprint intent surfaces (blue1/orange1/red1)
+# with a bold title, left accent bar and ringed severity mark.
+"color.alert.container"          = "#184A90"   # blue1 (info)
+"color.alert.caution.container"  = "#77450D"   # orange1 (caution.container)
+"color.alert.error.container"    = "#8E292C"   # red1 (error.container)
 "color.alert.outline"            = "#404854"   # outline.variant
-"color.on_alert"                 = "#F6F7F9"   # on_surface
-"color.on_alert.variant"         = "#ABB3BF"   # on_surface.variant
+"color.on_alert"                 = "#F6F7F9"   # light-gray5 (>= 7.1:1 on info/caution)
+"color.on_alert.variant"         = "#D8DFE8"   # body on tinted alert surfaces (>= 5.6:1)
 "color.on_alert.error"           = "#F6F7F9"   # on_error.container
 "color.severity.info"            = "#4C90F0"   # primary
 "color.severity.warning"         = "#FBB360"   # caution
@@ -144,9 +145,9 @@
 "space.alert.margin"             = "16"        # space.l
 "space.alert.horizontal"         = "16"        # space.l
 "space.alert.vertical"           = "12"        # space.m
-"type.alert.title.size"          = "16"
-"type.alert.title.line_height"   = "20"
-"type.alert.title.weight"        = "600"
+"type.alert.title.size"          = "18"
+"type.alert.title.line_height"   = "24"
+"type.alert.title.weight"        = "700"
 "type.alert.body.size"           = "14"
 "type.alert.body.line_height"    = "18"
 "type.alert.body.weight"         = "400"

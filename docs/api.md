@@ -2132,16 +2132,16 @@ under a `stroke.border.width` `color.alert.outline` hairline, with
 `space.alert.vertical` padding. The title uses `type.alert.title.*` in
 `color.on_alert`, the body under it `type.alert.body.*` in
 `color.on_alert.variant`; a banner without a title shows its message in
-the title role. Urgency 3 text is `color.on_alert.error`. Severity shows
-as a mark in the icon column: a `space.xl` hairline ring with an `i`
-(urgency 0-1) or `!` (2-3) in the title role, tinted
-`color.severity.info`, `.warning` or `.critical`; a transparent tint draws
-no mark and the text keeps the full width, and an agent icon takes the
-column instead. The dismiss ×, actions and states are the card's. Tonal
-Glass and Blueprint set an inset `surface.container.high` card (the error
-container at urgency 3) with on-surface text and primary, caution and
-error marks; Classic sets its legacy banner (a flush, square strip filled
-#4A9EFF, #FFB800 or #FF0000 at 0.90, black text, no hairline or mark,
+the title role. Urgency 3 text is `color.on_alert.error`. Severity shows as a `space.xs` left accent bar and a mark in the icon column:
+a `space.xl` ring (`focus.ring.width` stroke) with an `i` (urgency 0-1) or `!`
+(2-3) in the title role, tinted `color.severity.info`, `.warning` or
+`.critical`; a transparent tint draws neither accent bar nor mark and the text
+keeps the full width, and an agent icon replaces the mark while keeping the
+accent bar. The dismiss ×, actions and states are the card's. Tonal Glass and
+Blueprint set severity-tinted inset banners (primary/info, caution and error
+containers) with bold 18 dp titles, >= 4.5:1 contrast text roles, and primary,
+caution and error accents; Classic sets its legacy banner (a flush, square strip
+filled #4A9EFF, #FFB800 or #FF0000 at 0.90, black text, no hairline or mark,
 8 dp side padding, a 24/700 title over a 21.6/400 body). The alert
 banner's older keys are retired and ignored like the card's:
 `color.on_severity.*`, `color.severity.error`, `color.backdrop.default`,
