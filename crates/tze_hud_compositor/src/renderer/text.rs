@@ -271,19 +271,21 @@ impl super::Compositor {
         sh: f32,
     ) -> Vec<TextItem> {
         let mut items = Vec::new();
-        self.collect_zone_text_items(scene, sw, sh, true, &mut items, None);
+        self.collect_zone_text_items(scene, sw, sh, true, None, &mut items, None);
         items.retain(|item| item.overflow == TextOverflow::Ellipsis);
         items
     }
 
     /// Shared zone draw collection; the notification-only projection is used
     /// off-frame to prime the existing truncation cache without walking tiles.
+    #[allow(clippy::too_many_arguments)]
     fn collect_zone_text_items(
         &self,
         scene: &SceneGraph,
         sw: f32,
         sh: f32,
         notifications_only: bool,
+        only_layer: Option<LayerAttachment>,
         items: &mut Vec<TextItem>,
         mut reveal: Option<&mut Vec<super::notification_reveal::RevealCandidate>>,
     ) {
@@ -300,6 +302,9 @@ impl super::Compositor {
                 Some(z) => z,
                 None => continue,
             };
+            if only_layer.is_some_and(|layer| zone_def.layer_attachment != layer) {
+                continue;
+            }
             if notifications_only
                 && !matches!(zone_def.contention_policy, ContentionPolicy::Stack { .. })
             {
@@ -1079,26 +1084,52 @@ impl super::Compositor {
     /// Returns a flat `Vec<TextItem>` ready for `TextRasterizer::prepare_text_items`.
     #[cfg(any(test, feature = "dev-mode"))]
     pub(super) fn collect_text_items(&self, scene: &SceneGraph, sw: f32, sh: f32) -> Vec<TextItem> {
-        self.collect_text_items_with_reveal(scene, sw, sh, None)
+        let layered = self.collect_layered_text_items_with_reveal(scene, sw, sh, None);
+        let mut items = layered.background;
+        for tile_items in layered.tiles {
+            items.extend(tile_items);
+        }
+        items.extend(layered.content);
+        items.extend(layered.chrome);
+        items
     }
 
-    pub(super) fn collect_text_items_with_reveal(
+    pub(super) fn collect_layered_text_items_with_reveal(
         &self,
         scene: &SceneGraph,
         sw: f32,
         sh: f32,
-        reveal: Option<&mut Vec<super::notification_reveal::RevealCandidate>>,
-    ) -> Vec<TextItem> {
-        let mut items: Vec<TextItem> = Vec::new();
+        mut reveal: Option<&mut Vec<super::notification_reveal::RevealCandidate>>,
+    ) -> super::LayeredTextItems {
+        let mut background = Vec::new();
+        self.collect_zone_text_items(
+            scene,
+            sw,
+            sh,
+            false,
+            Some(LayerAttachment::Background),
+            &mut background,
+            reveal.as_deref_mut(),
+        );
 
         // Transcript optimal-measure cap: resolve once per frame; a
         // positive value narrows portal-surface transcript wrapping, `0` leaves
         // it unbounded. Gated to portal (scrollable) tiles per-tile below, the
         // same surface signal that selects the portal markdown token scope.
         let transcript_max_measure_px = resolve_transcript_max_measure_px(&self.token_map);
+        let composer_tokens = resolve_composer_overlay_tokens(&self.token_map);
+        let badge = resolve_disconnect_badge_tokens(&self.token_map);
+        let close_target_id = self.tile_close_target(scene).map(|t| t.id);
+        let close_tokens = close_target_id.map(|_| resolve_tile_close_tokens(&self.token_map));
+        let composers: Vec<_> = self.drawn_composers().collect();
+        let mut claimed_composers = vec![false; composers.len()];
 
-        // ── TextMarkdownNode tiles ────────────────────────────────────────────
-        for tile in &Self::sort_tiles_with_drag_boost(self.policy_visible_tiles(scene), scene) {
+        // ── TextMarkdownNode tiles (per tile, in drag-boosted z-order) ───────
+        let sorted_tiles =
+            Self::sort_tiles_with_drag_boost(self.policy_visible_tiles(scene), scene);
+        let mut per_tile: Vec<Vec<TextItem>> = Vec::with_capacity(sorted_tiles.len());
+        for tile in &sorted_tiles {
+            let mut items: Vec<TextItem> = Vec::new();
             if let Some(root_id) = tile.root_node {
                 // Whole-tile opacity, split into its two components:
                 //
@@ -1118,93 +1149,88 @@ impl super::Compositor {
                 // Gating the skip on the *combined* value would defer that shape
                 // into the middle of the animation — a per-frame re-shape hitch.
                 let base_opacity = self.rendered_tile_opacity(tile, scene);
-                if base_opacity <= TILE_TEXT_OPACITY_EPSILON {
-                    // Durably invisible (minimized / dragged to zero): collect,
-                    // shape, truncate, and draw nothing — no floating glyphs
-                    //. Matches the quad/backdrop path, which paints
-                    // nothing at a zero-alpha tile.
+                if base_opacity > TILE_TEXT_OPACITY_EPSILON {
+                    // The value the quad/backdrop path applies via
+                    // `tile_effective_opacity` (== base × portal anim). Text fades in
+                    // lockstep with the tile's solid-color backdrop.
+                    let tile_opacity = self.tile_effective_opacity(tile, scene);
+
+                    // Compute scroll offset once per tile and pass it down so text
+                    // glyph positions track the scrolled content (Bounded Transcript
+                    // Viewport requirement — ).
+                    let (scroll_x, scroll_y) = self.display_tile_scroll_offset(scene, tile.id);
+                    // Determine follow-tail state so Ellipsis TextItems receive the
+                    // correct TruncationViewport (TailAnchored vs HeadAnchored).
+                    // Uses the shared helper that prime_truncation_cache /
+                    // collect_ellipsis_text_items_from_node also calls, so the
+                    // per-frame key always matches the primed cache entry.
+                    let at_tail = super::tile_at_tail_for_ellipsis(tile.id, scene);
+
+                    // Track item count before so the tile's whole-tile opacity can be
+                    // folded into exactly the glyphs this tile just contributed.
+                    let items_before = items.len();
+                    // Only portal (scrollable) surfaces are transcripts; other
+                    // markdown tiles wrap to full width unchanged. Pass 0.0 (no
+                    // clamp) for non-portal tiles so the collector is a no-op there.
+                    let transcript_measure_px = if scene.tile_scroll_config(tile.id).is_some() {
+                        transcript_max_measure_px
+                    } else {
+                        0.0
+                    };
+                    // Per-part portal-surface consumption: when the tile
+                    // declares a `PortalSurface`, resolve each node's part so the
+                    // recursion applies transcript scope + a per-part clip band only
+                    // where the schema says. `None` preserves legacy tile-level
+                    // overflow/clip behavior; geometry-only resident surfaces still
+                    // resolve their chrome-vs-document translation per node below.
+                    let part_index = portal_part_index(scene, tile.id);
+                    self.collect_text_items_from_node(
+                        root_id,
+                        tile,
+                        scene,
+                        scroll_x,
+                        scroll_y,
+                        at_tail,
+                        transcript_measure_px,
+                        part_index,
+                        None,
+                        &mut items,
+                    );
+
+                    // Fractional opacity: blend every glyph (transcript, cached
+                    // markdown, plain, and ellipsis/truncation items alike) the tile
+                    // just contributed, proportionally — matching the backdrop fade.
+                    // This includes the portal animation opacity, since
+                    // `tile_effective_opacity` already folds it in.
+                    if tile_opacity < 1.0 {
+                        for item in &mut items[items_before..] {
+                            item.opacity *= tile_opacity;
+                        }
+                    }
+
+                    // The per-segment streaming-reveal fade is applied
+                    // inline in `collect_text_items_from_node`, routed by
+                    // `(tile, node)` identity, so it never cross-fades a
+                    // settled node onto a same-text revealing sibling. Nothing to do
+                    // here.
+                }
+            }
+
+            // ── Composer echo text ───────────────────────────────────
+            // Inject a TextItem for the local composer draft + caret glyph on top of
+            // the composer-active tile.  The background geometry is handled in
+            // render_composer_overlay / render_frame tile loop.
+            // Kept drafts of unfocused composers draw the same way, without caret.
+            for (idx, &composer) in composers.iter().enumerate() {
+                if claimed_composers[idx] {
                     continue;
                 }
-                // The value the quad/backdrop path applies via
-                // `tile_effective_opacity` (== base × portal anim). Text fades in
-                // lockstep with the tile's solid-color backdrop.
-                let tile_opacity = self.tile_effective_opacity(tile, scene);
-
-                // Compute scroll offset once per tile and pass it down so text
-                // glyph positions track the scrolled content (Bounded Transcript
-                // Viewport requirement — ).
-                let (scroll_x, scroll_y) = self.display_tile_scroll_offset(scene, tile.id);
-                // Determine follow-tail state so Ellipsis TextItems receive the
-                // correct TruncationViewport (TailAnchored vs HeadAnchored).
-                // Uses the shared helper that prime_truncation_cache /
-                // collect_ellipsis_text_items_from_node also calls, so the
-                // per-frame key always matches the primed cache entry.
-                let at_tail = super::tile_at_tail_for_ellipsis(tile.id, scene);
-
-                // Track item count before so the tile's whole-tile opacity can be
-                // folded into exactly the glyphs this tile just contributed.
-                let items_before = items.len();
-                // Only portal (scrollable) surfaces are transcripts; other
-                // markdown tiles wrap to full width unchanged. Pass 0.0 (no
-                // clamp) for non-portal tiles so the collector is a no-op there.
-                let transcript_measure_px = if scene.tile_scroll_config(tile.id).is_some() {
-                    transcript_max_measure_px
-                } else {
-                    0.0
-                };
-                // Per-part portal-surface consumption: when the tile
-                // declares a `PortalSurface`, resolve each node's part so the
-                // recursion applies transcript scope + a per-part clip band only
-                // where the schema says. `None` preserves legacy tile-level
-                // overflow/clip behavior; geometry-only resident surfaces still
-                // resolve their chrome-vs-document translation per node below.
-                let part_index = portal_part_index(scene, tile.id);
-                self.collect_text_items_from_node(
-                    root_id,
-                    tile,
-                    scene,
-                    scroll_x,
-                    scroll_y,
-                    at_tail,
-                    transcript_measure_px,
-                    part_index,
-                    None,
-                    &mut items,
-                );
-
-                // Fractional opacity: blend every glyph (transcript, cached
-                // markdown, plain, and ellipsis/truncation items alike) the tile
-                // just contributed, proportionally — matching the backdrop fade.
-                // This includes the portal animation opacity, since
-                // `tile_effective_opacity` already folds it in.
-                if tile_opacity < 1.0 {
-                    for item in &mut items[items_before..] {
-                        item.opacity *= tile_opacity;
-                    }
-                }
-
-                // The per-segment streaming-reveal fade is applied
-                // inline in `collect_text_items_from_node`, routed by
-                // `(tile, node)` identity, so it never cross-fades a
-                // settled node onto a same-text revealing sibling. Nothing to do
-                // here.
-            }
-        }
-
-        self.collect_zone_text_items(scene, sw, sh, false, &mut items, reveal);
-
-        // ── Composer echo text ───────────────────────────────────
-        // Inject a TextItem for the local composer draft + caret glyph on top of
-        // the composer-active tile.  The background geometry is handled in
-        // render_composer_overlay / render_frame tile loop.
-        // Kept drafts of unfocused composers draw the same way, without caret.
-        let composer_tokens = resolve_composer_overlay_tokens(&self.token_map);
-        let tiles = Self::sort_tiles_with_drag_boost(self.policy_visible_tiles(scene), scene);
-        for composer in self.drawn_composers() {
-            for tile in &tiles {
                 if let Some(mut text_item) =
                     self.collect_composer_text_item(composer, tile, scene, sw, sh, &composer_tokens)
                 {
+                    // Only the first matching tile owns the composer (focus is
+                    // exclusive), so claim it regardless of whether it was visible.
+                    claimed_composers[idx] = true;
                     // Fold the whole-tile opacity into the composer draft so it
                     // fades with (and vanishes alongside) the tile backdrop
                     // rather than floating over a minimized tile.
@@ -1214,90 +1240,112 @@ impl super::Compositor {
                         text_item.opacity *= self.tile_effective_opacity(tile, scene);
                         items.push(text_item);
                     }
-                    // Only the first matching tile owns the composer (focus is
-                    // exclusive), so stop regardless of whether it was visible.
-                    break;
                 }
             }
-        }
 
-        // ── "Disconnected" label on orphaned tiles (invariant 4) ─────────────
-        // Text for the strip `append_disconnect_badge_vertices` draws along the
-        // tile's bottom edge.
-        let badge = resolve_disconnect_badge_tokens(&self.token_map);
-        for tile in self.policy_visible_tiles(scene) {
-            if tile.visual_hint != tze_hud_scene::lease::TileVisualHint::DisconnectionBadge {
-                continue;
+            // ── "Disconnected" label on orphaned tiles (invariant 4) ─────────
+            // Text for the strip `append_disconnect_badge_vertices` draws along the
+            // tile's bottom edge.
+            if tile.visual_hint == tze_hud_scene::lease::TileVisualHint::DisconnectionBadge {
+                let b = tile.bounds;
+                let strip_h = badge.label_height_px().min(b.height);
+                let strip_y = b.y + b.height - strip_h;
+                let width = (b.width - 2.0 * badge.label_padding_px).max(1.0);
+                let height = (strip_h - 2.0 * badge.label_padding_px).max(1.0);
+                items.push(TextItem {
+                    text: Arc::from(DISCONNECT_BADGE_LABEL),
+                    pixel_x: b.x + badge.label_padding_px,
+                    pixel_y: strip_y + badge.label_padding_px,
+                    bounds_width: width,
+                    bounds_height: height,
+                    clip_pixel_x: b.x,
+                    clip_pixel_y: strip_y,
+                    clip_bounds_width: b.width,
+                    clip_bounds_height: strip_h,
+                    font_size_px: badge.label_size_px,
+                    font_family: FontFamily::SystemSansSerif,
+                    font_weight: badge.label_weight,
+                    color: badge.label_color,
+                    alignment: TextAlign::Start,
+                    overflow: TextOverflow::Ellipsis,
+                    outline_color: None,
+                    outline_width: None,
+                    opacity: self.tile_effective_opacity(tile, scene),
+                    color_runs: Box::new([]),
+                    styled_runs: Box::new([]),
+                    line_height_multiplier: crate::markdown::MarkdownTokens::default()
+                        .line_height_multiplier,
+                    viewport: crate::overflow::TruncationViewport::HeadAnchored,
+                });
             }
-            let b = tile.bounds;
-            let strip_h = badge.label_height_px().min(b.height);
-            let strip_y = b.y + b.height - strip_h;
-            let width = (b.width - 2.0 * badge.label_padding_px).max(1.0);
-            let height = (strip_h - 2.0 * badge.label_padding_px).max(1.0);
-            items.push(TextItem {
-                text: Arc::from(DISCONNECT_BADGE_LABEL),
-                pixel_x: b.x + badge.label_padding_px,
-                pixel_y: strip_y + badge.label_padding_px,
-                bounds_width: width,
-                bounds_height: height,
-                clip_pixel_x: b.x,
-                clip_pixel_y: strip_y,
-                clip_bounds_width: b.width,
-                clip_bounds_height: strip_h,
-                font_size_px: badge.label_size_px,
-                font_family: FontFamily::SystemSansSerif,
-                font_weight: badge.label_weight,
-                color: badge.label_color,
-                alignment: TextAlign::Start,
-                overflow: TextOverflow::Ellipsis,
-                outline_color: None,
-                outline_width: None,
-                opacity: self.tile_effective_opacity(tile, scene),
-                color_runs: Box::new([]),
-                styled_runs: Box::new([]),
-                line_height_multiplier: crate::markdown::MarkdownTokens::default()
-                    .line_height_multiplier,
-                viewport: crate::overflow::TruncationViewport::HeadAnchored,
-            });
+
+            // ── Close button x mark on the hovered tile ──────────────────────
+            // Text over the fill `append_tile_close_button_vertices` draws, so the
+            // diagonals are antialiased.
+            if close_target_id == Some(tile.id)
+                && let Some(tokens) = close_tokens.as_ref()
+            {
+                let button = tile_close_button_bounds(tile.bounds, tokens);
+                let font_size_px = button.height * TILE_CLOSE_GLYPH_SCALE;
+                items.push(TextItem {
+                    text: Arc::from(TILE_CLOSE_GLYPH),
+                    pixel_x: button.x,
+                    pixel_y: button.y + (button.height - font_size_px) / 2.0,
+                    bounds_width: button.width,
+                    bounds_height: font_size_px,
+                    clip_pixel_x: button.x,
+                    clip_pixel_y: button.y,
+                    clip_bounds_width: button.width,
+                    clip_bounds_height: button.height,
+                    font_size_px,
+                    font_family: FontFamily::SystemSansSerif,
+                    font_weight: 400,
+                    color: crate::text::rgba_to_srgb_u8(tokens.glyph_color),
+                    alignment: TextAlign::Center,
+                    overflow: TextOverflow::Clip,
+                    outline_color: None,
+                    outline_width: None,
+                    opacity: self.tile_effective_opacity(tile, scene),
+                    color_runs: Box::new([]),
+                    styled_runs: Box::new([]),
+                    line_height_multiplier: 1.0,
+                    viewport: crate::overflow::TruncationViewport::HeadAnchored,
+                });
+            }
+
+            per_tile.push(items);
         }
 
-        // ── Close button x mark on the hovered tile ──────────────────────────
-        // Text over the fill `append_tile_close_button_vertices` draws, so the
-        // diagonals are antialiased.
-        if let Some(tile) = self.tile_close_target(scene) {
-            let tokens = resolve_tile_close_tokens(&self.token_map);
-            let button = tile_close_button_bounds(tile.bounds, &tokens);
-            let font_size_px = button.height * TILE_CLOSE_GLYPH_SCALE;
-            items.push(TextItem {
-                text: Arc::from(TILE_CLOSE_GLYPH),
-                pixel_x: button.x,
-                pixel_y: button.y + (button.height - font_size_px) / 2.0,
-                bounds_width: button.width,
-                bounds_height: font_size_px,
-                clip_pixel_x: button.x,
-                clip_pixel_y: button.y,
-                clip_bounds_width: button.width,
-                clip_bounds_height: button.height,
-                font_size_px,
-                font_family: FontFamily::SystemSansSerif,
-                font_weight: 400,
-                color: crate::text::rgba_to_srgb_u8(tokens.glyph_color),
-                alignment: TextAlign::Center,
-                overflow: TextOverflow::Clip,
-                outline_color: None,
-                outline_width: None,
-                opacity: self.tile_effective_opacity(tile, scene),
-                color_runs: Box::new([]),
-                styled_runs: Box::new([]),
-                line_height_multiplier: 1.0,
-                viewport: crate::overflow::TruncationViewport::HeadAnchored,
-            });
-        }
+        let mut content = Vec::new();
+        self.collect_zone_text_items(
+            scene,
+            sw,
+            sh,
+            false,
+            Some(LayerAttachment::Content),
+            &mut content,
+            reveal.as_deref_mut(),
+        );
+        let mut chrome = Vec::new();
+        self.collect_zone_text_items(
+            scene,
+            sw,
+            sh,
+            false,
+            Some(LayerAttachment::Chrome),
+            &mut chrome,
+            reveal,
+        );
 
         // System card text is NOT here: it has its own final overlay layer
         // (`encode_system_card_pass`) so nothing can cover it.
 
-        items
+        super::LayeredTextItems {
+            background,
+            tiles: per_tile,
+            content,
+            chrome,
+        }
     }
 
     /// One-text-item notification in a non-Stack zone: the card style's

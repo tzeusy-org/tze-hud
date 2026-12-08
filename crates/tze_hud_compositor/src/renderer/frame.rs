@@ -12,9 +12,13 @@ struct TargetView<'a> {
     vertices: Cow<'a, [RectVertex]>,
     textured_cmds: Cow<'a, [TexturedDrawCmd]>,
     rr_background: Cow<'a, [RoundedRectDrawCmd]>,
+    text_background: Cow<'a, [TextItem]>,
+    tile_rr: Cow<'a, [Vec<RoundedRectDrawCmd>]>,
+    tile_text: Cow<'a, [Vec<TextItem>]>,
     rr_content: Cow<'a, [RoundedRectDrawCmd]>,
+    text_content: Cow<'a, [TextItem]>,
     rr_post: Cow<'a, [RoundedRectDrawCmd]>,
-    text_items: Cow<'a, [TextItem]>,
+    text_chrome: Cow<'a, [TextItem]>,
     affordance_items: Cow<'a, [TextItem]>,
     affordance_rects: Cow<'a, [RoundedRectDrawCmd]>,
     card_items: Cow<'a, [TextItem]>,
@@ -90,6 +94,8 @@ pub struct WindowedFrameBuild {
     /// offsets just past Background and at the start of Chrome flat geometry.
     vertices: Vec<RectVertex>,
     bg_vertex_count: usize,
+    tile_spans: Vec<TileVertexRange>,
+    tiles_vertex_end: usize,
     chrome_vertex_start: usize,
     /// Textured image draw commands (composited above the color geometry).
     textured_cmds: Vec<TexturedDrawCmd>,
@@ -253,6 +259,7 @@ impl Compositor {
     /// so each layer's SDF can be interleaved by the shared GPU encoder.
     /// Also populates the `tile_count`,
     /// `node_count`, and `active_leases` telemetry fields.
+    #[cfg(test)]
     pub(super) fn build_frame_vertices(
         &mut self,
         scene: &SceneGraph,
@@ -260,6 +267,30 @@ impl Compositor {
         sh: f32,
         telemetry: &mut FrameTelemetry,
     ) -> (Vec<RectVertex>, Vec<TexturedDrawCmd>, usize, usize) {
+        let (vertices, textured_cmds, bg_vertex_count, _, _, chrome_vertex_start) =
+            self.build_frame_vertices_with_tiles(scene, sw, sh, telemetry);
+        (
+            vertices,
+            textured_cmds,
+            bg_vertex_count,
+            chrome_vertex_start,
+        )
+    }
+
+    pub(super) fn build_frame_vertices_with_tiles(
+        &mut self,
+        scene: &SceneGraph,
+        sw: f32,
+        sh: f32,
+        telemetry: &mut FrameTelemetry,
+    ) -> (
+        Vec<RectVertex>,
+        Vec<TexturedDrawCmd>,
+        usize,
+        Vec<TileVertexRange>,
+        usize,
+        usize,
+    ) {
         let animation_now = std::time::Instant::now();
         self.notification_keyboard_active = scene.overlay.notification_focus.is_some();
         self.prime_notification_layouts(scene, sw, sh);
@@ -349,8 +380,17 @@ impl Compositor {
         // Resolve "jump to latest" pill tokens once per frame.
         // Resolve composer overlay tokens once per frame.
         let composer_overlay_tokens = resolve_composer_overlay_tokens(&self.token_map);
+        let resize_grip = resolve_resize_grip_tokens(&self.token_map);
+        let resize_resting = self.gpu_color_raw(resize_grip.mark_color(false));
+        let resize_hover = self.gpu_color_raw(resize_grip.mark_color(true));
+        let disconnect_badge = resolve_disconnect_badge_tokens(&self.token_map);
+        let disconnect_color = self.gpu_color_raw(disconnect_badge.color);
+        let disconnect_strip = self.gpu_color_raw(disconnect_badge.label_background);
+        let close_target_id = self.tile_close_target(scene).map(|t| t.id);
 
+        let mut tile_spans: Vec<TileVertexRange> = Vec::with_capacity(tiles.len());
         for tile in &tiles {
+            let base_start = vertices.len();
             if let Some(bg_color) = self.tile_background_color(tile, scene) {
                 let verts = rect_vertices(
                     tile.bounds.x,
@@ -376,6 +416,7 @@ impl Compositor {
                     sh,
                 );
             }
+            let base_end = vertices.len();
 
             // ── Lifecycle affordance accent ────────────────────
             // A token-colored bar along the tile's left edge signalling the
@@ -460,24 +501,37 @@ impl Compositor {
                 sh,
                 &composer_overlay_tokens,
             );
+
+            // ── Resize-grip affordance (vd-crude-resize-handle-grip) ─────────
+            self.append_tile_resize_grip_vertices(
+                tile,
+                scene,
+                &resize_grip,
+                (resize_resting, resize_hover),
+                &mut vertices,
+                (sw, sh),
+            );
+
+            // ── Disconnection badge on orphaned tiles (invariant 4) ──────────
+            self.append_tile_disconnect_badge_vertices(
+                tile,
+                &disconnect_badge,
+                (disconnect_color, disconnect_strip),
+                &mut vertices,
+                (sw, sh),
+            );
+
+            // ── Viewer close button on the hovered tile ──────────────────────
+            if close_target_id == Some(tile.id) {
+                self.append_tile_close_button_for_tile(tile, &mut vertices, sw, sh);
+            }
+            let overlay_end = vertices.len();
+            tile_spans.push(TileVertexRange {
+                base_flat: base_start..base_end,
+                overlay_flat: base_end..overlay_end,
+            });
         }
-
-        // ── Resize-grip affordance (vd-crude-resize-handle-grip) ───────────────
-        // A token-colored dot-grid mark at each portal (scrollable) tile's
-        // bottom-right resize corner, drawn above the tile content it decorates.
-        // Geometry-only; carries no transcript content (redaction-safe). Sized
-        // and colored from `portal.window.resize_grip.*`; no literal visual
-        // value at the call site.
-        self.append_resize_grip_vertices(scene, &mut vertices, sw, sh);
-
-        // ── Disconnection badge on orphaned tiles (invariant 4) ────────────────
-        // Colored/sized from `tile.disconnect_badge.*`; reads `Tile::visual_hint`.
-        self.append_disconnect_badge_vertices(scene, &mut vertices, sw, sh);
-
-        // ── Viewer close button on the hovered tile ─────────────
-        // Drawn only for the runtime-plumbed hover target; tokens come from
-        // `tile.close_button.*`.
-        self.append_tile_close_button_vertices(scene, &mut vertices, sw, sh);
+        let tiles_vertex_end = vertices.len();
 
         // What the owner hid this frame: its animations schedule no frames.
         self.drawn_owner_hidden = scene.owner_hidden();
@@ -522,6 +576,8 @@ impl Compositor {
             vertices,
             textured_cmds,
             bg_vertex_count,
+            tile_spans,
+            tiles_vertex_end,
             chrome_vertex_start,
         )
     }
@@ -630,8 +686,14 @@ impl Compositor {
         // the alpha-zeroing full-screen quad.
         let sw = surf_w as f32;
         let sh = surf_h as f32;
-        let (vertices, textured_cmds, bg_vertex_count, chrome_vertex_start) =
-            self.build_frame_vertices(scene, sw, sh, &mut telemetry);
+        let (
+            vertices,
+            textured_cmds,
+            bg_vertex_count,
+            tile_spans,
+            tiles_vertex_end,
+            chrome_vertex_start,
+        ) = self.build_frame_vertices_with_tiles(scene, sw, sh, &mut telemetry);
 
         // Publish this frame's displayed (smoothed/lagged) scroll offsets into
         // the scene so the live hit-test path maps pointer coordinates against
@@ -724,6 +786,8 @@ impl Compositor {
             surf_h,
             vertices,
             bg_vertex_count,
+            tile_spans,
+            tiles_vertex_end,
             chrome_vertex_start,
             textured_cmds,
             encode_sources,
@@ -943,9 +1007,13 @@ impl Compositor {
         let inputs = self.prepare_encode_inputs(
             EncodeSources {
                 rr_background: tv.rr_background.into_owned(),
+                text_background: tv.text_background.into_owned(),
+                tile_rr: tv.tile_rr.into_owned(),
+                tile_text: tv.tile_text.into_owned(),
                 rr_content: tv.rr_content.into_owned(),
+                text_content: tv.text_content.into_owned(),
                 rr_post: tv.rr_post.into_owned(),
-                text_items: tv.text_items.into_owned(),
+                text_chrome: tv.text_chrome.into_owned(),
                 card_items: tv.card_items.into_owned(),
                 notice_items: 0,
                 affordance_items: tv.affordance_items.into_owned(),
@@ -963,6 +1031,8 @@ impl Compositor {
             tv.height,
             self.overlay_mode,
             build.bg_vertex_count,
+            &build.tile_spans,
+            build.tiles_vertex_end,
             build.chrome_vertex_start,
         );
 
@@ -1039,13 +1109,13 @@ impl Compositor {
     ) -> TargetView<'a> {
         let (widget_quads, dock_captions, dock_marks) = build.widgets.for_target(target, display);
         if target.primary && target.is_canvas(build.surf_w, build.surf_h) {
-            let text_items = if dock_captions.is_empty() {
-                Cow::Borrowed(build.encode_sources.text_items.as_slice())
+            let text_chrome = if dock_captions.is_empty() {
+                Cow::Borrowed(build.encode_sources.text_chrome.as_slice())
             } else {
                 Cow::Owned(
                     build
                         .encode_sources
-                        .text_items
+                        .text_chrome
                         .iter()
                         .chain(dock_captions)
                         .cloned()
@@ -1071,9 +1141,13 @@ impl Compositor {
                 vertices: Cow::Borrowed(&build.vertices),
                 textured_cmds: Cow::Borrowed(&build.textured_cmds),
                 rr_background: Cow::Borrowed(&build.encode_sources.rr_background),
+                text_background: Cow::Borrowed(&build.encode_sources.text_background),
+                tile_rr: Cow::Borrowed(&build.encode_sources.tile_rr),
+                tile_text: Cow::Borrowed(&build.encode_sources.tile_text),
                 rr_content: Cow::Borrowed(&build.encode_sources.rr_content),
+                text_content: Cow::Borrowed(&build.encode_sources.text_content),
                 rr_post,
-                text_items,
+                text_chrome,
                 affordance_items: Cow::Borrowed(&build.encode_sources.affordance_items),
                 affordance_rects: Cow::Borrowed(&build.encode_sources.affordance_rects),
                 card_items: Cow::Borrowed(&build.encode_sources.card_items),
@@ -1137,9 +1211,23 @@ impl Compositor {
                 })
                 .collect()
         };
-        let mut text_items = shift_text(&build.encode_sources.text_items);
+        let text_background = shift_text(&build.encode_sources.text_background);
+        let tile_rr: Vec<Vec<RoundedRectDrawCmd>> = build
+            .encode_sources
+            .tile_rr
+            .iter()
+            .map(|cmds| shift_rr(cmds))
+            .collect();
+        let tile_text: Vec<Vec<TextItem>> = build
+            .encode_sources
+            .tile_text
+            .iter()
+            .map(|items| shift_text(items))
+            .collect();
+        let text_content = shift_text(&build.encode_sources.text_content);
+        let mut text_chrome = shift_text(&build.encode_sources.text_chrome);
         // Dock captions are already local to the matched display.
-        text_items.extend_from_slice(dock_captions);
+        text_chrome.extend_from_slice(dock_captions);
         let textured_cmds = build
             .textured_cmds
             .iter()
@@ -1162,9 +1250,13 @@ impl Compositor {
             vertices: Cow::Owned(vertices),
             textured_cmds: Cow::Owned(textured_cmds),
             rr_background: Cow::Owned(shift_rr(&build.encode_sources.rr_background)),
+            text_background: Cow::Owned(text_background),
+            tile_rr: Cow::Owned(tile_rr),
+            tile_text: Cow::Owned(tile_text),
             rr_content: Cow::Owned(shift_rr(&build.encode_sources.rr_content)),
+            text_content: Cow::Owned(text_content),
             rr_post: Cow::Owned(rr_post),
-            text_items: Cow::Owned(text_items),
+            text_chrome: Cow::Owned(text_chrome),
             affordance_items: Cow::Owned(shift_text(&build.encode_sources.affordance_items)),
             affordance_rects: Cow::Owned(shift_rr(&build.encode_sources.affordance_rects)),
             card_items: Cow::Borrowed(if let Some(panel) = secondary_panel {
@@ -1321,14 +1413,7 @@ impl Compositor {
             hash_f32s(&mut hasher, uv_rect);
             hash_f32s(&mut hasher, tint);
         }
-        for list in [
-            tv.rr_background.as_ref(),
-            tv.rr_content.as_ref(),
-            tv.rr_post.as_ref(),
-            tv.affordance_rects.as_ref(),
-            tv.drag_highlight_cmds.as_ref(),
-            tv.system_card_rounded_rects.as_ref(),
-        ] {
+        let mut hash_rr_list = |list: &[RoundedRectDrawCmd]| {
             0xD8u8.hash(&mut hasher);
             for cmd in list.iter() {
                 let RoundedRectDrawCmd {
@@ -1362,25 +1447,43 @@ impl Compositor {
                     hash_f32s(&mut hasher, &[*x, *y, *width, *height]);
                 }
             }
+        };
+        hash_rr_list(tv.rr_background.as_ref());
+        for tile_cmds in tv.tile_rr.iter() {
+            hash_rr_list(tile_cmds);
         }
-        for item in tv
-            .text_items
-            .iter()
-            .chain(tv.context_menu_text.iter())
-            .chain(tv.affordance_items.iter())
-            .chain(tv.card_items.iter())
-            .filter(|i| {
+        for list in [
+            tv.rr_content.as_ref(),
+            tv.rr_post.as_ref(),
+            tv.affordance_rects.as_ref(),
+            tv.drag_highlight_cmds.as_ref(),
+            tv.system_card_rounded_rects.as_ref(),
+        ] {
+            hash_rr_list(list);
+        }
+        let mut hash_text_slice = |items: &[TextItem]| {
+            0xE1u8.hash(&mut hasher);
+            for item in items.iter().filter(|i| {
                 visible(
                     i.clip_pixel_x,
                     i.clip_pixel_y,
                     i.clip_bounds_width,
                     i.clip_bounds_height,
                 )
-            })
-        {
-            // Every TextItem field affects pixels; Debug covers them all.
-            format!("{item:?}").hash(&mut hasher);
+            }) {
+                // Every TextItem field affects pixels; Debug covers them all.
+                format!("{item:?}").hash(&mut hasher);
+            }
+        };
+        hash_text_slice(tv.text_background.as_ref());
+        for tile_items in tv.tile_text.iter() {
+            hash_text_slice(tile_items);
         }
+        hash_text_slice(tv.text_content.as_ref());
+        hash_text_slice(tv.text_chrome.as_ref());
+        hash_text_slice(tv.context_menu_text.as_ref());
+        hash_text_slice(tv.affordance_items.as_ref());
+        hash_text_slice(tv.card_items.as_ref());
         if let Some(wr) = &self.widget_renderer {
             let [_, dock_quads] = tv.widget_quads;
             for quad in dock_quads {
@@ -1539,8 +1642,14 @@ impl Compositor {
         let (surf_w, surf_h) = surface.size();
         let sw = surf_w as f32;
         let sh = surf_h as f32;
-        let (vertices, textured_cmds, bg_vertex_count, chrome_vertex_start) =
-            self.build_frame_vertices(scene, sw, sh, &mut telemetry);
+        let (
+            vertices,
+            textured_cmds,
+            bg_vertex_count,
+            tile_spans,
+            tiles_vertex_end,
+            chrome_vertex_start,
+        ) = self.build_frame_vertices_with_tiles(scene, sw, sh, &mut telemetry);
 
         // Collect drag handle entries once and reuse for both rendering and hit-region
         // population, avoiding a redundant second traversal at the end of the frame.
@@ -1586,6 +1695,8 @@ impl Compositor {
             surf_h,
             false,
             bg_vertex_count,
+            &tile_spans,
+            tiles_vertex_end,
             chrome_vertex_start,
             dock_captions,
         );

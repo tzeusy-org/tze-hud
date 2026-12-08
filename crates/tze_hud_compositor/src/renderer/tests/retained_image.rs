@@ -377,6 +377,8 @@ async fn resident_raster_stale_draw_denies_revoked_source_with_live_same_hash_pe
         64,
         false,
         0,
+        &[],
+        0,
         0,
         &[],
     );
