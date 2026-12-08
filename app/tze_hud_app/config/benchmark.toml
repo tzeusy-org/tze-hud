@@ -30,19 +30,19 @@ instance_id = "main-gauge"
 
 [tabs.widgets.geometry]
 x = 40
-y = 420
-width = 128
-height = 132
+y = 354
+width = 256
+height = 264
 
 [[tabs.widgets]]
 widget_type = "progress-bar"
 instance_id = "main-progress"
 
 [tabs.widgets.geometry]
-x_pct      = 0.4375
-y_pct = 0.9074074
-width_pct  = 0.125
-height_pct = 0.0347222
+x_pct      = 0.43125
+y_pct = 0.9039352
+width_pct  = 0.1375
+height_pct = 0.0381944
 
 # Top-centre below the alert-banner strip, as in production.toml.
 [[tabs.widgets]]

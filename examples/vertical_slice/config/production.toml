@@ -38,17 +38,17 @@ paths = [
 #
 # IMPORTANT: the MCP surface widget:<name> refers to instance_id (not widget_type).
 
-# Progress bar: 320x50 progress card centred near the lower edge.
+# Progress bar: 320x50 progress card centred near the lower edge (+10% default size).
 # MCP widget_name: "main-progress"
 [[tabs.widgets]]
 widget_type = "progress-bar"
 instance_id  = "main-progress"
 
 [tabs.widgets.geometry]
-x_pct      = 0.4375
-y_pct      = 0.9074074
-width_pct  = 0.125
-height_pct = 0.0347222
+x_pct      = 0.43125
+y_pct      = 0.9039352
+width_pct  = 0.1375
+height_pct = 0.0381944
 
 # Status indicator: badge top-centre below the alert-banner strip, as in the
 # app's production.toml (the SVG draws a full-width pill at the top of its

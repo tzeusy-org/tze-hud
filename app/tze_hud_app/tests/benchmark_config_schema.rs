@@ -66,4 +66,21 @@ async fn benchmark_config_boot_registers_widgets_for_live_publish() {
             "expected widget instance `{instance}` from benchmark config"
         );
     }
+    let gauge_geom = scene
+        .widget_registry
+        .drawn_geometry(&scene.widget_registry.instances["main-gauge"])
+        .unwrap();
+    let (_, _, gw, gh) = tze_hud_scene::types::resolve_zone_geometry(&gauge_geom, 1920.0, 1080.0);
+    assert_eq!((gw, gh), (256.0, 264.0));
+
+    let progress_geom = scene
+        .widget_registry
+        .drawn_geometry(&scene.widget_registry.instances["main-progress"])
+        .unwrap();
+    let (_, _, pw, ph) =
+        tze_hud_scene::types::resolve_zone_geometry(&progress_geom, 3840.0, 2160.0);
+    assert!(
+        (pw - 528.0).abs() < 0.5 && (ph - 82.5).abs() < 0.5,
+        "expected +10% progress bar (528x82.5 at 4K), got {pw}x{ph}"
+    );
 }
