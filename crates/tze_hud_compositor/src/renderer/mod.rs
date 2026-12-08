@@ -95,6 +95,9 @@ pub use control_panel::{
     PanelPart, PanelRect, PanelSection, PanelSpan, PanelTone, estimate_control_panel_geometry,
 };
 pub use focus_ring::{FocusRingOwner, FocusRingOwnerHandle};
+pub use notification_reply::{
+    NotificationReplyLayoutSnapshot, NotificationReplyVisualLayoutHandle,
+};
 pub use system_card::{
     SystemCardControl, SystemCardControlState, SystemCardGeometry, SystemCardKind, SystemCardModel,
     estimate_system_card_geometry,
@@ -596,6 +599,8 @@ pub struct Compositor {
     /// otherwise. The runtime clones this `Arc` at init and reads it on the main
     /// thread before dispatching ArrowUp/ArrowDown.
     pub composer_visual_layout: image_cache::ComposerVisualLayoutHandle,
+    /// Reverse channel: the active notification card reply field's wrapped layout.
+    pub notification_reply_visual_layout: notification_reply::NotificationReplyVisualLayoutHandle,
     /// Per-frame resolved vertical-flow y-offsets: for each direct
     /// child of a `NodeLayout::VerticalFlow` node, its runtime-stacked tile-local
     /// `y` keyed by the child's own `SceneId`. Populated once per frame by
@@ -816,9 +821,15 @@ pub(crate) struct ZoneSlotLayout {
     /// growth). For all other Stack zones this equals the configured zone
     /// height `zh`.
     pub(crate) effective_h: f32,
+    pub(crate) reply_field: Option<(SceneId, usize, f32)>,
 }
 
 impl ZoneSlotLayout {
+    pub(crate) fn reply_height(&self, publication_id: SceneId) -> Option<f32> {
+        self.reply_field
+            .filter(|(id, _, _)| *id == publication_id)
+            .map(|(_, _, h)| h)
+    }
     /// Iterate `(pub_idx, slot rect)` for the slots that fit inside `zone`,
     /// in stack order. The rect is the card itself: the single geometry its
     /// backdrop, text, controls and hit regions use. The iterator stops at
@@ -1002,6 +1013,19 @@ pub(crate) fn stack_geometry_in(
             (x + display.x, y + display.y, w, h)
         }
         None => zone_geometry_in(layout, stack.name, policy, sw, sh),
+    }
+}
+
+pub(crate) fn stack_display_bottom_in(
+    layout: &crate::display::DisplayLayout,
+    stack: &ZoneStack<'_>,
+    sh: f32,
+) -> f32 {
+    match &stack.display {
+        Some((display, _)) => display.y + display.height,
+        None => layout
+            .zone_display_rect(stack.name)
+            .map_or(sh, |display| display.y + display.height),
     }
 }
 
@@ -1207,6 +1231,7 @@ impl Compositor {
             dock_tooltip: Arc::default(),
             dock_tooltip_current: None,
             composer_visual_layout: Arc::new(StdMutex::new(None)),
+            notification_reply_visual_layout: Arc::new(StdMutex::new(None)),
             tile_flow_offsets: HashMap::new(),
             focus_ring_owner_state: Arc::new(StdMutex::new(None)),
             focus_ring_owner: None,
@@ -1567,6 +1592,7 @@ impl Compositor {
             dock_tooltip: Arc::default(),
             dock_tooltip_current: None,
             composer_visual_layout: Arc::new(StdMutex::new(None)),
+            notification_reply_visual_layout: Arc::new(StdMutex::new(None)),
             tile_flow_offsets: HashMap::new(),
             focus_ring_owner_state: Arc::new(StdMutex::new(None)),
             focus_ring_owner: None,

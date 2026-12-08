@@ -1635,7 +1635,7 @@ impl SceneGraph {
         text: String,
         exit_ms: u32,
     ) -> Option<RenderWakeNotifier> {
-        if text.is_empty()
+        if text.trim().is_empty()
             || text.len() > crate::types::NOTIFICATION_REPLY_MAX_BYTES
             || text.contains(crate::types::NOTIFICATION_REPLY_LINE_BREAKS)
         {
@@ -1676,8 +1676,7 @@ impl SceneGraph {
             .as_ref()
             .is_some_and(|reply| reply.publication_id == key)
         {
-            self.overlay.notification_reply = None;
-            self.overlay.notification_reply_press_opened = None;
+            self.overlay.clear_notification_reply();
         }
         self.finish_notification_wait(key, super::NotificationOutcome::Answered);
         if matches!(region.kind, ZoneInteractionKind::Dismiss) || exit_ms == 0 {
@@ -1762,8 +1761,7 @@ impl SceneGraph {
                         })
             })
         {
-            self.overlay.notification_reply = None;
-            self.overlay.notification_reply_press_opened = None;
+            self.overlay.clear_notification_reply();
             self.version += 1;
         }
         // Showing publications, including one a reply field or a press holds

@@ -324,6 +324,7 @@ impl WinitApp {
             .abandon_window_ime_preedit(window);
         if self.text_input_window_id() == Some(window) {
             self.state.notification_reply.composing = false;
+            self.set_notification_reply_preedit(None);
             self.set_composer_preedit(String::new(), None);
         }
     }
@@ -364,14 +365,21 @@ impl WinitApp {
         text: String,
         cursor: Option<(usize, usize)>,
     ) {
+        let safe_mode = self.reply_safe_mode();
         let reply = &mut self.state.notification_reply;
         if !reply.update_ime_preedit(window, !text.is_empty()) {
             return;
         }
         if reply.active.is_some() {
-            // The card keeps only committed text. The IME owns the keys during
-            // composition, including Enter when it confirms its candidate.
+            if safe_mode {
+                reply.abandon_window_ime_preedit(window);
+                reply.composing = false;
+                self.set_notification_reply_preedit(None);
+                return;
+            }
             reply.composing = !text.is_empty();
+            let preedit = (!text.is_empty()).then_some((text, cursor));
+            self.set_notification_reply_preedit(preedit);
         } else if self.state.answer_keyboard.focus.is_none() {
             self.set_composer_preedit(text, cursor);
         }
@@ -426,6 +434,7 @@ impl WinitApp {
         }
         self.state.composer_preedit = None;
         self.state.notification_reply.composing = false;
+        self.set_notification_reply_preedit(None);
         if self.panel_text(secondary, &text) {
             return;
         }

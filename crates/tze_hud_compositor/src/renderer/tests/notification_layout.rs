@@ -1450,7 +1450,7 @@ async fn test_stack_reflow_after_publication_pruned() {
     let policy = &scene.zone_registry.zones["notification-area"].rendering_policy;
     assert!(
         compositor
-            .notification_action_layout(&scene, "notification-area", &newest, policy, 320.0)
+            .notification_action_layout(&scene, "notification-area", &newest, policy, 320.0, None)
             .stacked
     );
     scene.dismiss_notification("notification-area", newest.publication_id, "choice-agent");
@@ -1510,12 +1510,26 @@ async fn test_stack_reflow_after_publication_pruned() {
     // The mock's 368 dp card fits four short actions in one row.
     assert!(
         !compositor
-            .notification_action_layout(&scene, "notification-area", &records[0], policy, 368.0)
+            .notification_action_layout(
+                &scene,
+                "notification-area",
+                &records[0],
+                policy,
+                368.0,
+                None
+            )
             .stacked
     );
     assert!(
         compositor
-            .notification_action_layout(&scene, "notification-area", &records[1], policy, 368.0)
+            .notification_action_layout(
+                &scene,
+                "notification-area",
+                &records[1],
+                policy,
+                368.0,
+                None
+            )
             .stacked
     );
     compositor.populate_zone_hit_regions(&mut scene, 1280.0, 720.0);
@@ -2192,6 +2206,11 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
         ("portal.composer.caret_color".into(), "#FF00FF".into()),
         ("portal.composer.caret_width_px".into(), "4".into()),
         ("portal.composer.at_capacity_color".into(), "#FFA500".into()),
+        ("portal.composer.selection_color".into(), "#0000FF".into()),
+        (
+            "portal.composer.preedit_underline_color".into(),
+            "#00FFFF".into(),
+        ),
     ]));
     let clock = tze_hud_scene::TestClock::new(1_000);
     let mut scene =
@@ -2265,16 +2284,26 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
     let close = |actual: f32, expected: f32| {
         assert!((actual - expected).abs() < 0.01, "{actual} vs {expected}")
     };
+    let policy = scene.zone_registry.zones[ZONE].rendering_policy.clone();
+    let r_style =
+        super::super::notification_reply::reply_style(ZONE, &compositor.token_map, &policy);
     close(cards[0].actions[0].y, action.bounds.y);
     assert!(field.y > action.bounds.y + action.bounds.height);
+    // REQ-card-reply-wrap-003 / 004: 280 'W's wrap past 4 rows, cap at 4 rows, caret on row 4.
+    close(
+        field.height,
+        4.0 * r_style.text.line_height + 2.0 * r_style.chrome.content_inset_px,
+    );
     let added = cards[0].bounds.height - initial[0].bounds.height;
     assert!(added > field.height);
     close(cards[1].bounds.y - initial[1].bounds.y, added);
-    assert!(caret.x > field.x + 0.8 * field.width);
+    assert!(
+        caret.y >= field.y + r_style.chrome.content_inset_px + 3.0 * r_style.text.line_height - 0.1
+    );
     assert!(caret.x + caret.width <= field.x + field.width);
 
     let pixels = surface.read_pixels(&compositor.device);
-    let contains = |rect: Rect, color: fn(&[u8]) -> bool| {
+    let contains = |pixels: &[u8], rect: Rect, color: fn(&[u8]) -> bool| {
         let x_range = rect.x.ceil() as usize..(rect.x + rect.width).floor() as usize;
         (rect.y.ceil() as usize..(rect.y + rect.height).floor() as usize).any(|y| {
             x_range.clone().any(|x| {
@@ -2283,14 +2312,43 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
             })
         })
     };
-    assert!(contains(field, |rgb| rgb == [0, 255, 0]));
-    assert!(contains(caret, |rgb| rgb == [255, 0, 255]));
-    assert!(contains(field, |rgb| rgb[0] > 200
+    assert!(contains(&pixels, field, |rgb| rgb == [0, 255, 0]));
+    assert!(contains(&pixels, caret, |rgb| rgb == [255, 0, 255]));
+    assert!(contains(&pixels, field, |rgb| rgb[0] > 200
         && (100..210).contains(&rgb[1])
         && rgb[2] < 10));
 
-    // A draft drawn with a system fallback face puts its caret at the end of
-    // the drawn glyphs, not where the bundled fonts' missing glyph would end.
+    // REQ-card-reply-wrap-005: multi-row selection highlight renders across rows.
+    let sel_text = "W".repeat(tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES);
+    scene.set_notification_reply_view(Some(NotificationReplyView {
+        publication_id: action.publication_id,
+        action_index: 0,
+        cursor_byte: sel_text.len(),
+        selection_anchor: 0,
+        text: sel_text,
+        at_capacity: true,
+    }));
+    compositor.prime_markdown_cache(&scene);
+    compositor.prime_truncation_cache(&scene);
+    compositor.render_frame_headless(&mut scene, &surface);
+    let sel_pixels = surface.read_pixels(&compositor.device);
+    let row1_band = Rect::new(
+        field.x,
+        field.y + r_style.chrome.content_inset_px,
+        field.width,
+        r_style.text.line_height,
+    );
+    let row3_band = Rect::new(
+        field.x,
+        field.y + r_style.chrome.content_inset_px + 2.0 * r_style.text.line_height,
+        field.width,
+        r_style.text.line_height,
+    );
+    assert!(contains(&sel_pixels, row1_band, |rgb| rgb[2] > 180 && rgb[0] < 80));
+    assert!(contains(&sel_pixels, row3_band, |rgb| rgb[2] > 180 && rgb[0] < 80));
+
+    // REQ-card-reply-wrap-007 (PR #1801 extended): CJK fallback face governs single-row
+    // caret, multi-row wrapped height + row-2+ caret (x, y), and wrapped IME preedit underline.
     let (source, _) =
         crate::fonts::test_standins::standin_source(&crate::fonts::test_standins::all_standins());
     *compositor
@@ -2305,48 +2363,305 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
         },
     ));
     let draft = "完成かん".to_owned();
-    let mut caret_at = |compositor: &mut Compositor, cursor_byte: usize| {
+    let mut render_reply = |compositor: &mut Compositor, text: &str, cursor_byte: usize| {
         scene.set_notification_reply_view(Some(NotificationReplyView {
             publication_id: action.publication_id,
             action_index: 0,
             cursor_byte,
             selection_anchor: cursor_byte,
-            text: draft.clone(),
+            text: text.to_owned(),
             at_capacity: false,
         }));
         compositor.prime_markdown_cache(&scene);
         compositor.prime_truncation_cache(&scene);
         compositor.render_frame_headless(&mut scene, &surface);
-        scene.overlay.notification_geometry[0]
-            .reply_caret
-            .unwrap()
-            .x
+        let g = &scene.overlay.notification_geometry[0];
+        (g.reply.unwrap(), g.reply_caret.unwrap())
     };
-    caret_at(&mut compositor, 0);
+    render_reply(&mut compositor, &draft, 0);
     wakes
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the drawn draft must request its fallback face");
     assert!(compositor.poll_font_fallback(), "fallback face installed");
-    let style = super::super::notification_reply::reply_style(&compositor.token_map);
-    let width = |fonts: &mut glyphon::FontSystem| {
-        crate::text::measure_editor_line(
+    let measure = |fonts: &mut glyphon::FontSystem, text: &str, wrap_w: f32| {
+        crate::text::measure_wrapped_editor_layout(
             fonts,
-            &draft,
-            style.font_size_px,
-            crate::text::LINE_HEIGHT_MULTIPLIER,
+            text,
+            Some(wrap_w),
+            r_style.text.size,
+            r_style.text.line_height,
+            r_style.font_family,
+            r_style.text.weight,
         )
-        .x_at_cursor(draft.len())
     };
-    let drawn = width(
+    let (f_single, c0) = render_reply(&mut compositor, &draft, 0);
+    let wrap_w = (f_single.width - 2.0 * r_style.chrome.content_inset_px).max(1.0);
+    let drawn = measure(
         compositor
             .text_rasterizer
             .as_mut()
             .unwrap()
             .font_system_mut(),
-    );
-    let bundled =
-        width(&mut crate::fonts::build_font_system(&crate::fonts::FontConfig::default()).0);
+        &draft,
+        wrap_w,
+    )
+    .x_at_cursor(draft.len());
+    let bundled = measure(
+        &mut crate::fonts::build_font_system(&crate::fonts::FontConfig::default()).0,
+        &draft,
+        wrap_w,
+    )
+    .x_at_cursor(draft.len());
     assert!((drawn - bundled).abs() > 1.0, "{drawn} vs {bundled}");
-    let start = caret_at(&mut compositor, 0);
-    close(caret_at(&mut compositor, draft.len()) - start, drawn);
+    let (_, c1) = render_reply(&mut compositor, &draft, draft.len());
+    close(c1.x - c0.x, drawn);
+
+    // Multi-row wrapped Japanese fallback shaping updates both row count and row-2+ caret (x, y).
+    let long_jp = "完成かん".repeat(12);
+    let expected_jp = measure(
+        compositor
+            .text_rasterizer
+            .as_mut()
+            .unwrap()
+            .font_system_mut(),
+        &long_jp,
+        wrap_w,
+    );
+    assert!(expected_jp.lines.len() >= 2, "must wrap onto row 2+");
+    let (f_jp, c_jp) = render_reply(&mut compositor, &long_jp, long_jp.len());
+    let expected_rows = expected_jp.lines.len().min(4);
+    close(
+        f_jp.height,
+        expected_rows as f32 * r_style.text.line_height + 2.0 * r_style.chrome.content_inset_px,
+    );
+    let caret_row = expected_jp.line_of(long_jp.len()).unwrap();
+    let first_row = expected_jp.lines.len().saturating_sub(expected_rows);
+    close(
+        c_jp.x - (f_jp.x + r_style.chrome.content_inset_px),
+        expected_jp.x_at_cursor(long_jp.len()),
+    );
+    close(
+        c_jp.y - (f_jp.y + r_style.chrome.content_inset_px),
+        (caret_row - first_row) as f32 * r_style.text.line_height,
+    );
+
+    // Wrapped IME preedit underlines across rows and moves reply_caret to row 2+.
+    scene.set_notification_reply_view(Some(NotificationReplyView {
+        publication_id: action.publication_id,
+        action_index: 0,
+        cursor_byte: 0,
+        selection_anchor: 0,
+        text: String::new(),
+        at_capacity: false,
+    }));
+    let pre = "完成かん".repeat(10);
+    scene.set_notification_reply_preedit(Some((pre.clone(), Some((pre.len(), pre.len())))));
+    compositor.prime_markdown_cache(&scene);
+    compositor.prime_truncation_cache(&scene);
+    compositor.render_frame_headless(&mut scene, &surface);
+    let g_pre = &scene.overlay.notification_geometry[0];
+    let f_pre = g_pre.reply.unwrap();
+    let c_pre = g_pre.reply_caret.unwrap();
+    assert!(
+        f_pre.height > f_single.height + 1.0,
+        "preedit wraps onto row 2+"
+    );
+    assert!(c_pre.y >= f_pre.y + r_style.chrome.content_inset_px + r_style.text.line_height - 0.1);
+    let pre_pixels = surface.read_pixels(&compositor.device);
+    let pre_row2 = Rect::new(
+        f_pre.x,
+        f_pre.y + r_style.chrome.content_inset_px + r_style.text.line_height,
+        f_pre.width,
+        r_style.text.line_height,
+    );
+    assert!(contains(&pre_pixels, pre_row2, |rgb| rgb[0] < 40
+        && rgb[1] > 200
+        && rgb[2] > 200));
+}
+
+#[test]
+fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
+    use super::super::hit_regions::populate_notification_hit_regions as populate;
+    use super::super::notification_reply::reply_style;
+    use tze_hud_scene::{NotificationAction, graph::overlay::NotificationReplyView};
+
+    // REQ-card-reply-wrap-001, 002, 003, 004, 009: linear DPI scaling (no px_scale^2),
+    // 3-theme body token parity & live switch, 1->4 row growth & shrink, >4 scroll +
+    // out-of-view caret suppression, stack reflow, and cramped-display clamp for i==0 & i==1.
+    let policy = RenderingPolicy::default();
+    let close = |a: f32, b: f32| assert!((a - b).abs() < 0.01, "{a} vs {b}");
+    let tonal = tze_hud_config::themes::builtin_theme("tonal-glass").unwrap();
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let mut tokens = tonal.clone();
+        tze_hud_config::tokens::set_px_scale(&mut tokens, scale.into());
+        let s = reply_style("notification-area", &tokens, &policy);
+        close(s.text.size, 14.0 * scale);
+        close(s.text.line_height, 20.0 * scale);
+        close(s.chrome.content_inset_px, 6.0 * scale);
+        close(s.chrome.caret_width_px, 1.5 * scale);
+    }
+    for (name, exp_size, exp_lh) in [
+        ("tonal-glass", 14.0_f32, 20.0_f32),
+        ("blueprint", 14.0, 18.0),
+        ("classic", 13.5, 18.9),
+    ] {
+        let tokens = tze_hud_config::themes::builtin_theme(name).unwrap();
+        let r = reply_style("notification-area", &tokens, &policy);
+        let card = super::super::notification_style::NotificationStyle::for_zone(
+            "notification-area",
+            &tokens,
+            &policy,
+        );
+        close(r.text.size, exp_size);
+        close(r.text.line_height, exp_lh);
+        assert!(r.text.size <= card.body.size + 0.01 && r.text.weight == card.body.weight);
+    }
+
+    let mut scene = SceneGraph::new(1024.0, 720.0);
+    let mut zone = tze_hud_scene::ZoneRegistry::with_defaults()
+        .zones
+        .remove("notification-area")
+        .unwrap();
+    zone.geometry_policy = GeometryPolicy::Relative {
+        x_pct: 0.1,
+        y_pct: 0.05,
+        width_pct: 0.32,
+        height_pct: 0.65,
+    };
+    scene.register_zone(zone);
+    let mut pub_card = |title: &str| {
+        let payload = NotificationPayload {
+            title: title.into(),
+            text: "Body text".into(),
+            actions: vec![NotificationAction {
+                label: "Other…".into(),
+                reply: Some("r".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        scene
+            .publish_to_zone(
+                "notification-area",
+                ZoneContent::Notification(payload),
+                "t",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        scene
+            .zone_registry
+            .active_for_zone("notification-area")
+            .last()
+            .unwrap()
+            .publication_id
+    };
+    let lower_id = pub_card("Lower card");
+    let top_id = pub_card("Top card");
+    let set_draft = |scene: &mut SceneGraph, id: SceneId, text: &str| {
+        scene.set_notification_reply_view(Some(NotificationReplyView {
+            publication_id: id,
+            action_index: 0,
+            text: text.into(),
+            cursor_byte: text.len(),
+            selection_anchor: text.len(),
+            at_capacity: false,
+        }));
+    };
+
+    // Live theme switch updates open reply height (Tonal Glass 20dp vs Blueprint 18dp).
+    let bp = tze_hud_config::themes::builtin_theme("blueprint").unwrap();
+    set_draft(&mut scene, top_id, "hi");
+    populate(&mut scene, 1024.0, 720.0, &tonal);
+    let h_tonal = scene.overlay.notification_geometry[0].reply.unwrap().height;
+    populate(&mut scene, 1024.0, 720.0, &bp);
+    close(
+        h_tonal - scene.overlay.notification_geometry[0].reply.unwrap().height,
+        2.0,
+    );
+
+    let tokens = HashMap::new();
+    let r_style = reply_style("notification-area", &tokens, &policy);
+    let (lh, inset) = (r_style.text.line_height, r_style.chrome.content_inset_px);
+    populate(&mut scene, 1024.0, 720.0, &tokens);
+    let g1 = scene.overlay.notification_geometry.clone();
+    let (h1, btn_y, lower_y1) = (
+        g1[0].reply.unwrap().height,
+        g1[0].actions[0].y,
+        g1[1].bounds.y,
+    );
+    close(h1, lh + 2.0 * inset);
+    let mut cache = super::super::notification_layout::NotificationLayoutCache::default();
+    let (_, geom1) = super::super::notification_reply::resolve_reply_geometry(
+        &mut cache,
+        &scene,
+        "notification-area",
+        &tokens,
+        &policy,
+        g1[0].reply.unwrap(),
+        scene.overlay.notification_reply.as_ref().unwrap(),
+    );
+    assert!(geom1.scroll_thumb.is_none());
+
+    // Unbroken token wraps past 4 rows -> height caps at 4, Reply button stationary, lower reflows.
+    set_draft(&mut scene, top_id, &"X".repeat(220));
+    populate(&mut scene, 1024.0, 720.0, &tokens);
+    let g4 = scene.overlay.notification_geometry.clone();
+    close(g4[0].reply.unwrap().height, 4.0 * lh + 2.0 * inset);
+    close(g4[0].actions[0].y, btn_y);
+    close(
+        g4[1].bounds.y - lower_y1,
+        g4[0].bounds.height - g1[0].bounds.height,
+    );
+    assert!(g4[0].reply_caret.is_some());
+    let (_, geom4) = super::super::notification_reply::resolve_reply_geometry(
+        &mut cache,
+        &scene,
+        "notification-area",
+        &tokens,
+        &policy,
+        g4[0].reply.unwrap(),
+        scene.overlay.notification_reply.as_ref().unwrap(),
+    );
+    assert!(geom4.scroll_thumb.is_some());
+
+    // Manual scroll to row 0 while caret is on row >= 4 suppresses caret & reply_caret == None.
+    scene.set_notification_reply_scroll_row(Some(0));
+    populate(&mut scene, 1024.0, 720.0, &tokens);
+    assert!(scene.overlay.notification_geometry[0].reply_caret.is_none());
+
+    // Shrink back to 1 row restores height & lower card y.
+    scene.set_notification_reply_scroll_row(None);
+    set_draft(&mut scene, top_id, "hi");
+    populate(&mut scene, 1024.0, 720.0, &tokens);
+    close(
+        scene.overlay.notification_geometry[0].reply.unwrap().height,
+        h1,
+    );
+    close(scene.overlay.notification_geometry[1].bounds.y, lower_y1);
+
+    // Cramped-display clamp for i == 0 (short 170 px display).
+    set_draft(&mut scene, top_id, &"W".repeat(220));
+    populate(&mut scene, 1024.0, 170.0, &tokens);
+    let c0 = &scene.overlay.notification_geometry[0];
+    let f0 = c0.reply.unwrap();
+    assert!(c0.bounds.y + c0.bounds.height <= 170.01 && f0.y + f0.height <= 170.01);
+    assert!(f0.height < 4.0 * lh + 2.0 * inset);
+    assert!(c0.reply_caret.unwrap().y + c0.reply_caret.unwrap().height <= 170.01);
+
+    // Cramped-display clamp for i == 1 (lower replying card stays visible & <= display_bottom).
+    set_draft(&mut scene, lower_id, &"W".repeat(220));
+    let tight_h = lower_y1 + g1[1].bounds.height + 24.0;
+    populate(&mut scene, 1024.0, tight_h, &tokens);
+    let c1 = scene
+        .overlay
+        .notification_geometry
+        .iter()
+        .find(|c| c.publication_id == lower_id)
+        .expect("i == 1 replying card must remain visible when clamped");
+    let f1 = c1.reply.unwrap();
+    assert!(c1.bounds.y + c1.bounds.height <= tight_h + 0.01 && f1.y + f1.height <= tight_h + 0.01);
+    assert!(f1.height < 4.0 * lh + 2.0 * inset);
+    assert!(c1.reply_caret.unwrap().y + c1.reply_caret.unwrap().height <= tight_h + 0.01);
 }

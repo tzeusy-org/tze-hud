@@ -137,7 +137,9 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   An invalid value returns `INVALID_ARGUMENT` with
   `notification.progress must be a number in 0..1` on either plane.
   An action can specify a callback, an HTTPS URL, local clipboard text or a
-  callback that opens a one-line reply field.
+  callback that opens a soft-wrapped multi-row reply field (growing from 1 to 4
+  visible rows, clamped to the display, then scrolling vertically; `Enter`
+  submits a single paragraph with no embedded line breaks).
   On MCP, an action with no target defaults to a callback whose id and answer
   are its label, byte for byte. MCP requires a non-empty label. A supplied MCP
   callback id must be non-empty. Supplying multiple targets rejects with

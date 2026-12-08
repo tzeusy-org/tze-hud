@@ -290,13 +290,7 @@ impl TruncationCache {
         self.by_content.insert(key.content_hash(), key);
         let max_truncation_input_bytes = self.max_truncation_input_bytes;
         self.entries.entry(key).or_insert_with(|| {
-            let family = match font_family {
-                FontFamily::SystemSansSerif => Family::SansSerif,
-                FontFamily::SystemMonospace => Family::Monospace,
-                FontFamily::SystemSerif => Family::Serif,
-            };
-            let weight = Weight(font_weight.clamp(100, 900));
-            let base_attrs = Attrs::new().family(family).weight(weight);
+            let base_attrs = text_attrs(font_family, font_weight);
             let line_height = font_size_px * line_height_multiplier;
             // Viewport-adjacent-window fallback: when the
             // committed content would shape an input larger than the configured
@@ -493,6 +487,105 @@ pub(crate) fn composer_wrap_line_widths(
     buf.layout_runs().map(|run| run.line_w).collect()
 }
 
+/// Resolve [`FontFamily`] and CSS weight into glyphon [`Attrs`], shared by
+/// buffer shaping and wrapped editor layout measurement.
+pub(crate) fn text_attrs(font_family: FontFamily, font_weight: u16) -> Attrs<'static> {
+    let family = match font_family {
+        FontFamily::SystemSansSerif => Family::SansSerif,
+        FontFamily::SystemMonospace => Family::Monospace,
+        FontFamily::SystemSerif => Family::Serif,
+    };
+    Attrs::new()
+        .family(family)
+        .weight(Weight(font_weight.clamp(100, 900)))
+}
+
+/// Shape editor `text` (wrapped at `Some(width)` under [`WRAPPED_TEXT_WRAP`],
+/// or unwrapped when `None`) using [`text_attrs`].
+pub(crate) fn measure_wrapped_editor_layout(
+    font_system: &mut FontSystem,
+    text: &str,
+    wrap_width: Option<f32>,
+    font_size_px: f32,
+    line_height: f32,
+    font_family: FontFamily,
+    font_weight: u16,
+) -> tze_hud_input::ComposerVisualLayout {
+    let mut buf = Buffer::new(
+        font_system,
+        Metrics::new(font_size_px, line_height.max(1.0)),
+    );
+    buf.set_size(font_system, wrap_width.map(|w| w.max(1.0)), None);
+    let wrap = if wrap_width.is_some() {
+        WRAPPED_TEXT_WRAP
+    } else {
+        Wrap::None
+    };
+    buf.set_wrap(font_system, wrap);
+    buf.set_text(
+        font_system,
+        text,
+        text_attrs(font_family, font_weight),
+        Shaping::Advanced,
+    );
+    buf.shape_until_scroll(font_system, false);
+
+    let mut running = 0usize;
+    let offsets: Vec<usize> = buf
+        .lines
+        .iter()
+        .map(|line| {
+            let offset = running;
+            running += line.text().len() + 1;
+            offset
+        })
+        .collect();
+
+    let mut lines: Vec<tze_hud_input::ComposerVisualLine> = Vec::new();
+    for run in buf.layout_runs() {
+        let base = offsets.get(run.line_i).copied().unwrap_or(0);
+        let mut glyph_x: Vec<(usize, f32)> = Vec::with_capacity(run.glyphs.len() + 1);
+        let (mut min_start, mut max_end) = (usize::MAX, 0usize);
+        for g in run.glyphs.iter() {
+            let (gs, ge) = (base + g.start, base + g.end);
+            glyph_x.push((gs, g.x));
+            min_start = min_start.min(gs);
+            max_end = max_end.max(ge);
+        }
+        let (start_byte, end_byte) = if wrap_width.is_none() {
+            (0, text.len())
+        } else if run.glyphs.is_empty() {
+            (base, base)
+        } else {
+            (min_start, max_end)
+        };
+        glyph_x.push((end_byte, run.line_w));
+        glyph_x.sort_by_key(|&(b, _)| b);
+        lines.push(tze_hud_input::ComposerVisualLine {
+            start_byte,
+            end_byte,
+            glyph_x,
+        });
+        if wrap_width.is_none() {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        let end = if wrap_width.is_none() { text.len() } else { 0 };
+        lines.push(tze_hud_input::ComposerVisualLine {
+            start_byte: 0,
+            end_byte: end,
+            glyph_x: vec![(end, 0.0)],
+        });
+    }
+    tze_hud_input::ComposerVisualLayout {
+        lines,
+        text_len: text.len(),
+        input_box: None,
+        h_scroll_px: 0.0,
+    }
+}
+
 /// Shape caret positions for the HUD's unwrapped local editors.
 pub(crate) fn measure_editor_line(
     font_system: &mut FontSystem,
@@ -500,41 +593,15 @@ pub(crate) fn measure_editor_line(
     font_size_px: f32,
     line_height_multiplier: f32,
 ) -> tze_hud_input::ComposerVisualLayout {
-    let line_height = font_size_px * line_height_multiplier;
-    let mut buf = Buffer::new(font_system, Metrics::new(font_size_px, line_height));
-    // Unbounded width + no wrap → the natural single-line width, matching
-    // measure_composer_caret's shaping exactly so the two never disagree.
-    buf.set_size(font_system, None, None);
-    buf.set_wrap(font_system, Wrap::None);
-    let base_attrs = Attrs::new().family(Family::SansSerif).weight(Weight(400));
-    buf.set_text(font_system, text, base_attrs, Shaping::Advanced);
-    buf.shape_until_scroll(font_system, false);
-
-    let mut glyph_x: Vec<(usize, f32)> = Vec::new();
-    let mut line_w = 0.0f32;
-    if let Some(run) = buf.layout_runs().next() {
-        line_w = run.line_w;
-        for g in run.glyphs.iter() {
-            glyph_x.push((g.start, g.x));
-        }
-    }
-    // Trailing sentinel maps the row end (caret past the last glyph).
-    glyph_x.push((text.len(), line_w));
-    glyph_x.sort_by(|a, b| a.0.cmp(&b.0));
-
-    tze_hud_input::ComposerVisualLayout {
-        lines: vec![tze_hud_input::ComposerVisualLine {
-            start_byte: 0,
-            end_byte: text.len(),
-            glyph_x,
-        }],
-        text_len: text.len(),
-        input_box: None,
-        // Set by the caller (`prime_composer_scroll_offset`), which knows
-        // the caret-follow scroll for this frame; this function only
-        // shapes glyph geometry.
-        h_scroll_px: 0.0,
-    }
+    measure_wrapped_editor_layout(
+        font_system,
+        text,
+        None,
+        font_size_px,
+        font_size_px * line_height_multiplier,
+        FontFamily::SystemSansSerif,
+        400,
+    )
 }
 
 /// Advance width (px) of `text` shaped on one unwrapped line, as the overlay
@@ -549,12 +616,7 @@ pub(crate) fn single_line_width(
 ) -> f32 {
     let mut buf = Buffer::new(font_system, Metrics::new(font_size_px, font_size_px * 1.4));
     buf.set_size(font_system, None, None);
-    let family = match font_family {
-        FontFamily::SystemSansSerif => Family::SansSerif,
-        FontFamily::SystemMonospace => Family::Monospace,
-        FontFamily::SystemSerif => Family::Serif,
-    };
-    let attrs = Attrs::new().family(family).weight(Weight(font_weight));
+    let attrs = text_attrs(font_family, font_weight);
     buf.set_text(font_system, text, attrs, Shaping::Advanced);
     buf.shape_until_scroll(font_system, false);
     buf.layout_runs().map(|run| run.line_w).fold(0.0, f32::max)
@@ -750,12 +812,7 @@ pub(crate) fn measure_raw_content_height(
     let mut buf = Buffer::new(font_system, Metrics::new(font_size_px, line_height));
     buf.set_size(font_system, Some(wrap_width.max(1.0)), None);
     buf.set_wrap(font_system, WRAPPED_TEXT_WRAP);
-    let family = match font_family {
-        FontFamily::SystemSansSerif => Family::SansSerif,
-        FontFamily::SystemMonospace => Family::Monospace,
-        FontFamily::SystemSerif => Family::Serif,
-    };
-    let base_attrs = Attrs::new().family(family).weight(Weight(400));
+    let base_attrs = text_attrs(font_family, 400);
     buf.set_text(font_system, content, base_attrs, Shaping::Advanced);
     buf.shape_until_scroll(font_system, false);
     buf.layout_runs()
@@ -1148,79 +1205,15 @@ impl TextRasterizer {
         font_size_px: f32,
         line_height_multiplier: f32,
     ) -> tze_hud_input::ComposerVisualLayout {
-        let line_height = font_size_px * line_height_multiplier;
-        let mut buf = Buffer::new(
+        measure_wrapped_editor_layout(
             &mut self.font_system,
-            Metrics::new(font_size_px, line_height),
-        );
-        buf.set_size(&mut self.font_system, Some(wrap_width.max(1.0)), None);
-        // Same break-anywhere policy as the render + caret-line paths
-        // (WRAPPED_TEXT_WRAP) so visual-row byte ranges for Up/Down navigation
-        // match the painted wrap, including glyph-level breaks inside an over-long
-        // token.
-        buf.set_wrap(&mut self.font_system, WRAPPED_TEXT_WRAP);
-        let base_attrs = Attrs::new().family(Family::SansSerif).weight(Weight(400));
-        buf.set_text(&mut self.font_system, text, base_attrs, Shaping::Advanced);
-        buf.shape_until_scroll(&mut self.font_system, false);
-
-        // Full-text byte offset where each BufferLine (hard-newline paragraph)
-        // begins: line N starts after all prior lines' text + their '\n'.
-        let line_byte_offsets: Vec<usize> = {
-            let mut offsets = Vec::with_capacity(buf.lines.len());
-            let mut running = 0usize;
-            for line in buf.lines.iter() {
-                offsets.push(running);
-                running += line.text().len() + 1;
-            }
-            offsets
-        };
-
-        let mut lines: Vec<tze_hud_input::ComposerVisualLine> = Vec::new();
-        for run in buf.layout_runs() {
-            let line_offset = line_byte_offsets.get(run.line_i).copied().unwrap_or(0);
-            let mut glyph_x: Vec<(usize, f32)> = Vec::with_capacity(run.glyphs.len() + 1);
-            let mut min_start = usize::MAX;
-            let mut max_end = 0usize;
-            for g in run.glyphs.iter() {
-                let gs = line_offset + g.start;
-                let ge = line_offset + g.end;
-                glyph_x.push((gs, g.x));
-                min_start = min_start.min(gs);
-                max_end = max_end.max(ge);
-            }
-            let (start_byte, end_byte) = if run.glyphs.is_empty() {
-                (line_offset, line_offset)
-            } else {
-                (min_start, max_end)
-            };
-            // Trailing sentinel maps the row end (caret past the last glyph).
-            glyph_x.push((end_byte, run.line_w));
-            // Ascending by byte (LTR shaping is already logical order; sort to be
-            // robust to any reordering).
-            glyph_x.sort_by(|a, b| a.0.cmp(&b.0));
-            lines.push(tze_hud_input::ComposerVisualLine {
-                start_byte,
-                end_byte,
-                glyph_x,
-            });
-        }
-        if lines.is_empty() {
-            lines.push(tze_hud_input::ComposerVisualLine {
-                start_byte: 0,
-                end_byte: 0,
-                glyph_x: vec![(0, 0.0)],
-            });
-        }
-        tze_hud_input::ComposerVisualLayout {
-            lines,
-            text_len: text.len(),
-            // The caller (`prime_composer_scroll_offset`) fills this from its own
-            // `composer_input_box` geometry after measuring, so the input box
-            // stays single-sourced by the compositor.
-            input_box: None,
-            // Multi-line profile wraps rather than scrolling horizontally.
-            h_scroll_px: 0.0,
-        }
+            text,
+            Some(wrap_width),
+            font_size_px,
+            font_size_px * line_height_multiplier,
+            FontFamily::SystemSansSerif,
+            400,
+        )
     }
 
     /// Prime the truncation cache for all `TextOverflow::Ellipsis` items in `items`.
@@ -1648,15 +1641,7 @@ impl TextRasterizer {
         // overflowing into the clip scissor. Shared with the composer
         // / echo measurement helpers via WRAPPED_TEXT_WRAP so counts agree.
         buf.set_wrap(&mut self.font_system, WRAPPED_TEXT_WRAP);
-        let family = match item.font_family {
-            FontFamily::SystemSansSerif => Family::SansSerif,
-            FontFamily::SystemMonospace => Family::Monospace,
-            FontFamily::SystemSerif => Family::Serif,
-        };
-        // Map CSS-style weight (100–900) to glyphon Weight.
-        // Clamp to [100, 900]; Weight(0) would select arbitrary fallback fonts.
-        let weight = Weight(item.font_weight.clamp(100, 900));
-        let base_attrs = Attrs::new().family(family).weight(weight);
+        let base_attrs = text_attrs(item.font_family, item.font_weight);
 
         // Use the pre-truncated text when overflow == Ellipsis; otherwise item.text.
         let effective_text: &str = truncated.unwrap_or(&item.text);

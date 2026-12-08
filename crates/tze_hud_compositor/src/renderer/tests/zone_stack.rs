@@ -455,6 +455,7 @@ fn test_zone_slot_layout_iter_visible_clips_and_clamps() {
         slot_offsets: vec![0.0, 30.0, 60.0],
         inset: 0.0,
         effective_h: 70.0,
+        reply_field: None,
     };
 
     let zone = |zy: f32| Rect::new(0.0, zy, 100.0, 1000.0);
@@ -479,6 +480,7 @@ fn test_zone_slot_layout_iter_visible_clips_and_clamps() {
         slot_offsets: vec![0.0, 30.0],
         inset: 0.0,
         effective_h: 70.0,
+        reply_field: None,
     };
     assert_eq!(rows(&exact, 10.0).len(), 2, "flush slot fits");
 
@@ -489,6 +491,7 @@ fn test_zone_slot_layout_iter_visible_clips_and_clamps() {
         slot_offsets: vec![0.0, 100.0],
         inset: 0.0,
         effective_h: 70.0,
+        reply_field: None,
     };
     assert_eq!(
         rows(&tall, 10.0),
@@ -503,6 +506,7 @@ fn test_zone_slot_layout_iter_visible_clips_and_clamps() {
         slot_offsets: vec![0.0, 30.0],
         inset: 0.0,
         effective_h: 30.0, // zone_bottom = zy + 30 = 40
+        reply_field: None,
     };
     let tight = rows(&layout_tight, 10.0);
     // slot 0: slot_y = 10 < 40 → emitted; slot 1: slot_y = 40 ≥ 40 → excluded

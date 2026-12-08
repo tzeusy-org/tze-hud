@@ -531,6 +531,7 @@ async fn notification_actions_layout_matches_hit_regions() {
             record,
             policy,
             552.0,
+            None,
         );
         let publication_id = record.publication_id;
         let ZoneContent::Notification(payload) = record.content.clone() else {

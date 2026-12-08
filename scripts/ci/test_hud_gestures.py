@@ -2111,5 +2111,38 @@ class ReplyLatencyPollTests(unittest.TestCase):
         self.assertNotIn("reply-latency-poll", g.OVERLAY_SCENARIOS)
 
 
+class CardReplyScenarioTests(unittest.TestCase):
+    """hud-ljhku.18: scenario_card_reply verifies 1->4 row wrap growth, stationary button, cap, and submit."""
+
+    def test_card_reply_checks_growth_cap_and_submit(self) -> None:
+        heights = [32.0, 72.0, 92.0]
+        typed: list[str] = []
+        stage = {"idx": 0}
+
+        def status_for(h: float) -> dict:
+            return {
+                "notifications": [{
+                    "s": "zone:notification-area",
+                    "key": "gesture-card-reply",
+                    "actions": [{"rect": {"x": 10.0, "y": 100.0, "w": 80.0, "h": 30.0}}],
+                    "reply_field": {"x": 10.0, "y": 138.0, "w": 320.0, "h": h},
+                }]
+            }
+
+        run = mock.MagicMock()
+        run.type.side_effect = lambda s: (typed.append(s), stage.__setitem__("idx", min(2, stage["idx"] + (1 if len(typed) >= 2 else 0))))
+        run.inputs.return_value = []
+        run.expect.side_effect = lambda _name, pred: (
+            status_for(heights[stage["idx"]])
+            if pred(status_for(heights[stage["idx"]]))
+            else (_ for _ in ()).throw(g.ScenarioFailed(_name, {}))
+        )
+        with mock.patch.object(g, "open_card"), mock.patch.object(g, "take_card_answer") as take:
+            g.scenario_card_reply(run)
+        self.assertEqual(len(typed), 3)
+        take.assert_called_once_with(run, "gesture-card-reply", "use-database", reply_text="".join(typed))
+        run.key.assert_called_once_with("Return")
+
+
 if __name__ == "__main__":
     unittest.main()

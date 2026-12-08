@@ -211,6 +211,7 @@ impl WindowedRuntimeState {
             drag_handle_hover_state: Arc::new(StdMutex::new(None)),
             cursor_left_window: false,
             composer_visual_layout: Arc::new(StdMutex::new(None)),
+            notification_reply_visual_layout: Arc::new(StdMutex::new(None)),
             portal_projection_driver: crate::portal::PortalDriver::new(portals),
             capture_inbox: crate::operator::screenshot::CaptureInbox::detached(),
             pending_keyboard_events: VecDeque::new(),
@@ -996,6 +997,8 @@ impl HeadlessEventLoopHarness {
         compositor.tile_close_hover_state = Arc::clone(&self.app.state.tile_close_hover_state);
         compositor.drag_handle_hover_state = Arc::clone(&self.app.state.drag_handle_hover_state);
         compositor.composer_visual_layout = Arc::clone(&self.app.state.composer_visual_layout);
+        compositor.notification_reply_visual_layout =
+            Arc::clone(&self.app.state.notification_reply_visual_layout);
         self.offscreen_tokens_seen = self.app.state.tokens_seen;
         self.offscreen = Some((compositor, runtime.surface));
         Ok(())
@@ -1116,6 +1119,7 @@ impl HeadlessEventLoopHarness {
                 width as f32,
                 height as f32,
                 &std::collections::HashMap::new(),
+                Some(&self.app.state.notification_reply_visual_layout),
             );
             scene.expire_dock_roster_done();
             scene.reconcile_dock_roster_collapse(true);
@@ -6601,6 +6605,222 @@ mod tests {
                 text: "use the staging DB漢!".into(),
             }
         );
+    }
+
+    #[test]
+    fn notification_reply_wrap_wheel_pointer_drag_cursor_ime_and_safe_mode() {
+        use std::sync::atomic::Ordering;
+        use tze_hud_input::keyboard::{KeyboardModifiers, RawKeyDownEvent};
+        use tze_hud_input::{PortalCursor, WheelStep};
+        use winit::event::Ime;
+
+        // REQ-card-reply-wrap-004, 005, 006, 007, 008, 010.
+        let mut harness = approve_reject_notification_harness();
+        set_reply_action(&harness, None);
+        assert!(harness.tick());
+        let reply_of = |h: &HeadlessEventLoopHarness| h.scene().overlay.notification_reply.clone();
+        let scroll_of =
+            |h: &HeadlessEventLoopHarness| h.scene().overlay.notification_reply_scroll_row;
+        let preedit_of =
+            |h: &HeadlessEventLoopHarness| h.scene().overlay.notification_reply_preedit.clone();
+        let caret_of =
+            |h: &HeadlessEventLoopHarness| h.scene().overlay.notification_geometry[0].reply_caret;
+        let set_safe = |h: &HeadlessEventLoopHarness, on: bool| {
+            h.app.state.safe_mode_atomic.store(on, Ordering::Release);
+        };
+        harness
+            .app
+            .state
+            .answer_keyboard
+            .requested
+            .store(true, Ordering::Release);
+        harness.drain();
+        harness.type_text("1");
+        harness.drain();
+        assert!(harness.tick());
+
+        // Empty / whitespace-only Enter refuses submit.
+        harness.type_text("   ");
+        harness.press_named_key("Enter");
+        harness.drain();
+        assert!(take_action_ids(&harness).is_empty() && reply_of(&harness).is_some());
+
+        // Hover over ReplyField displays I-beam (PortalCursor::Text), not Pointer hand.
+        let field0 = harness.scene().overlay.notification_geometry[0]
+            .reply
+            .unwrap();
+        harness.move_pointer(field0.x + 12.0, field0.y + 12.0);
+        harness.drain();
+        assert_eq!(
+            harness.app.state.cursor_tracker.current(),
+            PortalCursor::Text
+        );
+
+        // Wheel over <=4 row field (and NaN delta) is a consumed no-op.
+        harness
+            .app
+            .enqueue_scroll_event(0.0, -2.0, WheelStep::Lines);
+        harness
+            .app
+            .enqueue_scroll_event(0.0, f32::NAN, WheelStep::Lines);
+        assert_eq!(scroll_of(&harness), None);
+
+        // Paste >4 rows (within 280-byte cap) via Ime::Commit normalizing \r\n to space.
+        harness.app.dispatch_key_down_event(&RawKeyDownEvent {
+            key_code: "KeyA".into(),
+            key: "a".into(),
+            modifiers: KeyboardModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            repeat: false,
+            timestamp_mono_us: MonoUs(1),
+        });
+        harness.press_named_key("Backspace");
+        harness.drain();
+        send_text_input_ime(
+            &mut harness,
+            Ime::Commit(format!("alpha\r\n{}", "WWWWW ".repeat(44))),
+            2,
+        );
+        harness.drain();
+        assert!(harness.tick());
+        let view = reply_of(&harness).unwrap();
+        assert!(!view.text.contains('\n') && !view.text.contains('\r'));
+        let snap = harness
+            .app
+            .state
+            .notification_reply_visual_layout
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(
+            snap.raw_layout.lines.len() >= 5
+                && snap.visible_rows == 4
+                && caret_of(&harness).is_some()
+        );
+
+        // Wheel scroll up bumps scene.version without moving caret; caret scrolls out of view.
+        let cursor_before = reply_of(&harness).unwrap().cursor_byte;
+        let ver_before = harness.scene().version;
+        let field = snap.field;
+        harness.move_pointer(field.x + 12.0, field.y + 12.0);
+        harness
+            .app
+            .enqueue_scroll_event(0.0, -10.0, WheelStep::Lines);
+        assert_eq!(scroll_of(&harness), Some(0));
+        assert!(harness.scene().version > ver_before);
+        assert_eq!(reply_of(&harness).unwrap().cursor_byte, cursor_before);
+        assert!(harness.tick());
+        assert!(caret_of(&harness).is_none());
+
+        // Immediate click after scroll uses fresh local ComposerInputBoxGeometry (row 1, zero lag),
+        // and padding-inset click clamps to visible row without jumping to clipped row.
+        harness.app.enqueue_scroll_event(0.0, 1.0, WheelStep::Lines);
+        assert_eq!(scroll_of(&harness), Some(1));
+        harness.click(field.x + snap.content_inset_px + 2.0, field.y + 1.0);
+        assert_eq!(
+            snap.raw_layout
+                .line_of(reply_of(&harness).unwrap().cursor_byte),
+            Some(1)
+        );
+
+        // Edge-drag scroll above field top steps scroll_row down by 1; wheel away + key snaps back.
+        let x4 = field.x + snap.content_inset_px + 4.0;
+        harness.pointer_down(x4, field.y + snap.content_inset_px + 4.0);
+        harness.move_pointer(x4, field.y - 10.0);
+        assert_eq!(scroll_of(&harness), Some(0));
+        harness.pointer_up(x4, field.y - 10.0);
+        harness.move_pointer(field.x + 12.0, field.y + 12.0);
+        harness
+            .app
+            .enqueue_scroll_event(0.0, 10.0, WheelStep::Lines);
+        assert!(scroll_of(&harness).unwrap() > 0);
+        harness.press_named_key("ArrowLeft");
+        harness.drain();
+        assert_eq!(scroll_of(&harness), Some(0));
+
+        // Multi-row drag selection across rows 1 -> 3, then typing replaces selection.
+        let r1_y = field.y + snap.content_inset_px + 4.0;
+        let r3_y = field.y + snap.content_inset_px + 2.0 * snap.line_height + 4.0;
+        harness.pointer_down(field.x + snap.content_inset_px + 2.0, r1_y);
+        harness.move_pointer(field.x + snap.content_inset_px + 20.0, r3_y);
+        harness.pointer_up(field.x + snap.content_inset_px + 20.0, r3_y);
+        let dragged = reply_of(&harness).unwrap();
+        assert!(dragged.cursor_byte > dragged.selection_anchor);
+        let expected_len =
+            dragged.text.len() - (dragged.cursor_byte - dragged.selection_anchor) + 1;
+        harness.type_text("Z");
+        harness.drain();
+        assert_eq!(reply_of(&harness).unwrap().text.len(), expected_len);
+
+        // IME Preedit bumps scene.version, updates preedit + wrapped reply_caret; Ime::Disabled clears.
+        let ver_pre = harness.scene().version;
+        let pre = "あいうえお".repeat(4);
+        send_text_input_ime(
+            &mut harness,
+            Ime::Preedit(pre.clone(), Some((pre.len(), pre.len()))),
+            3,
+        );
+        assert!(harness.scene().version > ver_pre);
+        assert_eq!(preedit_of(&harness), Some((pre, Some((60, 60)))));
+        assert!(harness.tick() && caret_of(&harness).is_some());
+        send_text_input_ime(&mut harness, Ime::Disabled, 4);
+        assert_eq!(preedit_of(&harness), None);
+
+        // Safe mode suspends wheel, clicks, edits, and IME preedit; engaging it clears active preedit/drag.
+        let (scroll_saved, draft_saved) = (scroll_of(&harness), reply_of(&harness).unwrap());
+        send_text_input_ime(&mut harness, Ime::Preedit("仮".into(), Some((3, 3))), 5);
+        assert!(preedit_of(&harness).is_some());
+        set_safe(&harness, true);
+        harness.app.sync_notification_reply();
+        assert!(preedit_of(&harness).is_none() && !harness.app.state.notification_reply.composing);
+        send_text_input_ime(&mut harness, Ime::Preedit("禁止".into(), Some((6, 6))), 6);
+        assert_eq!(preedit_of(&harness), None);
+        send_text_input_ime(&mut harness, Ime::Commit("禁止".into()), 7);
+        harness
+            .app
+            .enqueue_scroll_event(0.0, -5.0, WheelStep::Lines);
+        harness.click(field.x + 15.0, r1_y);
+        harness.type_text("blocked");
+        harness.drain();
+        assert_eq!(scroll_of(&harness), scroll_saved);
+        assert_eq!(reply_of(&harness).unwrap().text, draft_saved.text);
+        set_safe(&harness, false);
+
+        // 400-byte UTF-8 paste truncates cleanly <= 280 bytes with at_capacity == true.
+        send_text_input_ime(&mut harness, Ime::Commit("é".repeat(200)), 8);
+        harness.drain();
+        let capped = reply_of(&harness).unwrap();
+        assert!(
+            capped.text.len() <= tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES && capped.at_capacity
+        );
+
+        // Blur clears pointer_drag_anchor immediately even if sync_notification_reply misses the lock.
+        assert!(harness.tick());
+        harness.pointer_down(field.x + snap.content_inset_px + 2.0, r1_y);
+        assert!(
+            harness
+                .app
+                .state
+                .notification_reply
+                .pointer_drag_anchor
+                .is_some()
+        );
+        {
+            let shared = Arc::clone(&harness.app.state.shared_state);
+            let _held = shared.try_lock().unwrap();
+            assert!(!harness.app.blur_notification_reply());
+            assert!(
+                harness
+                    .app
+                    .state
+                    .notification_reply
+                    .pointer_drag_anchor
+                    .is_none()
+            );
+        }
     }
 
     #[test]

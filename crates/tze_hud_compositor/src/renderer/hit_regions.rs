@@ -194,6 +194,7 @@ impl Compositor {
             sh,
             &self.token_map,
             &self.notification_layouts,
+            Some(&self.notification_reply_visual_layout),
         );
         let now = self
             .last_animation_frame_at
@@ -370,6 +371,7 @@ pub fn populate_notification_hit_regions(
         sh,
         token_map,
         &Default::default(),
+        None,
     )
 }
 
@@ -381,8 +383,17 @@ pub fn populate_notification_hit_regions_on(
     sw: f32,
     sh: f32,
     token_map: &HashMap<String, String>,
+    reply_layout: Option<&super::notification_reply::NotificationReplyVisualLayoutHandle>,
 ) -> u32 {
-    populate_notification_hit_regions_in(scene, layout, sw, sh, token_map, &Default::default())
+    populate_notification_hit_regions_in(
+        scene,
+        layout,
+        sw,
+        sh,
+        token_map,
+        &Default::default(),
+        reply_layout,
+    )
 }
 
 /// [`populate_notification_hit_regions`] with zones resolved through a
@@ -394,12 +405,14 @@ fn populate_notification_hit_regions_in(
     sh: f32,
     token_map: &HashMap<String, String>,
     layouts: &std::cell::RefCell<super::notification_layout::NotificationLayoutCache>,
+    reply_layout_out: Option<&super::notification_reply::NotificationReplyVisualLayoutHandle>,
 ) -> u32 {
     layouts.borrow_mut().retain(scene);
     scene.prune_notification_feedback();
     scene.overlay.zone_hit_regions.clear();
     scene.overlay.notification_geometry.clear();
     let mut tab_order: u32 = 0;
+    let mut published_reply_layout = None;
 
     // Sort zone names for deterministic tab-order assignment across frames.
     // HashMap iteration order is nondeterministic; sorting ensures keyboard
@@ -454,17 +467,18 @@ fn populate_notification_hit_regions_in(
             sw,
             sh,
         );
-        let layout = Compositor::zone_slot_layout_with_tokens(
+        let usable_h = (super::stack_display_bottom_in(layout, stack, sh) - zy).max(1.0);
+        let slot_layout = Compositor::zone_slot_layout_with_tokens(
             &zone_tokens,
             scene,
             zone_name,
             publishes,
             policy,
-            (zw, zh),
+            (zw, zh, usable_h),
             layouts,
         );
 
-        for (pub_idx, card) in layout.iter_visible(Rect::new(zx, zy, zw, zh)) {
+        for (pub_idx, card) in slot_layout.iter_visible(Rect::new(zx, zy, zw, zh)) {
             let record = &publishes[pub_idx];
             let n_payload = match &record.content {
                 ZoneContent::Notification(n) => n,
@@ -492,23 +506,38 @@ fn populate_notification_hit_regions_in(
             let action_layout = layouts
                 .borrow_mut()
                 .resolve(&zone_tokens, zone_name, record, policy, card.width)
-                .with_reply(scene, record, &zone_tokens);
+                .with_reply_height(
+                    scene,
+                    record,
+                    slot_layout.reply_height(record.publication_id),
+                );
             let action_rects = action_layout.bounds(card.x, card.y, card.width, card.height);
             let reply = action_layout.reply_bounds(card, &action_rects);
-            let reply_caret =
-                reply
-                    .zip(scene.overlay.notification_reply.as_ref())
-                    .map(|(field, draft)| {
-                        let style = super::notification_reply::reply_style(&zone_tokens);
-                        super::notification_reply::line_geometry(
-                            &mut layouts.borrow_mut(),
-                            field,
-                            draft,
-                            &style,
+            let reply_caret = reply
+                .zip(scene.overlay.notification_reply.as_ref())
+                .and_then(|(field, draft)| {
+                    let mut cache = layouts.borrow_mut();
+                    let (r_style, geom) = super::notification_reply::resolve_reply_geometry(
+                        &mut cache,
+                        scene,
+                        zone_name,
+                        &zone_tokens,
+                        policy,
+                        field,
+                        draft,
+                    );
+                    if reply_layout_out.is_some() {
+                        published_reply_layout = Some(super::notification_reply::layout_snapshot(
+                            &mut cache,
                             &zone_tokens,
-                        )
-                        .caret
-                    });
+                            draft,
+                            field,
+                            &r_style,
+                            &geom,
+                        ));
+                    }
+                    geom.caret
+                });
             let choice = scene
                 .overlay
                 .notification_choices
@@ -617,6 +646,11 @@ fn populate_notification_hit_regions_in(
                 }
             }
         }
+    }
+    if let Some(handle) = reply_layout_out
+        && let Ok(mut guard) = handle.lock()
+    {
+        *guard = published_reply_layout;
     }
     // A zone split across displays tabs through its cards in the one stack
     // order its cards would draw in on a single display, crossing windows.

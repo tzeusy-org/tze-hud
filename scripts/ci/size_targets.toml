@@ -133,6 +133,33 @@ target = "ui_and_shell"
 rust = 1509
 rust_test = 2303
 
+# hud-ljhku.18 notification reply typography parity + multi-row wrap, scroll,
+# mouse drag, and IME: measured growth against origin/main 62b39b3a is
+# core +33 rust (owner-amended 2026-12-08T01:01Z; +0 rust_test), render +341
+# rust (owner-amended 2026-12-08T01:01Z) / +320 rust_test (<= +320), and
+# ui_and_shell +444 rust (owner-amended 2026-12-08T01:01Z) / +339 rust_test
+# (<= +380), with T7 0 and integration 0. Each permanent allowance pins
+# effective == landed_current (zero spare headroom).
+[[allowances]]
+feature = "hud-ljhku.18"
+approval = "hud-ljhku.18 spec owner-signed Choice A 2026-12-07T16:48Z (tze-hud-2026-12-07-specs) + owner chat sign-off 2026-12-08T01:01Z amending core rust to +33 (pinned 6,041 against 62b39b3a)"
+target = "core"
+rust = 6041
+
+[[allowances]]
+feature = "hud-ljhku.18"
+approval = "hud-ljhku.18 spec owner-signed Choice A 2026-12-07T16:48Z (tze-hud-2026-12-07-specs; render rust_test <= +320) + owner chat sign-off 2026-12-08T01:01Z amending render rust to +341"
+target = "render"
+rust = 341
+rust_test = 320
+
+[[allowances]]
+feature = "hud-ljhku.18"
+approval = "hud-ljhku.18 spec owner-signed Choice A 2026-12-07T16:48Z (tze-hud-2026-12-07-specs; ui_and_shell rust_test <= +380) + owner chat sign-off 2026-12-08T01:01Z amending ui_and_shell rust to +444"
+target = "ui_and_shell"
+rust = 444
+rust_test = 339
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

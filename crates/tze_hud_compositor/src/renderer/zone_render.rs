@@ -155,7 +155,8 @@ impl Compositor {
                 ContentionPolicy::Stack { .. } => {
                     // Slot geometry is computed once by zone_slot_layout and shared
                     // with collect_text_items / collect_all_rounded_rect_cmds.
-                    let layout = self.zone_slot_layout(scene, zone_name, publishes, policy, h, w);
+                    let layout =
+                        self.zone_slot_layout_for_stack(scene, &stack, policy, (y, w, h), sh);
 
                     for (pub_idx, card) in layout.iter_visible(Rect::new(x, y, w, h)) {
                         let record = &publishes[pub_idx];
@@ -620,13 +621,37 @@ impl Compositor {
                 if let Some(reply) = &scene.overlay.notification_reply
                     && reply.publication_id == record.publication_id
                 {
-                    let style = super::notification_reply::reply_style(&tokens);
-                    cache.reply_line(
+                    let card_style =
+                        NotificationStyle::for_zone(name, &tokens, &zone.rendering_policy);
+                    let r_style = super::notification_reply::reply_style(
+                        name,
                         &tokens,
-                        &reply.text,
-                        style.font_size_px,
+                        &zone.rendering_policy,
+                    );
+                    let clip_w = ((width - 2.0 * card_style.padding_h).max(1.0)
+                        - 2.0 * r_style.chrome.content_inset_px)
+                        .max(1.0);
+                    let (displayed_text, _, _, preedit_range) =
+                        super::notification_reply::displayed_reply(
+                            reply,
+                            scene.overlay.notification_reply_preedit.as_ref(),
+                        );
+                    cache.reply_layout(
+                        &tokens,
+                        &displayed_text,
+                        clip_w,
+                        &r_style,
                         Some(rasterizer.font_system_mut()),
                     );
+                    if preedit_range.is_some() {
+                        cache.reply_layout(
+                            &tokens,
+                            &reply.text,
+                            clip_w,
+                            &r_style,
+                            Some(rasterizer.font_system_mut()),
+                        );
+                    }
                 }
             }
         }
@@ -639,12 +664,34 @@ impl Compositor {
         record: &ZonePublishRecord,
         policy: &RenderingPolicy,
         width: f32,
+        reply_height: Option<f32>,
     ) -> super::notification_layout::NotificationActionLayout {
         let tokens = self.zone_tokens(zone);
         self.notification_layouts
             .borrow_mut()
             .resolve(tokens, zone, record, policy, width)
-            .with_reply(scene, record, tokens)
+            .with_reply_height(scene, record, reply_height)
+    }
+
+    pub(super) fn zone_slot_layout_for_stack(
+        &self,
+        scene: &SceneGraph,
+        stack: &super::ZoneStack<'_>,
+        policy: &RenderingPolicy,
+        (y, w, h): (f32, f32, f32),
+        sh: f32,
+    ) -> super::ZoneSlotLayout {
+        let usable_h =
+            (super::stack_display_bottom_in(&self.display_layout, stack, sh) - y).max(1.0);
+        Self::zone_slot_layout_with_tokens(
+            self.zone_tokens(stack.name),
+            scene,
+            stack.name,
+            &stack.publishes,
+            policy,
+            (w, h, usable_h),
+            &self.notification_layouts,
+        )
     }
 
     /// Compute the [`ZoneSlotLayout`] for a Stack zone.
@@ -676,7 +723,7 @@ impl Compositor {
             zone_name,
             publishes,
             policy,
-            (zw, zh),
+            (zw, zh, scene.display_area.height.max(zh)),
             &self.notification_layouts,
         )
     }
@@ -708,12 +755,12 @@ impl Compositor {
         zone_name: &str,
         publishes: &[ZonePublishRecord],
         policy: &RenderingPolicy,
-        size: (f32, f32),
+        size: (f32, f32, f32),
         layouts: &std::cell::RefCell<super::notification_layout::NotificationLayoutCache>,
     ) -> super::ZoneSlotLayout {
-        let (zw, zh) = size;
+        let (zw, zh, usable_zone_h) = size;
+        let usable_zone_h = usable_zone_h.max(1.0);
         let ordered_indices = Self::stack_order(scene, zone_name, publishes);
-
         let ordered_refs: Vec<&ZonePublishRecord> =
             ordered_indices.iter().map(|&i| &publishes[i]).collect();
         // Every notification (card or banner) sizes from its style; other
@@ -721,28 +768,66 @@ impl Compositor {
         let style = NotificationStyle::for_zone(zone_name, token_map, policy);
         let scale = tze_hud_config::tokens::px_scale(token_map);
         let card_w = (zw - 2.0 * style.margin).max(1.0);
-        let slot_heights: Vec<f32> = ordered_refs
-            .iter()
-            .map(|record| match &record.content {
+        let mut slot_heights = Vec::with_capacity(ordered_refs.len());
+        let mut slot_offsets = Vec::with_capacity(ordered_refs.len());
+        let mut reply_field = None;
+        let mut acc = style.margin;
+        for record in &ordered_refs {
+            slot_offsets.push(acc);
+            let slot_h = match &record.content {
                 ZoneContent::Notification(n) => {
-                    style.text_block_height(!n.title.is_empty())
+                    let actions = layouts
+                        .borrow_mut()
+                        .resolve(token_map, zone_name, record, policy, card_w);
+                    let base_card_h = style.text_block_height(!n.title.is_empty())
                         + style.caption_height(record.caption.as_deref())
                         + style.progress_reserve(n)
-                        + layouts
+                        + actions.reserve();
+                    if let Some(reply) = scene.overlay.notification_reply.as_ref().filter(|r| {
+                        r.publication_id == record.publication_id
+                            && r.action_index < actions.heights.len()
+                    }) {
+                        let r_style =
+                            super::notification_reply::reply_style(zone_name, token_map, policy);
+                        let line_h = r_style.text.line_height.max(1.0);
+                        let inset = r_style.chrome.content_inset_px;
+                        let clip_w =
+                            ((card_w - 2.0 * actions.inset).max(1.0) - 2.0 * inset).max(1.0);
+                        let (displayed_text, _, _, _) = super::notification_reply::displayed_reply(
+                            reply,
+                            scene.overlay.notification_reply_preedit.as_ref(),
+                        );
+                        let total_rows = layouts
                             .borrow_mut()
-                            .resolve(token_map, zone_name, record, policy, card_w)
-                            .with_reply(scene, record, token_map)
-                            .reserve()
+                            .reply_layout(token_map, &displayed_text, clip_w, &r_style, None)
+                            .lines
+                            .len()
+                            .max(1);
+                        let max_rows =
+                            super::notification_reply::NOTIFICATION_REPLY_MAX_VISIBLE_ROWS;
+                        let avail = (usable_zone_h - acc).max(0.0);
+                        let min_card_h = actions.inset_bottom
+                            + actions.rows_height()
+                            + actions.gap
+                            + line_h
+                            + 2.0 * inset;
+                        let fit = ((avail - base_card_h - actions.gap - 2.0 * inset) / line_h)
+                            .floor()
+                            .clamp(1.0, max_rows as f32) as usize;
+                        let visible_rows = total_rows.clamp(1, max_rows).min(fit).max(1);
+                        let field_h = visible_rows as f32 * line_h + 2.0 * inset;
+                        reply_field = Some((record.publication_id, visible_rows, field_h));
+                        (base_card_h + actions.gap + field_h)
+                            .min(avail.max(min_card_h))
+                            .min(usable_zone_h)
+                    } else {
+                        base_card_h
+                    }
                 }
                 _ => Self::stack_slot_height(policy, scale),
-            })
-            .collect();
-        // Cards are separated by a token gap so consecutive cards never
-        // touch; alert banners start and stack `space.alert.margin` apart and
-        // the zone grows to the last one.
-        let mut slot_offsets = Self::slot_offsets(&slot_heights, style.stack_gap);
-        for offset in &mut slot_offsets {
-            *offset += style.margin;
+            };
+            slot_heights.push(slot_h);
+            acc += slot_h + style.stack_gap;
         }
         let effective_h = if is_alert_banner_zone(zone_name) {
             slot_offsets
@@ -760,7 +845,7 @@ impl Compositor {
                         .position(|record| record.publication_id == reply.publication_id)
                 })
                 .map_or(0.0, |index| slot_offsets[index] + slot_heights[index]);
-            zh.max(open_field_bottom)
+            zh.max(open_field_bottom).min(usable_zone_h)
         };
 
         super::ZoneSlotLayout {
@@ -769,22 +854,8 @@ impl Compositor {
             slot_offsets,
             inset: style.margin,
             effective_h,
+            reply_field,
         }
-    }
-
-    /// Compute the cumulative slot y-offsets from a list of per-slot heights.
-    ///
-    /// Returns a `Vec<f32>` of length `heights.len()`, where `offsets[i]` is the
-    /// sum of all `heights[0..i]` plus `gap` between each pair (i.e. the
-    /// y-start of slot `i` relative to the zone origin).
-    fn slot_offsets(heights: &[f32], gap: f32) -> Vec<f32> {
-        let mut offsets = Vec::with_capacity(heights.len());
-        let mut acc = 0.0_f32;
-        for &h in heights {
-            offsets.push(acc);
-            acc += h + gap;
-        }
-        offsets
     }
 
     /// Resolve a zone's geometry policy to pixel bounds (x, y, w, h).

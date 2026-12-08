@@ -3292,6 +3292,7 @@ impl WinitApp {
         // leaving `&mut self` free for the post-lock work below. This counter is
         // the confirmation lever: after the lock-scope fix it must hold at 0
         // during a live drag.
+        let mut reply_focus_point: Option<(f32, f32)> = None;
         if let Some(state) = if needs_guaranteed_feedback {
             spin_acquire_recording(
                 &self.state.shared_state,
@@ -3483,6 +3484,18 @@ impl WinitApp {
                 } else if pointer_event.kind == PointerEventKind::Up {
                     self.state.composer_pointer_drag_anchor = None;
                 }
+                let safe_mode = self
+                    .state
+                    .safe_mode_atomic
+                    .load(std::sync::atomic::Ordering::Acquire);
+                reply_focus_point = self.state.notification_reply.route_pointer(
+                    &mut scene,
+                    &self.state.notification_reply_visual_layout,
+                    safe_mode,
+                    &pointer_event,
+                    &result.hit,
+                    shift,
+                );
 
                 // ── Portal OUTPUT reading (hud-ljhku.2) ──────────────────────
                 // Links open on a release within the drag threshold; a drag or
@@ -3513,10 +3526,11 @@ impl WinitApp {
                     .or(over_output)
                     .map(|tile| reader.cursor(tile))
                     .or_else(|| {
-                        matches!(result.hit, HitResult::NodeHit { node_id, .. }
+                        (matches!(result.hit, HitResult::NodeHit { node_id, .. }
                             if scene.nodes.get(&node_id).is_some_and(|node|
                                 matches!(&node.data, tze_hud_scene::NodeData::HitRegion(hit)
                                     if hit.accepts_composer_input)))
+                            || self.notification_reply_text_cursor(&result.hit))
                         .then_some(tze_hud_input::PortalCursor::Text)
                     });
 
@@ -3944,6 +3958,9 @@ impl WinitApp {
         if take_text_focus {
             self.take_overlay_text_focus();
         }
+        if let Some((x, y)) = reply_focus_point {
+            self.focus_native_window_at(x, y);
+        }
         for outcome in pending_notification_outcomes {
             let foreground = notification.and_then(|observed| observed.foreground);
             self.deliver_notification_activation(outcome, GoToOrigin::Pointer(foreground));
@@ -4180,7 +4197,7 @@ impl WinitApp {
         for scroll in later {
             retain_scroll(&mut self.state.pending_scroll, scroll);
         }
-        for retained in self.state.pending_scroll.drain(..) {
+        for retained in std::mem::take(&mut self.state.pending_scroll) {
             if let Some(target) = retained.reveal {
                 if let Some(panel) = scene
                     .overlay
@@ -4194,6 +4211,23 @@ impl WinitApp {
                     );
                     super::notification_reveal::scroll_panel(&mut scene, dy);
                 }
+                continue;
+            }
+            if scene.overlay.zone_hit_regions.iter().any(|r| {
+                r.kind == ZoneInteractionKind::ReplyField
+                    && r.bounds.contains_point(retained.x, retained.y)
+            }) {
+                let safe_mode = self
+                    .state
+                    .safe_mode_atomic
+                    .load(std::sync::atomic::Ordering::Acquire);
+                self.state.notification_reply.handle_wheel(
+                    &mut scene,
+                    &self.state.notification_reply_visual_layout,
+                    safe_mode,
+                    retained.delta_y,
+                    retained.step,
+                );
                 continue;
             }
             self.state.input_processor.process_wheel_event(
