@@ -4516,6 +4516,11 @@ impl WinitApp {
             if !cards.is_empty() {
                 self.go_to_presented(cards);
             }
+            if primary_presented || secondary_presented {
+                // Re-anchor the portal composer IME area once the presented frame has
+                // published its fresh visual layout (e.g. immediately after Shift+Enter).
+                self.update_composer_ime_cursor_area();
+            }
             self.state.deferred_present |= !deferred.is_empty();
             for availability in deferred {
                 self.defer_present_until_available(availability);

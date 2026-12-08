@@ -1027,6 +1027,86 @@ mod tests {
     }
 
     #[test]
+    fn ime_anchor_follows_trailing_newline_empty_rows() {
+        let layout_one_nl = tze_hud_input::ComposerVisualLayout {
+            lines: vec![
+                tze_hud_input::ComposerVisualLine {
+                    start_byte: 0,
+                    end_byte: 5,
+                    glyph_x: vec![(0, 0.0), (5, 42.0)],
+                },
+                tze_hud_input::ComposerVisualLine {
+                    start_byte: 6,
+                    end_byte: 6,
+                    glyph_x: vec![(6, 0.0)],
+                },
+            ],
+            text_len: 6,
+            input_box: Some(tze_hud_input::ComposerInputBoxGeometry {
+                box_top: 100.0,
+                box_height: 52.0,
+                row0_top: 106.0,
+                line_height: 20.0,
+                first_visible_row: 0,
+                visible_rows: 2,
+            }),
+            h_scroll_px: 0.0,
+        };
+        let a_row0 =
+            composer_ime_caret_anchor(10.0, 20.0, 300.0, 160.0, 6.0, Some(&layout_one_nl), 5);
+        assert_eq!(
+            a_row0,
+            ImeCaretAnchor {
+                x: 58.0,
+                y: 126.0,
+                height: 20.0
+            }
+        );
+        let a_row1 =
+            composer_ime_caret_anchor(10.0, 20.0, 300.0, 160.0, 6.0, Some(&layout_one_nl), 6);
+        assert_eq!(
+            a_row1,
+            ImeCaretAnchor {
+                x: 16.0,
+                y: 146.0,
+                height: 20.0
+            }
+        );
+
+        let layout_two_nl = tze_hud_input::ComposerVisualLayout {
+            lines: vec![
+                layout_one_nl.lines[0].clone(),
+                layout_one_nl.lines[1].clone(),
+                tze_hud_input::ComposerVisualLine {
+                    start_byte: 7,
+                    end_byte: 7,
+                    glyph_x: vec![(7, 0.0)],
+                },
+            ],
+            text_len: 7,
+            input_box: Some(tze_hud_input::ComposerInputBoxGeometry {
+                box_top: 80.0,
+                box_height: 72.0,
+                row0_top: 86.0,
+                line_height: 20.0,
+                first_visible_row: 0,
+                visible_rows: 3,
+            }),
+            h_scroll_px: 0.0,
+        };
+        let a_row2 =
+            composer_ime_caret_anchor(10.0, 20.0, 300.0, 160.0, 6.0, Some(&layout_two_nl), 7);
+        assert_eq!(
+            a_row2,
+            ImeCaretAnchor {
+                x: 16.0,
+                y: 146.0,
+                height: 20.0
+            }
+        );
+    }
+
+    #[test]
     fn hover_tracker_region_resolves_from_widget_geometry() {
         let mut scene = SceneGraph::new(1920.0, 1080.0);
         let tab_id = scene.create_tab("Main", 0).expect("create tab");

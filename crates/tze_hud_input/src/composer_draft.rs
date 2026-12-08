@@ -241,17 +241,25 @@ impl ComposerVisualLayout {
     /// Index of the visual row containing raw byte `cursor`. At a soft-wrap
     /// boundary (`cursor == end_of_row_i == start_of_row_{i+1}`) the caret has
     /// affinity to the LATER row (standard editor behavior: it renders at the
-    /// next row's start). Returns `None` when there are no rows.
+    /// next row's start). At a hard-newline boundary (`next.start_byte >
+    /// line.end_byte`) or an empty row (`start_byte == end_byte`), `cursor ==
+    /// line.end_byte` belongs to that row. Returns `None` when there are no rows.
     pub fn line_of(&self, cursor: usize) -> Option<usize> {
         if self.lines.is_empty() {
             return None;
         }
         for (i, line) in self.lines.iter().enumerate() {
-            if cursor >= line.start_byte && cursor < line.end_byte {
+            let soft_wrapped = self
+                .lines
+                .get(i + 1)
+                .is_some_and(|next| next.start_byte == line.end_byte);
+            if cursor >= line.start_byte
+                && (cursor < line.end_byte || (!soft_wrapped && cursor == line.end_byte))
+            {
                 return Some(i);
             }
         }
-        // cursor at (or past) the last row's end.
+        // cursor past the last row's end.
         Some(self.lines.len() - 1)
     }
 

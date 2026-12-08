@@ -573,6 +573,17 @@ pub(crate) fn measure_wrapped_editor_layout(
             break;
         }
     }
+    if wrap_width.is_some()
+        && text.ends_with('\n')
+        && lines.last().is_none_or(|l| l.start_byte < text.len())
+    {
+        let end = text.len();
+        lines.push(tze_hud_input::ComposerVisualLine {
+            start_byte: end,
+            end_byte: end,
+            glyph_x: vec![(end, 0.0)],
+        });
+    }
     if lines.is_empty() {
         let end = if wrap_width.is_none() { text.len() } else { 0 };
         lines.push(tze_hud_input::ComposerVisualLine {
@@ -1090,76 +1101,6 @@ impl TextRasterizer {
             font_size_px,
             line_height_multiplier,
         )
-    }
-
-    /// Measure a composer draft under WORD WRAP for the multi-line profile.
-    ///
-    /// Shapes `text` wrapped to `wrap_width` (the composer's interior width) with
-    /// the sans-serif composer font and returns `(total_lines, caret_line)`:
-    /// - `total_lines` — number of wrapped visual lines (≥ 1, even for empty text).
-    /// - `caret_line`  — zero-based wrapped-line index the caret at `caret_byte`
-    ///   sits on (the line of the first glyph whose logical start is ≥ the caret
-    ///   byte; the last line when the caret is at or past the end).
-    ///
-    /// `caret_byte` is snapped down to a valid UTF-8 boundary, so agent-provided
-    /// offsets never panic. `text` is the RAW draft text: the caret is
-    /// a chrome-layer quad now, not an inserted glyph, so the rendered text is
-    /// always the raw draft and this measures the same string — the box sizing and
-    /// the render never disagree, and a zero-width caret at a wrap boundary clips
-    /// harmlessly (no glyph to clip).
-    ///
-    /// Same wrap parameters as the render path (`bounds_width = wrap_width`,
-    /// [`WRAPPED_TEXT_WRAP`]), so the line counts agree — including the
-    /// break-anywhere fallback that keeps an over-long unbreakable token on
-    /// multiple in-box lines instead of one clipped line. Runs once
-    /// per frame only while a multi-line composer is active — off the transcript
-    /// hot path.
-    pub(crate) fn measure_composer_wrapped(
-        &mut self,
-        text: &str,
-        caret_byte: usize,
-        wrap_width: f32,
-        font_size_px: f32,
-        line_height_multiplier: f32,
-    ) -> (usize, usize) {
-        // Snap the caret offset to a char boundary at or below the requested byte.
-        let mut caret = caret_byte.min(text.len());
-        while caret > 0 && !text.is_char_boundary(caret) {
-            caret -= 1;
-        }
-
-        let line_height = font_size_px * line_height_multiplier;
-        let mut buf = Buffer::new(
-            &mut self.font_system,
-            Metrics::new(font_size_px, line_height),
-        );
-        // Bounded width + break-anywhere word wrap → the same multi-line layout
-        // the render path produces (collect_composer_text_item sets
-        // bounds_width = wrap_width; build_and_shape_buffer uses the same
-        // WRAPPED_TEXT_WRAP), so an over-long unbreakable token wraps here exactly
-        // as it paints and the box height / caret line stay in sync.
-        buf.set_size(&mut self.font_system, Some(wrap_width.max(1.0)), None);
-        buf.set_wrap(&mut self.font_system, WRAPPED_TEXT_WRAP);
-        let base_attrs = Attrs::new().family(Family::SansSerif).weight(Weight(400));
-        buf.set_text(&mut self.font_system, text, base_attrs, Shaping::Advanced);
-        buf.shape_until_scroll(&mut self.font_system, false);
-
-        // Walk the visual lines in top-to-bottom order. `total_lines` is the run
-        // count; `caret_line` is the first run holding a glyph at/after the caret
-        // byte (defaults to the last line when the caret is past every glyph).
-        let mut total_lines = 0usize;
-        let mut caret_line = 0usize;
-        let mut found = false;
-        for (line_idx, run) in buf.layout_runs().enumerate() {
-            total_lines = line_idx + 1;
-            if !found {
-                caret_line = line_idx;
-                if run.glyphs.iter().any(|g| g.start >= caret) {
-                    found = true;
-                }
-            }
-        }
-        (total_lines.max(1), caret_line)
     }
 
     /// Mutable access to the rasterizer's `FontSystem` — the SAME font system the

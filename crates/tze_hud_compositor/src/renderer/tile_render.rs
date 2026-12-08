@@ -1465,17 +1465,21 @@ impl Compositor {
         }
 
         // ── Multi-line profile: wrap, grow upward, vscroll. ──
-        // Measure the RAW draft text: the caret is a chrome-layer
-        // quad now, not an inserted glyph, so the rendered text is always the raw
-        // draft and this measures the same string the render pass shapes — a
-        // zero-width caret at a wrap boundary clips harmlessly (no glyph there).
-        let (total_lines, caret_line) = tr.measure_composer_wrapped(
+        // Measure the RAW draft text once into the visual-line layout so
+        // box growth, vertical scroll, caret quad, soft-wrap Up/Down, and IME
+        // anchoring all share one single source of truth (including trailing '\n').
+        let mut visual_layout = tr.measure_composer_visual_layout(
             &text,
-            cursor_byte,
             window_width,
             font_size_px,
             line_height_multiplier,
         );
+        let mut caret = cursor_byte.min(text.len());
+        while caret > 0 && !text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        let total_lines = visual_layout.lines.len().max(1);
+        let caret_line = visual_layout.line_of(caret).unwrap_or(0);
         // Bound growth AND vertical scroll to what the composer REGION actually
         // fits, not just the `max_lines` token. A short composer pane
         // (e.g. the exemplar's top input strip, ~2 lines) would otherwise grow the
@@ -1500,17 +1504,6 @@ impl Compositor {
             total_lines: total_lines as f32,
             vscroll_px,
         };
-
-        // Publish the wrapped VISUAL-LINE layout for the input thread's soft-wrap
-        // vertical caret movement. Measured on the RAW draft (byte
-        // space the caret uses), same wrap width as the render, so the input layer
-        // maps caret byte ↔ visual row ↔ pixel x.
-        let mut visual_layout = tr.measure_composer_visual_layout(
-            &text,
-            window_width,
-            font_size_px,
-            line_height_multiplier,
-        );
 
         // Publish the RENDERED input-box vertical geometry alongside the rows so
         // the input layer's pointer hit-test maps pointer Y through the box the
