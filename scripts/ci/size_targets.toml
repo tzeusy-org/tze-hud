@@ -160,6 +160,18 @@ target = "ui_and_shell"
 rust = 444
 rust_test = 339
 
+# hud-ywji8.8 PostToolBatch reply/press/dismiss delivery lane + reply_hook +
+# waiter lease: measured growth against origin/main a41e60e0 is client_skills
+# +531 python (owner-amended 2026-12-08T11:39Z) and +28 markdown (<= +30), with
+# 0 Rust/integration/token-baseline changes. Each permanent allowance pins
+# effective == landed_current (zero spare headroom).
+[[allowances]]
+feature = "hud-ywji8.8"
+approval = "hud-ywji8.8 spec owner-signed Option B 2026-11-28T17:12:22Z (funnel-2026-11-29-sign-ywji8-8; markdown <= +30) + owner chat sign-off 2026-12-08T11:39Z amending client_skills python to +531"
+target = "client_skills"
+python = 531
+markdown = 28
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section
