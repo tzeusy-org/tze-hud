@@ -192,6 +192,23 @@ target = "ui_and_shell"
 rust = 152
 rust_test = 303
 
+# pkg:restyle-polish (hud-h51u7.8.13, .8.9, .8.8, .4.9, .4.8): measured growth
+# against origin/main f6bc7f42 is render +186 rust / +338 rust_test and app
+# +113 rust_test (pinned 588 above 1,000 target), with core 0, ui_and_shell 0,
+# T7 0, and integration 0. Each permanent allowance pins effective == landed_current.
+[[allowances]]
+feature = "pkg:restyle-polish (hud-h51u7.8.13/.8.9/.8.8/.4.9/.4.8)"
+approval = "owner chat sign-off 2026-12-08T14:20Z approving PR #1826 (pkg:restyle-polish) honest render +186/+338 and app +113 rust_test deltas"
+target = "render"
+rust = 186
+rust_test = 338
+
+[[allowances]]
+feature = "pkg:restyle-polish (hud-h51u7.8.13/.8.9/.8.8/.4.9/.4.8)"
+approval = "owner chat sign-off 2026-12-08T14:20Z approving PR #1826 (pkg:restyle-polish) honest render +186/+338 and app +113 rust_test deltas (pinned 588 against f6bc7f42)"
+target = "app"
+rust_test = 588
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section
