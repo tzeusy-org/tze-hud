@@ -5,3 +5,5 @@ Throwaway pull request used solely for live verification of `hud_pr.py` (`hold`,
 - Commit 1: initial head for green card and Review check.
 
 - Commit 1b: retry after hosted-runner apt mirror timeout on Install Mesa.
+
+- Commit 1c: retry after hosted-runner Ubuntu EC2 mirror stall on mesa-vulkan-drivers.
