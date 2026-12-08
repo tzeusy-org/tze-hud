@@ -1,7 +1,10 @@
 //! Safe-mode chrome overlay for the windowed frame path.
 //!
-//! While safe mode is active the runtime paints a full-surface dim plus a top
-//! banner bar above everything else, so the human can see the HUD is paused.
+//! `Compositor::safe_mode_overlay` mirrors the global pause flag (also read by
+//! `widgets.rs` to freeze countdown/elapsed clocks across every display).
+//! Visually, live frames dim only the open control panel's display via the
+//! panel's own scrim; `safe_mode_overlay_vertices` is emitted only on that
+//! panel display when panel chrome is omitted (such as `/admin/screenshot`).
 //! Colors and sizes come from `safe_mode.*` design tokens, falling back to
 //! their canonical defaults in `tze_hud_config`.
 
@@ -63,7 +66,8 @@ impl Compositor {
         std::mem::replace(&mut self.safe_mode_overlay, active) != active
     }
 
-    /// Overlay quads for the chrome pass; empty unless safe mode is active.
+    /// Overlay quads for the panel display when panel chrome is omitted (such
+    /// as `/admin/screenshot`); empty unless safe mode is active.
     pub(super) fn safe_mode_overlay_vertices(&self, sw: f32, sh: f32) -> Vec<RectVertex> {
         if !self.safe_mode_overlay {
             return Vec::new();

@@ -17,7 +17,7 @@ struct TargetView<'a> {
     text_items: Cow<'a, [TextItem]>,
     affordance_items: Cow<'a, [TextItem]>,
     affordance_rects: Cow<'a, [RoundedRectDrawCmd]>,
-    card_items: &'a [TextItem],
+    card_items: Cow<'a, [TextItem]>,
     drag_handle_vertices: Cow<'a, [RectVertex]>,
     drag_highlight_cmds: Cow<'a, [RoundedRectDrawCmd]>,
     focus_ring_vertices: Cow<'a, [RectVertex]>,
@@ -25,7 +25,7 @@ struct TargetView<'a> {
     context_menu_text: Cow<'a, [TextItem]>,
     safe_mode_vertices: Cow<'a, [RectVertex]>,
     system_card_vertices: &'a [RectVertex],
-    system_card_rounded_rects: &'a [RoundedRectDrawCmd],
+    system_card_rounded_rects: Cow<'a, [RoundedRectDrawCmd]>,
     panel_here: bool,
     widget_quads: [&'a [crate::widget::WidgetDrawQuad]; 2],
 }
@@ -105,8 +105,6 @@ pub struct WindowedFrameBuild {
     /// Precomputed drag-handle reset context-menu chrome vertices.
     context_menu_vertices: Vec<RectVertex>,
     context_menu_text: Vec<TextItem>,
-    /// Safe-mode overlay quads (empty unless safe mode is active).
-    safe_mode_vertices: Vec<RectVertex>,
     /// System card backdrop quads (empty unless a card is set), or the control
     /// panel scrim while the panel is open; the very last pass, above the
     /// safe-mode overlay.
@@ -702,13 +700,6 @@ impl Compositor {
 
         // ── Chrome context menu ─────────────────────────────────
         let (context_menu_vertices, context_menu_text) = self.collect_context_menu(scene, sw, sh);
-        // The open panel shows the paused state itself; its scrim replaces the
-        // safe-mode dim on the panel's display.
-        let safe_mode_vertices = if panel_on_primary {
-            Vec::new()
-        } else {
-            self.safe_mode_overlay_vertices(sw, sh)
-        };
         let system_card_vertices = self.final_chrome_vertices(sw, sh, panel_on_primary);
         let (system_card_rounded_rects, notice_shapes) =
             self.final_chrome_rounded_rects(sw, sh, panel_on_primary);
@@ -741,7 +732,6 @@ impl Compositor {
             focus_ring_vertices,
             context_menu_vertices,
             context_menu_text,
-            safe_mode_vertices,
             system_card_vertices,
             system_card_rounded_rects,
             notice_shapes,
@@ -919,17 +909,30 @@ impl Compositor {
     ) -> (wgpu::CommandEncoder, u64, bool) {
         let mut tv = self.target_view(build, target, display);
         if tv.panel_here && !include_panel {
-            tv.card_items = &[];
             tv.system_card_vertices = &[];
-            tv.system_card_rounded_rects = &[];
-            // Without the panel's scrim, show the paused state the usual way.
+            // Omit panel chrome while keeping any active primary system card
+            // above the panel display's safe-mode overlay.
+            if target.primary {
+                let (sw, sh) = (tv.width as f32, tv.height as f32);
+                let (rects, notice) = self.final_chrome_rounded_rects(sw, sh, false);
+                tv.system_card_rounded_rects = Cow::Owned(rects[notice..].to_vec());
+                let (items, notice_items) = self.final_chrome_text_items(sw, sh, false);
+                tv.card_items = Cow::Owned(items[notice_items..].to_vec());
+            } else {
+                tv.card_items = Cow::Borrowed(&[]);
+                tv.system_card_rounded_rects = Cow::Borrowed(&[]);
+            }
+            // Without the panel's scrim, show the paused state on this display.
             tv.safe_mode_vertices =
                 Cow::Owned(self.safe_mode_overlay_vertices(tv.width as f32, tv.height as f32));
         } else if !include_panel && target.primary {
             // Closed: its notice pill leads the final-chrome shapes and text;
             // the system card's stay. (Other displays draw neither.)
-            tv.system_card_rounded_rects = &tv.system_card_rounded_rects[build.notice_shapes..];
-            tv.card_items = &tv.card_items[build.encode_sources.notice_items..];
+            tv.system_card_rounded_rects =
+                Cow::Borrowed(&build.system_card_rounded_rects[build.notice_shapes..]);
+            tv.card_items = Cow::Borrowed(
+                &build.encode_sources.card_items[build.encode_sources.notice_items..],
+            );
         }
         let sw = tv.width as f32;
         let sh = tv.height as f32;
@@ -943,7 +946,7 @@ impl Compositor {
                 rr_content: tv.rr_content.into_owned(),
                 rr_post: tv.rr_post.into_owned(),
                 text_items: tv.text_items.into_owned(),
-                card_items: tv.card_items.to_vec(),
+                card_items: tv.card_items.into_owned(),
                 notice_items: 0,
                 affordance_items: tv.affordance_items.into_owned(),
                 affordance_rects: tv.affordance_rects.into_owned(),
@@ -999,7 +1002,7 @@ impl Compositor {
             &mut encoder,
             view,
             tv.system_card_vertices,
-            tv.system_card_rounded_rects,
+            tv.system_card_rounded_rects.as_ref(),
             &inputs,
             (sw, sh),
         );
@@ -1073,15 +1076,15 @@ impl Compositor {
                 text_items,
                 affordance_items: Cow::Borrowed(&build.encode_sources.affordance_items),
                 affordance_rects: Cow::Borrowed(&build.encode_sources.affordance_rects),
-                card_items: &build.encode_sources.card_items,
+                card_items: Cow::Borrowed(&build.encode_sources.card_items),
                 drag_handle_vertices: Cow::Borrowed(&build.drag_handle_vertices),
                 drag_highlight_cmds: Cow::Borrowed(&build.drag_highlight_cmds),
                 focus_ring_vertices: Cow::Borrowed(&build.focus_ring_vertices),
                 context_menu_vertices: Cow::Borrowed(&build.context_menu_vertices),
                 context_menu_text: Cow::Borrowed(&build.context_menu_text),
-                safe_mode_vertices: Cow::Borrowed(&build.safe_mode_vertices),
+                safe_mode_vertices: Cow::Borrowed(&[]),
                 system_card_vertices: &build.system_card_vertices,
-                system_card_rounded_rects: &build.system_card_rounded_rects,
+                system_card_rounded_rects: Cow::Borrowed(&build.system_card_rounded_rects),
                 panel_here: build.panel_on_primary,
                 widget_quads,
             };
@@ -1164,13 +1167,13 @@ impl Compositor {
             text_items: Cow::Owned(text_items),
             affordance_items: Cow::Owned(shift_text(&build.encode_sources.affordance_items)),
             affordance_rects: Cow::Owned(shift_rr(&build.encode_sources.affordance_rects)),
-            card_items: if let Some(panel) = secondary_panel {
+            card_items: Cow::Borrowed(if let Some(panel) = secondary_panel {
                 &panel.text
             } else if target.primary {
                 &build.encode_sources.card_items
             } else {
                 &[]
-            },
+            }),
             drag_handle_vertices: Cow::Owned(map(&build.drag_handle_vertices)),
             drag_highlight_cmds: Cow::Owned(shift_rr(&build.drag_highlight_cmds)),
             focus_ring_vertices: Cow::Owned(map(&build.focus_ring_vertices)),
@@ -1189,11 +1192,7 @@ impl Compositor {
                     })
                     .collect(),
             ),
-            safe_mode_vertices: if panel_here {
-                Cow::Borrowed(&[])
-            } else {
-                Cow::Owned(self.safe_mode_overlay_vertices(tw as f32, th as f32))
-            },
+            safe_mode_vertices: Cow::Borrowed(&[]),
             system_card_vertices: if let Some(panel) = secondary_panel {
                 &panel.vertices
             } else if target.primary {
@@ -1201,13 +1200,13 @@ impl Compositor {
             } else {
                 &[]
             },
-            system_card_rounded_rects: if let Some(panel) = secondary_panel {
+            system_card_rounded_rects: Cow::Borrowed(if let Some(panel) = secondary_panel {
                 &panel.shapes
             } else if target.primary {
                 &build.system_card_rounded_rects
             } else {
                 &[]
-            },
+            }),
             panel_here,
             widget_quads,
         }
@@ -1328,7 +1327,7 @@ impl Compositor {
             tv.rr_post.as_ref(),
             tv.affordance_rects.as_ref(),
             tv.drag_highlight_cmds.as_ref(),
-            tv.system_card_rounded_rects,
+            tv.system_card_rounded_rects.as_ref(),
         ] {
             0xD8u8.hash(&mut hasher);
             for cmd in list.iter() {
@@ -1369,7 +1368,7 @@ impl Compositor {
             .iter()
             .chain(tv.context_menu_text.iter())
             .chain(tv.affordance_items.iter())
-            .chain(tv.card_items)
+            .chain(tv.card_items.iter())
             .filter(|i| {
                 visible(
                     i.clip_pixel_x,

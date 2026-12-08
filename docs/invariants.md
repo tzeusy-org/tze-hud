@@ -371,7 +371,7 @@ Regression owners (existing parents extended, Tests: +0 ~6 -0):
 - Runtime [`header_band_anchor_is_the_frame_and_band_drag_is_position_only`](../crates/tze_hud_runtime/src/windowed/portal.rs): Tile controls and Zone deferred terminal, replacement, cancellation and no persistence/event.
 - Runtime [`action_button_hover_and_press_are_local_and_frame_only_on_change`](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs): moved four-action controls, lifetime and epoch accounting.
 - Runtime [`bootstrap_round_trip_reuses_ids_across_restart`](../crates/tze_hud_runtime/src/element_store.rs): clear/republish retains placement; restart restores defaults without new saved overrides.
-- Compositor [`drag_handle_regions_cover_visible_tile_and_zone_but_not_widget`](../crates/tze_hud_compositor/src/renderer/tests/hit_drag.rs): actual monitor-assignment/scale producer matrix, including connected-secondary controls without a grip.
+- Compositor [`drag_handle_regions_cover_visible_tile_zone_and_widget`](../crates/tze_hud_compositor/src/renderer/tests/hit_drag.rs): actual monitor-assignment/scale producer matrix, including connected-secondary controls without a grip.
 - Compositor [`zone_hit_regions_and_slot_pitch_scale_with_px_scale`](../crates/tze_hud_compositor/src/renderer/tests/hit_drag.rs): moved controls, shared human reset and no-op reset at existing scales.
 
 The pointer is a hand exactly where a primary press would act on a HUD control,
@@ -639,6 +639,18 @@ content; normal finite and indefinite Hold work again after resume.
 Terminal lease cleanup still removes its queued publications during pause,
 including revocation at the maximum suspension bound. Other owners' queued
 publications survive.
+
+Safe mode pauses agents, leases, TTLs, and widget countdown/elapsed clocks
+globally across all displays, but its visual dimming and pointer capture apply
+only to the open control panel's display (the panel's own scrim in live frames;
+the safe-mode overlay when the panel is omitted from `/admin/screenshot`). Every
+other display stays undimmed and click-through while paused: existing HUD
+surfaces remain visible in their last state without intercepting pointer, wheel,
+or focus events, and live previews triggered from the control panel render on
+their target displays without dimming them or stealing desktop focus. When safe
+mode is active without an open control panel (`panel_display == None`), no
+display is dimmed or scene-captured; standalone runtime system cards keep their
+own layering above content.
 
 - `tze_hud_runtime` [`test_ttl_excluded_during_suspension`](../crates/tze_hud_runtime/src/shell/safe_mode.rs),
   [`test_lease_identity_preserved_across_suspend_resume`](../crates/tze_hud_runtime/src/shell/safe_mode.rs),

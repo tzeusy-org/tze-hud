@@ -1745,8 +1745,13 @@ pub(super) fn pointer_down_starts_guaranteed_feedback_gesture(
     x: f32,
     y: f32,
     portal_tokens: PortalWindowTokens,
+    active_drag_hover: Option<tze_hud_scene::SceneId>,
 ) -> bool {
-    if snapshot.hit_test_drag_handle(x, y) {
+    if snapshot
+        .active_drag_handles(x, y, active_drag_hover)
+        .next()
+        .is_some()
+    {
         return true;
     }
 
@@ -2445,8 +2450,9 @@ impl WinitApp {
 
     /// Publish only the element identity; repeated motion inside it stays quiet.
     pub(super) fn push_drag_handle_hover(&self) {
+        let next = self.drag_handle_hover_target();
         if let Ok(mut slot) = self.state.drag_handle_hover_state.lock() {
-            *slot = self.drag_handle_hover_target();
+            *slot = next;
         }
     }
 
@@ -2686,6 +2692,42 @@ impl WinitApp {
         }
     }
 
+    /// Disarm in-flight scene gestures and hover when safe mode starts so
+    /// non-panel displays become click-through immediately.
+    pub(super) fn sync_safe_mode_interaction(&mut self) {
+        let paused = self.is_safe_mode_active();
+        if std::mem::replace(&mut self.state.safe_mode_was_active, paused) || !paused {
+            return;
+        }
+        let s = &mut self.state;
+        let had_drag = !s.input_processor.drag_states.is_empty();
+        s.input_processor.drag_states.clear();
+        s.primary_drag_gesture = None;
+        s.portal_resize_states.clear();
+        s.input_processor.output_reading.cancel_press();
+        s.reading_cursor = None;
+        s.pending_pointer_move = false;
+        s.pending_pointer_buttons.clear();
+        (s.notification_reveal.hover, s.notification_reveal.pending) = (None, None);
+        s.widget_hover_trackers
+            .values_mut()
+            .for_each(|t| t.hover_started_at = None);
+        if s.panel_input.pressed.is_none() && s.system_card_input.press.is_none() {
+            (s.left_button_down, s.press_window) = (false, None);
+            end_os_mouse_capture();
+        }
+        self.cancel_chrome_feedback();
+        if had_drag
+            && let Some(shared) = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
+            && let Some(mut scene) = spin_acquire(&shared.scene, INTERACTION_LOCK_BUDGET)
+        {
+            reconcile_drag_feedback(&self.state.input_processor, &mut scene);
+        }
+        self.invalidate_dock_cursor();
+        self.update_overlay_cursor_hittest();
+        self.update_portal_cursor_icon();
+    }
+
     /// Route a delivered mouse edge through the reveal panel, panel ownership
     /// and native chrome authorization before ordinary scene input.
     pub(super) fn handle_mouse_button(
@@ -2695,8 +2737,10 @@ impl WinitApp {
         window_id: winit::window::WindowId,
         secondary: Option<usize>,
     ) {
+        let paused = self.is_safe_mode_active();
         // The reveal panel swallows its own clicks.
-        let revealed = self.notification_reveal_panel_under_cursor().is_some()
+        let revealed = !paused
+            && self.notification_reveal_panel_under_cursor().is_some()
             && (pressed || !self.state.left_button_down);
         if button == winit::event::MouseButton::Left {
             // Every delivered left edge owes its native receipt, including
@@ -2708,6 +2752,7 @@ impl WinitApp {
             if self.system_card_button(button, pressed, secondary)
                 || revealed
                 || self.panel_left_button(pressed, secondary)
+                || paused
             {
                 return;
             }
@@ -2717,6 +2762,7 @@ impl WinitApp {
         } else if !self.system_card_button(button, pressed, secondary)
             && !revealed
             && !self.panel_other_button(button, pressed, secondary)
+            && !paused
             && button == winit::event::MouseButton::Right
             && !pressed
         {
@@ -2847,7 +2893,9 @@ impl WinitApp {
         let Some(gesture) = self.state.primary_drag_gesture.as_ref() else {
             return;
         };
-        if !matches!(gesture.target, DragTarget::Zone(_)) || gesture.window_id != window {
+        if !matches!(gesture.target, DragTarget::Zone(_) | DragTarget::Widget(_))
+            || gesture.window_id != window
+        {
             return;
         }
         if self
@@ -3209,6 +3257,9 @@ impl WinitApp {
                 .portal_resize_states
                 .values()
                 .any(|s| s.gesture_active()));
+        let active_drag_hover = (pointer_event.kind == PointerEventKind::Down)
+            .then(|| self.active_drag_hover())
+            .flatten();
         let initiating_down_needs_guaranteed_feedback =
             pointer_event.kind == PointerEventKind::Down && {
                 let snapshot = self.state.pipeline.hit_test_snapshot.load();
@@ -3224,6 +3275,7 @@ impl WinitApp {
                     pointer_event.x,
                     pointer_event.y,
                     portal_tokens,
+                    active_drag_hover,
                 )
             };
         let needs_guaranteed_feedback =
@@ -3801,14 +3853,23 @@ impl WinitApp {
                     }
                     reconcile_drag_feedback(&self.state.input_processor, &mut scene);
                 }
+                let snapshot = self.state.pipeline.hit_test_snapshot.load();
+                let (drag_hit, resize_min) = super::widget_drag::prepare_drag_hit(
+                    &snapshot,
+                    &self.state.input_processor,
+                    &pointer_event,
+                    &result.hit,
+                    active_drag_hover,
+                    &self.state.global_tokens,
+                );
                 drag_released = apply_drag_handle_pointer_event(
                     &mut self.state.input_processor,
                     &pointer_event,
-                    &result.hit,
+                    drag_hit,
                     &mut scene,
                     display_w,
                     display_h,
-                    super::portal::zone_resize_min(&self.state.global_tokens),
+                    resize_min,
                 );
                 if pointer_event.kind == PointerEventKind::Down {
                     self.state.primary_drag_gesture = self
@@ -5339,6 +5400,7 @@ mod tests {
                 700.0,
                 300.0,
                 PortalWindowTokens::default(),
+                None,
             ),
             "PointerDown on a drag handle must spin-acquire so the drag state can start under contention"
         );
@@ -5355,6 +5417,7 @@ mod tests {
                 496.0,
                 250.0,
                 PortalWindowTokens::default(),
+                None,
             ),
             "PointerDown on a portal resize affordance must spin-acquire so the resize gesture can start under contention"
         );
@@ -5381,6 +5444,7 @@ mod tests {
                 498.0,
                 398.0,
                 PortalWindowTokens::default(),
+                None,
             ),
             "PointerDown on a multi-surface portal frame's resize corner must spin-acquire \
              even though the frame tile is not itself scrollable"
@@ -5398,6 +5462,7 @@ mod tests {
                 320.0,
                 420.0,
                 PortalWindowTokens::default(),
+                None,
             ),
             "ordinary content PointerDown must stay on the single try_lock path to preserve click-to-focus latency"
         );

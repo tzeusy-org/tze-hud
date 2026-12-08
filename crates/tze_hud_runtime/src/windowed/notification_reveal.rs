@@ -13,9 +13,9 @@ use super::WinitApp;
 
 #[derive(Default)]
 pub(super) struct RevealState {
-    hover: Option<(NotificationRevealTarget, Instant)>,
+    pub(super) hover: Option<(NotificationRevealTarget, Instant)>,
     dismissed: Option<NotificationRevealTarget>,
-    pending: Option<Instant>,
+    pub(super) pending: Option<Instant>,
     active: bool,
 }
 
@@ -131,6 +131,9 @@ impl WinitApp {
     }
 
     pub(super) fn notification_reveal_under_cursor(&self) -> Option<NotificationRevealTarget> {
+        if self.is_safe_mode_active() {
+            return None;
+        }
         let point = self.reveal_pointer()?;
         let snapshot = self.state.pipeline.hit_test_snapshot.load();
         pointer_target(

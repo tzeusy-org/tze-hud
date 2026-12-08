@@ -541,10 +541,39 @@ impl WinitApp {
         if self.state.widget_hover_trackers.is_empty() {
             return;
         }
+        if self.is_safe_mode_active() {
+            self.state
+                .widget_hover_trackers
+                .values_mut()
+                .for_each(|t| t.hover_started_at = None);
+            return;
+        }
+        let suppress = self
+            .state
+            .input_processor
+            .drag_states
+            .values()
+            .any(|d| d.element_kind == tze_hud_scene::DragHandleElementKind::Widget)
+            || self
+                .state
+                .pipeline
+                .hit_test_snapshot
+                .load()
+                .active_drag_handles(
+                    self.state.cursor_x,
+                    self.state.cursor_y,
+                    self.active_drag_hover(),
+                )
+                .any(|h| h.is_widget);
+        let (cx, cy) = if suppress {
+            (f32::NAN, f32::NAN)
+        } else {
+            (self.state.cursor_x, self.state.cursor_y)
+        };
         let mutations = tick_hover_trackers(
             &mut self.state.widget_hover_trackers,
-            self.state.cursor_x,
-            self.state.cursor_y,
+            cx,
+            cy,
             Instant::now(),
         );
         self.apply_widget_hover_mutations(mutations);

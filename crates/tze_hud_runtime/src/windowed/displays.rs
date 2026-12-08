@@ -1969,6 +1969,7 @@ impl super::WinitApp {
                 .collect();
         }
         self.publish_display_report(primary, specs);
+        self.sync_panel_focus();
         self.state
             .wake
             .notify_compositor(crate::idle_efficiency::RuntimeWakeupSource::Resize);
@@ -2005,12 +2006,23 @@ impl super::WinitApp {
                 secondary_index(&self.state.secondaries, id).map(OverlayWindow::Secondary)
             }
         };
-        let pressed = self
-            .state
-            .left_button_down
-            .then_some(self.state.press_window)
-            .flatten()
-            .and_then(window_of);
+        let pressed = if self.is_safe_mode_active() {
+            if self.state.system_card_input.press.is_some() {
+                Some(OverlayWindow::Primary)
+            } else if self.state.panel_input.pressed.is_some() {
+                self.panel_target().map(|(_, secondary, _)| {
+                    secondary.map_or(OverlayWindow::Primary, OverlayWindow::Secondary)
+                })
+            } else {
+                None
+            }
+        } else {
+            self.state
+                .left_button_down
+                .then_some(self.state.press_window)
+                .flatten()
+                .and_then(window_of)
+        };
         let target = match self.state.primary_monitor.as_ref() {
             Some(primary) => {
                 let specs: Vec<MonitorSpec> = self

@@ -86,16 +86,25 @@ async fn test_chrome_always_above_max_zorder_tile() {
     );
 
     compositor.set_safe_mode_overlay(true);
+    let no_panel = compositor.build_windowed_frame(&mut scene, 256, 256);
+    let undimmed = compositor
+        .capture_windowed_frame(&no_panel, &primary_of(&no_panel), format)
+        .expect("capture");
+    assert_eq!(
+        undimmed.rgba[center..center + 4],
+        plain.rgba[center..center + 4]
+    );
+    compositor.set_control_panel(Some(empty_test_panel()));
     let build = compositor.build_windowed_frame(&mut scene, 256, 256);
     let dimmed = compositor
         .capture_windowed_frame(&build, &primary_of(&build), format)
         .expect("capture");
     assert!(
         dimmed.rgba[center] < plain.rgba[center] - 40,
-        "the safe-mode overlay must cover the max-z tile: {:?}",
+        "safe-mode overlay covers the max-z tile on panel display: {:?}",
         &dimmed.rgba[center..center + 4]
     );
-
+    compositor.set_control_panel(None);
     compositor.set_safe_mode_overlay(false);
     for (scale, anchor, light) in [
         (1.0, 80.0, false),
@@ -245,7 +254,16 @@ async fn test_system_card_drawn_above_safe_mode_overlay_and_content() {
         .unwrap();
     compositor.prime_markdown_cache(&scene);
     compositor.prime_truncation_cache(&scene);
+    compositor.set_display_layout(crate::DisplayLayout::new(
+        vec![
+            display_rect("DISPLAY1", true, 0.0, 800.0, 600.0),
+            display_rect("DISPLAY3", false, 800.0, 800.0, 600.0),
+        ],
+        &HashMap::new(),
+    ));
+    let panel = empty_test_panel();
     compositor.set_safe_mode_overlay(true);
+    compositor.set_control_panel(Some(panel.clone()));
     let bare_build = compositor.build_windowed_frame(&mut scene, 800, 600);
     let bare = compositor
         .capture_windowed_frame(
@@ -298,17 +316,11 @@ async fn test_system_card_drawn_above_safe_mode_overlay_and_content() {
         px(center, y0 + 4),
         "SDF hairline is distinct from the inner fill"
     );
-    // Semantic highest-container backdrop: the red tile must not bleed through and
-    // the 70% black dim must not darken it to black. Sample inside the card,
-    // right of the text, inside the rounded corner.
     let backdrop = px(x1 - 28, y0 + 12);
     assert!(
         backdrop[0] < 60 && backdrop[2] > 15,
         "card backdrop must be drawn above tile and dim, got {backdrop:?}"
     );
-    // Text (white): some pixels inside the card must be near-white. Under the
-    // safe-mode dim (alpha 0.7) white would drop to ~77, so this fails if the
-    // text pass runs before the overlay.
     let bright = (y0..y1)
         .flat_map(|y| (x0..x1).map(move |x| (x, y)))
         .filter(|&(x, y)| px(x, y)[..3].iter().all(|&c| c > 200))
@@ -316,6 +328,26 @@ async fn test_system_card_drawn_above_safe_mode_overlay_and_content() {
     assert!(
         bright > 20,
         "card text must stay bright above the safe-mode dim ({bright} bright px)"
+    );
+    // (b) Panel on DISPLAY3 leaves primary undimmed with pairing card uncovered.
+    compositor.set_control_panel_on_display(Some(panel), Some("DISPLAY3".into()));
+    let side_build = compositor.build_windowed_frame(&mut scene, 800, 600);
+    let cap = compositor
+        .capture_windowed_frame(
+            &side_build,
+            &primary_of(&side_build),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        )
+        .expect("primary capture with secondary panel");
+    let px_u = |x: usize, y: usize| &cap.rgba[(y * 800 + x) * 4..(y * 800 + x) * 4 + 4];
+    assert!(
+        px_u(4, 4)[0] > 200 && px_u(4, 4)[1] < 40,
+        "primary stays undimmed"
+    );
+    let card_u = px_u(x1 - 28, y0 + 12);
+    assert!(
+        card_u[0] < 140 && card_u[2] > 15,
+        "pairing card over undimmed red: {card_u:?}"
     );
 }
 
@@ -1098,11 +1130,35 @@ async fn placed_questions_draw_in_a_stack_on_their_display() {
     assert!(regions_gone.iter().all(|display| *display == "MAIN"));
 }
 
-/// Invariant 3 on every display: flipping safe mode changes what a
-/// secondary window shows, so it presents the overlay (and its removal) even
-/// though the scene did not change.
+fn display_rect(name: &str, primary: bool, x: f32, w: f32, h: f32) -> crate::DisplayRect {
+    crate::DisplayRect {
+        name: name.into(),
+        primary,
+        rect: Rect::new(x, 0.0, w, h),
+    }
+}
+
+fn empty_test_panel() -> crate::ControlPanelModel {
+    crate::ControlPanelModel {
+        query: String::new(),
+        placeholder: String::new(),
+        notice: None,
+        tiles: vec![],
+        chips: vec![],
+        state_line: "Paused".into(),
+        body: crate::PanelBody::Sections(vec![]),
+        hints: vec![],
+        hint_end: String::new(),
+        focus: crate::PanelFocus::Search,
+        hover: None,
+        scroll_px: 0.0,
+    }
+}
+
+/// REQ-safe-mode-single-002/003: flipping safe mode preserves a secondary's
+/// signature when the panel is closed or on primary, changing only when open there.
 #[tokio::test]
-async fn safe_mode_flip_changes_secondary_signature() {
+async fn safe_mode_flip_preserves_non_panel_secondary_signature() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
     compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
     let side = crate::FrameTarget {
@@ -1112,18 +1168,41 @@ async fn safe_mode_flip_changes_secondary_signature() {
         height: 256,
         primary: false,
     };
+    compositor.set_display_layout(crate::DisplayLayout::new(
+        vec![
+            display_rect("DISPLAY1", true, 0.0, 256.0, 256.0),
+            display_rect("DISPLAY2", false, 256.0, 256.0, 256.0),
+        ],
+        &HashMap::new(),
+    ));
     let mut scene = SceneGraph::new(256.0, 256.0);
-    compositor.prime_markdown_cache(&scene);
-    compositor.prime_truncation_cache(&scene);
-    let mut signatures = Vec::new();
-    for safe_mode in [false, true, false] {
-        compositor.set_safe_mode_overlay(safe_mode);
-        compositor.prime_markdown_cache(&scene);
-        compositor.prime_truncation_cache(&scene);
-        let build = compositor.build_windowed_frame(&mut scene, 256, 256);
-        signatures.push(compositor.frame_signature(&build, &side));
-    }
-    assert_ne!(signatures[0], signatures[1], "entering safe mode repaints");
-    assert_ne!(signatures[1], signatures[2], "leaving safe mode repaints");
-    assert_eq!(signatures[0], signatures[2]);
+    let panel = empty_test_panel();
+    let sig = |compositor: &mut Compositor, scene: &mut SceneGraph| {
+        compositor.prime_markdown_cache(scene);
+        compositor.prime_truncation_cache(scene);
+        let build = compositor.build_windowed_frame(scene, 256, 256);
+        compositor.frame_signature(&build, &side)
+    };
+    let baseline = sig(&mut compositor, &mut scene);
+    compositor.set_safe_mode_overlay(true);
+    assert_eq!(
+        sig(&mut compositor, &mut scene),
+        baseline,
+        "no-panel safe mode"
+    );
+    compositor.set_control_panel(Some(panel.clone()));
+    assert_eq!(
+        sig(&mut compositor, &mut scene),
+        baseline,
+        "panel on primary"
+    );
+    compositor.set_control_panel_on_display(Some(panel), Some("DISPLAY2".into()));
+    assert_ne!(
+        sig(&mut compositor, &mut scene),
+        baseline,
+        "panel on DISPLAY2"
+    );
+    compositor.set_control_panel(None);
+    compositor.set_safe_mode_overlay(false);
+    assert_eq!(sig(&mut compositor, &mut scene), baseline, "restored");
 }

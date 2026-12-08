@@ -515,7 +515,7 @@ fn populate_drag_handles(compositor: &Compositor, scene: &mut SceneGraph, sw: f3
 }
 
 #[tokio::test]
-async fn drag_handle_regions_cover_visible_tile_and_zone_but_not_widget() {
+async fn drag_handle_regions_cover_visible_tile_zone_and_widget() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
 
     let mut scene = SceneGraph::new(1920.0, 1080.0);
@@ -645,9 +645,14 @@ async fn drag_handle_regions_cover_visible_tile_and_zone_but_not_widget() {
         kinds.contains(&DragHandleElementKind::Zone),
         "zone handle missing"
     );
-    // One tile handle and one active-zone handle; the published widget gets
-    // none (its geometry comes from the control panel's Layout card).
-    assert_eq!(kinds.len(), 2, "unexpected drag handles: {kinds:?}");
+    // One tile handle, one active-zone handle, and one owner-placed widget
+    // (move handle + corner resize grip, emitted before tiles/zones).
+    assert_eq!(kinds.len(), 4, "unexpected drag handles: {kinds:?}");
+    assert_eq!(
+        kinds[0..2],
+        [DragHandleElementKind::Widget, DragHandleElementKind::Widget],
+        "owner-placed widget handles emit first so tiles/zones win reverse-order hover"
+    );
     assert!(
         scene
             .overlay
@@ -674,8 +679,11 @@ async fn drag_handle_regions_cover_visible_tile_and_zone_but_not_widget() {
     );
     for region in &scene.overlay.drag_handle_hit_regions {
         assert!(
-            region.interaction_id.starts_with("drag-handle:"),
-            "interaction id must use drag-handle scheme"
+            region.interaction_id.starts_with("drag-handle:")
+                || (region.resize_grip.is_some()
+                    && region.interaction_id.starts_with(RESIZE_GRIP_PREFIX)),
+            "unexpected interaction id: {}",
+            region.interaction_id
         );
         assert!(
             region.hit_region.accepts_pointer,
@@ -824,7 +832,7 @@ async fn drag_handle_regions_cover_visible_tile_and_zone_but_not_widget() {
             .overlay
             .drag_handle_hit_regions
             .iter()
-            .all(|h| h.element_kind == DragHandleElementKind::Tile)
+            .all(|h| h.element_kind != DragHandleElementKind::Zone)
     );
 }
 
@@ -1826,4 +1834,79 @@ async fn pip_grip_takes_the_corner_facing_the_centre_in_every_quadrant() {
         Some((false, false)),
         "after release it faces the centre again"
     );
+}
+
+/// REQ-widget-handles-001/002: owner-placed widget hover hairline, corner grip
+/// freeze across centre, and dock/hidden/unpublished exclusion.
+#[tokio::test]
+async fn owner_placed_widget_handles_hover_hairline_frozen_corner_and_exclusions() {
+    use std::num::NonZeroU64;
+    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
+
+    let (mut c, _) = require_gpu!(make_compositor_and_surface(1920, 1080).await);
+    let mut s = SceneGraph::new(1920.0, 1080.0);
+    let tab = s.create_tab("main", 0).unwrap();
+    let rel = |x, y| GeometryPolicy::Relative {
+        x_pct: x,
+        y_pct: y,
+        width_pct: 0.15,
+        height_pct: 0.15,
+    };
+    let def: WidgetDefinition = serde_json::from_value(serde_json::json!({
+        "id": "gauge", "name": "G", "description": "", "parameter_schema": [], "layers": [],
+        "default_geometry_policy": rel(0.7, 0.7), "default_rendering_policy": RenderingPolicy::default(),
+        "default_contention_policy": ContentionPolicy::LatestWins, "max_publishers": 1, "ephemeral": false
+    }))
+    .unwrap();
+    s.widget_registry.register_definition(def);
+    let w_id = SceneId::new();
+    for (id, name) in [(w_id, "main-gauge"), (SceneId::new(), "unpub")] {
+        let mut inst: WidgetInstance = serde_json::from_value(serde_json::json!({
+            "id": id, "widget_type_name": "gauge", "tab_id": tab, "instance_name": name, "current_params": {}
+        }))
+        .unwrap();
+        inst.id = id;
+        s.widget_registry.register_instance(inst);
+    }
+    let _ = s.publish_to_widget("main-gauge", HashMap::new(), "agent", None, 0, None);
+    let dm = DockMetrics {
+        row_height: 24.0,
+        caption_width: 20.0,
+        gap: 0.0,
+    };
+    let layout = DockLayout::new(Rect::new(0.0, 0.0, 1920.0, 1080.0), 1, dm, [0.25]);
+    let proj = DockProjection {
+        target: Some("P".into()),
+        layout,
+        pixels_per_dp: 1.0,
+        aspect_ratios: vec![("gauge".into(), 0.25)],
+    };
+    let ttl = NonZeroU64::new(60_000).unwrap();
+    s.set_dock_projection(&["gauge".into()], Some(proj), ttl);
+    let ns = tze_hud_scene::scope::scoped_namespace("agent", "s1");
+    let lease = s.grant_lease(&ns, 60_000);
+    let _ = s.publish_to_dock("gauge", HashMap::new(), &ns, Some(lease), 0, 0);
+
+    let handles = |c: &Compositor, s: &SceneGraph| c.collect_drag_handle_entries(s, 1920.0, 1080.0);
+    let h = handles(&c, &s);
+    assert_eq!((h.len(), h[0].element_id), (2, w_id));
+    assert_eq!(
+        (h[0].resize_grip, h[1].resize_grip),
+        (Some((true, true)), None)
+    );
+    let mut v = Vec::new();
+    c.append_drag_handle_vertices(&s, &h, &mut v, 1920.0, 1080.0);
+    assert!(v.is_empty());
+    c.drag_handle_hover = Some(w_id);
+    c.append_drag_handle_vertices(&s, &h, &mut v, 1920.0, 1080.0);
+    assert!(v.len() >= 60);
+
+    c.populate_drag_handle_hit_regions_from(&mut s, h);
+    s.set_widget_geometry("main-gauge", rel(0.05, 0.05));
+    s.set_drag_active(w_id);
+    assert_eq!(handles(&c, &s)[0].resize_grip, Some((true, true)));
+    s.clear_drag_active(w_id);
+    assert_eq!(handles(&c, &s)[0].resize_grip, Some((false, false)));
+    s.overlay.owner_hidden.widgets = true;
+    assert!(handles(&c, &s).is_empty());
 }

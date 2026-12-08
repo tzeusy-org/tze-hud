@@ -280,10 +280,12 @@ pub struct DragHandleBoundsEntry {
     /// This does not expand pointer capture or the recognizer's movement bounds.
     pub element_id: tze_hud_scene::SceneId,
     pub hover_bounds: Rect,
+    pub entry_hover_bounds: Option<Rect>,
     /// Display-space drag-handle bounds.
     pub bounds: Rect,
     /// For the pip resize grip, the diagonal resize cursor of its corner.
     pub resize_cursor: Option<tze_hud_input::PortalCursor>,
+    pub is_widget: bool,
 }
 
 fn enclosing_rect(a: Rect, b: Rect) -> Rect {
@@ -362,13 +364,36 @@ impl HitTestSnapshot {
                             .unwrap_or(region.bounds)
                     })
                     .unwrap_or_else(|| region.element_bounds.unwrap_or(region.bounds));
+                let is_widget = region.element_kind == tze_hud_scene::DragHandleElementKind::Widget;
+                let entry_hover_bounds = (is_widget && region.resize_grip.is_none())
+                    .then(|| {
+                        let r = &scene.widget_registry;
+                        let inst = r.instances.values().find(|w| w.id == region.element_id)?;
+                        let tr = r
+                            .definitions
+                            .get(&inst.widget_type_name)?
+                            .hover_behavior
+                            .as_ref()?
+                            .trigger_rect;
+                        let b = element_bounds;
+                        let t = Rect::new(
+                            b.x + tr.x_pct * b.width,
+                            b.y + tr.y_pct * b.height,
+                            tr.width_pct * b.width,
+                            tr.height_pct * b.height,
+                        );
+                        Some(enclosing_rect(t, region.bounds))
+                    })
+                    .flatten();
                 DragHandleBoundsEntry {
                     element_id: region.element_id,
                     hover_bounds: enclosing_rect(element_bounds, region.bounds),
+                    entry_hover_bounds,
                     bounds: region.bounds,
                     resize_cursor: region
                         .resize_grip
                         .map(tze_hud_input::PortalCursor::for_grip_corner),
+                    is_widget,
                 }
             })
             .collect();
@@ -412,28 +437,57 @@ impl HitTestSnapshot {
     /// entries do not independently expose a move pill. The content stays
     /// passthrough: capture still uses only `hit_test_drag_handle`.
     pub fn drag_handle_hover_target(&self, x: f32, y: f32) -> Option<tze_hud_scene::SceneId> {
+        self.drag_handle_hover_target_with_active(x, y, None)
+    }
+
+    pub fn drag_handle_hover_target_with_active(
+        &self,
+        x: f32,
+        y: f32,
+        active: Option<tze_hud_scene::SceneId>,
+    ) -> Option<tze_hud_scene::SceneId> {
         // Chrome entries follow paint order; only body hover traverses them
         // front to back. Grip capture retains its existing ordering.
+        let tile_blocks = self.close_hover_target(x, y).is_some();
         self.drag_handles
             .iter()
             .rev()
-            .find(|h| h.resize_cursor.is_none() && h.hover_bounds.contains_point(x, y))
+            .find(|h| {
+                let r = if active == Some(h.element_id) {
+                    h.hover_bounds
+                } else {
+                    h.entry_hover_bounds.unwrap_or(h.hover_bounds)
+                };
+                h.resize_cursor.is_none() && !(h.is_widget && tile_blocks) && r.contains_point(x, y)
+            })
             .map(|h| h.element_id)
+    }
+
+    /// Active drag handles at `(x, y)`; widget grips require revealed hover and yield to cards/tiles.
+    pub fn active_drag_handles(
+        &self,
+        x: f32,
+        y: f32,
+        active: Option<tze_hud_scene::SceneId>,
+    ) -> impl Iterator<Item = &DragHandleBoundsEntry> {
+        let tile_blocks = self.close_hover_target(x, y).is_some();
+        self.drag_handles.iter().filter(move |h| {
+            h.bounds.contains_point(x, y)
+                && (!h.is_widget
+                    || (!tile_blocks
+                        && (active == Some(h.element_id)
+                            || (h.resize_cursor.is_none() && active.is_none()))))
+        })
     }
 
     /// Test whether a display-space point hits any runtime drag handle.
     pub fn hit_test_drag_handle(&self, x: f32, y: f32) -> bool {
-        self.drag_handles
-            .iter()
-            .any(|handle| handle.bounds.contains_point(x, y))
+        self.active_drag_handles(x, y, None).next().is_some()
     }
 
-    /// The resize cursor when (x, y) is over the pip resize grip.
     pub fn resize_grip_cursor(&self, x: f32, y: f32) -> Option<tze_hud_input::PortalCursor> {
-        self.drag_handles
-            .iter()
-            .filter(|handle| handle.bounds.contains_point(x, y))
-            .find_map(|handle| handle.resize_cursor)
+        self.active_drag_handles(x, y, None)
+            .find_map(|h| h.resize_cursor)
     }
 }
 

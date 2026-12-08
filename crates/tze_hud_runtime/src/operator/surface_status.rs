@@ -358,6 +358,16 @@ fn widgets_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect]) -> Value {
             row.widgets.iter().any(|widget| widget.instance_name == geometry.instance_name)
         }) {
             entry["session"] = json!(scene.dock_caption(&row.namespace));
+        } else {
+            let handle = |grip: bool| {
+                scene.overlay.drag_handle_hit_regions.iter().find(|r| {
+                    r.element_id == instance.id
+                        && r.element_kind == tze_hud_scene::DragHandleElementKind::Widget
+                        && r.resize_grip.is_some() == grip
+                }).map(|r| rect_json(r.bounds))
+            };
+            if let Some(h) = handle(false) { entry["handle"] = h; }
+            if let Some(g) = handle(true) { entry["resize_grip"] = g; }
         }
         Some(entry)
     }).collect();
@@ -1190,9 +1200,21 @@ instance_id = "dock"
         }
         let target = Rect::new(320.0, 20.0, 40.0, 32.0);
         ui.hover_targets.insert("test".into(), target);
+        let (hr, gr) = (
+            Rect::new(184.0, 0.0, 32.0, 12.0),
+            Rect::new(336.0, 96.0, 24.0, 24.0),
+        );
+        let wid = scene.widget_registry.instances["test"].id;
+        let reg = |b, iid: &str, g: Option<(bool, bool)>| {
+            let v = json!({"element_id": wid, "element_kind": "Widget", "bounds": b, "interaction_id": iid, "hit_region": tze_hud_scene::HitRegionNode::default(), "tab_order": 0, "resize_grip": g});
+            serde_json::from_value(v).unwrap()
+        };
+        scene.overlay.drag_handle_hit_regions =
+            vec![reg(hr, "dh", None), reg(gr, "rg", Some((false, false)))];
+        let wj = &widgets_json(&scene, &ui, &displays)[0];
         assert_eq!(
-            widgets_json(&scene, &ui, &displays)[0]["hover_target"],
-            rect_json(target)
+            (&wj["hover_target"], &wj["handle"], &wj["resize_grip"]),
+            (&rect_json(target), &rect_json(hr), &rect_json(gr))
         );
         let version = scene.version;
         let scene = Arc::new(tokio::sync::Mutex::new(scene));

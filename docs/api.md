@@ -1066,6 +1066,8 @@ agents until one is paired.
   A widget entry has `s` (`widget:<instance>`), its snapped drawn `rect`,
   `display`, `hover_target` (the runtime's declared trigger rect, or `null`)
   and `tooltip_visible` (the current runtime parameter is at least 0.5).
+  Non-dock owner-placed widgets also include their drawn `handle` and
+  `resize_grip` rects when emitted (admin-only; never in agent discovery).
   A dock instance's entry also has `session` (its row's caption, or `null`
   when unscoped or unlabeled). With a `[dock]` table, top-level `dock` is
   `{rows, capacity, overflow, scale}`: live widget rows, rows the column can
@@ -1556,8 +1558,10 @@ The pointer is a hand exactly where a primary press would act on a HUD
 control: card action buttons and the card ×, each portal's × and unread
 badge, OUTPUT links and Copy buttons, and the control panel's chips, tiles,
 steppers, Reset and pressable rows (not its search or text fields). An
-answered card's controls and card controls in safe mode show the arrow, as a
-press there does nothing. Precedence, highest first: an active resize or
+answered card's controls show the arrow; in safe mode all scene HUD surfaces
+(cards, portals, dock, widgets, drag handles, and resize grips) are
+click-through and show the arrow, while only the open control panel on its
+monitor and any active system card show interactive cursors. Precedence, highest first: an active resize or
 drag, a resize grip or edge, a pressable control, a drag handle (open hand;
 a portal × in the header band shows the hand), OUTPUT or composer text
 (I-beam), the arrow. The shape follows controls that appear or leave under a
@@ -1631,9 +1635,13 @@ its default (an override that matches the theme does not) shows Reset:
 clicking it, or Delete on the row (not while typing in a field or the
 search), puts the default back live and removes the key from the config
 file. Visibility, Appearance, Advanced tokens, Input, Diagnostics and the
-Agents answer-window row offer it; ports and widget boxes take a typed value. Clicks outside the
-panel pass through to the desktop. Closing the panel always resumes
-agents. While paused, the pause tile and row turn caution-colored.
+Agents answer-window row offer it; ports and widget boxes take a typed value.
+Safe mode pauses agents globally while dimming only the control panel's monitor;
+other monitors stay undimmed and click-through (any live preview from the panel
+updates there without dimming or taking focus), and pausing without an open
+panel dims and captures no monitor. Clicks outside the panel pass through to the
+desktop. Closing the panel always resumes agents. While paused, the pause tile
+and row turn caution-colored.
 
 Value fields edit locally. Clicking a field or pressing Enter on a field result
 selects its current value; typing replaces the selection. Left/Right move by
@@ -1770,7 +1778,23 @@ in the config file or the launch arguments and restart), and the version.
 
 The Layout card shows, per widget, its box as percentages of the display
 ("4%, 8% · 18×12%": x, y, width×height) and how long its content stays up.
-Widgets draw no drag handle; this box is how the owner places them.
+Visible owner-placed `[[tabs.widgets]]` instances also reveal a hover-only move
+handle (the same 32×4 dp rounded pill inside a 12 dp hit row, `space.s` above
+the widget, clamped to the display) and a hover-only corner resize grip in the
+corner facing the display centre (same dot mark and diagonal resize cursor as
+`pip`; frozen to that corner for the whole drag). Dragging the move handle
+repositions the widget within its current display; dragging the corner resize
+grip scales it uniformly with the opposite corner pinned, clamped to the
+display and at least 48 dp per side (a widget already smaller may keep its size
+or grow, never shrink further). Both update the live box immediately
+(converting through the active UI zoom so the stored 100% layout matches the
+drawn box) and save into the widget's `[[tabs.widgets]]` entry on release using
+the same comment-preserving config writer as the Layout card; when saving fails
+or no config file is active, the moved or resized box lasts the session and the
+runtime logs why. The widget body outside the handle and corner grip stays
+click-through and retains `tooltip_visible` hover; per-session dock rows
+(`dock:*`) have no individual handles and move with the `dock` zone. Agents
+still cannot move or resize widgets and receive no reposition events.
 Move handles for draggable tiles, portal frames and primary zones are hidden
 until the pointer enters the element or its handle. They draw a 32×4 dp rounded
 pill in the theme's `color.on_surface.variant` role at `opacity.drag.hover`;
@@ -2038,7 +2062,7 @@ color overrides still take precedence.
 | State | `state.hover.opacity`, `state.pressed.opacity`, `focus.ring.width`, `focus.ring.offset` |
 | Notification card | `color.notification.container[.low]`, `color.notification[.caution\|.error].outline`, `color.on_notification.{variant,caution,error}`, `opacity.notification`, `shape.notification`, `space.notification`, `type.notification.{title,body}.{size,line_height,weight}` |
 | Alert banner | `color.alert.container`, `color.alert.{caution,error}.container`, `color.alert.outline`, `color.on_alert[.variant\|.error]`, `color.severity.{info,warning,critical}` (the severity mark), `opacity.alert`, `shape.alert`, `space.alert.{margin,horizontal,vertical}`, `type.alert.{title,body}.{size,line_height,weight}` |
-| Safe mode | `safe_mode.overlay.color` (the full-display dim), `safe_mode.banner.color` and `safe_mode.banner.height_px` (the top bar, dp). A theme may set them; `[design_tokens]` cannot. Every built-in theme keeps the canonical dim and amber bar |
+| Safe mode | `safe_mode.overlay.color` (the full-display dim), `safe_mode.banner.color` and `safe_mode.banner.height_px` (the top bar, dp). They style the safe-mode overlay drawn on the control panel's display when panel chrome is omitted (such as `/admin/screenshot`) and do not dim non-panel displays. A theme may set them; `[design_tokens]` cannot. Every built-in theme keeps the canonical dim and amber bar |
 | Gauge ring | `gauge.{width,height,edge.*,ring.*,caption.y,hover.delay_ms}`, `type.gauge.readout.size` (centred percent; family and weight follow `type.readout`) |
 | Progress card | `progress.{width,height,edge.*,content.x,text.y,label.width,track.*,readout.*,hover.delay_ms}`, `type.label.m`, `type.readout.family` |
 | Status pill | `status.{width,height,pill.*,edge.*,marker.*,name.x,text.*,separator.*,reason.*,tooltip.*,hover.*}`, `type.body.m`, `type.label.m` |

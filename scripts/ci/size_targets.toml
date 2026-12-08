@@ -114,6 +114,25 @@ target = "client_skills"
 python = 189
 markdown = 41
 
+# pkg:owner-amendments (hud-jm8nq.29 + hud-h51u7.8.12): measured growth against
+# origin/main acabad7d is render +83 rust (<= +105) / +246 rust_test (<= +250)
+# and ui_and_shell +506 rust (owner-amended 2026-12-08T01:01Z) / +477 rust_test
+# (<= +480), with core -2 rust / +0 rust_test and T7 -23. Each permanent
+# allowance pins effective == landed_current (zero spare headroom).
+[[allowances]]
+feature = "pkg:owner-amendments (hud-jm8nq.29 + hud-h51u7.8.12)"
+approval = "hud-jm8nq.29 & hud-h51u7.8.12 specs owner-signed Choice A 2026-12-07T16:48Z (tze-hud-2026-12-07-specs; render <= +105/+250, ui_and_shell rust_test <= +480) + owner chat sign-off 2026-12-08T01:01Z amending ui_and_shell rust to +506"
+target = "render"
+rust = 524
+rust_test = 664
+
+[[allowances]]
+feature = "pkg:owner-amendments (hud-jm8nq.29 + hud-h51u7.8.12)"
+approval = "hud-jm8nq.29 & hud-h51u7.8.12 specs owner-signed Choice A 2026-12-07T16:48Z (tze-hud-2026-12-07-specs; ui_and_shell rust_test <= +480) + owner chat sign-off 2026-12-08T01:01Z amending ui_and_shell rust to +506"
+target = "ui_and_shell"
+rust = 1509
+rust_test = 2303
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section
