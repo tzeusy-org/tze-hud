@@ -808,6 +808,32 @@ impl super::Compositor {
                 tile_opacity,
                 cmds,
             );
+            // Clip the lifecycle accent bar to the rounded frame radius so
+            // it renders cleanly inside the frame with no stray corner slivers.
+            if let Some(radius) = self.tile_root_corner_radius(tile, scene)
+                && let Some(accent) = scene.tile_lifecycle_accent(tile.id)
+                && let Some((bar_w, color)) =
+                    Self::lifecycle_accent_bar_geom(tile.bounds, accent, tile_opacity)
+            {
+                let max_r = (tile.bounds.width * 0.5)
+                    .min(tile.bounds.height * 0.5)
+                    .max(0.0);
+                cmds.push(RoundedRectDrawCmd {
+                    x: tile.bounds.x,
+                    y: tile.bounds.y,
+                    width: tile.bounds.width,
+                    height: tile.bounds.height,
+                    radius: radius.min(max_r),
+                    color: self.gpu_color_raw(color),
+                    border: None,
+                    clip: Some(RoundedRectClip {
+                        x: tile.bounds.x,
+                        y: tile.bounds.y,
+                        width: bar_w,
+                        height: tile.bounds.height,
+                    }),
+                });
+            }
             // OUTPUT selection / link underline (hud-ljhku.2).
             self.collect_portal_reading_rects(tile, scene, scroll_y, tile_opacity, cmds);
         }

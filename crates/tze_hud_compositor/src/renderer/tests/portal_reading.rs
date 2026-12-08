@@ -183,3 +183,106 @@ async fn selection_highlight_and_link_underline_use_reading_tokens() {
         Some("example.org")
     );
 }
+
+#[tokio::test]
+async fn portal_frame_corners_clip_lifecycle_accent_in_all_themes() {
+    use tze_hud_config::portal_tokens::resolve_portal_tokens;
+    use tze_hud_config::themes::{THEME_KEY, builtin_theme_names, resolve_config_tokens};
+    use tze_hud_portal::{
+        ProjectionLifecycleState,
+        render::{Size, render},
+        tokens::portal_visual_tokens_from_part_tokens,
+    };
+
+    let (w, h) = (320_u32, 220_u32);
+    let (mut compositor, surface) = require_gpu!(make_text_compositor(w, h).await);
+    let bounds = Rect::new(40.0, 30.0, 240.0, 160.0);
+    let (tx, ty, tw, th) = (40_usize, 30_usize, 240_usize, 160_usize);
+    let size = Size {
+        width: bounds.width,
+        height: bounds.height,
+    };
+
+    for theme_name in builtin_theme_names() {
+        let token_map = resolve_config_tokens(&HashMap::from([(
+            THEME_KEY.to_owned(),
+            theme_name.to_owned(),
+        )]));
+        compositor.set_token_map(token_map.clone());
+        let portal_tokens =
+            portal_visual_tokens_from_part_tokens(&resolve_portal_tokens(&token_map));
+
+        let mut scene = SceneGraph::new(w as f32, h as f32);
+        let tile_id = scrollable_tile(&mut scene, "portal-corners", bounds, None);
+        let mut view = empty_portal_view("portal-corners", "Corners");
+        view.lifecycle_state = Some(ProjectionLifecycleState::Active);
+        let rendered = render(&view, &portal_tokens, size, 3_000_000);
+        let accent = rendered
+            .accent
+            .expect("active portal emits lifecycle accent");
+        scene
+            .set_tile_root_tree(tile_id, rendered.root, rendered.children)
+            .unwrap();
+        scene
+            .set_tile_lifecycle_accent_checked(tile_id, accent, "portal-corners")
+            .unwrap();
+        compositor.prime_markdown_cache(&scene);
+        compositor.prime_truncation_cache(&scene);
+        compositor.update_portal_tile_animations(&scene);
+        compositor.portal_tile_anim_states.clear();
+        compositor.render_frame_headless(&mut scene, &surface);
+
+        let pixels = surface.read_pixels(&compositor.device);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w as usize + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        let bg = px(4, 4);
+        let grip_raw = crate::renderer::token_colors::resolve_resize_grip_tokens(&token_map).color;
+        let grip = crate::text::rgba_to_srgb_u8(Rgba::new(
+            grip_raw[0],
+            grip_raw[1],
+            grip_raw[2],
+            grip_raw[3],
+        ));
+        // Every pixel strictly outside the 14px rounded corner arc at all four
+        // corners must stay on-palette: background on TL/TR/BL, and background
+        // or the token resize-grip dot on BR (never stray accent pixels).
+        let r = 14.0_f32;
+        for dy in 0..14_usize {
+            for dx in 0..14_usize {
+                let dist =
+                    ((r - (dx as f32 + 0.5)).powi(2) + (r - (dy as f32 + 0.5)).powi(2)).sqrt();
+                if dist <= r + 0.75 {
+                    continue;
+                }
+                for (cx, cy) in [
+                    (tx + dx, ty + dy),
+                    (tx + tw - 1 - dx, ty + dy),
+                    (tx + dx, ty + th - 1 - dy),
+                ] {
+                    assert_eq!(
+                        px(cx, cy),
+                        bg,
+                        "theme={theme_name}: outer corner ({cx},{cy}) must match background, not stray accent"
+                    );
+                }
+                let br = px(tx + tw - 1 - dx, ty + th - 1 - dy);
+                let is_grip = (0..3).all(|ch| br[ch].abs_diff(grip[ch]) <= 4);
+                assert!(
+                    br == bg || is_grip,
+                    "theme={theme_name}: BR outer corner {br:?} must be background {bg:?} or resize grip {grip:?}"
+                );
+            }
+        }
+        // Inside the left edge at mid-height, the clipped lifecycle accent renders on-palette.
+        let stripe = px(tx + 1, ty + th / 2);
+        let expected = crate::text::rgba_to_srgb_u8(accent.color);
+        for ch in 0..3 {
+            assert!(
+                stripe[ch].abs_diff(expected[ch]) <= 4,
+                "theme={theme_name}: mid-left stripe {stripe:?} should match token accent {expected:?}"
+            );
+        }
+    }
+}
