@@ -679,7 +679,11 @@ status and desktop captures, plus `overlay/setup.json` with setup and total
 added occupancy (target: combined gesture step at most four minutes). Native
 failures remain failures in these artifacts. The hosted `GESTURES_REQUIRED`
 list is empty. The overlay sweep runs `tray`, `go-to-session`, `overlay-pointer`,
-and `tray-answer` in that order, all informational. Tray lost its required
+`tray-answer`, `overlay-shell` and `overlay-topmost-drift` in that order, all
+informational. `overlay-topmost-drift` pushes the overlay under an owned Notepad
+and restores its topmost style bit without moving it, then expects the next
+`/admin/status` probe to report the drift and the overlay to return above
+Notepad. Tray lost its required
 status after its foreground check timed out before the first chord. Each
 scenario needs ten consecutive main passes before it can become required.
 [Actual-main tray failure](https://github.com/tzeusy-org/tze-hud/actions/runs/45875969078)

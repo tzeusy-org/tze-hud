@@ -58,7 +58,8 @@ class DockTooltipWitnessTests(unittest.TestCase):
     def test_scope_and_scratch_configuration(self) -> None:
         self.assertNotIn(g.DOCK_TOOLTIP_SCENARIO, g.SCENARIOS)
         self.assertEqual(list(g.EXPLICIT_SCENARIOS), [g.DOCK_TOOLTIP_SCENARIO, g.DOCK_PROGRESS_SCENARIO])
-        self.assertEqual(g.OVERLAY_SCENARIOS, ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell"))
+        self.assertEqual(g.OVERLAY_SCENARIOS, ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell",
+                                               "overlay-topmost-drift"))
         original = g.CONFIG.read_text(encoding="utf-8")
         scratch = tomllib.loads(g.dock_tooltip_config(original))
         self.assertEqual(tomllib.loads(original)["dock"], {"accepts": ["progress-bar", "countdown"]})
@@ -1513,6 +1514,7 @@ class WindowsGuardTests(unittest.TestCase):
                     selected = scenarios.call_args.args[1]
                     self.assertEqual("overlay-pointer" in selected, mode == "overlay")
                     self.assertEqual("overlay-shell" in selected, mode == "overlay")
+                    self.assertEqual("overlay-topmost-drift" in selected, mode == "overlay")
                     self.assertEqual("tray" in selected, mode == "overlay")
                     self.assertEqual("tray-answer" in selected, mode == "overlay")
                     self.assertEqual("go-to-session" in selected, mode == "overlay")
@@ -1643,7 +1645,7 @@ class RequiredGateTests(unittest.TestCase):
                     argv = scenarios.call_args.args[0]
                     self.assertEqual(argv[argv.index("--out") + 2:],
                                      [*gate, "tray", "go-to-session", "overlay-pointer", "tray-answer",
-                                      "overlay-shell"])
+                                      "overlay-shell", "overlay-topmost-drift"])
 
 
 class OverlayInstallerTests(unittest.TestCase):
