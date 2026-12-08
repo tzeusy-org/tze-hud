@@ -2709,6 +2709,9 @@ def scenario_card_reveal(run: Run) -> None:
     run.inj.click(5, repeat=2)
     run.expect("wheel scrolls inside the reveal panel", lambda st: reveal(st).get("scrolled"))
     run.snapshot("card-reveal.scrolled")
+    # hud-jm8nq.27: a click the reveal panel swallows must still retire its
+    # native receipts, or every later card press faults; pressed below.
+    run.click()
     run.glide(1, 1)
     run.expect("leaving closes the body reveal", lambda st: not reveal(st))
 
@@ -2727,6 +2730,8 @@ def scenario_card_reveal(run: Run) -> None:
         not reveal(st) and card(st).get("focus") == 0
     ), 0.3)
     run.key("Escape")
+    run.click(f"{zone}/{key}/0")
+    take_card_answer(run, key, "inspect")
 
     run.publish(zone, key=key, ttl_ms=0, content={"body": "Fits"})
     fit = run.expect("the replacement fits", lambda st: card(st) and not card(st).get("reveal_sources"))
@@ -4388,6 +4393,46 @@ def reply_latency_payload(
     return payload, "reply-latency-poll: " + " | ".join(parts)
 
 
+def scenario_overlay_topmost_drift(run: Run) -> None:
+    """hud-jm8nq.28: an overlay pushed under Notepad while still styled topmost is reasserted on the next status probe."""
+    notepad = subprocess.Popen(["notepad.exe"])
+    run.helper_pids.append(notepad.pid)
+    hud = None
+    try:
+        editor, _ = wait_until(lambda: ((h := WIN.owned_window_handle(notepad.pid)) is not None, h),
+                               what="owned Notepad window", timeout_s=SETTLE_S)
+        width, height = WIN.screen_size()
+        overlays = [w["hwnd"] for w in WIN.pointer_capture_state(run.pid)["windows"]
+                    if w["rect"] == [0, 0, width, height] and w["style_ex"] & WIN.WS_EX_TOPMOST]
+        if len(overlays) != 1:
+            raise ScenarioFailed("one primary overlay window", {"overlays": overlays})
+        hud = overlays[0]
+        if not WIN.precedes(hud, editor):
+            raise ScenarioFailed("the overlay starts above Notepad", run.status())
+        dropped = WIN.drop_out_of_topmost_band(hud, editor)
+        run.step(f"dropped overlay under Notepad: {dropped}")
+        if not dropped["below"]:
+            raise ScenarioFailed("Notepad is above the overlay after the drop", dropped)
+        # The first probe reports the drift and queues the no-activate reassertion.
+        native = run.status()["displays"][0].get("window_state") or {}
+        run.step(f"first probe after the drop: {native}")
+        drift = "below_normal" if native.get("below_normal") else "style" if not native.get("topmost") else None
+        if drift is None:
+            raise ScenarioFailed("the probe reports the drift", {"window_state": native, "dropped": dropped})
+        run.expect("the overlay is reasserted above Notepad", lambda st: bool(
+            (state := st["displays"][0].get("window_state") or {})
+            and state.get("topmost") is True and state.get("below_normal") is False
+            and WIN.precedes(hud, editor)))
+        run.snapshot("overlay-topmost-drift.reasserted")
+        run.step(f"ok reasserted after {drift} drift; style write kept={dropped['style_topmost']}")
+    finally:
+        if hud is not None:
+            WIN.restore_topmost(hud)
+        kill_pid(notepad.pid)
+        notepad.wait(10)
+        run.helper_pids.remove(notepad.pid)
+
+
 def scenario_reply_latency_poll(run: Run) -> None:
     """REQ-pending-input-011: measure OS-input-to-hud_input poll latency (portal + card publish)."""
     portal, zone = "portal:g-latency", "zone:notification-area"
@@ -4754,7 +4799,8 @@ def scenario_reply_latency_push(run: Run) -> None:
 
 
 # Windows only: they need Win32 foreground/edit-control access or global hotkeys.
-OVERLAY_SCENARIOS = ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell")
+OVERLAY_SCENARIOS = ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell",
+                     "overlay-topmost-drift")
 TIER_W_ONLY = {*OVERLAY_SCENARIOS, "no-focus-steal", "safe-mode", "capture-exclusion", "pairing-card-copy"}
 TIER_L_ONLY = {"reply-latency-push"}
 
@@ -4799,6 +4845,7 @@ SCENARIOS: dict[str, Callable[[Run], None]] = {
     "tray-answer": scenario_tray_answer,              # tier W, overlay only, informational
     "overlay-pointer": scenario_overlay_pointer,      # 11 (tier W, overlay only)
     "overlay-shell": scenario_overlay_shell,          # tier W, overlay only, informational
+    "overlay-topmost-drift": scenario_overlay_topmost_drift,  # tier W, overlay only, informational
     "safe-mode": scenario_safe_mode,                  # 12 (tier W)
     "capture-exclusion": scenario_capture_exclusion,  # tier W, informational (restarts the HUD twice)
     "restart": scenario_restart,                      # 14 (last: replaces the HUD)

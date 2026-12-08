@@ -44,6 +44,8 @@ for fn, res, args in (
     ("GetWindowRect", wintypes.BOOL, [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]),
     ("GetCursorPos", wintypes.BOOL, [ctypes.POINTER(wintypes.POINT)]),
     ("GetWindowLongPtrW", ctypes.c_ssize_t, [wintypes.HWND, ctypes.c_int]),
+    ("SetWindowLongPtrW", ctypes.c_ssize_t, [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]),
+    ("GetWindow", wintypes.HWND, [wintypes.HWND, wintypes.UINT]),
     ("GetWindowTextW", ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]),
     ("GetClassNameW", ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]),
     ("SendMessageW", ctypes.c_ssize_t, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
@@ -107,7 +109,8 @@ MOUSE_MOVE, LEFT_DOWN, LEFT_UP, WHEEL, ABSOLUTE = 0x1, 0x2, 0x4, 0x800, 0x8000
 RIGHT_DOWN, RIGHT_UP = 0x8, 0x10
 GWL_EXSTYLE, WS_EX_TOPMOST, WS_EX_TRANSPARENT = -20, 0x8, 0x20
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x80, 0x40000, 0x08000000
-HWND_TOP = 0
+HWND_TOP, HWND_TOPMOST, HWND_NOTOPMOST = 0, -1, -2
+GW_HWNDNEXT = 2
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_ASYNCWINDOWPOS = 1, 2, 0x10, 0x200, 0x4000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 KEY_UP, KEY_UNICODE = 0x2, 0x4
@@ -327,6 +330,37 @@ def bring_to_front(pid: int) -> bool:
     """Ask Windows to foreground `pid`'s window (no input injected)."""
     windows = _windows_of(pid)
     return bool(windows) and bool(user32.SetForegroundWindow(windows[0]))
+
+
+def drop_out_of_topmost_band(hud: int, above: int) -> dict:
+    """hud-jm8nq.28: push the overlay under an ordinary window, then restore its
+    WS_EX_TOPMOST bit without moving it (the owner's "reports topmost" drift).
+
+    A window request, not injected input. Returns what Windows actually kept,
+    since the style write may not survive."""
+    flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    user32.SetWindowPos(hud, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+    user32.SetWindowPos(above, HWND_TOP, 0, 0, 0, 0, flags)
+    style = user32.GetWindowLongPtrW(hud, GWL_EXSTYLE)
+    user32.SetWindowLongPtrW(hud, GWL_EXSTYLE, style | WS_EX_TOPMOST)
+    return {"style_topmost": bool(user32.GetWindowLongPtrW(hud, GWL_EXSTYLE) & WS_EX_TOPMOST),
+            "below": precedes(above, hud)}
+
+
+def restore_topmost(hud: int) -> None:
+    user32.SetWindowPos(hud, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+
+
+def precedes(first: int, second: int) -> bool:
+    """Whether `first` is above `second` in the top-level z-order."""
+    hwnd = user32.GetWindow(first, GW_HWNDNEXT)
+    for _ in range(4096):
+        if not hwnd:
+            return False
+        if hwnd == second:
+            return True
+        hwnd = user32.GetWindow(hwnd, GW_HWNDNEXT)
+    return False
 
 
 def pointer_capture_state(pid: int) -> dict:
