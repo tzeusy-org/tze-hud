@@ -44,15 +44,14 @@ y_pct = 0.9074074
 width_pct  = 0.125
 height_pct = 0.0347222
 
-# Top-right corner, as in production.toml: the badge's right edge meets the
-# notification column's and the notification-area zone starts below it.
+# Top-centre below the alert-banner strip, as in production.toml.
 [[tabs.widgets]]
 widget_type = "status-indicator"
 instance_id = "main-status"
 
 [tabs.widgets.geometry]
-x_pct = 0.865
-y_pct = 0.02
+x_pct = 0.4375
+y_pct = 0.09
 width_pct  = 0.125
 height_pct = 0.0861111
 

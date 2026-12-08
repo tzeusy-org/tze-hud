@@ -238,3 +238,46 @@ async fn production_config_rejects_unpaired_psk() {
         "rejected authentication must not register a session"
     );
 }
+
+#[tokio::test]
+async fn default_main_status_does_not_overlap_alert_banner_strip() {
+    use tze_hud_scene::types::resolve_zone_geometry;
+
+    let runtime =
+        gpu_init::serialized_headless_init(HeadlessRuntime::new(canonical_headless_config()))
+            .await
+            .expect("runtime must start with canonical app production config");
+    let scene_handle = runtime.shared_state().lock().await.scene.clone();
+    let scene = scene_handle.lock().await;
+
+    let status = scene
+        .widget_registry
+        .instances
+        .get("main-status")
+        .expect("main-status registered");
+    let status_geom = scene
+        .widget_registry
+        .drawn_geometry(status)
+        .expect("main-status geometry resolved");
+    let alert_geom = scene
+        .zone_registry
+        .zones
+        .get("alert-banner")
+        .expect("alert-banner registered")
+        .geometry_policy;
+
+    for (sw, sh) in [(1920.0_f32, 1080.0_f32), (3840.0_f32, 2160.0_f32)] {
+        let (_, ay, _, ah) = resolve_zone_geometry(&alert_geom, sw, sh);
+        let (_, sy, _, sh_px) = resolve_zone_geometry(&status_geom, sw, sh);
+        let alert_bottom = ay + ah;
+        assert!(
+            sy >= alert_bottom,
+            "main-status top ({sy}) must sit at or below alert-banner bottom ({alert_bottom}) at {sw}x{sh}"
+        );
+        assert!(
+            sy + sh_px <= sh,
+            "main-status bottom ({}) must stay inside display height {sh}",
+            sy + sh_px
+        );
+    }
+}

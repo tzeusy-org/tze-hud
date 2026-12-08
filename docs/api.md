@@ -1362,8 +1362,9 @@ replacement for a unique usable connected identity, otherwise reports
 replacement is supplied, and keep nonlegacy OS fallback keys unchanged.
 
 Built-in zone placement, as fractions of the display (1% margins):
-`notification-area` is the top-right column (x 75–99%, from y 5.5%, below
-the production `main-status` badge in the top-right corner);
+`notification-area` is the top-right column (x 75–99%, from y 5.5%);
+the production `main-status` badge sits top-centre at x 43.75–56.25%, from y 9%,
+clear of the top `alert-banner` strip (nominal y 0–6%) and the left dock;
 `pip` sits below it (x 75–97%, y 40–66%). The `status-bar` is a content-sized
 horizontal pill at bottom-right, inset by `space.status.margin` (16 dp),
 with `size.status.height` (36 dp), `space.status.horizontal` side padding

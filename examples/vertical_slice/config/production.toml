@@ -50,16 +50,16 @@ y_pct      = 0.9074074
 width_pct  = 0.125
 height_pct = 0.0347222
 
-# Status indicator: badge in the top-right corner, as in the app's
-# production.toml (the SVG draws a full-width pill at the top of its 320x124
-# bounds; the notification-area zone starts below its 40dp pill).
+# Status indicator: badge top-centre below the alert-banner strip, as in the
+# app's production.toml (the SVG draws a full-width pill at the top of its
+# 320x124 bounds; the tooltip opens below within the same canvas).
 # MCP widget_name: "main-status"
 [[tabs.widgets]]
 widget_type = "status-indicator"
 instance_id  = "main-status"
 
 [tabs.widgets.geometry]
-x_pct      = 0.865
-y_pct      = 0.02
+x_pct      = 0.4375
+y_pct      = 0.09
 width_pct  = 0.125
 height_pct = 0.0861111
