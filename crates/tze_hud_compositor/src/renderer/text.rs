@@ -1149,7 +1149,12 @@ impl super::Compositor {
                 // Gating the skip on the *combined* value would defer that shape
                 // into the middle of the animation — a per-frame re-shape hitch.
                 let base_opacity = self.rendered_tile_opacity(tile, scene);
-                if base_opacity > TILE_TEXT_OPACITY_EPSILON {
+                if base_opacity <= TILE_TEXT_OPACITY_EPSILON {
+                    // Durably invisible (minimized / dragged to zero): collect,
+                    // shape, truncate, and draw nothing — no floating glyphs
+                    //. Matches the quad/backdrop path, which paints
+                    // nothing at a zero-alpha tile.
+                } else {
                     // The value the quad/backdrop path applies via
                     // `tile_effective_opacity` (== base × portal anim). Text fades in
                     // lockstep with the tile's solid-color backdrop.

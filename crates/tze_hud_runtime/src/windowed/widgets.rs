@@ -212,36 +212,45 @@ impl WinitApp {
     /// to the composer node's interior as a safe fallback — still near the caret,
     /// never the window origin. Best-effort: a momentarily-contended scene lock
     /// skips this update and the next caret move refreshes it.
-    pub(super) fn update_composer_ime_cursor_area(&self) {
-        let Some(window) = self.state.window.as_ref() else {
-            return;
-        };
+    /// Resolve the next OS IME cursor anchor if one should be pushed to `window_id`.
+    ///
+    /// Returns `None` without mutating the cached anchor while an IME preedit
+    /// composition is active (`hud-ljhku.13`: the OS candidate popup keeps the
+    /// anchor it had when composition began), or when the resolved anchor is
+    /// unchanged for `(window_id, node_id)` (avoiding redundant OS IME calls on
+    /// caret-blink and streaming frames). Clears the cached anchor when no
+    /// composer is focused so the next focus re-anchors unconditionally.
+    pub(super) fn next_composer_ime_anchor(
+        &mut self,
+        window_id: WindowId,
+    ) -> Option<ImeCaretAnchor> {
+        if self.state.composer_preedit.is_some() {
+            return None;
+        }
         let Some((text, cursor_byte, _, _, node_id, _)) =
             self.state.input_processor.composer_draft_snapshot()
         else {
-            return;
+            self.state.composer_ime_anchor = None;
+            return None;
         };
         let Some(tile_id) = self.composer_focused_tile_id() else {
-            return;
+            self.state.composer_ime_anchor = None;
+            return None;
         };
 
         // Resolve the composer node's window-space region: tile origin + the
         // node's tile-local HitRegion bounds (the inverse of the pointer path's
         // `tile_local_pointer_xy`). Scene lock is best-effort — skip on contention.
         let Ok(state) = self.state.shared_state.try_lock() else {
-            return;
+            return None;
         };
         let Ok(scene) = state.scene.try_lock() else {
-            return;
+            return None;
         };
-        let Some(tile) = scene.tiles.get(&tile_id) else {
-            return;
-        };
-        let Some(node) = scene.nodes.get(&node_id) else {
-            return;
-        };
+        let tile = scene.tiles.get(&tile_id)?;
+        let node = scene.nodes.get(&node_id)?;
         let tze_hud_scene::NodeData::HitRegion(hr) = &node.data else {
-            return;
+            return None;
         };
         let region_x = tile.bounds.x + hr.bounds.x;
         let region_y = tile.bounds.y + hr.bounds.y;
@@ -272,10 +281,27 @@ impl WinitApp {
             layout.as_ref(),
             cursor_byte,
         );
-        window.set_ime_cursor_area(
-            winit::dpi::PhysicalPosition::new(anchor.x, anchor.y),
-            winit::dpi::PhysicalSize::new(1.0_f32, anchor.height),
-        );
+        let key = (window_id, node_id, anchor);
+        if self.state.composer_ime_anchor == Some(key) {
+            return None;
+        }
+        self.state.composer_ime_anchor = Some(key);
+        Some(anchor)
+    }
+
+    pub(super) fn update_composer_ime_cursor_area(&mut self) {
+        let Some(window_id) = self.state.window.as_ref().map(|w| w.id()) else {
+            return;
+        };
+        let Some(anchor) = self.next_composer_ime_anchor(window_id) else {
+            return;
+        };
+        if let Some(window) = self.state.window.as_ref() {
+            window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(anchor.x, anchor.y),
+                winit::dpi::PhysicalSize::new(1.0_f32, anchor.height),
+            );
+        }
     }
 
     /// Forward an IME composition (winit `Ime::Preedit`) to the focused
@@ -330,6 +356,7 @@ impl WinitApp {
     }
 
     pub(super) fn update_text_input_ime_focus(&mut self, window: WindowId, focused: bool) {
+        self.state.composer_ime_anchor = None;
         let ime_focus = &mut self.state.notification_reply.ime_focused_window;
         if focused {
             if let Some(previous) = ime_focus.replace(window)
@@ -485,6 +512,7 @@ impl WinitApp {
     /// compositor clears the overlay on the next frame.
     pub(super) fn clear_local_composer_echo(&mut self) {
         self.state.composer_preedit = None;
+        self.state.composer_ime_anchor = None;
         if let Ok(mut guard) = self.state.local_composer_state.lock() {
             *guard = Some(None);
         }

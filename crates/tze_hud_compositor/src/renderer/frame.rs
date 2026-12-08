@@ -502,7 +502,12 @@ impl Compositor {
                 &composer_overlay_tokens,
             );
 
-            // ── Resize-grip affordance (vd-crude-resize-handle-grip) ─────────
+            // ── Resize-grip affordance (vd-crude-resize-handle-grip) ───────────────
+            // A token-colored dot-grid mark at each portal (scrollable) tile's
+            // bottom-right resize corner, drawn above the tile content it decorates.
+            // Geometry-only; carries no transcript content (redaction-safe). Sized
+            // and colored from `portal.window.resize_grip.*`; no literal visual
+            // value at the call site.
             self.append_tile_resize_grip_vertices(
                 tile,
                 scene,
@@ -512,7 +517,8 @@ impl Compositor {
                 (sw, sh),
             );
 
-            // ── Disconnection badge on orphaned tiles (invariant 4) ──────────
+            // ── Disconnection badge on orphaned tiles (invariant 4) ────────────────
+            // Colored/sized from `tile.disconnect_badge.*`; reads `Tile::visual_hint`.
             self.append_tile_disconnect_badge_vertices(
                 tile,
                 &disconnect_badge,
@@ -521,7 +527,9 @@ impl Compositor {
                 (sw, sh),
             );
 
-            // ── Viewer close button on the hovered tile ──────────────────────
+            // ── Viewer close button on the hovered tile ─────────────
+            // Drawn only for the runtime-plumbed hover target; tokens come from
+            // `tile.close_button.*`.
             if close_target_id == Some(tile.id) {
                 self.append_tile_close_button_for_tile(tile, &mut vertices, sw, sh);
             }
@@ -1413,8 +1421,9 @@ impl Compositor {
             hash_f32s(&mut hasher, uv_rect);
             hash_f32s(&mut hasher, tint);
         }
-        let mut hash_rr_list = |list: &[RoundedRectDrawCmd]| {
-            0xD8u8.hash(&mut hasher);
+        let hash_rr_list = |hasher: &mut std::collections::hash_map::DefaultHasher,
+                            list: &[RoundedRectDrawCmd]| {
+            0xD8u8.hash(hasher);
             for cmd in list.iter() {
                 let RoundedRectDrawCmd {
                     x,
@@ -1429,14 +1438,14 @@ impl Compositor {
                 if !visible(*x, *y, *width, *height) {
                     continue;
                 }
-                hash_f32s(&mut hasher, &[*x, *y, *width, *height, *radius]);
-                hash_f32s(&mut hasher, color);
-                border.is_some().hash(&mut hasher);
+                hash_f32s(hasher, &[*x, *y, *width, *height, *radius]);
+                hash_f32s(hasher, color);
+                border.is_some().hash(hasher);
                 if let Some(RoundedRectBorder { width, color }) = border {
-                    hash_f32s(&mut hasher, &[*width]);
-                    hash_f32s(&mut hasher, color);
+                    hash_f32s(hasher, &[*width]);
+                    hash_f32s(hasher, color);
                 }
-                clip.is_some().hash(&mut hasher);
+                clip.is_some().hash(hasher);
                 if let Some(RoundedRectClip {
                     x,
                     y,
@@ -1444,13 +1453,19 @@ impl Compositor {
                     height,
                 }) = clip
                 {
-                    hash_f32s(&mut hasher, &[*x, *y, *width, *height]);
+                    hash_f32s(hasher, &[*x, *y, *width, *height]);
                 }
             }
         };
-        hash_rr_list(tv.rr_background.as_ref());
+        hash_rr_list(&mut hasher, tv.rr_background.as_ref());
+        0xD9u8.hash(&mut hasher); // single section sentinel for tile_rr
         for tile_cmds in tv.tile_rr.iter() {
-            hash_rr_list(tile_cmds);
+            if tile_cmds
+                .iter()
+                .any(|cmd| visible(cmd.x, cmd.y, cmd.width, cmd.height))
+            {
+                hash_rr_list(&mut hasher, tile_cmds);
+            }
         }
         for list in [
             tv.rr_content.as_ref(),
@@ -1459,10 +1474,11 @@ impl Compositor {
             tv.drag_highlight_cmds.as_ref(),
             tv.system_card_rounded_rects.as_ref(),
         ] {
-            hash_rr_list(list);
+            hash_rr_list(&mut hasher, list);
         }
-        let mut hash_text_slice = |items: &[TextItem]| {
-            0xE1u8.hash(&mut hasher);
+        let hash_text_slice = |hasher: &mut std::collections::hash_map::DefaultHasher,
+                               items: &[TextItem]| {
+            0xE1u8.hash(hasher);
             for item in items.iter().filter(|i| {
                 visible(
                     i.clip_pixel_x,
@@ -1472,18 +1488,28 @@ impl Compositor {
                 )
             }) {
                 // Every TextItem field affects pixels; Debug covers them all.
-                format!("{item:?}").hash(&mut hasher);
+                format!("{item:?}").hash(hasher);
             }
         };
-        hash_text_slice(tv.text_background.as_ref());
+        hash_text_slice(&mut hasher, tv.text_background.as_ref());
+        0xE2u8.hash(&mut hasher); // single section sentinel for tile_text
         for tile_items in tv.tile_text.iter() {
-            hash_text_slice(tile_items);
+            if tile_items.iter().any(|i| {
+                visible(
+                    i.clip_pixel_x,
+                    i.clip_pixel_y,
+                    i.clip_bounds_width,
+                    i.clip_bounds_height,
+                )
+            }) {
+                hash_text_slice(&mut hasher, tile_items);
+            }
         }
-        hash_text_slice(tv.text_content.as_ref());
-        hash_text_slice(tv.text_chrome.as_ref());
-        hash_text_slice(tv.context_menu_text.as_ref());
-        hash_text_slice(tv.affordance_items.as_ref());
-        hash_text_slice(tv.card_items.as_ref());
+        hash_text_slice(&mut hasher, tv.text_content.as_ref());
+        hash_text_slice(&mut hasher, tv.text_chrome.as_ref());
+        hash_text_slice(&mut hasher, tv.context_menu_text.as_ref());
+        hash_text_slice(&mut hasher, tv.affordance_items.as_ref());
+        hash_text_slice(&mut hasher, tv.card_items.as_ref());
         if let Some(wr) = &self.widget_renderer {
             let [_, dock_quads] = tv.widget_quads;
             for quad in dock_quads {

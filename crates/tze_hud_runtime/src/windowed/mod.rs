@@ -582,6 +582,13 @@ struct WindowedRuntimeState {
     /// IME composition in progress for the focused composer (hud-ljhku.13),
     /// forwarded with each echo snapshot; never part of the draft.
     composer_preedit: Option<tze_hud_compositor::ComposerPreedit>,
+    /// Last applied OS IME cursor anchor for the portal composer so unchanged
+    /// frames (e.g. 500 ms caret blinks) emit zero redundant OS IME calls.
+    composer_ime_anchor: Option<(
+        winit::window::WindowId,
+        tze_hud_scene::SceneId,
+        widgets::ImeCaretAnchor,
+    )>,
     /// Kept drafts of unfocused composers for the compositor to draw, and the
     /// set last sent there (sent again only when it changes).
     kept_composer_drafts_state: tze_hud_compositor::KeptComposerDraftsHandle,
@@ -3612,6 +3619,7 @@ impl WindowedRuntime {
             // compositor.  Separate Arc so it works before compositor is created.
             local_composer_state: Arc::new(StdMutex::new(None)),
             composer_preedit: None,
+            composer_ime_anchor: None,
             kept_composer_drafts_state: Arc::new(StdMutex::new(None)),
             kept_drafts_drawn: Vec::new(),
             focus_ring_owner_state: Arc::new(StdMutex::new(None)),

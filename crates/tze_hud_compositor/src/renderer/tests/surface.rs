@@ -744,6 +744,56 @@ fn frame_signature_ignores_content_outside_the_target(compositor: &mut Composito
         idle_overlap
     );
 
+    // Adding and removing a second off-target tile (with rounded rect + text)
+    // must leave `away`'s signature strictly unchanged.
+    let tab_id = scene.active_tab.unwrap();
+    let lease_id = scene.tiles[&tile_id].lease_id;
+    let ns = scene.tiles[&tile_id].namespace.clone();
+    let extra_tile = scene
+        .create_tile(tab_id, &ns, lease_id, Rect::new(10.0, 10.0, 80.0, 60.0), 2)
+        .unwrap();
+    let extra_text = leaf(NodeData::TextMarkdown(TextMarkdownNode {
+        content: "off-target".into(),
+        bounds: Rect::new(4.0, 4.0, 72.0, 52.0),
+        font_size_px: 14.0,
+        font_family: FontFamily::SystemSansSerif,
+        alignment: TextAlign::Start,
+        color: Rgba::WHITE,
+        background: None,
+        color_runs: Box::default(),
+        overflow: TextOverflow::Clip,
+    }));
+    let mut extra_root = solid_node(
+        Rect::new(0.0, 0.0, 80.0, 60.0),
+        Rgba::new(0.0, 0.0, 1.0, 1.0),
+        Some(8.0),
+    );
+    extra_root.children.push(extra_text.id);
+    scene
+        .set_tile_root_tree_checked(extra_tile, extra_root, vec![extra_text], &ns)
+        .unwrap();
+    compositor.prime_markdown_cache(&scene);
+    compositor.prime_truncation_cache(&scene);
+    let with_extra = compositor.build_windowed_frame(&mut scene, 256, 256);
+    assert_eq!(
+        compositor.frame_signature(&with_extra, &away),
+        idle_away,
+        "adding an off-target tile must not perturb another display's signature"
+    );
+    assert_ne!(
+        compositor.frame_signature(&with_extra, &overlapping),
+        idle_overlap
+    );
+    scene.delete_tile(extra_tile, &ns).unwrap();
+    compositor.prime_markdown_cache(&scene);
+    compositor.prime_truncation_cache(&scene);
+    let without_extra = compositor.build_windowed_frame(&mut scene, 256, 256);
+    assert_eq!(
+        compositor.frame_signature(&without_extra, &away),
+        idle_away,
+        "removing an off-target tile must restore/keep another display's signature"
+    );
+
     scene.overlay.drag_handle_context_menu = Some(
         serde_json::from_value(serde_json::json!({
             "element_id": tile_id, "anchor_x": 80.0, "anchor_y": 80.0, "shown_at_ns": 1

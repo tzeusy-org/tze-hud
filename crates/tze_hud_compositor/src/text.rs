@@ -1320,6 +1320,17 @@ impl TextRasterizer {
         queue: &Queue,
         items: &[TextItem],
     ) -> Result<Vec<InlineBackdropQuad>, String> {
+        // Phase 1 shaped-buffer cache: move the whole cache out and
+        // rebuild it from THIS frame's items. Each item's `ShapeKey` hashes every
+        // input that affects the shaped glyphs (original + effective/truncated
+        // text, bounds, font, weight, alignment, overflow, viewport, line-height,
+        // styled/color runs) but NOT the scroll offset — a Clip pane's shaped
+        // output is offset-independent, so a pure scroll hits every key and
+        // re-shapes zero buffers (the whole win). A key miss (content / geometry /
+        // font / runs changed) re-shapes exactly once. Buffers not reused this
+        // frame, including surplus buffers for a still-live key, are dropped
+        // with `old_cache`. Retain only this preparation's per-key multiplicity;
+        // duplicate items each need an owned buffer through glyphon preparation.
         let mut old_cache = std::mem::take(match layer {
             TextLayer::Content(_) => &mut self.shape_cache,
             TextLayer::Overlay => &mut self.overlay_shape_cache,
@@ -1329,6 +1340,8 @@ impl TextRasterizer {
         let mut rebuilt: HashMap<[u8; 32], Vec<Buffer>> = HashMap::new();
         let result =
             self.prepare_items_into(layer, device, queue, items, &mut old_cache, &mut rebuilt);
+        // Stale buffers (content/geometry/font changed, or items no longer
+        // present this frame) are freed here.
         drop(old_cache);
         match layer {
             TextLayer::Content(_) => self.shape_cache = rebuilt,
@@ -1527,8 +1540,10 @@ impl TextRasterizer {
             )
             .map_err(|e| format!("glyphon prepare: {e:?}"));
 
-        // Retain this preparation's per-item buffers in `rebuilt` now that the
-        // `TextArea` borrows of `buffers` have ended (prepare consumed them).
+        // Rebuild the shaped-buffer cache from this frame's buffers now that the
+        // `TextArea` borrows of `buffers` have ended (prepare consumed them). Only
+        // current per-item buffers are retained, including duplicate keys.
+        // Rebuild on both Ok and Err, preserving the ordinary prepare retry path.
         for (key, buffer) in shape_keys.into_iter().zip(buffers) {
             rebuilt.entry(key).or_default().push(buffer);
         }

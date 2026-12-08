@@ -863,6 +863,7 @@ impl Compositor {
         vertices: &mut Vec<RectVertex>,
         surface: (f32, f32),
     ) {
+        // Only portal (scrollable) tiles are resizable.
         if grip.size_px <= 0.0 || scene.tile_scroll_config(tile.id).is_none() {
             return;
         }
@@ -909,6 +910,9 @@ impl Compositor {
         if tile.visual_hint != tze_hud_scene::lease::TileVisualHint::DisconnectionBadge {
             return;
         }
+        // A full-height bar just outside the left edge (the hover close
+        // button owns the top-right corner, and agent content keeps its
+        // padding), plus a strip along the bottom that says what it means.
         let b = tile.bounds;
         let bar_x = (b.x - badge.gap_px - badge.width_px).max(0.0);
         vertices.extend_from_slice(&rect_vertices(

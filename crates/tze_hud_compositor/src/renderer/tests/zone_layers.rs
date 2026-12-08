@@ -1375,10 +1375,24 @@ async fn overlapping_portals_occlude_lower_tile_text_and_respect_chrome_zone_z_o
         }
     }
 
-    // 2. Exposed left strip of the lower portal still displays its red text.
+    // 2. Exposed left strip of the lower portal still displays its red text, and
+    //    the upper portal's own green text renders inside its lower strip.
     assert!(
         count_red(&pixels, 24, 24, 110, 140) > 20,
         "uncovered lower portal strip must still render its red text"
+    );
+    let mut upper_green = 0usize;
+    for y in 195..240 {
+        for x in 130..360 {
+            let o = (y * 512 + x) * 4;
+            if pixels[o + 1] > 140 && pixels[o] < 40 {
+                upper_green += 1;
+            }
+        }
+    }
+    assert!(
+        upper_green > 20,
+        "upper portal must render its own green text in the same submission (got {upper_green} px)"
     );
 
     // 3. Chrome zone backdrop draws ABOVE the portal's rounded body (yellow, not blue).

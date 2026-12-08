@@ -791,7 +791,13 @@ impl super::Compositor {
         cmds: &mut Vec<crate::pipeline::RoundedRectDrawCmd>,
     ) {
         if let Some(root_id) = tile.root_node {
+            // Compute scroll offset once per tile rather than on every
+            // recursive node visit — it is constant across all nodes in
+            // the same tile.
             let (scroll_x, scroll_y) = self.display_tile_scroll_offset(scene, tile.id);
+            // Compute the whole-tile fade once per tile (drag + portal
+            // transition) so a rounded backdrop fades with the rest of the tile
+            // instead of staying opaque while the flat backdrop/text fade.
             let tile_opacity = self.tile_effective_opacity(tile, scene);
             self.collect_tile_rounded_rect_cmds_from_node(
                 root_id,

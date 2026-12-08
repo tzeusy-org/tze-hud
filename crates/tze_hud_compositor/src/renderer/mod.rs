@@ -2992,7 +2992,14 @@ impl Compositor {
         } = sources;
         let sw = surf_w as f32;
         let sh = surf_h as f32;
-        // Phase A: prepare z-ordered glyphon groups sharing one shape_cache
+        // Phase A: prepare glyphon buffers (requires mutable tr borrow). Drop the
+        // borrow immediately after so Phase B can call self.gpu_color_raw.
+        //
+        // When a text group is empty we return None — not Some(Ok([])) — so the
+        // encode stage skips its text pass entirely. Replaying glyphon's
+        // previously-prepared TextAreas from the last non-empty frame would leave
+        // stale text on screen.
+        // Groups are prepared in painter z-order sharing one shape_cache
         // (group 0 = background, 1..=N = tiles, N+1 = content, N+2 = chrome).
         let tile_count = tile_text.len();
         let group_results: Vec<Option<Result<Vec<crate::text::InlineBackdropQuad>, String>>> =
@@ -3098,9 +3105,16 @@ impl Compositor {
         use_overlay_pipeline: bool,
         label: &str,
     ) {
+        // The initial Clear pass always runs, including an empty frame.
+        // Empty later ranges need no pass or draw work.
         if !clear && vertices.is_empty() {
             return;
         }
+        // All flat-rect geometry sub-passes use the same pipeline selector:
+        // in overlay mode, the clear_pipeline (no blending) is used for ALL
+        // flat-rect rendering. The first 6 vertices are a full-screen
+        // transparent quad that zeros out every pixel's alpha. Subsequent
+        // content overwrites specific regions with their own alpha.
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3145,6 +3159,10 @@ impl Compositor {
         let Some(ref tr) = self.text_rasterizer else {
             return;
         };
+        // ── Inline backdrop pass (Phase 2) ────────────────
+        // Render pixel-exact backdrop quads for inline code spans BEFORE
+        // the glyphon glyph pass so backdrops appear behind the glyphs.
+        // Uses LoadOp::Load to preserve geometry pixels.
         if !prepared.inline_verts.is_empty() {
             let inline_buf = self
                 .device
