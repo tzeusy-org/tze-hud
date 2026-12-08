@@ -1387,8 +1387,9 @@ display dimensions, rather than the intersection with the translated region.
 Text, dividers, icons and drag bounds share that final rectangle. Geometry and
 styling remain runtime-owned. `subtitle` and
 `alert-banner` are bottom- and top-anchored zones. The subtitle draws a centered,
-content-hugging pill within its zone: at most `size.subtitle.max_width` (760 dp
-in Tonal Glass and Blueprint), with `space.subtitle.horizontal` / `.vertical`
+content-hugging pill within its zone: at most `size.subtitle.max_width` (1280 dp
+in Tonal Glass and Blueprint — 50% width at 4K/150% and 67% at 1080p, clamped to
+the 80% zone), with `space.subtitle.horizontal` / `.vertical`
 padding (20 / 10 dp), `shape.l` corners, `color.surface` at `opacity.scrim`,
 and the `color.outline.variant` hairline (`stroke.border.width`).
 `type.caption.display` drives size, line height and weight; text uses

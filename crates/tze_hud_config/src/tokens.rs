@@ -298,7 +298,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "size.subtitle.max_width",
         description: "Maximum subtitle pill outer width (dp), bounded by its zone; 0 uses zone width",
-        default_value: "760",
+        default_value: "1280",
     },
     CanonicalToken {
         key: "stroke.subtitle.text",

@@ -206,7 +206,7 @@
 "opacity.subtitle" = "1"
 "space.subtitle.horizontal" = "20"
 "space.subtitle.vertical" = "10"
-"size.subtitle.max_width" = "760"
+"size.subtitle.max_width" = "1280"
 "stroke.subtitle.text" = "0"
 "color.subtitle.outline" = "#000000"
 "space.subtitle.bottom" = "48"
