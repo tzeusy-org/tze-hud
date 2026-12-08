@@ -3001,3 +3001,57 @@ def test_reply_lane_interruptions_unreachable_restart_clear_compact_and_esc(hud)
             # New reply on session-2 arrives cleanly.
             push_input("session-2", {"id": "new-1", "s": "portal:other", "text": "fresh on s2"})
             assert "fresh on s2" in wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_reply_lane_aborts_inflight_poll_when_waiter_starts_and_survives_unhashable_ack(hud):
+    """Regression: an in-flight reply-lane hud_input is aborted once .waiter appears
+    so it cannot race the waiter's unlink and double-deliver; unhashable model ack
+    items (e.g. dicts) never crash augment_model_input or observe_model_input."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            publish_portal(adapter)
+            hook_event(adapter, "UserPromptSubmit")
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+
+            # Waiter appears while reply lane's 50s hud_input is in flight:
+            # query() / start() must abort the in-flight worker so that after the
+            # waiter consumes the item and unlinks .waiter, no stale worker can
+            # return the consumed item and double-deliver it.
+            lease = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.waiter"
+            lease.write_text(f"{os.getpid()}\n")
+            lease.chmod(0o600)
+            assert run_reply_hook(adapter) is None
+            # Wait until the aborted reply-lane worker exits.
+            end = time.monotonic() + 2
+            while time.monotonic() < end:
+                adapter.sample()
+                if not owned_children(adapter.process.pid):
+                    break
+                time.sleep(0.01)
+            assert not owned_children(adapter.process.pid), "in-flight reply-lane worker was not aborted"
+            lease.unlink()
+
+            # Unhashable ack entry while unacked is non-empty must not crash the adapter.
+            push_input("session-1", {"id": "u-bad", "s": "portal:main", "text": "keep alive"})
+            assert run_reply_hook(adapter) is None  # triggers lane poll to read u-bad
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
+                               and sum(x["body"].get("id") == "tze-hud-replies" for x in FakeHud.requests) >= 2)
+            time.sleep(0.05)
+            FakeHud.modes["tze-hud-replies"] = "hold"
+            got = wait_reply_hook(adapter)
+            assert "keep alive" in got["hookSpecificOutput"]["additionalContext"]
+            adapter.send("tools/call", "bad-ack", {
+                "name": "hud_input",
+                "arguments": {"ack": [{"id": "x"}], "wait_ms": 0},
+            })
+            resp = adapter.receive()
+            assert resp["id"] == "bad-ack" and "result" in resp
+            # Adapter stays alive and answers subsequent pings.
+            adapter.send("ping", "still-alive")
+            assert adapter.receive() == {"jsonrpc": "2.0", "id": "still-alive", "result": {}}
+            del FakeHud.modes["tze-hud-replies"]
+            FakeHud.release.set()

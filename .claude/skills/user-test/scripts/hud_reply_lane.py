@@ -23,7 +23,7 @@ ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))
 
 
 def sanitize(value, *, keep_newlines=True):
-    keep = "\n\t" if keep_newlines else "\t"
+    keep = "\n\t" if keep_newlines else ""
     text = ESCAPES.sub("", value)
     return "".join(c for c in text if c in keep or not unicodedata.category(c).startswith("C"))
 
@@ -54,10 +54,10 @@ def format_item(item, shape):
         head += " action=" + sanitize(item["action"], keep_newlines=False)
     if shape == "press":
         return f"{head}: (pressed)", False
-    raw = item["text"].encode("utf-8")
+    raw = item["text"].encode("utf-8", errors="replace")
     clean = sanitize(item["text"])
     if len(raw) > MAX_INLINE:
-        preview = clean.encode("utf-8")[:PREVIEW_BYTES].decode("utf-8", errors="ignore").replace("\n", "\n  ")
+        preview = clean.encode("utf-8", errors="replace")[:PREVIEW_BYTES].decode("utf-8", errors="ignore").replace("\n", "\n  ")
         return f"{head} (first {PREVIEW_BYTES} of {len(raw)} bytes; not ACKed, read it with hud_input): {preview}", True
     return f"{head}: {clean.replace(chr(10), chr(10) + '  ')}", False
 
@@ -147,12 +147,13 @@ class ReplyLane:
 
     def start(self, now):
         self.expire(now)
-        if (self.task() is not None or self.adapter.stop or self.adapter.reinitializing
-                or self.adapter.session is None or not self.turn_active or not self.published):
-            return
         if self.waiter_active():
             self.cache.clear()
             self.want_poll = False
+            self.abort_task()
+            return
+        if (self.task() is not None or self.adapter.stop or self.adapter.reinitializing
+                or self.adapter.session is None or not self.turn_active or not self.published):
             return
         if not self.want_poll:
             return
@@ -189,6 +190,7 @@ class ReplyLane:
         if self.waiter_active():
             self.cache.clear()
             self.want_poll = False
+            self.abort_task()
             return b"0", None
         if self.reservation is not None:
             return b"0", None
@@ -245,7 +247,7 @@ class ReplyLane:
         if not self.unacked or (args is not None and not isinstance(args, dict)):
             return request, True, ()
         existing = (args or {}).get("ack")
-        if existing is not None and not isinstance(existing, list):
+        if existing is not None and (not isinstance(existing, list) or not all(isinstance(i, str) for i in existing)):
             return request, True, ()
         merged = list(dict.fromkeys([*(existing or ()), *self.unacked]))
         updated = {**request, "params": {**params, "arguments": {**(args or {}), "ack": merged}}}
@@ -257,12 +259,15 @@ class ReplyLane:
             return
         self.drop_acked(task.reply_ack)
         args = (task.request.get("params") or {}).get("arguments") or {}
-        own_ack = {i for i in (args.get("ack") or []) if isinstance(i, str)} if isinstance(args, dict) else set()
+        raw_ack = args.get("ack") if isinstance(args, dict) else None
+        own_ack = {i for i in raw_ack if isinstance(i, str)} if isinstance(raw_ack, list) else set()
         if own_ack:
             self.model_seen.update(own_ack)
             self.cache = [i for i in self.cache if i["id"] not in own_ack]
-        for item in decoded.get("items", []):
-            if isinstance(item, dict) and isinstance(item.get("id"), str):
-                self.model_seen.add(item["id"])
+        items = decoded.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    self.model_seen.add(item["id"])
         if self.model_seen:
             self.cache = [i for i in self.cache if i["id"] not in self.model_seen]
