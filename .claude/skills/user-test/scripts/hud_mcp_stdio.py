@@ -51,7 +51,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hud_env
 import hud_hook_socket
-from hud_card_lane import CardLane, CardOp
+from hud_card_lane import CardLane, CardOp, tool_result
+from hud_reply_lane import ReplyLane, is_reply_publish
 from hud_session import SessionPresence, STATE_METHOD
 
 REQUEST_SECONDS = 60.0
@@ -202,6 +203,9 @@ class Task:
         self.internal = False
         self.presence = None
         self.card = None
+        self.reply = None
+        self.model_input = False
+        self.reply_ack = ()
 
 
 class Adapter:
@@ -214,6 +218,7 @@ class Adapter:
     had_session = False  # Once true, no call ever goes out unscoped.
     unscoped = False  # True after initialize returned a result without Mcp-Session-Id.
     last_rescope = None
+    replies = None
 
     def __init__(self, endpoint):
         self.endpoint = endpoint
@@ -243,6 +248,7 @@ class Adapter:
         self.peers = {}
         self.presence = SessionPresence(os.environ.get("TZE_HUD_MIRROR") == "1")
         self.cards = CardLane(self)
+        self.replies = ReplyLane(self)
         if self.hooks is not None:
             self.selector.register(self.hooks.socket, selectors.EVENT_READ, ("hook_listener", None))
 
@@ -280,6 +286,25 @@ class Adapter:
             else:
                 self.reply_card(peer, {"end": "error"}, terminal=True)
             return
+        if event is not None and event.get("op") == "replies":
+            packet, expires = (self.replies.query(time.monotonic())
+                               if self.replies is not None and self.initialized else (b"0", None))
+            try:
+                sent = peer.send(packet) == len(packet)
+            except OSError:
+                sent = False
+            if sent and expires is not None:
+                self.peers[peer] = expires
+            else:
+                if not sent and expires is not None and self.replies is not None:
+                    self.replies.reservation = None
+                self.close_peer(peer)
+            return
+        if event is not None and event.get("op") == "took":
+            if self.replies is not None:
+                self.replies.confirm(event["t"], time.monotonic())
+            self.close_peer(peer)
+            return
         self.close_peer(peer)
         if event is None or not self.initialized or not (self.had_session or self.unscoped):
             return
@@ -287,7 +312,12 @@ class Adapter:
                 and event["session"] == self.presence.session):
             self.stop = True
             return
+        prior_prompt = self.presence.prompt
         self.presence.event(event)
+        if self.replies is not None:
+            accepted_stop = (event["event"] == "Stop" and event["session"] == self.presence.session
+                             and (event.get("prompt") == prior_prompt or self.presence.state == ("done", None)))
+            self.replies.on_event(event, accepted_stop)
         if self.unscoped:
             self.presence.pending.clear()
             if (not self.reinitializing
@@ -389,7 +419,7 @@ class Adapter:
             self.reinitialized(False)
 
     def admit(self, request, deadline=None, *, retried=False, internal=False,
-              presence=None, card=None, card_session=None):
+              presence=None, card=None, card_session=None, reply=None):
         if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
             self.queue(failure(None, "Invalid JSON-RPC message"))
             return
@@ -404,6 +434,7 @@ class Adapter:
                 wanted = params.get("requestId")
                 if valid_id(wanted):
                     self.abort([t for t in self.tasks if t.presence is None and t.card is None
+                                and getattr(t, "reply", None) is None
                                 and "id" in t.request and t.request["id"] == wanted
                                 and t.request["method"] != "initialize" and not t.result_seen])
             return
@@ -413,12 +444,12 @@ class Adapter:
             if self.protocol is not None:
                 self.initialized = True
             return
-        if self.reinitializing and not internal and card is None and method != "initialize":
+        if self.reinitializing and not internal and card is None and reply is None and method != "initialize":
             # Wait for the new session rather than run unscoped or on a dead id.
             self.retry.append((request, deadline if deadline is not None else time.monotonic() + REQUEST_SECONDS,
                                retried))
             return
-        if (self.session is None and not internal and card is None and method != "initialize"
+        if (self.session is None and not internal and card is None and reply is None and method != "initialize"
                 and not self.stop and (self.had_session
                                        or (self.unscoped and self.initialized and method not in UNSCOPED_METHODS))):
             # Never send an ownership-bearing call (or anything after a session
@@ -428,20 +459,22 @@ class Adapter:
             self.reinitialize()
             return
         # An abandoned re-initialize can still be exiting; its id is not live.
-        if presence is None and card is None and has_id and any(t.presence is None and t.card is None
-                          and "id" in t.request and t.request["id"] == request_id
-                          and not (internal and t.cancelled) for t in self.tasks):
+        if presence is None and card is None and reply is None and has_id and any(
+                t.presence is None and t.card is None and getattr(t, "reply", None) is None
+                and "id" in t.request and t.request["id"] == request_id
+                and not (internal and t.cancelled) for t in self.tasks):
             self.queue(failure(request_id, "Request ID is already pending"))
             return
         seconds = INITIALIZE_SECONDS if method == "initialize" else REQUEST_SECONDS
         deadline = deadline if deadline is not None else time.monotonic() + seconds
-        model = not internal and presence is None and card is None
-        model_tasks = sum(task.presence is None and task.card is None for task in self.tasks)
-        if (presence is None and card is None and model_tasks >= MAX_WORKERS) or time.monotonic() >= deadline:
+        model = not internal and presence is None and card is None and reply is None
+        model_tasks = sum(task.presence is None and task.card is None and getattr(task, "reply", None) is None
+                          for task in self.tasks)
+        if (presence is None and card is None and reply is None and model_tasks >= MAX_WORKERS) or time.monotonic() >= deadline:
             if has_id and model:
                 self.queue(failure(request_id, "HUD request deadline or capacity exceeded"))
             return
-        if internal or presence is not None or card is not None:
+        if internal or presence is not None or card is not None or reply is not None:
             permitted = True
         elif method == "initialize":
             permitted = not self.initializing and self.protocol is None and has_id
@@ -455,11 +488,14 @@ class Adapter:
             if not internal:
                 self.init_request = request
             request = with_label(request)
+        wire_request, model_input, reply_ack = (
+            self.replies.augment_model_input(request) if model and self.replies is not None else (request, False, ())
+        )
         session = card_session if card is not None else (
             None if method == "initialize" else self.session
         )
         try:
-            payload = json.dumps({"request": request, "endpoint": self.endpoint, "protocol": self.protocol,
+            payload = json.dumps({"request": wire_request, "endpoint": self.endpoint, "protocol": self.protocol,
                                   "session": session},
                                  ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         except (TypeError, ValueError):
@@ -482,6 +518,9 @@ class Adapter:
         task.retried, task.internal = retried, internal
         task.presence = presence
         task.card = card
+        task.reply = reply
+        task.model_input = model_input
+        task.reply_ack = reply_ack
         task.session = session
         self.tasks.append(task)
         os.set_blocking(process.stdin.fileno(), False)
@@ -511,6 +550,8 @@ class Adapter:
         self.reinitializing = False
         if ok:
             self.presence.resend_state()
+            if self.replies is not None and self.replies.turn_active and self.replies.published:
+                self.replies.want_poll = True
         elif self.cards.pending:
             self.cards.fail_pending(CardOp("parent"))
         waiting, self.retry = self.retry, []
@@ -525,24 +566,35 @@ class Adapter:
                 else:
                     self.queue(failure(request["id"], error or "HUD connection failed"))
 
+    def sync_session_record(self):
+        if self.owner is None or self.session is None or not re_session(self.session):
+            return
+        try:
+            unacked = self.replies.unacked if self.replies is not None else None
+            hud_env.write_session(self.owner, self.endpoint, self.session, unacked)
+        except OSError:
+            print("hud_mcp_stdio: cannot record the session for helpers", file=sys.stderr)
+
     def set_session(self, session):
         """Adopt `session` and record it privately for helpers the client
         starts (portal_client.py's background waiter joins it)."""
         if self.session is not None and session != self.session:
             self.cards.reset()
+            if self.replies is not None:
+                self.replies.reset_session()
         self.session = session
         if session is not None:
             self.had_session = True
             self.unscoped = False
         if self.owner is None:
             return
-        try:
-            if session is None or not re_session(session):
+        if session is None or not re_session(session):
+            try:
                 hud_env.remove_session(self.owner)
-            else:
-                hud_env.write_session(self.owner, self.endpoint, session)
-        except OSError:
-            print("hud_mcp_stdio: cannot record the session for helpers", file=sys.stderr)
+            except OSError:
+                print("hud_mcp_stdio: cannot record the session for helpers", file=sys.stderr)
+        else:
+            self.sync_session_record()
 
     def end_session(self):
         """DELETE this session once, without waiting on calls in flight."""
@@ -617,6 +669,11 @@ class Adapter:
                         self.set_session(None)
                         self.reinitialize(presence=task.presence)
                     return
+                if task.reply is not None:
+                    if not self.stop and task.session == self.session:
+                        self.set_session(None)
+                        self.reinitialize()
+                    return
                 if task.retried or self.stop:
                     if "id" in task.request:
                         self.queue(failure(task.request["id"], SESSION_ENDED))
@@ -648,6 +705,10 @@ class Adapter:
             if not task.cancelled and not self.stop:
                 self.cards.result(task.card, response, opened, False)
             return
+        if task.reply is not None:
+            if not task.cancelled and task.session == self.session and not self.stop and self.replies is not None:
+                self.replies.result(task.reply, None if worker_failed else response)
+            return
         if task.internal:
             if task.cancelled:
                 return  # Its failure was reported when it was abandoned.
@@ -672,6 +733,8 @@ class Adapter:
                 if not ok:
                     self.log_presence_failure(task.presence)
                 self.presence.acknowledged(task.presence, ok, time.monotonic())
+                if ok and task.presence.method == "hud_publish" and self.replies is not None:
+                    self.replies.note_publish()
             return
         if task.cancelled:
             return
@@ -688,6 +751,11 @@ class Adapter:
             revision = result.get("protocolVersion") if isinstance(result, dict) else None
             if isinstance(revision, str) and re_protocol(revision):
                 self.protocol = revision
+        if self.replies is not None and not worker_failed and task.session == self.session:
+            if task.model_input:
+                self.replies.observe_model_input(task, response)
+            elif method == "tools/call" and is_reply_publish(task.request) and tool_result(response) is not None:
+                self.replies.note_publish()
         if "id" in task.request:
             self.queue(response if isinstance(response, dict) else failure(task.request["id"]))
 
@@ -735,7 +803,7 @@ class Adapter:
                 if task.card is not None:
                     self.abort([task], card_failure=True)
                     continue
-                if task.presence is None and "id" in task.request:
+                if task.presence is None and task.reply is None and "id" in task.request:
                     message = INITIALIZE_TIMEOUT if task.request["method"] == "initialize" else "HUD request deadline exceeded"
                     self.queue(failure(task.request["id"], message))
                 if task.request["method"] == "initialize":
@@ -761,12 +829,16 @@ class Adapter:
                 self.start_presence()
                 now = time.monotonic()
                 self.cards.start(now)
+                if self.replies is not None:
+                    self.replies.start(now)
                 for peer, expires in list(self.peers.items()):
                     if expires is not None and now >= expires:
                         self.close_peer(peer)
                 deadlines = [t.abort_deadline or t.deadline for t in self.tasks]
                 deadlines.extend(expires for expires in self.peers.values() if expires is not None)
                 deadlines.extend(self.cards.select_deadlines())
+                if self.replies is not None:
+                    deadlines.extend(self.replies.select_deadlines())
                 if self.output and not self.stop:
                     deadlines.append(self.output_progress + OUTPUT_STALL_SECONDS)
                 wait = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
@@ -807,7 +879,7 @@ class Adapter:
                         if not data:
                             self.unregister(task.process.stdout)
                         if len(task.output) > MAX_RESPONSE:
-                            if not task.internal and task.card is None and "id" in task.request and not task.cancelled:
+                            if not task.internal and task.card is None and task.reply is None and "id" in task.request and not task.cancelled:
                                 self.queue(failure(task.request["id"]))
                             self.abort([task], card_failure=True)
         finally:

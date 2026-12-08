@@ -46,6 +46,7 @@ class FakeHud(BaseHTTPRequestHandler):
     card_clipped = None
     card_default_ttl_ms = 60_000
     no_session = False
+    reply_mode = False
 
     def do_DELETE(self):
         session = self.headers.get("Mcp-Session-Id")
@@ -168,6 +169,36 @@ class FakeHud(BaseHTTPRequestHandler):
                 if gate:
                     gate[0].set()
                     gate[1].wait(3)
+            elif method == "tools/call" and self.reply_mode and body["params"].get("name") in ("hud_publish", "hud_clear", "hud_input"):
+                name = body["params"]["name"]
+                args = body["params"].get("arguments") or {}
+                if name == "hud_publish":
+                    value = {"ok": True}
+                elif name == "hud_clear":
+                    with self.condition:
+                        surf = args.get("surface")
+                        if surf and session in self.inputs:
+                            self.inputs[session][:] = [i for i in self.inputs[session] if i.get("s") != surf]
+                        self.condition.notify_all()
+                    value = {"ok": True}
+                else:
+                    with self.condition:
+                        items = self.inputs.setdefault(session, [])
+                        ack = args.get("ack") or []
+                        if ack:
+                            items[:] = [i for i in items if i["id"] not in ack]
+                            self.condition.notify_all()
+                        if args.get("max_items") == 0:
+                            value = {"items": [], "remaining": len(items)}
+                        else:
+                            wait_ms = args.get("wait_ms", 0)
+                            if wait_ms and not items:
+                                self.condition.wait_for(
+                                    lambda: bool(items) or session not in self.sessions or self.release.is_set(),
+                                    wait_ms / 1000,
+                                )
+                            value = {"items": list(items), "remaining": 0}
+                result = {"content": [{"type": "text", "text": json.dumps(value)}]}
             elif method == "tools/call" and body["params"].get("name") == "hud_input" and session in self.inputs:
                 text = json.dumps({"items": self.inputs[session]})
                 result = {"content": [{"type": "text", "text": text}]}
@@ -248,6 +279,7 @@ def hud(tmp_path):
     FakeHud.card_clipped = None
     FakeHud.card_default_ttl_ms = 60_000
     FakeHud.no_session = False
+    FakeHud.reply_mode = False
     FakeHud.release = threading.Event()
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHud)
     # Teardown is fixture housekeeping, not part of an adapter deadline.
@@ -2532,3 +2564,440 @@ def test_two_unscoped_adapters_scope_independently_and_isolate_input(hud):
         sessions = {r["body"].get("id"): r["session"] for r in FakeHud.requests
                     if r["body"].get("id") in ("a-after", "b-after")}
         assert sessions == {"a-after": "session-1", "b-after": "session-2"}
+
+
+REPLY_HOOK = SCRIPTS.parents[1] / "hud-projection" / "scripts" / "reply_hook.py"
+
+
+def push_input(session, *items):
+    with FakeHud.condition:
+        FakeHud.inputs.setdefault(session, []).extend(items)
+        FakeHud.condition.notify_all()
+
+
+def run_reply_hook(adapter, payload=b'{"tool_calls":[]}'):
+    res = subprocess.run(
+        [sys.executable, "-I", "-S", str(REPLY_HOOK)],
+        input=payload, capture_output=True, timeout=2, env=adapter.env,
+    )
+    assert res.returncode == 0 and res.stderr == b""
+    return json.loads(res.stdout) if res.stdout else None
+
+
+def wait_reply_hook(adapter, payload=b'{"tool_calls":[]}', timeout=3):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        got = run_reply_hook(adapter, payload)
+        if got is not None:
+            return got
+        time.sleep(0.01)
+    raise AssertionError("reply_hook did not receive pending input in time")
+
+
+def wait_lane_requests(predicate, timeout=3):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with FakeHud.condition:
+            found = [r for r in FakeHud.requests if predicate(r)]
+            if found:
+                return found
+            FakeHud.condition.wait(0.02)
+    raise AssertionError("expected reply lane request not observed")
+
+
+def publish_portal(adapter, req_id="pub-1", surface="portal:main"):
+    adapter.send("tools/call", req_id, {
+        "name": "hud_publish", "arguments": {"surface": surface, "content": "hi"},
+    })
+    reply = adapter.receive()
+    assert reply["id"] == req_id and not reply["result"].get("isError")
+
+
+def test_reply_lane_delivery_shapes_formatting_and_receipt_exclusion(hud):
+    """R8.1 S1-S8: portal reply, typed card answer, press, dismiss-named press,
+    human X dismiss, multi-line indent + ANSI strip, receipt exclusion, empty=0."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            publish_portal(adapter)
+            hook_event(adapter, "UserPromptSubmit")
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            # R8.1 S7: nothing pending -> 0 bytes.
+            assert run_reply_hook(adapter) is None
+
+            # R8.1 S1-S6: all shapes in one batch, plus displaced receipt excluded.
+            push_input(
+                "session-1",
+                {"id": "i1", "s": "portal:main", "text": "yes, ship it"},
+                {"id": "i2", "s": "zone:notification-area", "key": "deploy", "action": "reply1", "text": "use staging"},
+                {"id": "i3", "s": "zone:notification-area", "key": "deploy", "action": "approve"},
+                {"id": "i4", "s": "zone:notification-area", "key": "deploy", "action": "dismiss"},
+                {"id": "i5", "s": "zone:notification-area", "key": "deploy", "action": "dismiss", "kind": "dismiss"},
+                {"id": "i6", "s": "zone:notification-area", "key": "old", "kind": "displaced"},
+                {"id": "i7", "s": "portal:main", "text": "line1\x1b[31m\x07\nline2\tkeep"},
+            )
+            got = wait_reply_hook(adapter)
+            assert got == {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolBatch",
+                    "additionalContext": (
+                        "Owner replied on the HUD (no ACK needed):\n"
+                        "portal:main: yes, ship it\n"
+                        "zone:notification-area key=deploy action=reply1: use staging\n"
+                        "zone:notification-area key=deploy action=approve: (pressed)\n"
+                        "zone:notification-area key=deploy action=dismiss: (pressed)\n"
+                        "zone:notification-area key=deploy: (dismissed)\n"
+                        "portal:main: line1\n  line2\tkeep"
+                    ),
+                }
+            }
+            # Next batch prints nothing; adapter ACKs i1-i5,i7 and leaves displaced i6 in hud_input.
+            assert run_reply_hook(adapter) is None
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
+                               and set((r["body"]["params"]["arguments"].get("ack") or [])) >= {"i1", "i2", "i3", "i4", "i5", "i7"})
+            adapter.send("tools/call", "in-after", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+            resp = json.loads(adapter.receive()["result"]["content"][0]["text"])
+            assert [i["id"] for i in resp["items"]] == ["i6"]
+
+
+def test_reply_lane_long_preview_and_multi_batch_caps(hud):
+    """R8.2 S1-S2: >2048B reply previews 512B at UTF-8 boundary once across turns and
+    stays in hud_input; >2048B / >8 items split in order across batches."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    # 511 ASCII bytes + 3-byte UTF-8 char '雪' + padding = 3912 UTF-8 bytes total.
+    long_text = "a" * 511 + "雪" + "b" * (3912 - 511 - 3)
+    assert len(long_text.encode("utf-8")) == 3912
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            publish_portal(adapter)
+            hook_event(adapter, "UserPromptSubmit")
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            push_input("session-1", {"id": "big-1", "s": "portal:main", "text": long_text})
+            got = wait_reply_hook(adapter)
+            ctx = got["hookSpecificOutput"]["additionalContext"]
+            assert ctx == (
+                "Owner replied on the HUD (no ACK needed):\n"
+                f"portal:main (first 512 of 3912 bytes; not ACKed, read it with hud_input): {'a' * 511}"
+            )
+            # No repeat on next batch or after Stop + new turn.
+            assert run_reply_hook(adapter) is None
+            hook_event(adapter, "Stop", last_assistant_message=None)
+            hook_event(adapter, "UserPromptSubmit", prompt_id="11111111-2222-3333-4444-555555555555")
+            time.sleep(0.05)
+            assert run_reply_hook(adapter) is None
+            # Model hud_input still receives it whole and can ACK it.
+            adapter.send("tools/call", "read-big", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+            resp = json.loads(adapter.receive()["result"]["content"][0]["text"])
+            assert resp["items"] == [{"id": "big-1", "s": "portal:main", "text": long_text}]
+            adapter.send("tools/call", "ack-big", {"name": "hud_input", "arguments": {"ack": ["big-1"], "wait_ms": 0}})
+            adapter.receive()
+
+            # R8.2 S2: 10 short items split 8 + 2 in order, and 3x1000B split 2 + 1 in order.
+            push_input("session-1", *[{"id": f"m{i}", "s": "portal:main", "text": f"msg-{i}"} for i in range(10)])
+            b1 = wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"].splitlines()[1:]
+            assert b1 == [f"portal:main: msg-{i}" for i in range(8)]
+            b2 = wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"].splitlines()[1:]
+            assert b2 == ["portal:main: msg-8", "portal:main: msg-9"]
+            assert run_reply_hook(adapter) is None
+
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
+                               and "m9" in (r["body"]["params"]["arguments"].get("ack") or []))
+            push_input("session-1", *[{"id": f"k{i}", "s": "portal:main", "text": chr(65 + i) * 1000} for i in range(3)])
+            c1 = wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"].splitlines()[1:]
+            assert len(c1) == 2 and c1[0].endswith("A" * 1000) and c1[1].endswith("B" * 1000)
+            c2 = wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"].splitlines()[1:]
+            assert len(c2) == 1 and c2[0].endswith("C" * 1000)
+
+
+def test_reply_lane_exactly_once_model_input_ack_piggyback_and_reservation_expiry(hud):
+    """R8.3 S2-S4: in-flight model hud_input blocks hook; model-seen items never hit
+    hook; piggybacked ack suppresses duplicate; expired reservation is not acked."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            publish_portal(adapter)
+            hook_event(adapter, "UserPromptSubmit")
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+
+            # R8.3 S2: model hud_input in flight -> hook gets nothing; returned item never goes to hook.
+            push_input("session-1", {"id": "seen-1", "s": "portal:main", "text": "model took"})
+            wait_reply_hook_ready = False
+            # Wait until lane read seen-1 before holding model hud_input.
+            time.sleep(0.05)
+            FakeHud.modes["m-in-1"] = "hold"
+            adapter.send("tools/call", "m-in-1", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+            wait_request("m-in-1")
+            assert run_reply_hook(adapter) is None
+            FakeHud.release.set()
+            m_resp = json.loads(adapter.receive()["result"]["content"][0]["text"])
+            assert [i["id"] for i in m_resp["items"]] == ["seen-1"]
+            assert run_reply_hook(adapter) is None
+            adapter.send("tools/call", "m-ack", {"name": "hud_input", "arguments": {"ack": ["seen-1"], "wait_ms": 0}})
+            adapter.receive()
+
+            # R8.3 S3: hold lane ACK so model hud_input must piggyback the confirmed id.
+            FakeHud.release.clear()
+            lane_before = sum(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
+            push_input("session-1", {"id": "pig-1", "s": "portal:main", "text": "hook took"})
+            assert run_reply_hook(adapter) is None  # triggers lane poll to read pig-1
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
+                               and sum(x["body"].get("id") == "tze-hud-replies" for x in FakeHud.requests) > lane_before)
+            time.sleep(0.05)  # let lane finish caching pig-1 before holding its ACK
+            FakeHud.modes["tze-hud-replies"] = "hold"
+            got = wait_reply_hook(adapter)
+            assert "hook took" in got["hookSpecificOutput"]["additionalContext"]
+            # Session record holds unacked while lane ACK is held.
+            rec = json.loads((home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json").read_text())
+            assert "pig-1" in rec.get("unacked", [])
+            # Model hud_input carries piggybacked ack=["pig-1"] and receives no duplicate.
+            adapter.send("tools/call", "m-pig", {"name": "hud_input", "arguments": {"wait_ms": 0}})
+            m_pig = json.loads(adapter.receive()["result"]["content"][0]["text"])
+            assert m_pig["items"] == []
+            sent = [r for r in FakeHud.requests if r["body"].get("id") == "m-pig"][-1]
+            assert "pig-1" in sent["body"]["params"]["arguments"]["ack"]
+            del FakeHud.modes["tze-hud-replies"]
+            FakeHud.release.set()
+
+            # R8.3 S4: reservation without took expires at 50 ms; late took ignored; next batch delivers.
+            push_input("session-1", {"id": "exp-1", "s": "portal:main", "text": "retry me"})
+            time.sleep(0.05)
+            path = Path(runtime) / "tze-hud" / f"claude-{os.getpid()}.sock"
+            token = None
+            end = time.monotonic() + 2
+            while time.monotonic() < end and token is None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+                    s.connect(str(path))
+                    s.send(b'{"v":1,"op":"replies"}')
+                    data = s.recv(12 * 1024)
+                    if data != b"0":
+                        token = data.split(b"\n", 1)[0].decode()
+                if token is None:
+                    time.sleep(0.01)
+            assert token is not None
+            # Let the 50 ms reservation expire, then send a late took.
+            time.sleep(0.07)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+                s.connect(str(path))
+                s.send(json.dumps({"v": 1, "op": "took", "t": token}).encode())
+            # Late took was ignored -> exp-1 was not acked and arrives on next batch.
+            got2 = wait_reply_hook(adapter)
+            assert "retry me" in got2["hookSpecificOutput"]["additionalContext"]
+
+
+def test_reply_lane_waiter_lease_coordination(hud):
+    """R8.3 S5 & G6: waiter started during confirmed vs expired reservation,
+    and dead-pid lease replacement keeping lane down while new waiter runs."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    env = {**os.environ, "HOME": str(home)}
+    env.pop("HUD_HOST", None)
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            publish_portal(adapter)
+            hook_event(adapter, "UserPromptSubmit")
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+
+            # Case 1: waiter started during an EXPIRED reservation does not ACK it; lane then delivers once.
+            push_input("session-1", {"id": "w-exp", "s": "portal:main", "text": "stay for lane"})
+            path = Path(runtime) / "tze-hud" / f"claude-{os.getpid()}.sock"
+            reserved = False
+            end = time.monotonic() + 2
+            while time.monotonic() < end and not reserved:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+                    s.connect(str(path))
+                    s.send(b'{"v":1,"op":"replies"}')
+                    reserved = s.recv(12 * 1024) != b"0"
+                if not reserved:
+                    time.sleep(0.01)
+            assert reserved
+            # Start waiter without --ack during the 50ms reservation (no took sent):
+            # after 70ms sleep, w-exp is NOT in unacked, waiter sees it but does not ack it,
+            # and once waiter exits, the lane delivers w-exp once!
+            waiter = subprocess.run(
+                [sys.executable, str(PORTAL_CLIENT), "poll", "--wait-ms", "0"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            assert waiter.returncode == 0 and json.loads(waiter.stdout.strip())["id"] == "w-exp"
+            assert "w-exp" in [i["id"] for i in FakeHud.inputs["session-1"]]
+            got = wait_reply_hook(adapter)
+            assert "stay for lane" in got["hookSpecificOutput"]["additionalContext"]
+
+            # Case 2: dead-pid lease is replaced by new waiter, keeping lane down while waiter runs.
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
+                               and "w-exp" in (r["body"]["params"]["arguments"].get("ack") or []))
+            dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                                  capture_output=True, text=True, check=True)
+            lease = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.waiter"
+            lease.write_text(dead.stdout)
+            lease.chmod(0o600)
+            proc = subprocess.Popen(
+                [sys.executable, str(PORTAL_CLIENT), "poll", "--wait-ms", "5000", "--ack"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            try:
+                end = time.monotonic() + 2
+                while time.monotonic() < end:
+                    if lease.exists() and lease.read_text().strip() == str(proc.pid):
+                        break
+                    time.sleep(0.01)
+                assert lease.read_text().strip() == str(proc.pid)
+                push_input("session-1", {"id": "w-live", "s": "portal:main", "text": "only waiter"})
+                assert run_reply_hook(adapter) is None
+                out, err = proc.communicate(timeout=5)
+                assert proc.returncode == 0 and json.loads(out.strip())["id"] == "w-live", err
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            assert not lease.exists()
+            assert run_reply_hook(adapter) is None
+
+
+def test_reply_lane_boundaries_unscoped_idle_helper_subagent_and_continuation(hud):
+    """R8.4 S1-S6: subagent refused, unscoped no-op, idle no-op, helper-only publish
+    no-op, sibling hook card isolated, Stop-hook continuation resumes on main tool."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    # R8.4 S2: unscoped adapter makes zero reply-lane requests.
+    FakeHud.no_session = True
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            hook_event(adapter, "UserPromptSubmit")
+            assert run_reply_hook(adapter) is None
+            assert not any(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
+
+    FakeHud.no_session = False
+    FakeHud.requests.clear()
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            # R8.4 S3 & S4: no publish + idle -> zero reply-lane requests.
+            hook_event(adapter, "UserPromptSubmit")
+            time.sleep(0.05)
+            assert not any(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
+            # Helper-process publish does not pass through adapter -> still zero lane requests.
+            env = {**os.environ, "HOME": str(home)}
+            env.pop("HUD_HOST", None)
+            helper = subprocess.run(
+                [sys.executable, str(PORTAL_CLIENT), "publish", "--id", "h1", "--text", "helper"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            assert helper.returncode == 0
+            time.sleep(0.05)
+            assert not any(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
+
+            # Now publish through adapter, end turn (Stop): R8.4 S3 idle does not poll.
+            publish_portal(adapter)
+            hook_event(adapter, "Stop", last_assistant_message=None)
+            lane_count = sum(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
+            push_input("session-1", {"id": "idle-1", "s": "portal:main", "text": "while idle"})
+            time.sleep(0.08)
+            assert sum(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests) == lane_count
+            assert run_reply_hook(adapter) is None
+
+            # R8.4 S6: Stop-hook continuation resumes via main PreToolUse (new prompt, no UserPromptSubmit).
+            hook_event(adapter, "PreToolUse", prompt_id="22222222-2222-3333-4444-555555555555",
+                       tool_name="Read", tool_use_id="tool-1")
+            # R8.4 S1: subagent PostToolBatch with "agent_id": gets nothing while reply is pending.
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            time.sleep(0.05)
+            assert run_reply_hook(adapter, b'{"agent_id":"sub","tool_calls":[]}') is None
+            got = wait_reply_hook(adapter)
+            assert "while idle" in got["hookSpecificOutput"]["additionalContext"]
+
+            # R8.4 S5: sibling hook card answer reaches only card caller, never primary reply hook.
+            with card_peer(adapter) as peer:
+                assert receive_card(peer)["ok"] is True
+                sibling, card = wait_card()
+                deliver_card_action(sibling, "question", "sib-ans", card["content"]["actions"][0]["callback_id"])
+                assert receive_card(peer) == {"end": "answer", "index": 0}
+            assert run_reply_hook(adapter) is None
+
+
+def test_reply_lane_interruptions_unreachable_restart_clear_compact_and_esc(hud):
+    """R8.5 S1-S2, S4-S6: HUD unreachable delivers cached & retries on next batch;
+    404+reinit drops old state; /clear clears mirror & resets previewed while delivering
+    other unacked replies; compact preserves state; Esc+new prompt delivers unacked."""
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime, mirror=True) as adapter:
+            adapter.ready()
+            publish_portal(adapter, "pub-other", "portal:other")
+            hook_event(adapter, "UserPromptSubmit")
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+
+            # R8.5 S1: read two batches worth, then make HUD drop lane requests.
+            push_input(
+                "session-1",
+                {"id": "u1", "s": "portal:other", "text": "A" * 1500},
+                {"id": "u2", "s": "portal:other", "text": "B" * 1500},
+            )
+            time.sleep(0.05)  # let armed lane finish reading u1+u2 into cache
+            FakeHud.modes["tze-hud-replies"] = "drop"
+            b1 = wait_reply_hook(adapter)
+            assert "A" * 1500 in b1["hookSpecificOutput"]["additionalContext"]
+            # Cached u2 still arrives even while HUD is unreachable!
+            b2 = wait_reply_hook(adapter)
+            assert "B" * 1500 in b2["hookSpecificOutput"]["additionalContext"]
+            # Wait for the post-batch ACK attempt for b2 (carrying u1+u2), then confirm no timer spin-loop.
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
+                               and {"u1", "u2"} <= set(r["body"]["params"]["arguments"].get("ack") or []))
+            time.sleep(0.05)
+            drops_before = sum(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
+            time.sleep(0.15)
+            assert sum(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests) == drops_before
+            # Restore HUD -> next batch triggers retry and ACKs u1 and u2.
+            del FakeHud.modes["tze-hud-replies"]
+            assert run_reply_hook(adapter) is None
+            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
+                               and set(r["body"]["params"]["arguments"].get("ack") or []) >= {"u1", "u2"})
+
+            # R8.5 S5: compact (SessionStart source=compact dropped by portal_hook) keeps state untouched.
+            push_input("session-1", {"id": "c-big", "s": "portal:other", "text": "X" * 2500})
+            assert "first 512 of 2500" in wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"]
+            hook_event(adapter, "SessionStart", source="compact")
+            assert run_reply_hook(adapter) is None
+
+            # R8.5 S4: /clear clears mirrored portal & resets previewed; other unacked arrives once on new turn.
+            push_input("session-1", {"id": "m-clr", "s": "portal:fixture", "text": "mirrored reply"})
+            hook_event(adapter, "SessionEnd", reason="clear")
+            hook_event(adapter, "SessionStart", session_id="fixture-2", source="clear")
+            hook_event(adapter, "UserPromptSubmit", session_id="fixture-2",
+                       prompt_id="33333333-2222-3333-4444-555555555555")
+            # Previewed reset at /clear -> c-big previews again; mirrored m-clr was cleared by hud_clear.
+            after_clear = wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"]
+            assert "first 512 of 2500" in after_clear and "mirrored reply" not in after_clear
+
+            # R8.5 S6: Esc (no Stop) + new prompt delivers unacked reply on new turn's first batch.
+            adapter.send("tools/call", "ack-cbig", {"name": "hud_input", "arguments": {"ack": ["c-big"], "wait_ms": 0}})
+            adapter.receive()
+            push_input("session-1", {"id": "esc-1", "s": "portal:other", "text": "after esc"})
+            hook_event(adapter, "UserPromptSubmit", session_id="fixture-2",
+                       prompt_id="44444444-2222-3333-4444-555555555555")
+            assert "after esc" in wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"]
+
+            # R8.5 S2: HUD restart (404 + reinit) drops old cache, pending ACKs, and previewed ids.
+            push_input("session-1", {"id": "old-1", "s": "portal:other", "text": "stale from s1"})
+            time.sleep(0.05)
+            FakeHud.sessions.clear()
+            adapter.send("ping", "trigger-404")
+            assert adapter.receive() == {"jsonrpc": "2.0", "id": "trigger-404", "result": {}}
+            assert run_reply_hook(adapter) is None
+            # New reply on session-2 arrives cleanly.
+            push_input("session-2", {"id": "new-1", "s": "portal:other", "text": "fresh on s2"})
+            assert "fresh on s2" in wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"]

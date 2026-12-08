@@ -68,6 +68,7 @@ def test_sender_closes_foreign_uid_without_sending(runtime, monkeypatch):
     owner = os.getpid()
     listener = hooks.HookListener.open(owner)
     assert listener is not None
+    listener.socket.settimeout(2.0)
     try:
         monkeypatch.setattr(hooks.os, "getppid", lambda: owner)
         monkeypatch.setattr(hooks, "peer_uid", lambda _: os.getuid() + 1)
@@ -86,14 +87,21 @@ def test_documented_hooks_are_direct_exec():
     events = json.loads(example)["hooks"]
     assert set(events) == {
         "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-        "PostToolUseFailure", "Notification", "Stop", "SessionEnd",
+        "PostToolUseFailure", "PostToolBatch", "Notification", "Stop", "SessionEnd",
     }
-    for rules in events.values():
+    for name, rules in events.items():
         for rule in rules:
             for command in rule["hooks"]:
                 assert command["type"] == "command"
                 assert Path(command["command"]).is_absolute()
-                assert Path(command["args"][0]).is_absolute()
+                assert Path(command["args"][-1]).is_absolute()
+                if name == "PostToolBatch":
+                    assert command["args"][:2] == ["-I", "-S"]
+                    assert command["args"][2].endswith("/reply_hook.py")
+                    assert "async" not in command
+                    assert command["timeout"] == 2
+                else:
+                    assert len(command["args"]) == 1
     notification, = events["Notification"]
     assert notification["matcher"] == "^(permission_prompt|idle_prompt|elicitation_dialog)$"
     command, = notification["hooks"]
@@ -271,5 +279,248 @@ def test_startup_sweep_removes_only_sixteen_dead_sockets(runtime, monkeypatch):
     try:
         assert sum(path.exists() for path in dead) == 4
         assert live.exists() and ordinary.is_file()
+    finally:
+        listener.close()
+
+
+REPLY_HOOK = SCRIPTS.parents[1] / "hud-projection" / "scripts" / "reply_hook.py"
+
+
+def load_reply_hook():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("reply_hook_mod", REPLY_HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_reply_hook_import_guard():
+    import ast
+    tree = ast.parse(REPLY_HOOK.read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    assert imported <= {"_socket", "os", "sys", "time"}
+
+
+@pytest.mark.parametrize(("msg", "expected"), [
+    ({"v": 1, "op": "replies"}, True),
+    ({"v": 1, "op": "took", "t": "0123456789abcdef"}, True),
+    ({"v": 2, "op": "replies"}, False),
+    ({"v": True, "op": "replies"}, False),
+    ({"v": 1, "op": "replies", "extra": 1}, False),
+    ({"v": 1, "op": "took", "t": "0123456789ABCDEF"}, False),
+    ({"v": 1, "op": "took", "t": "short"}, False),
+    ({"v": 1, "op": "took"}, False),
+    ({"v": 1, "op": "other"}, False),
+])
+def test_valid_reply_and_receive_event_gating(msg, expected):
+    assert hooks.valid_reply(msg) is expected
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with sender, receiver:
+        sender.send(json.dumps(msg).encode())
+        assert hooks.receive_event(receiver) is None
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with sender, receiver:
+        sender.send(json.dumps(msg).encode())
+        assert hooks.receive_event(receiver, allow_reply=True) == (msg if expected else None)
+
+
+@pytest.mark.parametrize("case", ["owned", "fallback", "foreign-xdg", "wrong-mode", "symlink", "long"])
+def test_reply_hook_runtime_socket_parity(tmp_path, monkeypatch, case):
+    mod = load_reply_hook()
+    home = tmp_path / "h"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    pid = os.getpid()
+    if case == "owned":
+        xdg = tmp_path / "xdg"
+        xdg.mkdir(mode=0o700)
+        (xdg / "tze-hud").mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg) + "/")
+    elif case == "fallback":
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        (home / ".cache" / "tze-hud" / "run").mkdir(parents=True)
+        (home / ".cache" / "tze-hud" / "run").chmod(0o700)
+    elif case == "foreign-xdg":
+        xdg = tmp_path / "fxdg"
+        xdg.mkdir(mode=0o700)
+        (home / ".cache" / "tze-hud" / "run").mkdir(parents=True)
+        (home / ".cache" / "tze-hud" / "run").chmod(0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+        orig_lstat = os.lstat
+        orig_path_lstat = Path.lstat
+
+        def fake_lstat(path):
+            st = orig_lstat(path)
+            if Path(path) == xdg:
+                vals = list(st)
+                vals[stat.ST_UID] += 1
+                return os.stat_result(vals)
+            return st
+
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        monkeypatch.setattr(Path, "lstat", lambda p: fake_lstat(p) if p == xdg else orig_path_lstat(p))
+    elif case == "wrong-mode":
+        xdg = tmp_path / "wxdg"
+        xdg.mkdir(mode=0o700)
+        (xdg / "tze-hud").mkdir(mode=0o750)
+        (xdg / "tze-hud").chmod(0o750)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+    elif case == "symlink":
+        xdg = tmp_path / "sxdg"
+        xdg.mkdir(mode=0o700)
+        real = tmp_path / "real"
+        real.mkdir(mode=0o700)
+        (xdg / "tze-hud").symlink_to(real, target_is_directory=True)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+    else:
+        long_dir = tmp_path / ("x" * 95)
+        long_dir.mkdir(mode=0o700)
+        (long_dir / "tze-hud").mkdir(mode=0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(long_dir))
+    expected = hud_env.runtime_socket(pid)
+    actual = mod.runtime_socket(pid)
+    assert actual == (None if expected is None else str(expected))
+
+
+def test_reply_hook_foreign_uid_and_40ms_deadline_refused(runtime, monkeypatch, capsys):
+    import io
+    mod = load_reply_hook()
+    owner = os.getpid()
+    listener = hooks.HookListener.open(owner)
+    assert listener is not None
+    listener.socket.settimeout(2.0)
+    try:
+        monkeypatch.setattr(mod.sys, "argv", [str(REPLY_HOOK)])
+        monkeypatch.setattr(mod.os, "getppid", lambda: owner)
+        # Foreign peer UID prints nothing and sends nothing.
+        monkeypatch.setattr(mod, "peer_uid", lambda _: os.getuid() + 1)
+        monkeypatch.setattr(mod.sys, "stdin", type("S", (), {"buffer": io.BytesIO(b"{}")})())
+        mod.main()
+        assert capsys.readouterr().out == ""
+        peer, _ = listener.socket.accept()
+        with peer:
+            peer.settimeout(0.5)
+            assert peer.recv(1) == b""
+
+        # Elapsed >= 40 ms before `took` prints nothing and sends no `took`.
+        monkeypatch.setattr(mod, "peer_uid", lambda _: os.getuid())
+        ticks = iter([10.0, 10.001, 10.041])
+        monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
+        received = []
+
+        def serve():
+            conn, _ = listener.socket.accept()
+            with conn:
+                conn.settimeout(1.0)
+                received.append(conn.recv(4096))
+                conn.send(b"0123456789abcdef\n{\"ok\":true}")
+                received.append(conn.recv(4096))
+
+        import threading
+        t = threading.Thread(target=serve)
+        t.start()
+        monkeypatch.setattr(mod.sys, "stdin", type("S", (), {"buffer": io.BytesIO(b"{}")})())
+        mod.main()
+        t.join(timeout=2)
+        assert capsys.readouterr().out == ""
+        assert received == [b'{"v":1,"op":"replies"}', b""]
+    finally:
+        listener.close()
+
+
+def test_reply_hook_exchange_subagent_and_timeout_bounds(runtime):
+    import threading
+    import time as _time
+
+    listener = hooks.HookListener.open(os.getpid())
+    assert listener is not None
+    try:
+        # Subagent payload containing "agent_id": never connects and emits nothing.
+        res = subprocess.run(
+            [sys.executable, "-I", "-S", str(REPLY_HOOK)],
+            input=b'{"tool_calls":[],"agent_id":"sub-1"}',
+            capture_output=True, timeout=2,
+        )
+        assert_silent(res)
+        with pytest.raises(BlockingIOError):
+            listener.socket.accept()
+        listener.socket.settimeout(2.0)
+
+        # Happy path: receives exact stdout JSON and sends `took`.
+        expected_out = b'{"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"hi"}}'
+        token = b"a1b2c3d4e5f60708"
+        seen = []
+
+        def serve_ok():
+            conn, _ = listener.socket.accept()
+            with conn:
+                conn.settimeout(1.0)
+                seen.append(hooks.receive_event(conn, allow_reply=True))
+                conn.send(token + b"\n" + expected_out)
+                seen.append(hooks.receive_event(conn, allow_reply=True))
+
+        t = threading.Thread(target=serve_ok)
+        t.start()
+        res = subprocess.run(
+            [sys.executable, "-I", "-S", str(REPLY_HOOK)],
+            input=b'{"tool_calls":[]}', capture_output=True, timeout=2,
+        )
+        t.join(timeout=2)
+        assert res.returncode == 0 and res.stdout == expected_out and res.stderr == b""
+        assert seen == [{"v": 1, "op": "replies"}, {"v": 1, "op": "took", "t": token.decode()}]
+
+        # No answer (stalled peer) exits 0 silently within 15 ms + 30 ms slack.
+        seen.clear()
+        hold = threading.Event()
+
+        def serve_silent():
+            conn, _ = listener.socket.accept()
+            with conn:
+                conn.settimeout(1.0)
+                seen.append(conn.recv(4096))
+                hold.wait(0.2)
+
+        t = threading.Thread(target=serve_silent)
+        t.start()
+        t0 = _time.monotonic()
+        res = subprocess.run(
+            [sys.executable, "-I", "-S", str(REPLY_HOOK)],
+            input=b"{}", capture_output=True, timeout=2,
+        )
+        elapsed_ms = (_time.monotonic() - t0) * 1000
+        hold.set()
+        t.join(timeout=2)
+        assert_silent(res)
+        assert elapsed_ms < 120
+
+        # Answer after 18 ms (> 15 ms window): empty stdout and no `took`.
+        seen.clear()
+
+        def serve_late():
+            conn, _ = listener.socket.accept()
+            with conn:
+                conn.settimeout(0.5)
+                seen.append(conn.recv(4096))
+                _time.sleep(0.018)
+                try:
+                    conn.send(token + b"\n" + expected_out)
+                    seen.append(conn.recv(4096))
+                except OSError:
+                    seen.append(b"")
+
+        t = threading.Thread(target=serve_late)
+        t.start()
+        res = subprocess.run(
+            [sys.executable, "-I", "-S", str(REPLY_HOOK)],
+            input=b"{}", capture_output=True, timeout=2,
+        )
+        t.join(timeout=2)
+        assert_silent(res)
+        assert seen[0] == b'{"v":1,"op":"replies"}' and seen[1] == b""
     finally:
         listener.close()

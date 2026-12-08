@@ -1036,3 +1036,131 @@ def test_usage_failures_are_silent_private_bounded_and_event_driven(tmp_path):
         h.replay(h.payload(42))
         assert h.state()["attempted"]["generation"] > attempted["generation"]
         assert not h.records
+
+
+def test_waiter_lease_creates_0600_sends_unacked_once_and_cleans_up(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    sessions = home / ".config" / "tze-hud" / "sessions"
+    sessions.mkdir(parents=True)
+    sessions.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    owner = 424242
+    record_path = sessions / f"{owner}.json"
+    record_path.write_text(json.dumps({
+        "schema": 1, "host": "127.0.0.1", "url": "http://127.0.0.1:9090/mcp",
+        "session": "s-1", "adapter": os.getpid(), "unacked": ["u1", "u2"],
+    }))
+    record_path.chmod(0o600)
+    lease_path = sessions / f"{owner}.waiter"
+    observed = {}
+
+    def fake_rpc(method, params, request_id=1):
+        observed.setdefault("calls", []).append(params["arguments"])
+        if len(observed["calls"]) == 1:
+            assert lease_path.exists()
+            assert lease_path.stat().st_mode & 0o777 == 0o600
+            assert lease_path.read_text().strip() == str(os.getpid())
+            return tool_response({"items": [], "remaining": 0})
+        return tool_response({"items": [{"id": "i9", "s": "portal:p", "text": "hi"}], "remaining": 0})
+
+    t0 = time.monotonic()
+    with mock.patch.object(client, "session", return_value={"host": "127.0.0.1", "url": "http://127.0.0.1:9090/mcp", "session": "s-1", "owner": owner}), \
+            mock.patch.object(client, "rpc", fake_rpc):
+        client.main(["poll", "--wait-ms", "10", "--rounds", "2"])
+    elapsed = time.monotonic() - t0
+    assert elapsed >= 0.065
+    assert not lease_path.exists()
+    assert observed["calls"] == [
+        {"wait_ms": 10, "max_items": 4, "ack": ["u1", "u2"]},
+        {"wait_ms": 10, "max_items": 4},
+    ]
+    assert json.loads(capsys.readouterr().out.strip())["id"] == "i9"
+
+
+def test_waiter_lease_replaces_dead_pid_and_preserves_live_pid(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    sessions = home / ".config" / "tze-hud" / "sessions"
+    sessions.mkdir(parents=True)
+    sessions.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    owner = 515151
+    lease_path = sessions / f"{owner}.waiter"
+
+    # Leftover lease with dead pid is unlinked and replaced via O_EXCL.
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                          capture_output=True, text=True, check=True)
+    lease_path.write_text(dead.stdout)
+    lease_path.chmod(0o600)
+    with client.waiter_lease({"owner": owner}):
+        assert lease_path.read_text().strip() == str(os.getpid())
+    assert not lease_path.exists()
+
+    # Live recorded pid: runs anyway and leaves the older lease untouched on exit.
+    lease_path.write_text(f"{os.getpid()}\n")
+    lease_path.chmod(0o600)
+    with client.waiter_lease({"owner": owner}):
+        assert lease_path.read_text().strip() == str(os.getpid())
+    assert lease_path.exists() and lease_path.read_text().strip() == str(os.getpid())
+    lease_path.unlink()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_waiter_lease_unlinks_on_signal(tmp_path, sig):
+    with LoopbackToolHarness(tmp_path / f"sig-{sig.name}") as h:
+        h.block_clear = False
+        # Hold the poll HTTP response open so we can signal portal_client while leasing.
+        class HoldInput(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                h.received.set()
+                h.release.wait(5)
+                body = json.dumps(tool_response({"items": [], "remaining": 0})).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HoldInput)
+        srv.daemon_threads = True
+        th = threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.01), daemon=True)
+        th.start()
+        try:
+            (h.home / ".config" / "tze-hud").chmod(0o700)
+            sessions = h.home / ".config" / "tze-hud" / "sessions"
+            sessions.mkdir(mode=0o700, parents=True)
+            # Launch a dummy adapter child of THIS test process so inherited_session matches os.getpid().
+            dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                rec = sessions / f"{os.getpid()}.json"
+                rec.write_text(json.dumps({
+                    "schema": 1, "host": "127.0.0.1",
+                    "url": f"http://127.0.0.1:{srv.server_port}/mcp",
+                    "session": "s-sig", "adapter": dummy.pid,
+                }))
+                rec.chmod(0o600)
+                env = {**h.env}
+                env.pop("HUD_HOST", None)
+                proc = subprocess.Popen(
+                    [sys.executable, str(ROOT / ".claude/skills/hud-projection/scripts/portal_client.py"),
+                     "poll", "--wait-ms", "30000"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                lease = sessions / f"{os.getpid()}.waiter"
+                assert h.received.wait(3)
+                assert lease.exists() and lease.read_text().strip() == str(proc.pid)
+                proc.send_signal(sig)
+                proc.communicate(timeout=3)
+                assert not lease.exists()
+            finally:
+                dummy.kill()
+                dummy.wait()
+        finally:
+            h.release.set()
+            srv.shutdown()
+            srv.server_close()
+            th.join(2)

@@ -92,6 +92,8 @@ python3 .claude/skills/hud-projection/scripts/portal_client.py \
 ```
 
 - Each round polls, so the waiter also keeps the portal from degrading.
+- While running, the waiter holds a local lease that stands the PostToolBatch
+  reply lane down so replies are not delivered twice.
 - `--ack` acks what it prints; read the replies from its output. Don't also
   poll from the model while it runs, or the two consumers race for items.
 - Exit 3 means no reply within the window: republish or wait again.

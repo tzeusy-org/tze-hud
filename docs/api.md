@@ -621,6 +621,10 @@ The gRPC `Hold` and `Clear` behave the same on zones. An internal scene
   A cancelled question falls through to the terminal and a cancelled nudge
   stays silent. The API keeps the existing key-only routing contract.
 - `ack` confirms earlier items once per call; unacked items are redelivered.
+- The paired stdio adapter may hand a main Claude Code session's owner answers
+  (portal replies, typed card answers, presses and human dismisses on its cards;
+  not displaced receipts) to its PostToolBatch hook and ACK them as that
+  session; that session's `hud_input` then never returns them.
   `max_items` limits the result and `remaining` reports the retained backlog;
   zero returns the backlog without consuming it. Notification FIFO items precede
   portal replies in their existing chronological order.

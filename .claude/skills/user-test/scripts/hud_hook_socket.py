@@ -22,6 +22,7 @@ SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
 PROMPT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 TOOL_KEY = re.compile(r"cc-tool-[0-9a-f]{64}")
+REPLY_TOKEN = re.compile(r"[0-9a-f]{16}")
 SOCKET_NAME = re.compile(r"claude-([1-9][0-9]{0,9})\.sock")
 PEER_CREDENTIALS = struct.Struct("iII")
 
@@ -94,6 +95,17 @@ def valid_card(message):
     return type(ttl_ms) is int and 1 <= ttl_ms <= CARD_TTL_MS and type(reject_clipped) is bool
 
 
+def valid_reply(message):
+    if not isinstance(message, dict) or type(message.get("v")) is not int or message["v"] != 1:
+        return False
+    op = message.get("op")
+    if op == "replies":
+        return message.keys() == {"v", "op"}
+    if op == "took":
+        return message.keys() == {"v", "op", "t"} and matches(REPLY_TOKEN, message.get("t"))
+    return False
+
+
 def packet_bytes(message):
     packet = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(packet) > MAX_PACKET:
@@ -125,7 +137,7 @@ def peer_uid(peer):
     return PEER_CREDENTIALS.unpack(credentials)[1]
 
 
-def receive_event(peer, *, allow_card=False):
+def receive_event(peer, *, allow_card=False, allow_reply=False):
     """Return one valid packet, or None. An unreadable peer stays nonblocking."""
     try:
         if peer_uid(peer) != os.getuid():
@@ -137,6 +149,8 @@ def receive_event(peer, *, allow_card=False):
         if allow_card and valid_card(event):
             # JSON escapes can encode lone surrogates despite valid wire UTF-8.
             packet_bytes(event)
+            return event
+        if (allow_reply or allow_card) and valid_reply(event):
             return event
         return event if valid_event(event) else None
     except BlockingIOError:
