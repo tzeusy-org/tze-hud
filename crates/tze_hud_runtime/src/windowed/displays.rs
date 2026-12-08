@@ -2107,6 +2107,7 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
         dirty: DisplaysDirty,
         wake: Box<dyn Fn() + Send>,
         presence: Option<Host>,
+        session: bool,
     }
 
     unsafe extern "system" fn wndproc(
@@ -2126,6 +2127,10 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             return result;
         }
         if msg == WM_DESTROY {
+            if watch.is_some_and(|w| w.session) {
+                // SAFETY: hwnd is still live during WM_DESTROY.
+                let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
+            }
             // SAFETY: quit only this existing watcher thread's message loop.
             unsafe { PostQuitMessage(0) };
             return LRESULT(0);
@@ -2198,11 +2203,13 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
                     return;
                 }
             };
-            let watch = Box::new(Watch {
-                dirty,
-                wake: Box::new(wake),
-                presence: native::bridge().map(|bridge| Host::new(hwnd, bridge)),
-            });
+            let presence = native::bridge().map(|bridge| Host::new(hwnd, bridge));
+            // SAFETY: the recipient is this thread's live hidden top-level window;
+            // unregistered in WM_DESTROY before the window is destroyed.
+            let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
+                .inspect_err(|e| tracing::warn!(%e, "session unlock notifications unavailable"))
+                .is_ok();
+            let watch = Box::new(Watch { dirty, wake: Box::new(wake), presence, session });
             // SAFETY: the owned box outlives every DispatchMessage, including
             // native menu reentry. It is dropped after message-loop teardown.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*watch as *const Watch) as isize) };
@@ -2213,11 +2220,6 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             };
             if let Err(error) = &power_notification {
                 tracing::warn!(%error, "console display power notifications unavailable");
-            }
-            // SAFETY: as above; the registration ends with this window.
-            let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
-            if let Err(error) = &session {
-                tracing::warn!(%error, "session unlock notifications unavailable");
             }
             let mut msg = MSG::default();
             // SAFETY: valid out-pointer; 0 (WM_QUIT) or -1 (error) ends the loop.
@@ -2232,10 +2234,6 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             if let Ok(notification) = power_notification {
                 // SAFETY: registration belongs to this thread and is no longer used.
                 let _ = unsafe { UnregisterPowerSettingNotification(notification) };
-            }
-            if session.is_ok() {
-                // SAFETY: as above.
-                let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
             }
         });
     if let Err(error) = spawned {

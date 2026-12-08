@@ -4862,53 +4862,52 @@ mod tests {
         harness
     }
 
-    /// A safe-mode round trip leaves the alert banner and the notification
-    /// stack exactly where they were.
-    #[test]
-    fn safe_mode_round_trip_keeps_banner_and_card_geometry() {
-        use tze_hud_scene::{NotificationPayload, ZoneContent, types::ZoneRegistry};
-        let mut harness = approve_reject_notification_harness();
+    /// A safe-mode hotkey round trip (including the control panel it opens)
+    /// leaves the alert banner and notification stack exactly where they were.
+    #[tokio::test]
+    async fn safe_mode_round_trip_keeps_banner_and_card_geometry() {
+        use std::time::{Duration, Instant};
+        use tze_hud_scene::{NotificationPayload, ZoneContent};
+        let clock = Arc::new(tze_hud_scene::TestClock::new(1_000));
+        let mut harness = HeadlessEventLoopHarness::with_network(Default::default(), clock)
+            .await
+            .unwrap();
         {
             let mut scene = harness.scene();
-            let mut defaults = ZoneRegistry::with_defaults();
-            scene.register_zone(defaults.zones.remove("alert-banner").unwrap());
-            let banner = NotificationPayload {
-                progress: None,
-                text: "Banner".into(),
-                icon: String::new(),
-                urgency: 2,
-                ttl_ms: None,
-                title: "Alert".into(),
-                actions: Vec::new(),
-            };
-            let content = ZoneContent::Notification(banner);
-            let banner = scene.publish_to_zone("alert-banner", content, "agent", None, None, None);
-            banner.unwrap();
+            for (zone, title, text) in [
+                ("notification-area", "Action check", "Click Approve"),
+                ("alert-banner", "Alert", "Banner"),
+            ] {
+                let content = ZoneContent::Notification(NotificationPayload {
+                    title: title.into(),
+                    text: text.into(),
+                    urgency: 2,
+                    ..Default::default()
+                });
+                scene
+                    .publish_to_zone(zone, content, "agent", None, None, None)
+                    .unwrap();
+            }
         }
         assert!(harness.tick());
-        let geometry = |harness: &HeadlessEventLoopHarness| {
-            (harness.scene().overlay.notification_geometry.iter())
+        let geometry = |h: &HeadlessEventLoopHarness| {
+            (h.scene().overlay.notification_geometry.iter())
                 .map(|card| (card.zone_name.clone(), card.bounds))
                 .collect::<Vec<_>>()
         };
         let before = geometry(&harness);
-        assert!(before.iter().any(|(zone, _)| zone == "alert-banner"));
-        let (shared, chrome) = (
-            &harness.app.state.shared_state,
-            &harness.app.state.chrome_state,
-        );
-        let (shared, chrome) = (Arc::clone(shared), Arc::clone(chrome));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(crate::shell::safe_mode::enter_safe_mode(
-            &shared, &chrome, None,
-        ));
-        assert!(harness.tick());
-        runtime.block_on(crate::shell::safe_mode::exit_safe_mode(
-            &shared, &chrome, None,
-        ));
-        assert!(harness.tick());
+        assert!(before.iter().any(|(z, _)| z == "alert-banner"));
+        assert!(before.iter().any(|(z, _)| z == "notification-area"));
+        for expected in [true, false] {
+            harness.press_safe_mode_hotkey();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while harness.safe_mode_active() != expected || harness.control_panel_open() != expected
+            {
+                assert!(Instant::now() < deadline, "pause chord timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(harness.tick());
+        }
         assert_eq!(geometry(&harness), before);
     }
 
