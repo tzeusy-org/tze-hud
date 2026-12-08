@@ -220,6 +220,25 @@ target = "ui_and_shell"
 rust = 13
 rust_test = 5
 
+# Settings search selects and edits its text (caret, selection, clipboard;
+# Shift+Left no longer changes the automatic result): measured growth against
+# origin/main 0dabf781 is render +22 rust / +72 rust_test and ui_and_shell
+# +165 rust / +183 rust_test. These permanent allowances pin effective ==
+# landed_current (zero spare headroom).
+[[allowances]]
+feature = "settings search text selection"
+approval = "owner chat sign-off 2026-12-09 (AskUserQuestion: Approve allowance) for PR #1828's measured render and ui_and_shell growth"
+target = "render"
+rust = 22
+rust_test = 72
+
+[[allowances]]
+feature = "settings search text selection"
+approval = "owner chat sign-off 2026-12-09 (AskUserQuestion: Approve allowance) for PR #1828's measured render and ui_and_shell growth"
+target = "ui_and_shell"
+rust = 165
+rust_test = 183
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section
