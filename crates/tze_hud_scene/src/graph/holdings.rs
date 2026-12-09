@@ -38,12 +38,21 @@ impl SceneGraph {
     pub fn visit_holdings(&self, mut visit: impl FnMut(Holding<'_>)) {
         let now = self.now_wall_us();
         for record in self.zone_registry.active_publishes.values().flatten() {
+            let frozen = super::notification_reply::is_answer_window_frozen(
+                record,
+                &self.overlay.notification_choices,
+                self.session_locked(),
+            );
             let life = self.holding_lifetime(
-                record.expires_at_wall_us,
+                if frozen {
+                    None
+                } else {
+                    record.expires_at_wall_us
+                },
                 record.lease_id,
                 record.publication_origin,
-                "active",
-                false,
+                if frozen { "suspended" } else { "active" },
+                frozen && record.expires_at_wall_us.is_some(),
                 now,
             );
             emit_holding(
@@ -92,9 +101,10 @@ impl SceneGraph {
                     zone_name,
                     "zone",
                     *expires_at_wall_us,
-                    !held
-                        && expires_at_wall_us.is_none()
-                        && matches!(content, crate::types::ZoneContent::Notification(_)),
+                    (self.session_locked() && pending.is_answer_window())
+                        || (!held
+                            && expires_at_wall_us.is_none()
+                            && matches!(content, crate::types::ZoneContent::Notification(_))),
                 ),
                 Publication::Widget {
                     widget_name,
@@ -117,7 +127,8 @@ impl SceneGraph {
                     )
                 }
             };
-            let paused = kind == "widget" && self.widget_time_paused();
+            let paused = (kind == "widget" && self.widget_time_paused())
+                || (kind == "zone" && self.session_locked() && pending.is_answer_window());
             let content = if uncertain {
                 None
             } else {

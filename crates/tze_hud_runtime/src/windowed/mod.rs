@@ -449,6 +449,8 @@ struct WindowedRuntimeState {
     placement_layout: Arc<StdMutex<tze_hud_compositor::DisplayLayout>>,
     /// Set when the monitor layout may have changed; re-synced next turn.
     displays_dirty: displays::DisplaysDirty,
+    /// Last synced Windows session lock/disconnect state (false off Windows).
+    session_locked: bool,
     /// Creates secondary surfaces on the compositor's device.
     surface_factory: Option<tze_hud_compositor::SurfaceFactory>,
     /// `[displays."<key>"] zones` from the config: zone name -> configured key.
@@ -1166,6 +1168,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
             self.invalidate_dock_cursor();
             self.sync_displays(event_loop);
         }
+        self.sync_session_lock();
         self.sync_zone_assignments();
         let dock_contact_changed = self.refresh_cursor_position_from_os();
         self.synthesize_left_release_if_physically_up();
@@ -3453,6 +3456,7 @@ impl WindowedRuntime {
                 control_panel.clone(),
                 shell_presence::GlyphColors::from_tokens(&appearance.live.resolved()),
                 Arc::clone(&quit),
+                wake.main_work_notifier(),
             );
             if let (Some(rt), Some(deps)) = (&network_rt, tray_deps) {
                 presence.observe(rt.rt.handle(), deps, wake.shell_changes(), shutdown.clone());
@@ -3583,6 +3587,7 @@ impl WindowedRuntime {
             display_targets: Default::default(),
             placement_layout,
             displays_dirty: Default::default(),
+            session_locked: false,
             surface_factory: None,
             zone_displays,
             display_keys: Vec::new(),

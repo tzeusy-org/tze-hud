@@ -59,9 +59,11 @@ pub(in crate::windowed) struct Bridge {
     pending: AtomicBool,
     latest: RwLock<Snapshot>,
     registered: AtomicBool,
+    wts_registered: AtomicBool,
     menu_open: AtomicBool,
     stopping: AtomicBool,
     session_locked: AtomicBool,
+    session_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
     panel: Option<ControlPanelHandle>,
     quit: crate::operator::handoff::Quit,
 }
@@ -97,9 +99,34 @@ pub(crate) fn status() -> Value {
 }
 
 pub(crate) fn session_locked() -> bool {
+    session_locked_if_installed().unwrap_or(false)
+}
+
+pub(in crate::windowed) fn session_locked_if_installed() -> Option<bool> {
     BRIDGE
         .get()
-        .is_some_and(|b| b.session_locked.load(Ordering::Acquire))
+        .map(|b| b.session_locked.load(Ordering::Acquire))
+}
+
+/// Re-query WTS once on a reply-field blur in case Winlogon delivered
+/// `Focused(false)` before the watcher thread processed `WTS_SESSION_LOCK`.
+/// Gated on `wts_registered` so an unlock event always clears any latched state.
+pub(in crate::windowed) fn refresh_session_locked_on_blur() -> bool {
+    let Some(bridge) = BRIDGE.get() else {
+        return false;
+    };
+    if !bridge.wts_registered.load(Ordering::Acquire) {
+        return false;
+    }
+    if bridge.session_locked.load(Ordering::Acquire) {
+        return true;
+    }
+    if initial_session().is_some_and(SessionState::held) {
+        bridge.session_locked.store(true, Ordering::Release);
+        bridge.session_wake.notify();
+        return true;
+    }
+    false
 }
 
 impl Bridge {
@@ -107,6 +134,7 @@ impl Bridge {
         panel: Option<ControlPanelHandle>,
         colors: GlyphColors,
         quit: crate::operator::handoff::Quit,
+        session_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
     ) -> Arc<Self> {
         let bridge = Arc::new(Self {
             hwnd: AtomicIsize::new(0),
@@ -116,9 +144,11 @@ impl Bridge {
                 colors,
             }),
             registered: AtomicBool::new(false),
+            wts_registered: AtomicBool::new(false),
             menu_open: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             session_locked: AtomicBool::new(false),
+            session_wake,
             panel,
             quit,
         });
@@ -195,9 +225,13 @@ impl Bridge {
                     Some(agents) => agents.active_names().await,
                     None => Vec::new(),
                 };
-                let (hidden, visible_questions) = {
+                let (hidden, visible_questions, held_questions) = {
                     let scene = deps.scene.lock().await;
-                    (scene.owner_hidden(), super::question_count(&scene))
+                    (
+                        scene.owner_hidden(),
+                        super::question_count(&scene),
+                        super::held_question_count(&scene),
+                    )
                 };
                 let colors = deps
                     .appearance
@@ -216,7 +250,7 @@ impl Bridge {
                         paused: deps.pause.is_paused(),
                         hidden,
                         visible_questions,
-                        held_questions: 0,
+                        held_questions,
                         agents,
                     },
                     colors,
@@ -296,14 +330,19 @@ impl Host {
             unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
                 .inspect_err(|e| tracing::warn!(%e, "Windows session notifications unavailable"))
                 .is_ok();
+        bridge
+            .wts_registered
+            .store(wts_registered, Ordering::Release);
         let session = initial_session().unwrap_or_default();
         if let Some(capture) = crate::capture_exclusion::global() {
             // Seeded at start; catch a connect before notifications began.
             capture.set_remote(crate::capture_exclusion::platform_remote());
         }
-        bridge
-            .session_locked
-            .store(session.held(), Ordering::Release);
+        let locked = session.held();
+        bridge.session_locked.store(locked, Ordering::Release);
+        if locked {
+            bridge.session_wake.notify();
+        }
         bridge.hwnd.store(hwnd.0 as isize, Ordering::Release);
         let host = Self {
             hwnd,
@@ -437,11 +476,16 @@ impl Host {
                     capture.set_remote(remote);
                 }
                 let mut session = self.session.get();
-                session.event(wparam.0 as u32);
+                let changed = session.event(wparam.0 as u32);
                 self.session.set(session);
-                self.bridge
-                    .session_locked
-                    .store(session.held(), Ordering::Release);
+                let held = session.held();
+                let prev = self.bridge.session_locked.swap(held, Ordering::AcqRel);
+                if changed || prev != held {
+                    self.bridge.session_wake.notify();
+                }
+                // Let the display watcher also observe WTS_SESSION_UNLOCK and
+                // call DefWindowProcW.
+                return None;
             }
             WM_SETTINGCHANGE | WM_DPICHANGED => self.update(false),
             CALLBACK => {
@@ -564,6 +608,7 @@ impl Host {
         }
         self.bridge.hwnd.store(0, Ordering::Release);
         self.bridge.registered.store(false, Ordering::Release);
+        self.bridge.wts_registered.store(false, Ordering::Release);
         self.bridge.session_locked.store(false, Ordering::Release);
         // SAFETY: all registrations and resources belong to this thread/HWND.
         unsafe {

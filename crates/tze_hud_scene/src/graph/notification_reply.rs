@@ -1,13 +1,28 @@
 use super::{SceneGraph, overlay::NotificationReplyView};
 use crate::types::{SceneId, ZoneContent, ZonePublishRecord};
+use std::collections::HashMap;
 
-/// A focused, nonempty reply field defers removal without rewriting the
-/// publisher's original wall deadline or the independent MCP wait deadline.
+/// Whether a visible answer-window card is currently frozen by a locked session.
+pub(super) fn is_answer_window_frozen(
+    record: &ZonePublishRecord,
+    choices: &HashMap<SceneId, String>,
+    session_locked: bool,
+) -> bool {
+    session_locked && record.answer_window && !choices.contains_key(&record.publication_id)
+}
+
+/// A focused, nonempty reply field or a locked session (for answer-window cards)
+/// defers removal without rewriting the publisher's original wall deadline or
+/// the independent MCP wait deadline.
 pub(super) fn zone_publication_expiry(
     record: &ZonePublishRecord,
     reply_holding_expiry: Option<SceneId>,
+    choices: &HashMap<SceneId, String>,
+    session_locked: bool,
 ) -> Option<u64> {
-    if reply_holding_expiry == Some(record.publication_id) {
+    if reply_holding_expiry == Some(record.publication_id)
+        || is_answer_window_frozen(record, choices, session_locked)
+    {
         None
     } else {
         record.expires_at_wall_us
@@ -15,9 +30,72 @@ pub(super) fn zone_publication_expiry(
 }
 
 impl SceneGraph {
+    /// Whether the owner's Windows session is currently locked or disconnected.
+    pub fn session_locked(&self) -> bool {
+        self.overlay.session_locked_at_wall_us.is_some()
+    }
+
+    /// Transition the Windows session lock state at the current injected clock.
+    /// Returns whether the state changed.
+    pub fn set_session_locked(&mut self, locked: bool) -> bool {
+        if locked {
+            if self.overlay.session_locked_at_wall_us.is_some() {
+                return false;
+            }
+            self.drain_expired_zone_publications();
+            self.overlay.session_locked_at_wall_us = Some(self.now_wall_us());
+            self.version += 1;
+            true
+        } else {
+            let Some(lock_start) = self.overlay.session_locked_at_wall_us.take() else {
+                return false;
+            };
+            let now_us = self.now_wall_us();
+            let elapsed = now_us.saturating_sub(lock_start);
+            let choices = &self.overlay.notification_choices;
+            for record in self.zone_registry.active_publishes.values_mut().flatten() {
+                if record.answer_window && !choices.contains_key(&record.publication_id) {
+                    record.expires_at_wall_us = record
+                        .expires_at_wall_us
+                        .map(|at| at.saturating_add(elapsed));
+                }
+            }
+            for scheduled in &mut self.scheduled_publications {
+                if scheduled.is_answer_window() && scheduled.present_at_wall_us <= now_us {
+                    scheduled.lock_held = true;
+                }
+            }
+            self.version += 1;
+            true
+        }
+    }
+
     /// Wall deadline for stack animation and expiry processing.
     pub fn zone_publication_expiry(&self, record: &ZonePublishRecord) -> Option<u64> {
-        zone_publication_expiry(record, self.overlay.notification_reply_holding_expiry())
+        zone_publication_expiry(
+            record,
+            self.overlay.notification_reply_holding_expiry(),
+            &self.overlay.notification_choices,
+            self.session_locked(),
+        )
+    }
+
+    /// Wall expiry to report to agents (`hud_surfaces` and `wait_ms` deadline),
+    /// preserving a frozen answer-window card's remaining time while locked.
+    pub fn reported_zone_publication_expiry(&self, record: &ZonePublishRecord) -> Option<u64> {
+        let expiry = record.expires_at_wall_us?;
+        let pause = self
+            .overlay
+            .session_locked_at_wall_us
+            .filter(|_| {
+                record.answer_window
+                    && !self
+                        .overlay
+                        .notification_choices
+                        .contains_key(&record.publication_id)
+            })
+            .map_or(0, |start| self.now_wall_us().saturating_sub(start));
+        Some(expiry.saturating_add(pause))
     }
 
     /// Open, redraw, or collapse the owner-local reply field. Closing a field
@@ -141,6 +219,7 @@ mod tests {
                 None,
                 false,
                 Some(id),
+                None,
                 None,
                 false,
             )
@@ -308,5 +387,59 @@ mod tests {
             );
             assert!(scene.take_pending_actions(PUBLISHER).is_empty());
         }
+    }
+
+    /// A resident notification held unpresented while locked preserves its
+    /// `PairingAuthorization`; revoking that pairing during lock rejects the
+    /// card at unlock rather than presenting it.
+    #[test]
+    fn lock_held_resident_notification_honors_pairing_revocation_at_unlock() {
+        use crate::config::agents::AgentDirectory;
+        use crate::graph::publish::{Publication, Publisher};
+
+        let clock = Arc::new(TestClock::from_us(1_000_000));
+        let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, clock.clone());
+        scene.zone_registry = ZoneRegistry::with_defaults();
+        assert!(scene.set_session_locked(true));
+
+        let dir = AgentDirectory::unrestricted("dev");
+        let auth = dir.resolve("dev", "resident-a").unwrap().authorization;
+        let publisher = Publisher {
+            namespace: "resident-a".into(),
+            lease_id: None,
+            origin: Some(SceneId::new()),
+            resident_authorization: Some(auth),
+            resident_raster: None,
+        };
+        let publication = Publication::Zone {
+            zone_name: ZONE.into(),
+            content: ZoneContent::Notification(NotificationPayload {
+                text: "Ship?".into(),
+                actions: vec![NotificationAction {
+                    label: "Yes".into(),
+                    callback_id: Some("yes".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            merge_key: None,
+            expires_at_wall_us: Some(61_000_000),
+            content_classification: None,
+            breakpoints: Vec::new(),
+            held: false,
+            answer_window: true,
+        };
+        scene.publish(&publisher, &publication).unwrap();
+        assert!(scene.zone_registry.active_for_zone(ZONE).is_empty());
+        assert_eq!(scene.scheduled_publications.len(), 1);
+
+        // Revoke the resident's pairing while the session is locked.
+        let _ = dir.with_agent_change(dir.clone(), Some("resident-a"));
+        clock.advance(60_000);
+        assert!(scene.set_session_locked(false));
+        let due = scene.apply_due_publications();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].result.is_err());
+        assert!(scene.zone_registry.active_for_zone(ZONE).is_empty());
     }
 }

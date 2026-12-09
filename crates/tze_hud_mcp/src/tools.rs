@@ -491,7 +491,9 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
                         .is_some_and(|items| {
                             items.iter().any(|item| {
                                 item.publisher_namespace != ns
-                                    && item.expires_at_wall_us.is_none_or(|expiry| expiry > now)
+                                    && scene
+                                        .reported_zone_publication_expiry(item)
+                                        .is_none_or(|expiry| expiry > now)
                             })
                         })
                     {
@@ -510,7 +512,7 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
                 .into_iter()
                 .flatten()
                 .filter(|r| r.publisher_namespace == ns)
-                .map(|r| r.expires_at_wall_us)
+                .map(|r| scene.reported_zone_publication_expiry(r))
                 .chain(scene.scheduled_zone_publication_expiries(&z.name, ns))
                 .collect();
             if !expiries.is_empty() {
@@ -1115,18 +1117,13 @@ async fn publish_zone<'a>(
                 .active_for_zone(zone)
                 .iter()
                 .find(|r| r.publication_id == claim.id)
-                .map(|r| r.expires_at_wall_us)
+                .map(|r| scene.reported_zone_publication_expiry(r))
                 .or_else(|| {
                     scene
                         .scheduled_publications
                         .iter()
                         .find(|s| s.notification_publication == Some(claim.id))
-                        .and_then(|s| match &s.publication {
-                            Publication::Zone {
-                                expires_at_wall_us, ..
-                            } => Some(*expires_at_wall_us),
-                            Publication::Widget { .. } => None,
-                        })
+                        .map(|s| scene.reported_scheduled_zone_expiry(s))
                 })
                 .unwrap_or(expires_at);
             scene.release_notification_wait(claim.id);

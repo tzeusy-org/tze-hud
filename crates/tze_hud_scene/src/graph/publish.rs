@@ -274,6 +274,7 @@ impl SceneGraph {
                     origin,
                     !*held,
                     notification_id,
+                    publisher.resident_authorization.clone(),
                     publisher.resident_raster.clone(),
                     *answer_window,
                 )
