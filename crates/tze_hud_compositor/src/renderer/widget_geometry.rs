@@ -170,14 +170,11 @@ impl Compositor {
             widget_names.sort_unstable();
             for name in widget_names {
                 let w = &scene.widget_registry.instances[name];
-                let Some(policy) = scene.widget_registry.drawn_geometry(w) else {
+                let Some(widget_bounds) =
+                    tze_hud_widget::resolve_widget_drawn_rect(&scene.widget_registry, w, sw, sh)
+                else {
                     continue;
                 };
-                let (x, y, bw, bh) = Self::resolve_zone_geometry(&policy, sw, sh);
-                if bw <= 0.0 || bh <= 0.0 {
-                    continue;
-                }
-                let widget_bounds = Rect::new(x, y, bw, bh);
                 let id_hex = Self::scene_id_hex(w.id);
                 let corner = scene
                     .is_drag_active(w.id)

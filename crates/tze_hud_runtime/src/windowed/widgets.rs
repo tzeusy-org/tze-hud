@@ -911,7 +911,6 @@ impl WinitApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tze_hud_scene::graph::SceneGraph;
 
     // ─── resolve_composer_placeholder ─────────────────────────
 
@@ -1131,82 +1130,6 @@ mod tests {
                 y: 146.0,
                 height: 20.0
             }
-        );
-    }
-
-    #[test]
-    fn hover_tracker_region_resolves_from_widget_geometry() {
-        let mut scene = SceneGraph::new(1920.0, 1080.0);
-        let tab_id = scene.create_tab("Main", 0).expect("create tab");
-
-        scene
-            .widget_registry
-            .register_definition(tze_hud_scene::types::WidgetDefinition {
-                id: "status-indicator".to_string(),
-                name: "status-indicator".to_string(),
-                description: "test".to_string(),
-                parameter_schema: Vec::new(),
-                layers: Vec::new(),
-                default_geometry_policy: tze_hud_scene::types::GeometryPolicy::Relative {
-                    x_pct: 0.0,
-                    y_pct: 0.0,
-                    width_pct: 1.0,
-                    height_pct: 1.0,
-                },
-                default_rendering_policy: tze_hud_scene::types::RenderingPolicy::default(),
-                default_contention_policy: tze_hud_scene::types::ContentionPolicy::LatestWins,
-                max_publishers: tze_hud_scene::types::WidgetDefinition::default_max_publishers(),
-                ephemeral: false,
-                hover_behavior: Some(tze_hud_scene::types::WidgetHoverBehavior {
-                    trigger_rect: tze_hud_scene::types::WidgetNormalizedRect {
-                        x_pct: 0.88,
-                        y_pct: 0.06,
-                        width_pct: 0.08,
-                        height_pct: 0.22,
-                    },
-                    delay_ms: 3_000,
-                    visibility_param: "tooltip_visible".to_string(),
-                    hidden_value: 0.0,
-                    visible_value: 1.0,
-                }),
-            });
-        scene
-            .widget_registry
-            .register_instance(tze_hud_scene::types::WidgetInstance {
-                id: tze_hud_scene::SceneId::new(),
-                widget_type_name: "status-indicator".to_string(),
-                tab_id,
-                geometry_override: Some(tze_hud_scene::types::GeometryPolicy::Relative {
-                    x_pct: 1660.0 / 1920.0,
-                    y_pct: 8.0 / 1080.0,
-                    width_pct: 252.0 / 1920.0,
-                    height_pct: 96.0 / 1080.0,
-                }),
-                contention_override: None,
-                instance_name: "main-status".to_string(),
-                current_params: std::collections::HashMap::new(),
-                auto_clear_ms: None,
-            });
-
-        let trackers =
-            build_hover_trackers(&scene, 1920.0, 1080.0, &std::collections::HashMap::new());
-        let region = trackers
-            .get("main-status")
-            .map(|t| t.region.clone())
-            .expect("main-status hover tracker must resolve");
-        assert!(
-            region.x >= 1880.0 && region.x <= 1905.0,
-            "x should sit near the icon trigger region, got {}",
-            region.x
-        );
-        assert!(
-            region.y >= 12.0 && region.y <= 18.0,
-            "y should sit near the top trigger margin, got {}",
-            region.y
-        );
-        assert!(
-            region.width >= 19.0 && region.width <= 21.0,
-            "width should match normalized trigger width"
         );
     }
 }

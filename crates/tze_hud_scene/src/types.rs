@@ -1525,13 +1525,7 @@ pub fn resolve_zone_geometry(policy: &GeometryPolicy, sw: f32, sh: f32) -> (f32,
             y_pct,
             width_pct,
             height_pct,
-        } => {
-            let zx = sw * x_pct;
-            let zy = sh * y_pct;
-            let zw = sw * width_pct;
-            let zh = sh * height_pct;
-            (zx, zy, zw, zh)
-        }
+        } => (sw * x_pct, sh * y_pct, sw * width_pct, sh * height_pct),
     }
 }
 
@@ -2853,6 +2847,9 @@ pub struct WidgetRegistry {
     /// the files named by the default widget definition.
     #[serde(skip)]
     dock_presentations: HashMap<String, crate::dock::DockPresentationEntry>,
+    /// Natural SVG viewBox aspect ratio (`width / height`) per widget type.
+    #[serde(skip)]
+    pub natural_aspect_ratios: HashMap<String, f32>,
     /// The owner's zoom (`ui.scale`): every widget box is drawn at this
     /// multiple of its configured size ([`Self::drawn_geometry`]). Set by
     /// the runtime; not part of the layout.
@@ -2877,6 +2874,7 @@ impl WidgetRegistry {
             active_publishes: HashMap::new(),
             runtime_svg_handles: HashMap::new(),
             dock_presentations: HashMap::new(),
+            natural_aspect_ratios: HashMap::new(),
             zoom: unit_zoom(),
             reduce_motion: false,
         }

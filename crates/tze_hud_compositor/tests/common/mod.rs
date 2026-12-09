@@ -14,7 +14,7 @@ use tze_hud_scene::types::{
     GeometryPolicy, NotificationPayload, SceneId, WidgetInstance, WidgetParameterValue, ZoneContent,
 };
 use tze_hud_telemetry::FrameTelemetry;
-use tze_hud_widget::loader::BundleScanResult;
+use tze_hud_widget::loader::{BundleScanResult, LoadedBundle};
 
 macro_rules! bundle {
     ($name:literal, [$($file:literal),*]) => {
@@ -139,21 +139,39 @@ pub(crate) fn publish_notification(
         .unwrap_or_else(|e| panic!("publish to {zone} failed: {e:?}"));
 }
 
-pub(crate) fn register_bundle(
-    compositor: &mut Compositor,
-    scene: &mut SceneGraph,
-    loaded: BundleScanResult,
-) -> String {
+pub(crate) fn unwrap_bundle(loaded: BundleScanResult) -> LoadedBundle {
     let BundleScanResult::Ok(bundle) = loaded else {
         panic!("shipped bundle: {loaded:?}")
     };
+    bundle
+}
+
+pub(crate) fn register_loaded(
+    compositor: &mut Compositor,
+    scene: &mut SceneGraph,
+    bundle: LoadedBundle,
+) -> String {
     let name = bundle.definition.id.clone();
+    if let Some(ratio) = bundle.natural_aspect_ratio() {
+        scene
+            .widget_registry
+            .natural_aspect_ratios
+            .insert(name.clone(), ratio);
+    }
     let renderer = compositor.widget_renderer_mut().unwrap();
     for (file, bytes) in bundle.svg_contents {
         renderer.register_svg(&name, &file, bytes);
     }
     scene.widget_registry.register_definition(bundle.definition);
     name
+}
+
+pub(crate) fn register_bundle(
+    compositor: &mut Compositor,
+    scene: &mut SceneGraph,
+    loaded: BundleScanResult,
+) -> String {
+    register_loaded(compositor, scene, unwrap_bundle(loaded))
 }
 
 pub(crate) fn widget_defaults(

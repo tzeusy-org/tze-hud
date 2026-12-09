@@ -98,8 +98,7 @@ pub(super) fn bounds(
 ) -> Option<Rect> {
     let r = &scene.widget_registry;
     let w = r.instances.get(name).filter(|w| w.id == id)?;
-    let (x, y, bw, bh) = tze_hud_scene::resolve_zone_geometry(&r.drawn_geometry(w)?, sw, sh);
-    (bw > 0.0 && bh > 0.0).then_some(Rect::new(x, y, bw, bh))
+    tze_hud_widget::resolve_widget_drawn_rect(r, w, sw, sh)
 }
 
 /// Filter widget `PointerDown` hits against active/revealed handles and select resize minimum.
@@ -290,34 +289,28 @@ mod tests {
     use tze_hud_input::{FocusManager, PortalCursor};
     use tze_hud_scene::types::*;
 
-    fn mk_scene(name: &str, r: [f32; 4], trig_h: Option<f32>) -> (SceneGraph, SceneId) {
+    fn mk_scene(
+        name: &str,
+        r: [f32; 4],
+        trig_h: Option<f32>,
+        aspect: Option<f32>,
+    ) -> (SceneGraph, SceneId) {
         let mut s = SceneGraph::new(1e3, 1e3);
         let tab = s.create_tab("main", 0).unwrap();
-        let hover = trig_h.map(|h| {
-            serde_json::json!({
-                "trigger_rect": {"x_pct": 0.0, "y_pct": 0.0, "width_pct": 1.0, "height_pct": h},
-                "delay_ms": 0, "visibility_param": "tip", "hidden_value": 0.0, "visible_value": 1.0
-            })
-        });
-        let def = serde_json::from_value(serde_json::json!({
-            "id": "w", "name": "W", "description": "", "layers": [],
-            "max_publishers": 1, "ephemeral": false, "hover_behavior": hover,
-            "parameter_schema": [{"name": "tip", "param_type": "F32", "default_value": {"F32": 0.0}}],
-            "default_geometry_policy": {"Relative": {"x_pct": r[0], "y_pct": r[1], "width_pct": r[2], "height_pct": r[3]}},
-            "default_rendering_policy": RenderingPolicy::default(),
-            "default_contention_policy": ContentionPolicy::LatestWins
-        }))
-        .unwrap();
+        let hover = trig_h.map(|h| serde_json::json!({"trigger_rect": {"x_pct": 0.0, "y_pct": 0.0, "width_pct": 1.0, "height_pct": h}, "delay_ms": 0, "visibility_param": "tip", "hidden_value": 0.0, "visible_value": 1.0}));
+        let def = serde_json::from_value(serde_json::json!({"id": "w", "name": "W", "description": "", "layers": [], "max_publishers": 1, "ephemeral": false, "hover_behavior": hover, "parameter_schema": [{"name": "tip", "param_type": "F32", "default_value": {"F32": 0.0}}], "default_geometry_policy": {"Relative": {"x_pct": r[0], "y_pct": r[1], "width_pct": r[2], "height_pct": r[3]}}, "default_rendering_policy": RenderingPolicy::default(), "default_contention_policy": ContentionPolicy::LatestWins})).unwrap();
         s.widget_registry.register_definition(def);
+        if let Some(a) = aspect {
+            s.widget_registry
+                .natural_aspect_ratios
+                .insert("w".into(), a);
+        }
         let id = SceneId::new();
-        let mut inst: WidgetInstance = serde_json::from_value(serde_json::json!({
-            "id": id, "widget_type_name": "w", "tab_id": tab, "instance_name": name, "current_params": {}
-        }))
-        .unwrap();
+        let mut inst: WidgetInstance = serde_json::from_value(serde_json::json!({"id": id, "widget_type_name": "w", "tab_id": tab, "instance_name": name, "current_params": {}})).unwrap();
         inst.id = id;
         s.widget_registry.register_instance(inst);
         let _ = s.publish_to_widget(name, HashMap::new(), "agent", None, 0, None);
-        let wb = Rect::new(r[0] * 1e3, r[1] * 1e3, r[2] * 1e3, r[3] * 1e3);
+        let wb = bounds(&s, name, id, 1e3, 1e3).unwrap();
         let c = tze_hud_scene::rect_corner_toward(wb, 500.0, 500.0);
         let gb = Rect::new(
             if c.0 { wb.x } else { wb.x + wb.width - 24.0 },
@@ -393,11 +386,12 @@ mod tests {
     }
 
     /// REQ-widget-handles-002/003: bare-click, move clamp, TOML persist + fallback,
-    /// corner resize aspect lock, 48 dp floor, and smaller-widget grandfathering.
+    /// corner resize aspect lock (including mismatched stale config -> natural SVG
+    /// viewBox aspect ratio), 48 dp floor, and smaller-widget grandfathering.
     #[test]
     fn widget_move_resize_bare_click_and_config_persistence() {
         use PointerEventKind::{Down as D, Move as M, Up as U};
-        let (mut s, _) = mk_scene("g", [0.1, 0.2, 0.2, 0.1], None);
+        let (mut s, _) = mk_scene("g", [0.1, 0.2, 0.2, 0.1], None, None);
         assert_eq!(widget_resize_min(&HashMap::new()), (48.0, 48.0));
         assert!(drag(&mut s, &[(D, 200.0, 185.0), (U, 200.0, 185.0)]).is_none());
         assert!(s.widget_registry.instances["g"].geometry_override.is_none());
@@ -421,12 +415,53 @@ mod tests {
         save_widget_release(None, &moved);
         save_widget_release(Some(&dir.path().join("missing.toml")), &moved);
 
-        let (mut s, _) = mk_scene("g", [0.1, 0.2, 0.2, 0.1], None);
+        let (mut s, _) = mk_scene("g", [0.1, 0.2, 0.2, 0.1], None, None);
         let rs = [(D, 290.0, 290.0), (M, 200.0, 200.0), (U, 100.0, 100.0)];
         assert!(matches!(drag(&mut s, &rs), Some(DragRelease::Widget(_))));
         assert!(near(ovr(&s, "g"), [0.1, 0.2, 0.096, 0.048], 5e-4));
 
-        let (mut tiny, _) = mk_scene("t", [0.1, 0.1, 0.03, 0.03], None);
+        // Stale 108x336 gauge config resizes and moves at its 128:132 viewBox ratio.
+        let ratio = 128.0 / 132.0;
+        let (mut stale, sid) = mk_scene("g", [0.05, 0.1, 0.108, 0.336], None, Some(ratio));
+        let sb = bounds(&stale, "g", sid, 1e3, 1e3).unwrap();
+        assert!((sb.width - 108.0).abs() < 0.1 && (sb.height - 111.375).abs() < 0.2);
+        let gx = sb.x + sb.width - 6.0;
+        let gy = sb.y + sb.height - 6.0;
+        let Some(DragRelease::Widget(resized)) = drag(
+            &mut stale,
+            &[
+                (D, gx, gy),
+                (M, gx + 100.0, gy + 100.0),
+                (U, gx + 142.0, gy + 146.0),
+            ],
+        ) else {
+            panic!()
+        };
+        let r = ovr(&stale, "g");
+        assert!((r[2] / r[3] - ratio).abs() < 1e-4 && r[2] > 0.2);
+        assert!(matches!(
+            resized.geometry,
+            WidgetUpdate::Geometry { width_pct, height_pct, .. } if (width_pct / height_pct - ratio).abs() < 1e-4
+        ));
+        let (mut stale_mv, smid) = mk_scene("g", [0.05, 0.1, 0.108, 0.336], None, Some(ratio));
+        let mb = bounds(&stale_mv, "g", smid, 1e3, 1e3).unwrap();
+        let mx = mb.x + mb.width * 0.5;
+        let my = mb.y - 14.0;
+        assert!(matches!(
+            drag(
+                &mut stale_mv,
+                &[
+                    (D, mx, my),
+                    (M, mx + 20.0, my + 20.0),
+                    (U, mx + 40.0, my + 30.0)
+                ]
+            ),
+            Some(DragRelease::Widget(_))
+        ));
+        let m = ovr(&stale_mv, "g");
+        assert!((m[2] - 0.108).abs() < 1e-4 && (m[2] / m[3] - ratio).abs() < 1e-4);
+
+        let (mut tiny, _) = mk_scene("t", [0.1, 0.1, 0.03, 0.03], None, None);
         let trs = [(D, 120.0, 120.0), (M, 110.0, 110.0), (U, 101.0, 101.0)];
         drag(&mut tiny, &trs);
         assert!(near(ovr(&tiny, "t"), [0.1, 0.1, 0.03, 0.03], 1e-4));
@@ -472,7 +507,7 @@ mod tests {
     fn transparent_tooltip_safety_hover_suppression_and_safe_mode_disarm() {
         use super::super::lifecycle::pointer_down_starts_guaranteed_feedback_gesture as spin;
         use PortalCursor::{Default as Def, NeswResize as Nesw};
-        let (mut scene, id) = mk_scene("s", [0.7, 0.1, 0.2, 0.2], Some(0.323));
+        let (mut scene, id) = mk_scene("s", [0.7, 0.1, 0.2, 0.2], Some(0.323), None);
         let tab = scene.active_tab.unwrap();
         let snap = crate::pipeline::HitTestSnapshot::from_scene(&scene);
         let tok = tze_hud_input::PortalWindowTokens::default();

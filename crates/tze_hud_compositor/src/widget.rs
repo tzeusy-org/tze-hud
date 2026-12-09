@@ -36,8 +36,8 @@ pub use compact_countdown::compact_countdown_fits;
 use ab_glyph::{Font, ScaleFont};
 use tze_hud_scene::dock::DockPresentation;
 use tze_hud_scene::types::{
-    GeometryPolicy, Rgba, WidgetBinding, WidgetBindingMapping, WidgetDefinition,
-    WidgetParameterValue, WidgetRegistry, WidgetSvgLayer,
+    Rgba, WidgetBinding, WidgetBindingMapping, WidgetDefinition, WidgetParameterValue,
+    WidgetRegistry, WidgetSvgLayer,
 };
 use tze_hud_scene::{DegradationLevel, Rect};
 
@@ -376,7 +376,7 @@ impl PrimitiveSvgLayerPlan {
         let offset_y =
             (pixel_height as f32 - rendered_h) * 0.5 - self.view_box.min_y * uniform_scale;
         tiny_skia::Transform::from_translate(offset_x, offset_y)
-            .post_scale(uniform_scale, uniform_scale)
+            .pre_scale(uniform_scale, uniform_scale)
     }
 
     fn draw_onto(
@@ -940,7 +940,8 @@ impl PrimitiveText {
             return None;
         }
 
-        let pixel_y = ((crop_top - min_y) * scale).floor().max(0.0) as i32;
+        let offset_y = (pixel_height as f32 - self.view_box.height * scale) * 0.5;
+        let pixel_y = (offset_y + (crop_top - min_y) * scale).floor().max(0.0) as i32;
         let pixel_height = ((crop_bottom - crop_top) * scale).ceil().max(1.0) as u32;
         Some(TextMaskCrop {
             view_box: SvgViewBox {
@@ -2751,7 +2752,7 @@ fn rasterize_single_svg_layer(
     let offset_x = (pixel_width as f32 - rendered_w) * 0.5;
     let offset_y = (pixel_height as f32 - rendered_h) * 0.5;
     let transform = tiny_skia::Transform::from_translate(offset_x, offset_y)
-        .post_scale(uniform_scale, uniform_scale);
+        .pre_scale(uniform_scale, uniform_scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     Some(pixmap)
@@ -3735,12 +3736,15 @@ impl WidgetRenderer {
             .filter_map(|instance_name| {
                 self.textures.get(instance_name)?;
                 let instance = registry.instances.get(instance_name)?;
-                let (x, y, _, _) =
-                    resolve_pixel_geometry(&registry.drawn_geometry(instance), surf_w, surf_h)
-                        .unwrap_or((0.0, 0.0, surf_w, surf_h));
+                let rect =
+                    tze_hud_widget::resolve_widget_drawn_rect(registry, instance, surf_w, surf_h)
+                        .unwrap_or(Rect::new(0.0, 0.0, surf_w, surf_h));
                 Some(WidgetDrawQuad {
                     instance_name: instance_name.to_owned(),
-                    geometry: WidgetDrawGeometry::Registry { x, y },
+                    geometry: WidgetDrawGeometry::Registry {
+                        x: rect.x,
+                        y: rect.y,
+                    },
                 })
             })
             .collect();
@@ -3884,46 +3888,6 @@ impl WidgetRenderer {
             self.remove_texture(&name);
             self.raster_counts.remove(&name);
         }
-    }
-}
-
-/// Resolve pixel geometry from a `GeometryPolicy` option.
-fn resolve_pixel_geometry(
-    policy: &Option<GeometryPolicy>,
-    surf_w: f32,
-    surf_h: f32,
-) -> Option<(f32, f32, f32, f32)> {
-    match policy {
-        Some(GeometryPolicy::Relative {
-            x_pct,
-            y_pct,
-            width_pct,
-            height_pct,
-        }) => {
-            let x = surf_w * x_pct;
-            let y = surf_h * y_pct;
-            let w = surf_w * width_pct;
-            let h = surf_h * height_pct;
-            Some((x, y, w, h))
-        }
-        Some(GeometryPolicy::EdgeAnchored {
-            edge,
-            height_pct,
-            width_pct,
-            margin_px,
-        }) => {
-            use tze_hud_scene::types::DisplayEdge;
-            let w = surf_w * width_pct;
-            let h = surf_h * height_pct;
-            let x = (surf_w - w) / 2.0;
-            let y = match edge {
-                DisplayEdge::Top => *margin_px,
-                DisplayEdge::Bottom => surf_h - h - margin_px,
-                DisplayEdge::Left | DisplayEdge::Right => 0.0,
-            };
-            Some((x, y, w, h))
-        }
-        None => None,
     }
 }
 
@@ -4271,7 +4235,7 @@ mod tests {
                 min_x: -3.0,
                 min_y: 2.0,
                 width: 100.0,
-                height: 40.0,
+                height: 40.0
             }
         );
         let [PrimitiveItem::Rect(rect), PrimitiveItem::Text(_)] = plan.items.as_slice() else {
@@ -4279,6 +4243,22 @@ mod tests {
         };
         assert_eq!(rect.ancestor_ids, ["outer"]);
         assert_eq!(rect.opacity, 0.5);
+        // Scaled centering in a taller box (200x200 for 100x40 => scale 2, y in 60..140).
+        let box_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40" width="100" height="40"><rect width="100" height="40" fill="#00ff00"/></svg>"##;
+        let p_box = PrimitiveSvgLayerPlan::parse(box_svg).unwrap();
+        let empty = ResolvedLayerBindings {
+            by_target_attr: BTreeMap::new(),
+            digest: [0; 32],
+        };
+        for px in [
+            p_box.rasterize([0; 32], &empty, 200, 200).unwrap(),
+            rasterize_single_svg_layer(box_svg, 200, 200).unwrap(),
+        ] {
+            assert!(
+                px.pixel(100, 70).unwrap().alpha() > 200
+                    && px.pixel(100, 170).unwrap().alpha() == 0
+            );
+        }
     }
 
     #[test]

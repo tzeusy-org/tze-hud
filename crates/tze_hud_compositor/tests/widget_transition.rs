@@ -4,7 +4,7 @@
 //! Time is the scene's injected `TestClock`; nothing here sleeps.
 //! Set `TZE_HUD_SKIP_GPU_TESTS=1` to skip; run with `HEADLESS_FORCE_SOFTWARE=1`.
 
-use crate::common::{Gpu, publish_params, register_bundle, register_instance};
+use crate::common::{Gpu, publish_params, register_instance, register_loaded, unwrap_bundle};
 use serde_json::{Value, json};
 
 use std::collections::HashMap;
@@ -13,7 +13,6 @@ use std::sync::Arc;
 use tze_hud_scene::graph::SceneGraph;
 use tze_hud_scene::types::{Rgba, WidgetParameterValue};
 use tze_hud_scene::{DegradationLevel, TestClock};
-use tze_hud_widget::loader::BundleScanResult;
 
 const GAUGE: &str = "gauge-1";
 
@@ -32,9 +31,7 @@ impl Rig {
         let clock = Arc::new(TestClock::new(1_000));
         let mut scene = SceneGraph::new_with_clock(256.0, 256.0, clock.clone());
         let tab = scene.create_tab("Main", 0).unwrap();
-        let BundleScanResult::Ok(mut b) = bundle!("gauge", ["background.svg", "fill.svg"]) else {
-            panic!("built-in gauge bundle failed to load");
-        };
+        let mut b = unwrap_bundle(bundle!("gauge", ["background.svg", "fill.svg"]));
         // Synthetic model-color fixture: retain the generic color animation
         // seam without granting agents the shipped owner's fill_color setting.
         let color = b
@@ -55,7 +52,7 @@ impl Rig {
                 binding.param = "color".into();
             }
         }
-        let type_name = register_bundle(&mut gpu.compositor, &mut scene, BundleScanResult::Ok(b));
+        let type_name = register_loaded(&mut gpu.compositor, &mut scene, b);
         register_instance(&mut scene, tab, &type_name, GAUGE, None, false);
         let mut rig = Rig { gpu, scene, clock };
         rig.publish(

@@ -4,18 +4,14 @@ use std::collections::HashMap;
 
 use tze_hud_compositor::widget::{apply_svg_attribute, resolve_binding_value};
 use tze_hud_scene::types::{Rgba, WidgetBinding, WidgetParameterValue};
-use tze_hud_widget::loader::{BundleScanResult, LoadedBundle};
+use tze_hud_widget::loader::LoadedBundle;
 
-use crate::common::{tokens, widget_defaults};
+use crate::common::{tokens, unwrap_bundle, widget_defaults};
 
 /// The shipped bundle's own layers, token-resolved, as the compositor
 /// rasterizes them, with the definition's defaults as the base params.
 fn shipped_ring() -> LoadedBundle {
-    let loaded = bundle!("gauge", ["background.svg", "fill.svg"]);
-    let BundleScanResult::Ok(bundle) = loaded else {
-        panic!("shipped gauge: {loaded:?}");
-    };
-    bundle
+    unwrap_bundle(bundle!("gauge", ["background.svg", "fill.svg"]))
 }
 
 fn rgb(hex: &str) -> [u8; 3] {

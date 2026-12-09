@@ -29,12 +29,17 @@
 //!
 
 pub mod error;
+pub mod geometry;
 pub mod loader;
 pub mod manifest;
 pub mod runtime_registration;
 pub mod svg_ids;
 
 pub use error::BundleError;
+pub use geometry::{
+    fit_rect_to_aspect, layers_natural_aspect_ratio, resolve_widget_drawn_rect,
+    resolve_widget_pixel_size,
+};
 pub use loader::{
     BundleScanResult, LoadedBundle, load_bundle_dir, load_bundle_dir_with_tokens, scan_bundle_dirs,
 };

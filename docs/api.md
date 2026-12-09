@@ -1835,7 +1835,11 @@ corner facing the display centre (same dot mark and diagonal resize cursor as
 repositions the widget within its current display; dragging the corner resize
 grip scales it uniformly with the opposite corner pinned, clamped to the
 display and at least 48 dp per side (a widget already smaller may keep its size
-or grow, never shrink further). Both update the live box immediately
+or grow, never shrink further). When a widget bundle's default SVG layers share
+a natural viewBox aspect ratio, the drawn frame, hover target, drag handle,
+resize grip, and aspect-locked resize all fit tightly to that natural ratio
+(centered inside any mismatched configured box) rather than preserving phantom
+letterbox space or locking resize to a stale ratio. Both update the live box immediately
 (converting through the active UI zoom so the stored 100% layout matches the
 drawn box) and save into the widget's `[[tabs.widgets]]` entry on release using
 the same comment-preserving config writer as the Layout card; when saving fails

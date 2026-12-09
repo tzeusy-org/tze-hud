@@ -446,6 +446,20 @@ fn shipped_bundles_load_and_bind() {
                 "{name}/{file}: unresolved placeholder"
             );
         }
+
+        let expected_aspect = match *name {
+            "gauge" => 128.0 / 132.0,
+            "progress-bar" => 320.0 / 50.0,
+            "status-indicator" => 320.0 / 124.0,
+            _ => 360.0 / 124.0,
+        };
+        let got_aspect = bundle
+            .natural_aspect_ratio()
+            .unwrap_or_else(|| panic!("{name}: missing natural aspect ratio"));
+        assert!(
+            (got_aspect - expected_aspect).abs() < 1e-4,
+            "{name}: got {got_aspect}, expected {expected_aspect}"
+        );
     }
 }
 

@@ -1889,10 +1889,9 @@ async fn owner_placed_widget_handles_hover_hairline_frozen_corner_and_exclusions
 
     let handles = |c: &Compositor, s: &SceneGraph| c.collect_drag_handle_entries(s, 1920.0, 1080.0);
     let h = handles(&c, &s);
-    assert_eq!((h.len(), h[0].element_id), (2, w_id));
     assert_eq!(
-        (h[0].resize_grip, h[1].resize_grip),
-        (Some((true, true)), None)
+        (h.len(), h[0].element_id, h[0].resize_grip, h[1].resize_grip),
+        (2, w_id, Some((true, true)), None)
     );
     let mut v = Vec::new();
     c.append_drag_handle_vertices(&s, &h, &mut v, 1920.0, 1080.0);
@@ -1907,6 +1906,29 @@ async fn owner_placed_widget_handles_hover_hairline_frozen_corner_and_exclusions
     assert_eq!(handles(&c, &s)[0].resize_grip, Some((true, true)));
     s.clear_drag_active(w_id);
     assert_eq!(handles(&c, &s)[0].resize_grip, Some((false, false)));
+    // Mismatched 108x336 config fits chrome bounds, handle, and resize grip to 128:132.
+    s.widget_registry
+        .natural_aspect_ratios
+        .insert("gauge".into(), 128.0 / 132.0);
+    s.set_widget_geometry(
+        "main-gauge",
+        GeometryPolicy::Relative {
+            x_pct: 48.0 / 3840.0,
+            y_pct: 882.0 / 2160.0,
+            width_pct: 108.0 / 3840.0,
+            height_pct: 336.0 / 2160.0,
+        },
+    );
+    let fh = c.collect_drag_handle_entries(&s, 3840.0, 2160.0);
+    let eb = fh[0].element_bounds;
+    assert!(
+        (eb.width - 108.0).abs() < 0.5
+            && (eb.height - 111.375).abs() < 0.5
+            && (eb.y - 994.3).abs() < 0.5
+    );
+    assert!(
+        fh[1].bounds.y > 950.0 && fh[0].bounds.y + fh[0].bounds.height <= eb.y + eb.height + 0.5
+    );
     s.overlay.owner_hidden.widgets = true;
     assert!(handles(&c, &s).is_empty());
 }
