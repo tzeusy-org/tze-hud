@@ -35,17 +35,17 @@ class QuiescentEfficiencyLaunchContractTests(unittest.TestCase):
         admission = (
             '#[cfg(target_os = "windows")]\n'
             "        if let Some(measurement) = cfg.quiescent_efficiency.as_ref() {\n"
-            "            lifecycle::admit_quiescent_cpu_affinity(&measurement.emit_path)?;\n"
+            "            native::admit_quiescent_cpu_affinity(&measurement.emit_path)?;\n"
             "        }"
         )
         self.assertIn(admission, run)
         self.assertLess(run.index(admission), run.index("build_runtime_context(&cfg)"))
         self.assertLess(run.index(admission), run.index("EventLoop::<RuntimeWakeEvent>"))
 
-        lifecycle = (ROOT / "crates/tze_hud_runtime/src/windowed/lifecycle.rs").read_text(
+        native = (ROOT / "crates/tze_hud_runtime/src/windowed/native.rs").read_text(
             encoding="utf-8"
         )
-        helper = lifecycle.split("pub(super) fn admit_quiescent_cpu_affinity(", 1)[1]
+        helper = native.split("pub(super) fn admit_quiescent_cpu_affinity(", 1)[1]
         helper = helper.split('\n#[cfg(target_os = "windows")]\nfn observed_cpu_affinity', 1)[0]
         self.assertRegex(helper, r"std::fs::write\([^;]+\)\?;")
         self.assertLess(helper.index("if observed != selected"), helper.index("std::fs::write("))

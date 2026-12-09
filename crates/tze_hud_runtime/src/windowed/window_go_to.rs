@@ -9,8 +9,8 @@ use tze_hud_scene::graph::overlay::GoToCue;
 use tze_hud_scene::render_wake::RenderWakeNotifier;
 use tze_hud_scene::{Rect, SceneGraph, SceneId};
 
+use super::WinitApp;
 use super::window_match::{self, Match, Target, Window};
-use super::{WinitApp, lifecycle};
 
 type Candidates = Vec<(SceneId, String)>;
 
@@ -159,7 +159,7 @@ impl WindowGoTo {
         }
         #[cfg(target_os = "windows")]
         if self.inspector.is_some() {
-            return lifecycle::foreground_window();
+            return super::native::foreground_window();
         }
         None
     }
@@ -172,7 +172,7 @@ impl WindowGoTo {
         }
         #[cfg(target_os = "windows")]
         {
-            lifecycle::hud_owned_foreground(observed)
+            super::native::hud_owned_foreground(observed)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -569,7 +569,7 @@ impl WinitApp {
     fn finish_go_to(&mut self, press: Press, feedback: Feedback) {
         if matches!(feedback, Feedback::Switched) {
             if self.state.answer_keyboard.visit == press.answer_visit {
-                lifecycle::discard_foreground_origin();
+                super::native::discard_foreground_origin();
                 self.state.answer_keyboard.focus = None;
                 self.state.answer_keyboard.return_key = None;
             }
@@ -629,7 +629,7 @@ impl WinitApp {
                 .and_then(|index| self.state.secondaries.get(index))
                 .map(|display| &display.window)
                 .or(self.state.window.as_ref())
-                .and_then(|window| lifecycle::hwnd_for_window(window));
+                .and_then(|window| super::native::hwnd_for_window(window));
             let Some(inspector) = self.state.window_go_to.inspector.as_ref() else {
                 return Err(Feedback::Cue(GoToCue::Blocked));
             };
@@ -654,7 +654,7 @@ fn release_temporary_foreground(overlay: Option<isize>, previous: Option<isize>)
         let previous = HWND(previous as _);
         // SAFETY: Release only our temporary foreground, using a verified HWND.
         unsafe {
-            if IsWindow(previous).as_bool() && lifecycle::foreground_window() == Some(overlay) {
+            if IsWindow(previous).as_bool() && super::native::foreground_window() == Some(overlay) {
                 let _ = SetForegroundWindow(previous);
             }
         }
@@ -691,7 +691,7 @@ fn windows_activate(
         }
 
         fn current(&self) -> Option<isize> {
-            lifecycle::foreground_window()
+            super::native::foreground_window()
         }
 
         fn restore_minimized(&mut self, target: Target) -> bool {
@@ -720,7 +720,7 @@ fn windows_activate(
                 interrupted.set(interrupted.get() || !allowed);
                 !interrupted.get()
             };
-            let acquired = lifecycle::acquire_window_foreground(
+            let acquired = super::native::acquire_window_foreground(
                 overlay,
                 |after_raise, current| {
                     let current = (!current.0.is_null()).then_some(current.0 as isize);

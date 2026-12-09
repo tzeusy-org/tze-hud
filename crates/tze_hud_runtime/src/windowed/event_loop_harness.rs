@@ -5001,7 +5001,7 @@ mod tests {
         // denied application edge queued behind a busy scene, and an exhausted
         // receipt queue cannot advertise a live hover before it can admit Down.
         {
-            use crate::windowed::lifecycle::{ChromeAppEdge, ChromeCaptureTestScope};
+            use crate::windowed::native::{ChromeAppEdge, ChromeCaptureTestScope};
             use winit::event::MouseButton;
             let mut failures = Vec::new();
             {
@@ -5095,7 +5095,7 @@ mod tests {
         // Native callbacks can complete while winit buffers their application
         // events. A recovered press must never lend its receipt to that old pair.
         {
-            use crate::windowed::lifecycle::{ChromeAppEdge, ChromeCaptureTestScope};
+            use crate::windowed::native::{ChromeAppEdge, ChromeCaptureTestScope};
             use winit::event::MouseButton;
             for during_fault in [false, true] {
                 let mut harness = approve_reject_notification_harness();
@@ -5175,7 +5175,7 @@ mod tests {
         // application events. Ambiguity cancels all candidates, but each delivered
         // edge must still retire one debt unit so the next complete click works.
         {
-            use crate::windowed::lifecycle::{ChromeAppEdge, ChromeCaptureTestScope};
+            use crate::windowed::native::{ChromeAppEdge, ChromeCaptureTestScope};
             use winit::event::MouseButton;
             let mut harness = approve_reject_notification_harness();
             let approve = harness.notification_action_center("approve").unwrap();
@@ -5230,7 +5230,7 @@ mod tests {
         // Inject only native receipt delivery; routing, feedback, cancellation
         // and between-turn recovery below use the production implementations.
         {
-            use crate::windowed::lifecycle::{ChromeAppEdge, ChromeCaptureTestScope};
+            use crate::windowed::native::{ChromeAppEdge, ChromeCaptureTestScope};
             use winit::event::MouseButton;
 
             let mut missing = Vec::new();
@@ -5614,7 +5614,7 @@ mod tests {
         // The render parent separately proves actual compositor handle production.
         // Tile cancellation semantics remain unchanged at both real routing seams.
         {
-            use crate::windowed::lifecycle::{ChromeAppEdge, ChromeCaptureTestScope};
+            use crate::windowed::native::{ChromeAppEdge, ChromeCaptureTestScope};
             let mut harness = approve_reject_notification_harness();
             let (scene, tile_id, ..) =
                 super::super::test_support::scene_with_drag_handle_tile(400.0, 300.0, 600.0, 200.0);
@@ -5687,7 +5687,7 @@ mod tests {
         let mut cancellations_not_disarmed = Vec::new();
         for native_loss in [false, true] {
             for held_terminal in [false, true] {
-                use crate::windowed::lifecycle::{ChromeAppEdge, ChromeCaptureTestScope};
+                use crate::windowed::native::{ChromeAppEdge, ChromeCaptureTestScope};
                 let mut harness = approve_reject_notification_harness();
                 let (fixture, tile_id, ..) =
                     super::super::test_support::scene_with_drag_handle_tile(
@@ -5899,7 +5899,7 @@ mod tests {
 
         // Same production receipt domain, deterministic data only: native
         // callback ordering and physical Windows delivery remain separate.
-        use crate::windowed::lifecycle::ChromeCaptureLedger;
+        use crate::windowed::native::ChromeCaptureLedger;
         let mut receipts = ChromeCaptureLedger::default();
         let install = receipts.install(window).unwrap();
         let down = receipts.begin(install, true).unwrap();
@@ -6162,7 +6162,7 @@ mod tests {
     }
 
     fn click_at(harness: &mut HeadlessEventLoopHarness, point: (f32, f32)) {
-        use super::super::lifecycle::ChromeCaptureTestScope;
+        use super::super::native::ChromeCaptureTestScope;
         let window = winit::window::WindowId::dummy();
         let native = ChromeCaptureTestScope::new(window);
         (harness.app.state.cursor_x, harness.app.state.cursor_y) = point;
@@ -6181,7 +6181,7 @@ mod tests {
     /// capture tracking and no action arrived.
     #[test]
     fn reveal_panel_click_keeps_later_card_presses_healthy() {
-        use super::super::lifecycle::ChromeCaptureTestScope;
+        use super::super::native::ChromeCaptureTestScope;
         use tze_hud_scene::graph::overlay::{
             NotificationRevealField, NotificationRevealPanel, NotificationRevealTarget,
         };
@@ -7623,7 +7623,7 @@ mod tests {
 
     #[test]
     fn go_to_does_not_rebase_retained_pointer_consent_onto_a_new_foreground() {
-        use super::super::lifecycle::ChromeCaptureTestScope;
+        use super::super::native::ChromeCaptureTestScope;
         use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
 
         let mut harness = approve_reject_notification_harness();
@@ -8026,7 +8026,7 @@ mod tests {
         // The existing real pointer route also owns local links, exact debounce
         // identity and failure handling. Native receipts authorize ordinary edges.
         {
-            use super::super::lifecycle::ChromeCaptureTestScope;
+            use super::super::native::ChromeCaptureTestScope;
             use std::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::mpsc;
             use std::time::Duration;
@@ -8215,7 +8215,7 @@ mod tests {
                     // Start an independent injected native lifetime for the next
                     // case; production never rearms a faulted installation.
                     drop(native);
-                    native = super::super::lifecycle::ChromeCaptureTestScope::new(window);
+                    native = super::super::native::ChromeCaptureTestScope::new(window);
                 }
             }
             for worker in harness.app.state.notification_link_opener.workers.drain(..) {
@@ -8291,7 +8291,7 @@ mod tests {
         // Reuse the real panel task/factory and compositor-generated geometry.
         {
             use crate::shell::control_panel::PanelEvent;
-            use crate::windowed::lifecycle::ChromeCaptureTestScope;
+            use crate::windowed::native::ChromeCaptureTestScope;
             use std::time::{Duration, Instant};
             use tze_hud_scene::config::ChordRole;
             use winit::event::MouseButton;
@@ -8905,7 +8905,7 @@ mod tests {
                 .active_for_zone("notification-area")[0]
                 .clone();
             let window = winit::window::WindowId::dummy();
-            let native = super::super::lifecycle::ChromeCaptureTestScope::new(window);
+            let native = super::super::native::ChromeCaptureTestScope::new(window);
             (harness.app.state.cursor_x, harness.app.state.cursor_y) = point;
             let receipt = native.begin(true);
             harness

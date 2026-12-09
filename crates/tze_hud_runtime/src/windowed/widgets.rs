@@ -197,7 +197,7 @@ impl WinitApp {
     /// Anchor the OS IME candidate window to the shaped composer caret position.
     ///
     /// `set_ime_allowed(true)` is set at composer focus (see
-    /// [`super::lifecycle::focus_window_for_text_input`]) but `set_ime_cursor_area`
+    /// [`super::native::focus_window_for_text_input`]) but `set_ime_cursor_area`
     /// was never called, so CJK/accented candidate windows floated at the window
     /// origin instead of following the caret. This re-anchors the IME area on
     /// every composer caret move. Position-only: `Ime::Preedit` composition stays

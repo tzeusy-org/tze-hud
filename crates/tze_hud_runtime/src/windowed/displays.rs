@@ -1359,7 +1359,7 @@ impl super::WinitApp {
                 // Already closed (unplugged, or reported twice).
                 continue;
             };
-            super::lifecycle::remove_chrome_observer(&self.state.secondaries[i].window);
+            super::native::remove_chrome_observer(&self.state.secondaries[i].window);
             self.state.secondaries.remove(i);
             self.state.live.capture.windows_removed();
             lost_any = true;
@@ -1422,7 +1422,7 @@ impl super::WinitApp {
             self.invalidate_dock_cursor();
         }
         for i in remove {
-            super::lifecycle::remove_chrome_observer(&self.state.secondaries[i].window);
+            super::native::remove_chrome_observer(&self.state.secondaries[i].window);
             let gone = self.state.secondaries.remove(i);
             tracing::info!(display = %gone.spec.name, "closing secondary overlay");
             self.state.live.capture.windows_removed();
@@ -1674,7 +1674,7 @@ impl super::WinitApp {
             &window,
             set_capture_affinity,
         );
-        let chrome_observer = super::lifecycle::ChromeWindowObserver::install(
+        let chrome_observer = super::native::ChromeWindowObserver::install(
             &window,
             self.state.wake.main_work_notifier(),
             true,

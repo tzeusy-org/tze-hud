@@ -228,7 +228,7 @@ impl WinitApp {
         }
         let tray_origin = tray
             .as_ref()
-            .map(|visit| super::lifecycle::tray_focus_return(visit.origin));
+            .map(|visit| super::native::tray_focus_return(visit.origin));
         let paused = self.state.safe_mode_atomic.load(Ordering::Acquire);
         let panel_open = self
             .state
@@ -240,7 +240,7 @@ impl WinitApp {
         } else if !self.blur_notification_reply() {
             Err(())
         } else {
-            self.focus_newest_question(super::lifecycle::hud_owns_foreground() && !panel_open)
+            self.focus_newest_question(super::native::hud_owns_foreground() && !panel_open)
         };
         // Cards win; with none, only the chord falls through to a portal.
         let found = match found {
@@ -252,7 +252,7 @@ impl WinitApp {
                 if let Some(origin) = tray_origin {
                     // A tray-focused card returns to the app sampled at the
                     // click, including the outer origin of a nested visit.
-                    super::lifecycle::redirect_focus_return(origin);
+                    super::native::redirect_focus_return(origin);
                 }
                 if panel_open && let Some(panel) = &self.state.control_panel {
                     // This explicit owner handoff closes settings only after a
@@ -352,7 +352,7 @@ impl WinitApp {
             .map(|display| &display.window)
             .or(self.state.window.as_ref());
         if let Some(window) = window {
-            super::lifecycle::focus_window_for_text_input(window);
+            super::native::focus_window_for_text_input(window);
         }
         self.state
             .wake
