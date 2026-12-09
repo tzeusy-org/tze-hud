@@ -1385,10 +1385,11 @@ impl super::Compositor {
         let style = NotificationStyle::resolve(zone_tokens, policy);
         let left = style.text_left(true);
         let color = crate::text::apply_opacity_to_color(
-            policy
-                .text_color
-                .map(crate::text::rgba_to_srgb_u8)
-                .unwrap_or_else(|| Self::resolve_text_primary_color(zone_tokens)),
+            crate::text::rgba_to_srgb_u8(
+                policy
+                    .text_color
+                    .unwrap_or_else(|| style.tone(payload.urgency).title),
+            ),
             opacity,
         );
         let (oc, ow) = match (policy.outline_color, policy.outline_width) {
@@ -1401,15 +1402,13 @@ impl super::Compositor {
             ),
             _ => (None, None),
         };
-        Self::make_zone_text_item(
+        let mut item = Self::make_zone_text_item(
             Arc::from(payload.text.as_str()),
             zx + left,
             zy + style.padding_v,
             (zw - left - style.padding_h).max(1.0),
             (zh - style.padding_v * 2.0).max(1.0),
-            policy
-                .font_size_px
-                .unwrap_or_else(|| Self::resolve_body_font_size(zone_tokens)),
+            policy.font_size_px.unwrap_or(style.body.size),
             policy
                 .font_family
                 .unwrap_or(tze_hud_scene::types::FontFamily::SystemSansSerif),
@@ -1427,41 +1426,9 @@ impl super::Compositor {
             oc,
             ow,
             opacity,
-        )
-    }
-
-    /// Resolve `color.text.primary` from the token map as a sRGB u8 color,
-    /// falling back to its canonical default.
-    pub(super) fn resolve_text_primary_color(token_map: &HashMap<String, String>) -> [u8; 4] {
-        let canonical = || {
-            tze_hud_config::tokens::CANONICAL_TOKENS
-                .iter()
-                .find(|t| t.key == "color.text.primary")
-                .and_then(|t| super::token_colors::parse_hex_color(t.default_value))
-        };
-        crate::text::rgba_to_srgb_u8(
-            super::token_colors::resolve_token_color(token_map, "color.text.primary")
-                .or_else(canonical)
-                .unwrap_or(tze_hud_scene::types::Rgba::WHITE),
-        )
-    }
-
-    /// Resolve `typography.body.size` from the token map as a pixel value,
-    /// falling back to its canonical default.
-    pub(super) fn resolve_body_font_size(token_map: &HashMap<String, String>) -> f32 {
-        let parse = |v: &str| v.trim().trim_end_matches("px").parse::<f32>().ok();
-        token_map
-            .get("typography.body.size")
-            .and_then(|v| parse(v))
-            .or_else(|| {
-                tze_hud_config::tokens::CANONICAL_TOKENS
-                    .iter()
-                    .find(|t| t.key == "typography.body.size")
-                    .and_then(|t| parse(t.default_value))
-            })
-            .unwrap_or(1.0)
-            .clamp(6.0, 200.0)
-            * tze_hud_config::tokens::px_scale(token_map)
+        );
+        item.line_height_multiplier = style.body.multiplier();
+        item
     }
 
     /// Recursively collect `TextItem`s from a node and its children.

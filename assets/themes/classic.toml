@@ -1,15 +1,8 @@
 # Classic — black/navy surfaces, white text and the legacy blue accent.
 # Select with `[design_tokens] theme = "classic"`.
 # The legacy notification and alert-banner looks are retained by their
-# roles at the end of the semantic block; remaining legacy keys feed
-# generic text and frame consumers. Semantic roles are explicit, including
-# intentionally shared grid/easing values rather than fallback.
-
-"color.text.primary"                   = "#F5F7FA"
-"color.border.default"                 = "#6E7A91"
-"typography.body.size"                 = "15"
-"typography.body.weight"               = "500"
-"spacing.padding.medium"               = "10"
+# roles at the end of the semantic block. Semantic roles are explicit,
+# including intentionally shared grid/easing values rather than fallback.
 
 # Semantic surfaces and text; tonal levels carry structure. Blue denotes
 # interaction, green success, amber caution and red error. Existing labels
@@ -186,6 +179,8 @@
 
 # Subtitle pill: Classic keeps its outline-only presentation.
 "opacity.subtitle" = "0"
+"opacity.subtitle.backdrop" = "0"
+"color.subtitle.backdrop" = "#000000"
 "space.subtitle.horizontal" = "8"
 "space.subtitle.vertical" = "10"
 "size.subtitle.max_width" = "0"

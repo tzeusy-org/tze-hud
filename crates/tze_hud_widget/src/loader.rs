@@ -1669,8 +1669,8 @@ mod tests {
             hover_behavior: None,
         };
 
-        let svg = br#"<svg viewBox="0 0 100 100"><rect id="bar" fill="{{color.text.primary}}" width="10" height="20"/></svg>"#;
-        let tokens = token_map(&[("color.text.primary", "#ffffff")]);
+        let svg = br#"<svg viewBox="0 0 100 100"><rect id="bar" fill="{{color.on_surface}}" width="10" height="20"/></svg>"#;
+        let tokens = token_map(&[("color.on_surface", "#ffffff")]);
         let resolved = validate_runtime_svg_registration(&def, "status", "layer.svg", svg, &tokens)
             .expect("runtime registration should accept valid compatible SVG");
         let resolved_text = String::from_utf8(resolved).expect("resolved svg must be utf-8");

@@ -96,7 +96,7 @@ async fn production_config_boots_with_builtin_widget_bundles() {
     }
 
     // production.toml selects the tonal-glass theme, which sets
-    // color.text.primary = #E8EBF0. Verify the resolved zone policy reflects
+    // color.on_surface = #E8EBF0. Verify the resolved zone policy reflects
     // the theme, not the canonical fallback.
     let notification_zone = scene
         .zone_registry

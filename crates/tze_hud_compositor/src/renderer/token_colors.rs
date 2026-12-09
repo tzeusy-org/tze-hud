@@ -75,16 +75,6 @@ pub(super) const STATIC_IMAGE_PLACEHOLDER_COLOR: Rgba = Rgba {
     a: 1.0,
 };
 
-/// Fallback color for `color.border.default` when the token is absent.
-///
-/// Matches the default value in built-in component startup tokens (#444466).
-pub(super) const BORDER_DEFAULT_FALLBACK: Rgba = Rgba {
-    r: 0.267,
-    g: 0.267,
-    b: 0.400,
-    a: 1.0,
-};
-
 // ─── Tile background token fallback colors ────────────────────────────────────
 
 /// Default tile background color for `TextMarkdown` tiles (linear sRGB) used
@@ -271,15 +261,6 @@ pub(super) fn zone_opacity_ceiling(zone_name: &str, token_map: &HashMap<String, 
             || canonical_number("opacity.ambient.max"),
             |v| v.clamp(0.0, 1.0),
         )
-}
-
-/// Resolve the `color.border.default` token from the map.
-///
-/// Falls back to `BORDER_DEFAULT_FALLBACK` (#444466) when the token is absent
-/// or cannot be parsed as a valid hex color.
-#[inline]
-pub(super) fn resolve_border_default_color(token_map: &HashMap<String, String>) -> Rgba {
-    resolve_token_color(token_map, "color.border.default").unwrap_or(BORDER_DEFAULT_FALLBACK)
 }
 
 /// Resolve the tile background color for a given content-type key.
@@ -735,10 +716,6 @@ pub(super) fn resolve_section_gap_px(token_map: &HashMap<String, String>) -> f32
         .unwrap_or_else(section_gap_default_px)
         * px_scale(token_map)
 }
-
-/// Width of the notification card border and the dismiss-control outline,
-/// drawn by the SDF pipeline (`RoundedRectBorder`).
-pub(super) const NOTIFICATION_BORDER_WIDTH_PX: f32 = 1.0;
 
 /// One display label shared by shaping and painting; uses action typography/color.
 pub(super) fn notification_action_label(

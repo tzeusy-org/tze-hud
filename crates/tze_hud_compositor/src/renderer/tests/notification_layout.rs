@@ -3,43 +3,8 @@ use super::*;
 // ── Notification text rendering ─────────────────────────────
 //
 // Notification Text Rendering:
-//   - typography.body.size (16px default) font size
-//   - color.text.primary text color
-//   - left-aligned, 9px inset (8px padding + 1px border)
+//   - semantic type.notification.* and color.on_surface / color.on_notification.* roles
 //   - bounded title/body bands visibly ellipsize incomplete text
-
-/// `typography.body.size` sets the notification font size (with or without a `px`
-/// suffix); absent, it is 16px.
-#[test]
-fn test_notification_body_font_size_token() {
-    for (token, expected) in [(Some("20px"), 20.0), (Some("18"), 18.0), (None, 16.0)] {
-        let token_map: HashMap<String, String> = token
-            .map(|v| ("typography.body.size".to_string(), v.to_string()))
-            .into_iter()
-            .collect();
-        assert_eq!(
-            Compositor::resolve_body_font_size(&token_map),
-            expected,
-            "typography.body.size={token:?}"
-        );
-    }
-}
-
-/// `color.text.primary` sets the notification text colour; absent, it is near-white.
-#[test]
-fn test_notification_text_primary_color_token() {
-    let red = HashMap::from([("color.text.primary".to_string(), "#FF0000".to_string())]);
-    let color = Compositor::resolve_text_primary_color(&red);
-    assert_eq!(&color[..3], &[255, 0, 0], "#FF0000 token");
-
-    let color = Compositor::resolve_text_primary_color(&HashMap::new());
-    assert_eq!(&color[..3], &[255, 255, 255], "absent token is near-white");
-    assert!(
-        color[3] >= 200,
-        "fallback alpha must be near-opaque, got {}",
-        color[3]
-    );
-}
 
 fn notification_body_scene(
     description: &str,

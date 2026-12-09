@@ -148,13 +148,7 @@
 "type.alert.body.line_height"    = "20"
 "type.alert.body.weight"         = "400"
 
-# ── Legacy keys the current renderer reads ──────────────────────────────────
-# Mapped onto the semantic palette so today's elements pick up Tonal Glass
-# colours before they are restyled (hud-h51u7.4). Delete each mapping when
-# its consumer moves to the semantic tokens.
-"color.text.primary"                  = "#E8EBF0"   # on_surface
-"color.text.accent"                   = "#8AB4FF"   # primary
-"color.border.default"                = "#343B47"   # outline.variant
+# ── Tile & portal divider keys ──────────────────────────────────────────────
 "portal.divider.color"                = "#343B47"   # outline.variant
 "color.tile.background.text_markdown" = "#222833"   # surface.container.high (as notification cards)
 "color.tile.background.default"       = "#222833"   # surface.container.high
@@ -169,15 +163,6 @@
 # compositor lays out in physical px, and the owner's panel is 4K at 150%.
 "tile.close_button.size_px"  = "32"
 "tile.close_button.margin_px" = "8"
-
-# Status-bar text, about 1.3x the pre-theme production config for the
-# 4K/150% panel (notification cards and alert banners read type.* roles).
-"typography.body.size"                 = "20"
-
-# Carried over unchanged from the pre-theme production config (restyled in
-# hud-h51u7.4).
-"typography.body.weight"               = "500"
-"spacing.padding.medium"               = "10"
 
 # Portal color overrides: the existing accepted portal-key exception.
 # Same-theme roles retain neutral structure and existing status meanings.
@@ -223,6 +208,8 @@
 
 # Subtitle pill: Classic keeps its outline-only presentation.
 "opacity.subtitle" = "1"
+"opacity.subtitle.backdrop" = "0"
+"color.subtitle.backdrop" = "#000000"
 "space.subtitle.horizontal" = "20"
 "space.subtitle.vertical" = "10"
 "size.subtitle.max_width" = "1280"
