@@ -341,6 +341,8 @@ fn remote_hits(spec: &str, cover: bool) -> bool {
 pub(crate) struct FirewallProbe {
     eval: Box<dyn Fn() -> TailnetInbound + Send + Sync>,
     cache: Mutex<Option<(Instant, TailnetInbound)>>,
+    /// Bumped by [`Self::forget`]: an evaluation it overlapped is not cached.
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 impl FirewallProbe {
@@ -348,6 +350,7 @@ impl FirewallProbe {
         Self {
             eval: Box::new(eval),
             cache: Mutex::new(None),
+            epoch: Default::default(),
         }
     }
 
@@ -391,6 +394,7 @@ impl FirewallProbe {
     /// Drop the cached answer, so the next check reads the firewall again
     /// (after the HUD changed its rules).
     pub(crate) fn forget(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -411,8 +415,12 @@ impl FirewallProbe {
         if let Some(v) = self.cached_with_clock(&now) {
             return v;
         }
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
         let v = (self.eval)();
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now(), v.clone()));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) == epoch {
+            *cache = Some((now(), v.clone()));
+        }
         v
     }
 }
@@ -1085,6 +1093,21 @@ mod tests {
             decide(false, &Err("x".into()), Path::new(EXE), PORTS),
             TailnetInbound::NotApplicable
         );
+    }
+
+    /// A switch forgets the verdict while a read is in flight: that read's
+    /// answer is not cached, so it cannot outlive the switch.
+    #[test]
+    fn forget_discards_an_overlapping_read() {
+        let probe = Arc::new(std::sync::OnceLock::<Arc<FirewallProbe>>::new());
+        let this = Arc::clone(&probe);
+        let read = Arc::new(FirewallProbe::new(move || {
+            this.get().unwrap().forget();
+            allowed(None)
+        }));
+        probe.set(Arc::clone(&read)).ok().unwrap();
+        assert_eq!(read.current(), allowed(None));
+        assert_eq!(read.last(), None);
     }
 
     #[test]

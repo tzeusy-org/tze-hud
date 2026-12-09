@@ -239,6 +239,29 @@ target = "ui_and_shell"
 rust = 165
 rust_test = 183
 
+# Remote agents controls tailnet listening (live switch, per-session cut of
+# tailnet MCP/gRPC listeners and connections, firewall rule attribution, panel
+# states): measured growth against origin/main 6eca8984 is ui_and_shell +360
+# rust / +400 rust_test, within D3's +360/+400. This permanent allowance pins
+# effective == landed_current (zero spare headroom).
+[[allowances]]
+feature = "Remote agents controls tailnet listening (hud-l610p)"
+approval = "hud-l610p spec owner-signed 2026-12-09 (D3 grants config <= +10 rust / <= +30 rust_test, ui_and_shell <= +360 / <= +400); pinned effective == landed_current against 6eca8984"
+target = "ui_and_shell"
+rust = 360
+rust_test = 400
+
+# Same feature: measured config growth against origin/main 6eca8984 is +6 rust
+# / +0 rust_test, within D3's +10/+30. The base was already over target with
+# no prior config allowance, so this allowance pins effective ==
+# landed_current (zero spare headroom; later growth fails).
+[[allowances]]
+feature = "Remote agents controls tailnet listening (hud-l610p)"
+approval = "hud-l610p spec owner-signed 2026-12-09 (D3 grants config <= +10 rust / <= +30 rust_test, ui_and_shell <= +360 / <= +400); pinned effective == landed_current against 6eca8984"
+target = "config"
+rust = 1691
+rust_test = 2329
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

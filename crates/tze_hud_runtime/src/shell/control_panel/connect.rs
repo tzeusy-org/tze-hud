@@ -163,6 +163,10 @@ pub(crate) fn prompt(
 /// whether Network › Remote agents can fix it (`remote_row`: the panel has
 /// that row).
 fn network(reach: &Reach, remote_row: bool) -> (String, PanelTone, Option<String>, bool) {
+    if reach.remote_off {
+        let text = "Remote agents is off · Enter opens it".to_owned();
+        return (text, PanelTone::Caution, None, remote_row);
+    }
     if !reach.tailnet {
         return (
             "This PC only · Tailscale isn't up".to_owned(),
@@ -631,6 +635,10 @@ mod tests {
                 .unwrap()
                 .contains("Network below opens Remote agents")
         );
+        let mut off = reach("127.0.0.1:9090", false);
+        off.remote_off = true;
+        let (text, _, _, fixable) = network(&off, true);
+        assert!(fixable && text == "Remote agents is off · Enter opens it");
         let down = reach("127.0.0.1:9090", false);
         let (_, _, banner, fixable) = network(&down, true);
         assert!(banner.unwrap().starts_with("Tailscale isn't up"));

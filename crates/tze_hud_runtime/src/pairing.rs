@@ -339,6 +339,10 @@ pub(crate) struct Reach {
     pub firewall: Option<crate::firewall::TailnetInbound>,
 }
 
+/// The open card's line while Network › Remote agents is off.
+pub(crate) const REMOTE_OFF: &str =
+    "Remote agents is off: turn it on in Network to pair from another machine";
+
 /// The card's warning, only when Windows Firewall blocks the tailnet address.
 fn firewall_warning(firewall: Option<&crate::firewall::TailnetInbound>) -> Option<String> {
     firewall
@@ -455,7 +459,7 @@ impl Pairing {
             title: "Pair an agent".to_owned(),
             code: issued.code.clone(),
             mcp_url: endpoint.map(|a| format!("http://{a}/mcp")),
-            warning: firewall_warning(known.as_ref()),
+            warning: self.warning(known.as_ref()),
             // Named local identity only, no discovery or lookup in the render loop.
             host: std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -554,7 +558,7 @@ impl Pairing {
             // Keep an in-flight warning for the same address. A new address
             // uses the same cached/background policy as initial presentation.
             if new.mcp_url != current.mcp_url || known.is_some() || !on_tailnet {
-                new.warning = firewall_warning(known.as_ref());
+                new.warning = self.warning(known.as_ref());
             }
             if new == *current {
                 return None;
@@ -565,6 +569,14 @@ impl Pairing {
         drop(state);
         if let Some(card) = refreshed {
             self.warn_in_background(card, issued.expires_at, on_tailnet, known.is_none());
+        }
+    }
+
+    /// Remote agents off, else a blocking firewall.
+    fn warning(&self, firewall: Option<&crate::firewall::TailnetInbound>) -> Option<String> {
+        match self.remote.is_on() {
+            true => firewall_warning(firewall),
+            false => Some(REMOTE_OFF.to_owned()),
         }
     }
 
@@ -1335,6 +1347,19 @@ pub(crate) mod tests {
             "222222",
             "refresh consumes no generator draw"
         );
+    }
+
+    /// Remote agents off refreshes an open card to say so; on clears it.
+    #[test]
+    fn remote_agents_off_refreshes_an_open_card() {
+        let rig = rig();
+        rig.pairing.open();
+        let says_off = |rig: &Rig| card_lines(rig).unwrap().1.iter().any(|l| l == REMOTE_OFF);
+        for on in [false, true] {
+            rig.pairing.remote.set(on);
+            rig.pairing.refresh_open_system_card();
+            assert_eq!(says_off(&rig), !on);
+        }
     }
 
     #[test]

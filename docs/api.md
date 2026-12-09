@@ -953,7 +953,7 @@ agents until one is paired.
   unlabeled with no holdings, and the bound releases such sessions first.
 - `admin` is an operator entry, outside the model surface: it opens
   `GET /admin/status`, `GET /admin/logs`, and `GET /admin/screenshot` on the
-  MCP port, and `*` does not grant it. `/admin/status` includes `tailnet_inbound` (`state`: `allowed`, `blocked`, `unknown`, `not_applicable`; `reason`, `rule` and `fix` when `blocked`; `rule` when `allowed`, naming the first admitting rule in port order or `null` when the firewall does not filter; `error` when `unknown`; package- and service-scoped rules never count): whether Windows Firewall lets remote agents reach the tailnet bind, and `safe_mode_hotkey`, `panel_hotkey`, `pairing_hotkey`, `answer_hotkey` and `hide_hotkey`
+  MCP port, and `*` does not grant it. `/admin/status` includes `remote_agents` (`true`/`false`, Network › Remote agents; off lists only loopback in `binds` and reports `tailnet_inbound` `not_applicable`) and `tailnet_inbound` (`state`: `allowed`, `blocked`, `unknown`, `not_applicable`; `reason`, `rule` and `fix` when `blocked`; `rule` when `allowed`, naming the first admitting rule in port order or `null` when the firewall does not filter; `error` when `unknown`; package- and service-scoped rules never count): whether Windows Firewall lets remote agents reach the tailnet bind, and `safe_mode_hotkey`, `panel_hotkey`, `pairing_hotkey`, `answer_hotkey` and `hide_hotkey`
   (each `chord`, `registered`, `error`; `null` when no hotkey is active; `registered: null` while pending): `registered: false`
   means another program owns that chord, or (`error` starting `not bound:`) the config left the hide chord unbound; for `safe_mode_hotkey`, its error names the tray icon's Pause as the independent override (a refused `hide_hotkey` loses nothing else: the startup banner names Hide all in the panel or tray). `capture_exclusion` is `null` off Windows, else `{on, supported, applied, reason, failed}`: `reason` is `null`, `"remote"` or `"unsupported"` while on, and `failed` lists `displays` indexes whose window refused the affinity. The blocked
   firewall `fix` names `tze_hud.exe --allow-remote` with the same listen-port
@@ -1758,6 +1758,10 @@ shown one was used, expired or has under a minute left; the card then says it
 is waiting, that the agent paired once it has, or that the copied code no
 longer works. When Windows Firewall blocks tailnet agents, the Network row
 links to Network › Remote agents: Enter on it leaves the card at that row.
+With Remote agents off, the prompt uses the this-PC loopback wording and the
+Network row says "Remote agents is off · Enter opens it", linking to the same
+row; an open pairing card says "Remote agents is off: turn it on in Network to
+pair from another machine", and `POST /pair` returns loopback `mcp` and `grpc`.
 Clicking the name edits it; only Enter copies. New code replaces
 the code. Esc goes back to the sections. While the card is up, the system card
 stays away, even for a code replaced after wrong guesses; once it is left, a
@@ -1772,11 +1776,31 @@ Esc again clears it. Port changes are saved to `[runtime]`; it applies at the ne
 "Restart to apply" and the running port, and Restart now counts it.
 Changing the MCP port means paired agents must use the new one, so a
 changed value asks first (the first Enter shows the warning, the second
-saves). Remote agents shows Windows Firewall's verdict for tailnet agents;
-switching it on (the panel asks first, since it widens who can connect) or
-off (at once, since it only narrows) runs the same elevated helper as
-`--allow-remote` / `--disallow-remote`, for which Windows asks for
-administrator approval either way, and reads the firewall again.
+saves). Remote agents decides whether the HUD listens on the tailnet
+(`[runtime] remote_agents`, default on; the key is written only as `false`).
+Its switch shows the setting in effect, never the firewall verdict. Off
+applies at once: both ports stop listening on every Tailscale address, open
+tailnet connections end (resident gRPC streams disconnect and their sessions
+end; a pending MCP request returns), new tailnet connects are refused within a
+second, and only agents on this PC can connect. Loopback agents are untouched,
+firewall policy is not changed (a helper-owned `tze_hud (tailnet)` rule stays),
+nothing prompts, and content remote MCP agents already published stays until
+its TTL (clear it from Agents). Off also cuts remote `/admin` access until the
+switch is on again. On asks first ("Let agents on your tailnet connect?
+Windows may ask for administrator approval."), binds every current Tailscale
+address on both ports, then reads the firewall: only when it blocks tailnet
+agents does the elevated `--allow-remote` helper run (one UAC prompt). If the
+prompt is declined or the helper fails, listening stays on, the row shows the
+block with the helper's reason until the next firewall read, and a separate
+Allow through Windows Firewall row runs the helper again; nothing retries by
+itself. The detail says: only agents on this PC can connect (off); checking
+Windows Firewall; tailnet agents can connect (by tze_hud's rule, "allowed by"
+another rule's name, or "Windows Firewall doesn't filter them"); Windows
+Firewall blocks tailnet agents; waiting for administrator approval; firewall
+state unknown; or On · Tailscale isn't up. When the save fails, the switch
+applies until the HUD restarts and the detail says it was not saved. Restart
+and update handoff keep the saved setting. `--allow-remote` /
+`--disallow-remote` only edit the firewall and never change the setting.
 
 The Diagnostics card sets the log file's level, zone outlines and the frame
 rate cap (choices from 30 to 240; `[runtime] fps` takes 1-240). Each applies at once and is saved to `[runtime]`; when the

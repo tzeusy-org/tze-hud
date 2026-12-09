@@ -109,7 +109,7 @@ The client uses the selected HTTP port or 9090 and reads your PSK from
 If that file is missing, pair once with the 6-digit code the HUD shows on screen
 (`.claude/skills/user-test/scripts/hud_pair.py --code <code>`); the PSK is
 written to the file and never printed. The paired agent gets `allow = ["*"]`,
-which includes `portal`.
+which includes `portal`. Connection refused from another machine means Network › Remote agents is off on the HUD; ask the owner to turn it on.
 
 ## Deterministic client
 

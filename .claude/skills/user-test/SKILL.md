@@ -36,7 +36,7 @@ selection, pairing files, and the stdio adapter.
    ```
 
    `PAIR_CODE` is the current owner-provided code. If pairing is closed, the
-   owner can reopen it with `tze_hud.exe --pair` or Ctrl+Shift+F10.
+   owner can reopen it with `tze_hud.exe --pair` or Ctrl+Shift+F10. Connection refused from another machine: Network › Remote agents is off; ask the owner to turn it on in the HUD's control panel.
 
 2. **Update.** Run the commands below. If the update responds with `updating`,
    wait for status to report the returned `sha` after the HUD relaunches. An
