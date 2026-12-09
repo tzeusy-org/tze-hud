@@ -64,6 +64,8 @@ pub struct RawRuntime {
     /// Keep every overlay window out of screen capture and sharing
     /// (`SetWindowDisplayAffinity`, Windows 10 2004+; default false).
     pub exclude_from_capture: Option<bool>,
+    /// Listen on the tailnet (Network › Remote agents; default true).
+    pub remote_agents: Option<bool>,
 }
 
 // ─── [[tabs]] ────────────────────────────────────────────────────────────────

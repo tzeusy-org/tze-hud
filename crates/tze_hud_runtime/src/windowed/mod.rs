@@ -3047,10 +3047,13 @@ impl WindowedRuntime {
         let system_card = crate::shell::system_card::SystemCardHandle::new(render_wake.clone());
         // Hide from screen capture: the saved switch, applied by the main
         // thread to every overlay before its first present.
+        let runtime_section = cfg
+            .config_toml
+            .as_deref()
+            .and_then(tze_hud_config::runtime_section);
         let capture = Arc::new(crate::capture_exclusion::CaptureExclusion::for_platform(
-            cfg.config_toml
-                .as_deref()
-                .and_then(tze_hud_config::runtime_section)
+            runtime_section
+                .as_ref()
                 .and_then(|r| r.exclude_from_capture)
                 .unwrap_or(false),
             wake.main_work_notifier(),
@@ -3061,6 +3064,8 @@ impl WindowedRuntime {
                 .with_answer_window(cfg.answer_window_ms)
                 .with_capture(capture),
         );
+        live.remote_agents
+            .set(runtime_section.and_then(|r| r.remote_agents) != Some(false));
         let placement_layout = Arc::new(StdMutex::new(Default::default()));
         let display_probe: Arc<dyn crate::question_placement::DisplayProbe> =
             Arc::new(crate::question_placement::Win32Probe);
@@ -3100,6 +3105,7 @@ impl WindowedRuntime {
                 Arc::clone(&agent_store),
                 system_card.clone(),
                 cfg.grpc_port,
+                live.remote_agents.clone(),
             ))
         });
         let resident_limits = runtime_context.resident_store_limits();
@@ -3207,6 +3213,7 @@ impl WindowedRuntime {
                     .as_ref()
                     .map(|pairing| pairing.grpc_binds())
                     .unwrap_or_default(),
+                live.remote_agents.clone(),
             )?;
 
         // ── MCP HTTP server ────────────────────────────────────────────────────
@@ -3272,7 +3279,7 @@ impl WindowedRuntime {
                         "motion.state.ms",
                     ),
                     bind_addrs: crate::net_addrs::listen_addrs(
-                        &crate::net_addrs::local_ips(),
+                        &crate::net_addrs::listen_ips(&live.remote_agents),
                         cfg.mcp_port,
                     ),
                     late_tailnet_port: Some(cfg.mcp_port),

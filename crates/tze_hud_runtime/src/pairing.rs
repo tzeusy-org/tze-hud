@@ -316,6 +316,8 @@ pub struct Pairing {
     endpoint_seen: Mutex<Option<(Instant, SocketAddr, bool)>>,
     /// This PC's addresses ([`crate::net_addrs::local_ips`]; fixed in tests).
     local_ips: fn() -> Vec<std::net::IpAddr>,
+    /// Network › Remote agents; off leaves only loopback in `binds`.
+    pub(crate) remote: crate::net_addrs::RemoteAgents,
 }
 
 /// How long [`Pairing::reach`] trusts its last interface check.
@@ -330,6 +332,8 @@ pub(crate) struct Reach {
     pub tailnet: bool,
     /// The other IP family's tailnet bind: some clients route only one.
     pub other: Option<SocketAddr>,
+    /// Network › Remote agents is off: only this PC can connect.
+    pub remote_off: bool,
     /// Windows Firewall's verdict for the tailnet address; `None` while it
     /// is being checked.
     pub firewall: Option<crate::firewall::TailnetInbound>,
@@ -358,6 +362,7 @@ impl Pairing {
         agents: Arc<AgentStore>,
         card: SystemCardHandle,
         grpc_port: u16,
+        remote: crate::net_addrs::RemoteAgents,
     ) -> Self {
         let binds: Arc<Mutex<Vec<SocketAddr>>> = Arc::default();
         Self {
@@ -368,6 +373,7 @@ impl Pairing {
             clock,
             firewall: Arc::new(crate::firewall::FirewallProbe::system(
                 Arc::clone(&binds),
+                remote.clone(),
                 vec![grpc_port],
             )),
             binds,
@@ -376,6 +382,7 @@ impl Pairing {
             probing: Default::default(),
             endpoint_seen: Mutex::default(),
             local_ips: crate::net_addrs::local_ips,
+            remote,
         }
     }
 
@@ -388,13 +395,19 @@ impl Pairing {
         Arc::clone(&self.firewall)
     }
 
-    pub(crate) fn system(agents: Arc<AgentStore>, card: SystemCardHandle, grpc_port: u16) -> Self {
+    pub(crate) fn system(
+        agents: Arc<AgentStore>,
+        card: SystemCardHandle,
+        grpc_port: u16,
+        remote: crate::net_addrs::RemoteAgents,
+    ) -> Self {
         Self::new(
             PairingState::system(),
             Arc::new(SystemPairClock),
             agents,
             card,
             grpc_port,
+            remote,
         )
     }
 
@@ -680,6 +693,7 @@ impl Pairing {
             tailnet,
             other: binds.iter().copied().find(other).filter(|_| tailnet),
             firewall,
+            remote_off: !self.remote.is_on(),
         }
     }
 
@@ -1017,6 +1031,7 @@ pub(crate) mod tests {
             Arc::clone(&store),
             card.clone(),
             50051,
+            Default::default(),
         ));
         pairing.binds(&["127.0.0.1:9090".parse().unwrap()]);
         Rig {

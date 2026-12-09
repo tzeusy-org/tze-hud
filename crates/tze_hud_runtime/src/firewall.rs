@@ -223,14 +223,16 @@ fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// Ports to check: those of the tailnet binds plus `extra`, minus 0 (a
-/// disabled listener) and duplicates.
-fn probe_ports(tailnet: &[SocketAddr], extra: &[u16]) -> Vec<u16> {
-    let mut ports: Vec<u16> = tailnet
-        .iter()
-        .map(SocketAddr::port)
-        .chain(extra.iter().copied())
-        .collect();
+/// The MCP port once this host has a Tailscale address, whether or not the
+/// tailnet listeners have rebound yet (binds lag a switch to on).
+fn probe_target(binds: &[SocketAddr], ips: &[IpAddr]) -> Option<u16> {
+    let up = !crate::net_addrs::tailnet_addrs(ips).is_empty();
+    binds.first().map(SocketAddr::port).filter(|_| up)
+}
+
+/// Ports to check: `mcp` and `extra`, without 0 (disabled) or duplicates.
+fn probe_ports(mcp: u16, extra: &[u16]) -> Vec<u16> {
+    let mut ports: Vec<u16> = std::iter::once(mcp).chain(extra.iter().copied()).collect();
     ports.retain(|p| *p != 0);
     ports.sort_unstable();
     ports.dedup();
@@ -349,23 +351,27 @@ impl FirewallProbe {
         }
     }
 
-    /// The real probe: tailnet addresses come from `binds` at evaluation time,
-    /// `extra_ports` (e.g. the gRPC port) are checked alongside their ports.
-    pub(crate) fn system(binds: Arc<Mutex<Vec<SocketAddr>>>, extra_ports: Vec<u16>) -> Self {
+    /// The real probe for the MCP port in `binds`, with `extra_ports` (e.g.
+    /// the gRPC port) checked alongside; see [`probe_target`].
+    pub(crate) fn system(
+        binds: Arc<Mutex<Vec<SocketAddr>>>,
+        remote: crate::net_addrs::RemoteAgents,
+        extra_ports: Vec<u16>,
+    ) -> Self {
         Self::new(move || {
-            let tailnet: Vec<SocketAddr> = binds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|a| !crate::net_addrs::tailnet_addrs(&[a.ip()]).is_empty())
-                .collect();
-            if !cfg!(target_os = "windows") || tailnet.is_empty() {
+            let binds = binds.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let on = cfg!(target_os = "windows") && remote.is_on();
+            let target = || probe_target(&binds, &crate::net_addrs::local_ips());
+            let Some(mcp) = on.then(target).flatten() else {
                 return TailnetInbound::NotApplicable;
-            }
-            let ports = probe_ports(&tailnet, &extra_ports);
+            };
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tze_hud.exe"));
-            decide(true, &read_snapshot(), &exe, &ports)
+            decide(
+                true,
+                &read_snapshot(),
+                &exe,
+                &probe_ports(mcp, &extra_ports),
+            )
         })
     }
 
@@ -843,10 +849,20 @@ mod tests {
         assert_eq!(expand_env(r"%Nope%\x", &lookup), r"%Nope%\x");
     }
 
+    /// Just switched on, only loopback is bound yet: the probe still checks
+    /// the MCP port once this host has a Tailscale address.
     #[test]
-    fn probe_ports_are_the_bound_ones_without_zero_or_duplicates() {
-        let binds: Vec<SocketAddr> = vec!["100.100.1.2:9290".parse().unwrap()];
-        assert_eq!(probe_ports(&binds, &[50051, 0, 9290]), vec![9290, 50051]);
+    fn probe_targets_the_mcp_port_before_the_tailnet_rebind() {
+        let loopback: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        let tailscale = ["100.100.1.2".parse().unwrap()];
+        assert_eq!(probe_target(&[loopback], &tailscale), Some(9090));
+        assert_eq!(probe_target(&[loopback], &[loopback.ip()]), None);
+        assert_eq!(probe_target(&[], &tailscale), None);
+    }
+
+    #[test]
+    fn probe_ports_drop_zero_and_duplicates() {
+        assert_eq!(probe_ports(9290, &[50051, 0, 9290]), vec![9290, 50051]);
     }
 
     #[test]
@@ -1137,7 +1153,7 @@ mod tests {
     fn system_probe_off_windows_is_not_applicable() {
         let binds = Arc::new(Mutex::new(vec!["100.100.1.2:9090".parse().unwrap()]));
         assert_eq!(
-            FirewallProbe::system(binds, vec![]).current(),
+            FirewallProbe::system(binds, Default::default(), vec![]).current(),
             TailnetInbound::NotApplicable
         );
     }

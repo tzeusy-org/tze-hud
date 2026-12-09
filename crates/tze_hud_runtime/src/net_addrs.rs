@@ -3,10 +3,89 @@
 //! The only exposure beyond the machine is the owner's tailnet: loopback plus
 //! every local address in Tailscale's ranges (`100.64.0.0/10`,
 //! `fd7a:115c:a1e0::/48`), and nothing else. There is no bind-all switch.
+//! Network › Remote agents ([`RemoteAgents`]) can drop the tailnet part.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
+
+use tokio::sync::watch;
+
+/// Network › Remote agents: whether the HUD listens on the tailnet. Both
+/// servers follow a switch at once; nothing polls it.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteAgents(std::sync::Arc<watch::Sender<bool>>);
+
+impl Default for RemoteAgents {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(watch::channel(true).0))
+    }
+}
+
+impl RemoteAgents {
+    pub(crate) fn is_on(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub(crate) fn set(&self, on: bool) {
+        self.0.send_if_modified(|v| std::mem::replace(v, on) != on);
+    }
+}
+
+/// Held by every tailnet listener and connection of one on-period; it ends
+/// (its sender drops) when Remote agents turns off.
+pub(crate) type Cut = watch::Receiver<()>;
+
+/// Resolves when `cut` ends; never for `None` (loopback).
+pub(crate) async fn cut_off(cut: Option<Cut>) {
+    match cut {
+        Some(mut cut) => while cut.changed().await.is_ok() {},
+        None => std::future::pending().await,
+    }
+}
+
+/// Serve the tailnet while Remote agents is on. `startup` is the session
+/// already bound (its sender and local addresses). Each on-period runs the
+/// address watcher seeded from `seed`; `bind` adds a listener held by the
+/// session's [`Cut`]. Off ends the session, then `off` gets its addresses.
+pub(crate) async fn serve_tailnet(
+    remote: RemoteAgents,
+    startup: (watch::Sender<()>, Vec<SocketAddr>),
+    seed: impl Fn() -> Vec<IpAddr>,
+    mut bind: impl FnMut(IpAddr, &Cut) -> Option<SocketAddr>,
+    mut off: impl FnMut(&[SocketAddr]),
+    #[cfg(test)] fixture: Option<TailnetFixture>,
+) {
+    let mut changes = remote.0.subscribe();
+    let (mut session, mut bound) = startup;
+    loop {
+        let on = *changes.borrow_and_update();
+        if on {
+            let cut = session.subscribe();
+            let watcher = watch_for_tailnet(
+                seed(),
+                |ip| bind(ip, &cut).map(|a| bound.push(a)).is_some(),
+                #[cfg(test)]
+                fixture.clone(),
+            );
+            // Off, or the switch gone at shutdown, ends the on-period.
+            let turned_off = async { _ = changes.wait_for(|on| !on).await };
+            tokio::pin!(turned_off);
+            tokio::select! {
+                _ = watcher => turned_off.await,
+                _ = &mut turned_off => {}
+            }
+        }
+        // Listeners close as their tasks see the cut, maybe just after `off`:
+        // a quick On may meet AddrInUse and retry 10 s later. An Off and On
+        // that both land before this task wakes coalesce, so nothing is cut.
+        drop(std::mem::replace(&mut session, watch::channel(()).0));
+        off(&std::mem::take(&mut bound));
+        if changes.wait_for(|on| *on).await.is_err() {
+            return;
+        }
+    }
+}
 
 /// Local addresses that belong to Tailscale (CGNAT `100.64.0.0/10`, ULA
 /// `fd7a:115c:a1e0::/48`), in input order.
@@ -70,6 +149,12 @@ pub(crate) fn listen_addrs(all: &[IpAddr], port: u16) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// This host's addresses to listen on: none (loopback only) with Remote
+/// agents off.
+pub(crate) fn listen_ips(remote: &RemoteAgents) -> Vec<IpAddr> {
+    remote.is_on().then(local_ips).unwrap_or_default()
+}
+
 /// Retry only outstanding bind failures: 10 s for the first five minutes,
 /// then 60 s. Address discovery itself is driven by OS notifications.
 fn retry_delay(elapsed: Duration) -> Duration {
@@ -96,7 +181,8 @@ pub(crate) async fn watch_for_tailnet(
     #[cfg(test)]
     if let Some(mut fixture) = fixture {
         let snapshot = fixture.addresses.clone();
-        let bound = bound.into_iter().chain(fixture.already_bound).collect();
+        let startup = std::mem::take(&mut *fixture.already_bound.lock().unwrap());
+        let bound = bound.into_iter().chain(startup).collect();
         maintain_tailnet_listeners(
             bound,
             &mut fixture.addresses,
@@ -135,10 +221,11 @@ type InjectedBind =
 /// Inject events/outcomes at the actual MCP/gRPC listener-management callers.
 /// Synthetic tailnet addresses map to owned loopback sockets, never live VPN IPs.
 #[cfg(test)]
+#[derive(Clone)]
 pub(crate) struct TailnetFixture {
     /// Startup owns only loopback; synthetic served v4 seeds the watcher below.
     pub(crate) initial_ips: Vec<IpAddr>,
-    already_bound: Vec<IpAddr>,
+    pub(crate) already_bound: std::sync::Arc<std::sync::Mutex<Vec<IpAddr>>>,
     addresses: tokio::sync::watch::Receiver<Vec<IpAddr>>,
     pub(crate) bind: InjectedBind,
 }
@@ -156,7 +243,7 @@ impl AddressChanges for tokio::sync::watch::Receiver<Vec<IpAddr>> {
 pub(crate) struct TailnetControl {
     pub(crate) addresses: tokio::sync::watch::Sender<Vec<IpAddr>>,
     pub(crate) fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    attempts: tokio::sync::mpsc::UnboundedReceiver<(IpAddr, Option<SocketAddr>)>,
+    pub(crate) attempts: tokio::sync::mpsc::UnboundedReceiver<(IpAddr, Option<SocketAddr>)>,
     pub(crate) v4: IpAddr,
     pub(crate) v6: IpAddr,
 }
@@ -199,7 +286,7 @@ pub(crate) fn tailnet_fixture() -> (TailnetFixture, TailnetControl) {
     let (tx, attempts) = tokio::sync::mpsc::unbounded_channel();
     let fixture = TailnetFixture {
         initial_ips: Vec::new(),
-        already_bound: vec![v4],
+        already_bound: Arc::new(std::sync::Mutex::new(vec![v4])),
         addresses: receiver,
         bind: Arc::new(move |addr| {
             let result = if failing.load(Ordering::Acquire) {

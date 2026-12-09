@@ -449,6 +449,7 @@ mod tests {
                 .starts_with("100.")
                 .then(|| "[fd7a:115c:a1e0::7]:9290".parse().unwrap()),
             firewall: Some(TailnetInbound::Allowed { rule: None }),
+            remote_off: false,
         }
     }
 
