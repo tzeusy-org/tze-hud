@@ -543,11 +543,11 @@ mod tests {
         tze_hud_config::tokens::set_px_scale(&mut expected, 1.0);
         assert_eq!(result.global_tokens, expected);
         assert_eq!(
-            result.global_tokens.get("color.text.primary"),
+            result.global_tokens.get("color.on_surface"),
             tze_hud_config::themes::builtin_theme(tze_hud_config::themes::DEFAULT_THEME)
                 .unwrap()
-                .get("color.text.primary"),
-            "absent [design_tokens] should produce the default theme's color.text.primary"
+                .get("color.on_surface"),
+            "absent [design_tokens] should produce the default theme's color.on_surface"
         );
         assert!(
             result.global_tokens.len() >= tze_hud_config::tokens::CANONICAL_TOKENS.len(),
@@ -560,7 +560,7 @@ mod tests {
     fn design_tokens_override_canonical_fallbacks() {
         let mut raw = RawConfig::default();
         let mut dt_map = HashMap::new();
-        dt_map.insert("color.text.primary".to_string(), "#FF0000".to_string());
+        dt_map.insert("color.on_surface".to_string(), "#FF0000".to_string());
         raw.design_tokens = Some(RawDesignTokens(dt_map));
 
         let mut scene = make_scene();
@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(
             result
                 .global_tokens
-                .get("color.text.primary")
+                .get("color.on_surface")
                 .map(|s| s.as_str()),
             Some("#FF0000"),
             "config token override should take precedence over canonical fallback"
@@ -649,7 +649,7 @@ mod tests {
     fn all_builtin_zones_receive_token_derived_policies_after_startup() {
         let mut raw = RawConfig::default();
         let mut dt_map = HashMap::new();
-        dt_map.insert("color.text.primary".to_string(), "#123456".to_string());
+        dt_map.insert("color.on_surface".to_string(), "#123456".to_string());
         raw.design_tokens = Some(RawDesignTokens(dt_map));
 
         let mut scene = make_scene();
@@ -686,33 +686,17 @@ default_tab = true
 
 [design_tokens]
 "color.on_surface" = "#FFFFFF"
-"opacity.backdrop.default" = "0.7"
 "stroke.subtitle.text" = "2.0"
 "color.subtitle.outline" = "#FFFF00"
 "type.caption.display.size" = "18"
 "type.caption.display.weight" = "600"
 "type.caption.display.family" = "system-ui"
-"typography.body.size" = "14"
-"typography.body.weight" = "400"
-"typography.body.family" = "system-ui"
-"spacing.padding.medium" = "8"
-"spacing.padding.large" = "16"
-"typography.status.size" = "12"
-"typography.status.weight" = "400"
-"typography.status.family" = "system-ui"
-"typography.alert.size" = "16"
-"typography.alert.weight" = "700"
-"typography.alert.family" = "system-ui"
-"typography.notification.size" = "14"
-"typography.notification.weight" = "500"
-"typography.notification.family" = "system-ui"
-"color.text.muted" = "#AAAAAA"
-"opacity.text.muted" = "0.7"
-"color.accent.primary" = "#3399FF"
-"color.accent.secondary" = "#33FF99"
-"color.surface.primary" = "#1A1A2E"
-"color.surface.secondary" = "#16213E"
-"color.border.default" = "#444466"
+"type.body.m.size" = "14"
+"type.body.m.weight" = "400"
+"type.body.m.family" = "system-ui"
+"space.s" = "8"
+"space.l" = "16"
+"color.outline" = "#444466"
 "##;
 
         let raw: RawConfig = toml::from_str(toml_str).expect("TOML parse should succeed");

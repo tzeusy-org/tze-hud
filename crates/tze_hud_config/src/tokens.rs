@@ -187,7 +187,7 @@ pub struct CanonicalToken {
 /// These are always present in the resolved token map even if the config
 /// does not specify them. This table defines each key's format and fallback.
 ///
-/// Token groups: color, opacity, typography, spacing, stroke, border.radius,
+/// Token groups: color, opacity, type, space, stroke, shape,
 /// portal divider, claimed-tile placement (`tile.*`) and the control panel
 /// layout (`control_panel.*`).
 pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
@@ -200,24 +200,6 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
         key: "tray.glyph.on_dark",
         description: "Notification-area glyph on a dark Windows taskbar",
         default_value: "#E8EBF0",
-    },
-    // Color — text
-    CanonicalToken {
-        key: "color.text.primary",
-        description: "Primary text color",
-        default_value: "#FFFFFF",
-    },
-    CanonicalToken {
-        key: "color.text.accent",
-        description: "Accent/highlight text color",
-        default_value: "#4A9EFF",
-    },
-    // Color — outline
-    // Color — border
-    CanonicalToken {
-        key: "color.border.default",
-        description: "Default border/frame color",
-        default_value: "#333333",
     },
     CanonicalToken {
         key: "color.subtitle.backdrop",
@@ -244,11 +226,6 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     },
     // Opacity
     CanonicalToken {
-        key: "opacity.backdrop.default",
-        description: "Default backdrop opacity (0.0–1.0)",
-        default_value: "0.6",
-    },
-    CanonicalToken {
         key: "opacity.subtitle.backdrop",
         description: "Opacity of the fill behind the whole subtitle zone (0.0–1.0); 0 draws none",
         default_value: "0",
@@ -257,22 +234,6 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
         key: "opacity.ambient.max",
         description: "Ceiling on ambient-background opacity (0.0–1.0), so the desktop always shows through the overlay",
         default_value: "0.9",
-    },
-    // Typography — body
-    CanonicalToken {
-        key: "typography.body.family",
-        description: "Body text font family",
-        default_value: "system-ui",
-    },
-    CanonicalToken {
-        key: "typography.body.size",
-        description: "Body text size in pixels",
-        default_value: "16",
-    },
-    CanonicalToken {
-        key: "typography.body.weight",
-        description: "Body text weight (CSS numeric)",
-        default_value: "400",
     },
     CanonicalToken {
         key: "space.subtitle.bottom",
@@ -344,27 +305,6 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
         key: "size.status.entry_max",
         description: "Maximum status entry width before ellipsis (dp)",
         default_value: "240",
-    },
-    // Spacing
-    CanonicalToken {
-        key: "spacing.unit",
-        description: "Base spacing unit in pixels",
-        default_value: "8",
-    },
-    CanonicalToken {
-        key: "spacing.padding.small",
-        description: "Small internal padding in pixels",
-        default_value: "4",
-    },
-    CanonicalToken {
-        key: "spacing.padding.medium",
-        description: "Medium internal padding in pixels",
-        default_value: "8",
-    },
-    CanonicalToken {
-        key: "spacing.padding.large",
-        description: "Large internal padding in pixels",
-        default_value: "16",
     },
     CanonicalToken {
         key: "state.hidden.opacity",
@@ -715,17 +655,6 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
         key: "stroke.border.width",
         description: "Border/frame stroke width in pixels",
         default_value: "1",
-    },
-    // Border radius
-    CanonicalToken {
-        key: "border.radius.small",
-        description: "Small corner radius in pixels",
-        default_value: "4",
-    },
-    CanonicalToken {
-        key: "border.radius.large",
-        description: "Large corner radius in pixels",
-        default_value: "16",
     },
     // Portal transcript turn separator. Consumed by the compositor
     // markdown path to render a token-styled divider on thematic-break (`---`)
@@ -2146,7 +2075,7 @@ pub(crate) fn validate_design_tokens(raw: &RawConfig, errors: &mut Vec<ConfigErr
                 expected: "key matching [a-z][a-z0-9]*(\\.[a-z][a-z0-9_]*)*".into(),
                 got: key.clone(),
                 hint: format!(
-                    "use lowercase dot-separated segments, e.g. \"color.text.primary\"; \
+                    "use lowercase dot-separated segments, e.g. \"color.on_surface\"; \
                      got {key:?}"
                 ),
             });
@@ -2164,9 +2093,9 @@ mod tests {
 
     #[test]
     fn test_valid_token_keys() {
-        assert!(is_valid_token_key("color.text.primary"));
-        assert!(is_valid_token_key("typography.body.size"));
-        assert!(is_valid_token_key("spacing.unit"));
+        assert!(is_valid_token_key("color.on_surface"));
+        assert!(is_valid_token_key("type.body.m.size"));
+        assert!(is_valid_token_key("space.s"));
         assert!(is_valid_token_key("stroke.outline.width"));
         assert!(is_valid_token_key("color.backdrop.default"));
         assert!(is_valid_token_key("a.b"));
@@ -2354,28 +2283,28 @@ mod tests {
     #[test]
     fn test_resolve_tokens_config_overrides_fallback() {
         let mut config_tokens = DesignTokenMap::new();
-        config_tokens.insert("color.text.primary".to_string(), "#FF0000".to_string());
+        config_tokens.insert("color.on_surface".to_string(), "#FF0000".to_string());
         let map = resolve_tokens(&DesignTokenMap::new(), &config_tokens);
-        assert_eq!(map["color.text.primary"], "#FF0000");
+        assert_eq!(map["color.on_surface"], "#FF0000");
     }
 
     /// Precedence is canonical < theme < config.
     #[test]
     fn test_resolve_tokens_layer_order() {
         let mut theme = DesignTokenMap::new();
-        theme.insert("color.text.primary".into(), "#00FF00".into());
+        theme.insert("color.on_surface".into(), "#00FF00".into());
         theme.insert("color.on_surface.variant".into(), "#00FF00".into());
         let mut config = DesignTokenMap::new();
-        config.insert("color.text.primary".into(), "#FF0000".into());
+        config.insert("color.on_surface".into(), "#FF0000".into());
         let map = resolve_tokens(&theme, &config);
-        assert_eq!(map["color.text.primary"], "#FF0000", "config beats theme");
+        assert_eq!(map["color.on_surface"], "#FF0000", "config beats theme");
         assert_eq!(
             map["color.on_surface.variant"], "#00FF00",
             "theme beats canonical"
         );
         assert_eq!(
-            map["color.text.accent"],
-            canonical_token("color.text.accent").unwrap().default_value,
+            map["color.primary"],
+            canonical_token("color.primary").unwrap().default_value,
             "canonical fills the rest"
         );
     }
@@ -2703,8 +2632,8 @@ mod tests {
     fn test_validate_valid_keys_no_errors() {
         use crate::raw::RawDesignTokens;
         let mut tokens = HashMap::new();
-        tokens.insert("color.text.primary".to_string(), "#FFFFFF".to_string());
-        tokens.insert("spacing.unit".to_string(), "8".to_string());
+        tokens.insert("color.on_surface".to_string(), "#FFFFFF".to_string());
+        tokens.insert("space.s".to_string(), "8".to_string());
         let raw = RawConfig {
             design_tokens: Some(RawDesignTokens(tokens)),
             ..RawConfig::default()
@@ -2735,7 +2664,7 @@ mod tests {
         let mut tokens = HashMap::new();
         tokens.insert("1bad.key".to_string(), "value".to_string());
         tokens.insert("also-bad".to_string(), "value".to_string());
-        tokens.insert("color.text.primary".to_string(), "#FFF".to_string()); // valid
+        tokens.insert("color.on_surface".to_string(), "#FFF".to_string()); // valid
         let raw = RawConfig {
             design_tokens: Some(RawDesignTokens(tokens)),
             ..RawConfig::default()
@@ -2757,7 +2686,7 @@ mod tests {
         // Verify that TOKEN_VALUE_PARSE_ERROR code can be constructed
         let _err = ConfigError {
             code: ConfigErrorCode::TokenValueParseError,
-            field_path: "design_tokens.color.text.primary".to_string(),
+            field_path: "design_tokens.color.on_surface".to_string(),
             expected: "color hex #RRGGBB or #RRGGBBAA".to_string(),
             got: "not-a-color".to_string(),
             hint: "use a hex color like #FF0000".to_string(),

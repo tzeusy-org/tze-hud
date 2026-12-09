@@ -549,34 +549,31 @@ impl Compositor {
         }
     }
 
-    /// Compute the per-slot height for a Stack zone (single-line content).
-    ///
-    /// `slot_h = line_height + 2 * margin_v + SLOT_BASELINE_GAP`
-    /// where `line_height = font_size_px * 1.4`
-    ///
-    /// - `font_size_px` — from `RenderingPolicy`; defaults to 16.
-    /// - `margin_v` — from `margin_vertical` → `margin_px` → 8 px fallback chain.
-    /// - `SLOT_BASELINE_GAP` — a small constant gap (4 px) between successive slot
-    ///   backdrops so they don't bleed into each other visually. This is not a
-    ///   configurable policy field; it is a structural layout constant.
-    ///
-    /// Used by both `collect_text_items` and `render_zone_content` so both code
-    /// paths stay consistent.
-    pub(crate) fn stack_slot_height(policy: &RenderingPolicy, scale: f32) -> f32 {
-        let slot_baseline_gap = 4.0 * scale;
-        let font_size_px = policy
-            .font_size_px
-            .unwrap_or(16.0 * scale)
-            .clamp(6.0, 200.0);
-        // Use line_height (font_size × 1.4) to match cosmic-text layout in
-        // prepare_text_items. Previously this used font_size_px directly, which
-        // produced bounds too small for one line of text to render.
-        let line_height = font_size_px * 1.4;
+    /// Compute the per-slot height for a non-Notification Stack item (e.g.
+    /// `StreamText`), driven by `space.xs`, `space.s`, and `type.body.m.*`.
+    pub(crate) fn stack_slot_height(
+        policy: &RenderingPolicy,
+        tokens: &HashMap<String, String>,
+    ) -> f32 {
+        let gap = super::notification_style::dp(tokens, "space.xs");
+        let default_size = super::notification_style::dp(tokens, "type.body.m.size");
+        let default_line = super::notification_style::dp(tokens, "type.body.m.line_height");
+        let line_height = match policy.font_size_px {
+            Some(sz) => {
+                let ratio = if default_size > 0.0 {
+                    default_line / default_size
+                } else {
+                    1.0
+                };
+                sz.clamp(6.0, 200.0) * ratio
+            }
+            None => default_line.max(default_size.clamp(6.0, 200.0)),
+        };
         let margin_v = policy
             .margin_vertical
             .or(policy.margin_px)
-            .unwrap_or(8.0 * scale);
-        (line_height + 2.0 * margin_v + slot_baseline_gap).max(1.0)
+            .unwrap_or_else(|| super::notification_style::dp(tokens, "space.s"));
+        (line_height + 2.0 * margin_v + gap).max(1.0)
     }
 
     /// Resolve changed publications before the first slot/animation/draw read,
@@ -766,7 +763,6 @@ impl Compositor {
         // Every notification (card or banner) sizes from its style; other
         // content takes a single-line stack slot.
         let style = NotificationStyle::for_zone(zone_name, token_map, policy);
-        let scale = tze_hud_config::tokens::px_scale(token_map);
         let card_w = (zw - 2.0 * style.margin).max(1.0);
         let mut slot_heights = Vec::with_capacity(ordered_refs.len());
         let mut slot_offsets = Vec::with_capacity(ordered_refs.len());
@@ -824,7 +820,7 @@ impl Compositor {
                         base_card_h
                     }
                 }
-                _ => Self::stack_slot_height(policy, scale),
+                _ => Self::stack_slot_height(policy, token_map),
             };
             slot_heights.push(slot_h);
             acc += slot_h + style.stack_gap;

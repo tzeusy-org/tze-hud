@@ -47,7 +47,7 @@ fn canonical(key: &str) -> &'static str {
         .unwrap_or_else(|| panic!("notification style token {key} must be canonical"))
 }
 
-fn number(tokens: &HashMap<String, String>, key: &str) -> f32 {
+pub(super) fn number(tokens: &HashMap<String, String>, key: &str) -> f32 {
     let parse = |v: &str| v.trim().trim_end_matches("px").parse::<f32>().ok();
     tokens
         .get(key)

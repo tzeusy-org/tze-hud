@@ -193,6 +193,39 @@ async fn test_chrome_always_above_max_zorder_tile() {
                 > 20,
             "headless and windowed menu paths both paint the label"
         );
+        if light {
+            compositor.set_token_map(HashMap::from([
+                ("type.body.m.weight".into(), "700".into()),
+                ("type.body.m.line_height".into(), "30".into()),
+                ("space.s".into(), "12".into()),
+                ("space.xxl".into(), "48".into()),
+            ]));
+            let (_, menu_txt) = compositor.collect_context_menu(&mut scene, 256.0, 256.0);
+            let raw_w = compositor
+                .text_rasterizer
+                .as_mut()
+                .unwrap()
+                .measure_single_line(
+                    "Reset to default",
+                    menu_txt[0].font_size_px,
+                    menu_txt[0].font_family,
+                    menu_txt[0].font_weight,
+                );
+            let rect = scene
+                .overlay
+                .drag_handle_context_menu
+                .as_ref()
+                .unwrap()
+                .reset_button_rect
+                .unwrap();
+            assert!(
+                (rect.height - 48.0).abs() < 1e-2
+                    && menu_txt[0].font_weight == 700
+                    && (menu_txt[0].line_height_multiplier - 30.0 / 14.0).abs() < 1e-2
+                    && menu_txt[0].bounds_width >= raw_w + 1.0
+            );
+            compositor.prime_markdown_cache(&scene);
+        }
         scene.overlay.drag_handle_context_menu = None;
         let closed = compositor.build_windowed_frame(&mut scene, 256, 256);
         let captured = compositor

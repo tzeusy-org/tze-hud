@@ -127,7 +127,7 @@ fn apply_subtitle_token_defaults(policy: &mut RenderingPolicy, tokens: &DesignTo
 /// compositor's `NotificationStyle` reads every other card metric and colour
 /// from tokens directly):
 /// - `text_color` ← `color.on_surface`
-/// - `font_family` ← `typography.body.family`
+/// - `font_family` ← `type.title.m.family` / `font.sans` (fallback sans)
 /// - `font_size_px` / `font_weight` ← `type.notification.title.size` /
 ///   `.weight` (the title; the body and action roles scale with an explicit
 ///   size)
@@ -143,7 +143,9 @@ fn apply_notification_area_token_defaults(policy: &mut RenderingPolicy, tokens: 
         policy.text_color = token_color(tokens, "color.on_surface");
     }
     if policy.font_family.is_none() {
-        policy.font_family = token_font_family(tokens, "typography.body.family");
+        policy.font_family = token_font_family(tokens, "type.title.m.family")
+            .or_else(|| token_font_family(tokens, "font.sans"))
+            .or(Some(FontFamily::SystemSansSerif));
     }
     if policy.font_size_px.is_none() {
         policy.font_size_px = token_f32(tokens, "type.notification.title.size");
@@ -236,7 +238,7 @@ fn apply_status_bar_token_defaults(policy: &mut RenderingPolicy, tokens: &Design
 /// `NotificationStyle` reads every other banner metric and colour from
 /// tokens directly):
 /// - `text_color` ← `color.on_alert` (non-notification stream text)
-/// - `font_family` ← `typography.body.family`
+/// - `font_family` ← `type.title.m.family` / `font.sans` (fallback sans)
 /// - `font_size_px` / `font_weight` ← `type.alert.title.size` / `.weight`
 /// - `backdrop` ← `color.alert.container` (presence enables the banner; its
 ///   fill is the urgency tone)
@@ -251,7 +253,9 @@ pub fn apply_alert_banner_token_defaults(policy: &mut RenderingPolicy, tokens: &
         policy.text_color = token_color(tokens, "color.on_alert");
     }
     if policy.font_family.is_none() {
-        policy.font_family = token_font_family(tokens, "typography.body.family");
+        policy.font_family = token_font_family(tokens, "type.title.m.family")
+            .or_else(|| token_font_family(tokens, "font.sans"))
+            .or(Some(FontFamily::SystemSansSerif));
     }
     if policy.font_size_px.is_none() {
         policy.font_size_px = token_f32(tokens, "type.alert.title.size");
@@ -597,6 +601,7 @@ mod tests {
             &DesignTokenMap::from([
                 ("motion.enter.ms".into(), "320".into()),
                 ("motion.exit.ms".into(), "0".into()),
+                ("type.title.m.family".into(), "monospace".into()),
             ]),
         );
         let policy = build_effective_policy(
@@ -606,6 +611,7 @@ mod tests {
         );
         assert_eq!(policy.transition_in_ms, Some(320));
         assert_eq!(policy.transition_out_ms, Some(0));
+        assert_eq!(policy.font_family, Some(FontFamily::SystemMonospace));
 
         // Sizes are dp: at a 150% monitor they are 1.5x, and ui.scale 1.25
         // multiplies on top (1.875x). Opacity and timing do not scale.
@@ -714,6 +720,13 @@ mod tests {
                 token_f32(&tokens, "space.alert.vertical")
             )
         );
+        let mono = resolve_tokens(
+            &DesignTokenMap::new(),
+            &DesignTokenMap::from([("font.sans".into(), "monospace".into())]),
+        );
+        let mono_policy =
+            build_effective_policy("alert-banner", &RenderingPolicy::default(), &mono);
+        assert_eq!(mono_policy.font_family, Some(FontFamily::SystemMonospace));
     }
 
     #[test]

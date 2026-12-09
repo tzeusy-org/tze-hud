@@ -627,9 +627,14 @@ mod tests {
             "focus.",
             "motion.",
             "shape.",
+            "size.",
             "space.",
             "font.",
             "type.",
+            "opacity.subtitle",
+            "stroke.subtitle",
+            "color.subtitle",
+            "opacity.drag.",
         ];
         for name in builtin_theme_names() {
             let theme = builtin_theme(name).unwrap();
@@ -643,28 +648,14 @@ mod tests {
         }
 
         let classic = builtin_theme("classic").unwrap();
+        // Values whose legacy keys or literals are retired (Classic preserves its look):
         for (role, legacy) in [
-            ("color.on_surface", "color.text.primary"),
-            ("color.outline", "color.border.default"),
-            ("type.body.m.size", "typography.body.size"),
-            ("type.body.m.weight", "typography.body.weight"),
-            // The notification card keeps Classic's legacy card look.
-            ("color.notification.outline", "color.border.default"),
-            ("type.notification.title.size", "typography.body.size"),
-        ] {
-            assert_eq!(
-                classic[role], classic[legacy],
-                "Classic {role} lost its legacy meaning"
-            );
-        }
-        // Values whose legacy keys or literals are retired: Classic's
-        // `opacity.backdrop.opaque` (0.80), `typography.notification.title
-        // .weight` (700) and `.body.scale` (0.90); for the alert banner the
-        // canonical `color.severity.*` fills, Classic's black
-        // `color.on_severity.*`, the scene default's 0.90 fill opacity, 8 dp
-        // side and 0 dp top padding, and the canonical `typography.heading
-        // .size` (24).
-        for (role, legacy) in [
+            ("color.on_surface", "#F5F7FA"),
+            ("color.outline", "#6E7A91"),
+            ("type.body.m.size", "15"),
+            ("type.body.m.weight", "500"),
+            ("color.notification.outline", "#6E7A91"),
+            ("type.notification.title.size", "15"),
             ("opacity.notification", "0.80"),
             ("type.notification.title.weight", "700"),
             ("color.alert.container", "#4A9EFF"),
@@ -874,14 +865,14 @@ mod tests {
         ]);
         let resolved = resolve_config_tokens(&config);
         // classic sets these; config does not.
-        assert_eq!(resolved["color.text.primary"], "#F5F7FA");
+        assert_eq!(resolved["color.outline"], "#6E7A91");
         // config beats the theme.
         assert_eq!(resolved["border.radius.medium"], "3");
         assert_eq!(resolved["custom.key"], "x");
         // canonical fills what classic leaves out.
         assert_eq!(
-            resolved["color.text.accent"],
-            crate::tokens::canonical_token("color.text.accent")
+            resolved["opacity.ambient.max"],
+            crate::tokens::canonical_token("opacity.ambient.max")
                 .unwrap()
                 .default_value
         );

@@ -10,7 +10,7 @@ use tze_hud_scene::graph::overlay::{
 use tze_hud_scene::types::{FontFamily, Rect, TextAlign, TextOverflow, ZonePublishRecord};
 
 use super::Compositor;
-use super::notification_style::{color, dp};
+use super::notification_style::{color, dp, number};
 use crate::pipeline::{RoundedRectBorder, RoundedRectDrawCmd};
 use crate::text::{self, TextItem};
 
@@ -71,6 +71,9 @@ pub(super) struct RevealMeasure {
     target: NotificationRevealTarget,
     width: f32,
     text_size: f32,
+    line_height: f32,
+    font: FontFamily,
+    weight: u16,
     height: f32,
 }
 
@@ -199,7 +202,8 @@ impl Compositor {
         let width = card.width.min(display.width);
         let text_width = width - 2.0 * padding;
         let size = text::clamp_raw_font_size(dp(tokens, "type.notification.body.size"));
-        let line = size * text::LINE_HEIGHT_MULTIPLIER;
+        let line = dp(tokens, "type.notification.body.line_height").max(1.0);
+        let weight = (number(tokens, "type.notification.body.weight") as u16).clamp(100, 900);
         let max_height = dp(tokens, "notification.reveal.max_height").min(display.height);
         let min_height = 2.0 * padding + line;
         if text_width <= 0.0 || max_height < min_height {
@@ -219,10 +223,13 @@ impl Compositor {
                 measure.target == request.target
                     && measure.width == text_width
                     && measure.text_size == size
+                    && measure.line_height == line
+                    && measure.font == candidate.font
+                    && measure.weight == weight
             })
             .map(|measure| measure.height)
             .unwrap_or_else(|| {
-                text::measure_raw_content_height(
+                text::measure_raw_text_height(
                     self.text_rasterizer
                         .as_mut()
                         .expect("reveal candidates require text")
@@ -230,13 +237,18 @@ impl Compositor {
                     &candidate.text,
                     text_width,
                     size,
+                    line,
                     candidate.font,
+                    weight,
                 )
             });
         self.notification_reveal_measure = Some(RevealMeasure {
             target: request.target,
             width: text_width,
             text_size: size,
+            line_height: line,
+            font: candidate.font,
+            weight,
             height: content_height,
         });
         let wanted_height = (content_height + 2.0 * padding).clamp(min_height, max_height);
@@ -263,7 +275,7 @@ impl Compositor {
             f32::MAX,
             size,
             candidate.font,
-            400,
+            weight,
             text::rgba_to_srgb_u8(text_color),
             TextAlign::Start,
             TextOverflow::Clip,
@@ -271,6 +283,7 @@ impl Compositor {
             None,
             1.0,
         );
+        item.line_height_multiplier = if size > 0.0 { line / size } else { 1.0 };
         item.clip_pixel_y = viewport.y;
         item.clip_bounds_height = viewport.height;
         if !matches!(request.target.field, NotificationRevealField::Action(_))

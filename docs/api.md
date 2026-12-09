@@ -2018,7 +2018,7 @@ Config picks one with the reserved key `theme`:
 ```toml
 [design_tokens]
 theme = "tonal-glass"              # unset means tonal-glass
-"border.radius.medium" = "12"      # any other key overrides one token
+"shape.m" = "12"                   # any other key overrides one token
 ```
 
 Tokens resolve in three layers, each winning over the one before:
@@ -2127,11 +2127,11 @@ color overrides still take precedence.
 
 Font family values are free-form family names. A name that is not loaded
 falls back to the renderer's default face for its role (see
-[Fonts](#fonts) for how names resolve). The older keys
-(`color.text.*`, `border.radius.*`, `typography.*`, and so on) still
-work.
-`tonal-glass` maps them onto the semantic palette until each element is
-restyled to read the semantic keys directly.
+[Fonts](#fonts) for how names resolve). The retired pre-theme zone keys
+(`color.text.{primary,accent}`, `color.border.default`,
+`opacity.backdrop.default`, `typography.body.*`, `spacing.*`,
+`border.radius.{small,large}`) are removed; zone elements read the semantic
+roles directly.
 
 **Notification cards** (`notification-area`) read their own card roles,
 so a theme can style cards without restyling every surface that shares

@@ -976,16 +976,16 @@ mod tests {
     /// kind or an unknown key writes nothing.
     #[test]
     fn canonical_tokens_are_writable_and_checked_by_kind() {
-        let got = run(DOC, &[set("color.text.primary", "#112233")]).unwrap();
+        let got = run(DOC, &[set("color.on_surface", "#112233")]).unwrap();
         let parsed: toml::Table = toml::from_str(&got).unwrap();
         assert_eq!(
-            parsed["design_tokens"]["color.text.primary"].as_str(),
+            parsed["design_tokens"]["color.on_surface"].as_str(),
             Some("#112233")
         );
         let got = run(DOC, &[set("font.serif", "Georgia")]).unwrap();
         assert!(got.contains("\"font.serif\" = \"Georgia\""), "{got}");
         for bad in [
-            set("color.text.primary", "blue"),
+            set("color.on_surface", "blue"),
             set("not.a.token", "1"),
             set("font.serif", " "),
         ] {

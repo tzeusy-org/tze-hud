@@ -10,8 +10,8 @@ use std::collections::HashMap;
 ///
 /// - **Bare form** (preferred, per spec): `{{key}}` where `key` is a dotted
 ///   token path matching `[a-z][a-z0-9]*(?:\.[a-z][a-z0-9_]*)*`.  The key is
-///   looked up directly in the token map.  Example: `{{color.text.primary}}`
-///   looks up the key `color.text.primary`.
+///   looked up directly in the token map.  Example: `{{color.on_surface}}`
+///   looks up the key `color.on_surface`.
 /// - **Prefixed form** (legacy, backward-compatible): `{{token.key}}` where
 ///   `key` matches the same pattern.  The `token.` prefix is stripped before
 ///   the map lookup, so `{{token.color.primary}}` also looks up `color.primary`.
@@ -251,7 +251,7 @@ mod tests {
     fn is_valid_token_key_basic() {
         assert!(is_valid_token_key("color"));
         assert!(is_valid_token_key("color.primary"));
-        assert!(is_valid_token_key("color.text.primary"));
+        assert!(is_valid_token_key("color.on_surface"));
         assert!(!is_valid_token_key(""));
         assert!(!is_valid_token_key("Color"));
         assert!(!is_valid_token_key("color_primary")); // underscore in first segment

@@ -32,8 +32,7 @@ use super::draw_cmds::TexturedDrawCmd;
 use super::hit_regions::{notification_action_interaction_id, notification_dismiss_interaction_id};
 use super::notification_style::{NotificationStyle, dismiss_bounds};
 use super::token_colors::{
-    NOTIFICATION_BORDER_WIDTH_PX, STATIC_IMAGE_PLACEHOLDER_COLOR, linear_to_srgb,
-    resolve_border_default_color, srgb_to_linear, zone_opacity_ceiling,
+    STATIC_IMAGE_PLACEHOLDER_COLOR, linear_to_srgb, srgb_to_linear, zone_opacity_ceiling,
 };
 
 #[inline]
@@ -689,7 +688,6 @@ impl super::Compositor {
             content,
             ZoneContent::Notification(_) | ZoneContent::StatusBar(_)
         );
-        let is_notification_card = is_card && matches!(content, ZoneContent::Notification(_));
         let backdrop_rgba: Option<Rgba> = match content {
             ZoneContent::SolidColor(rgba) => Some(*rgba),
             ZoneContent::StaticImage(_) => Some(STATIC_IMAGE_PLACEHOLDER_COLOR),
@@ -713,39 +711,30 @@ impl super::Compositor {
         // Notification cards: the urgency tone's hairline (`stroke.border.width`
         // dp); status pills use the semantic outline and hairline too.
         // A transparent outline role (Classic's banner) draws no hairline.
-        let border = is_card
-            .then(|| {
-                let (mut color, width) = match content {
-                    ZoneContent::Notification(n) => {
-                        let style = NotificationStyle::for_zone(
-                            zone_name,
-                            self.zone_tokens(zone_name),
-                            policy,
-                        );
-                        (style.tone(n.urgency).outline, style.hairline)
-                    }
-                    ZoneContent::StatusBar(_) => {
-                        let style = super::status_bar::StatusStyle::resolve(
-                            self.zone_tokens(zone_name),
-                            policy,
-                        );
-                        (style.outline, style.hairline)
-                    }
-                    _ => (
-                        resolve_border_default_color(&self.token_map),
-                        NOTIFICATION_BORDER_WIDTH_PX,
-                    ),
-                };
-                color.a *= opacity;
-                RoundedRectBorder {
-                    width,
-                    color: self.gpu_color(color),
-                }
-            })
-            .filter(|b| b.color[3] > 0.0);
+        let border = match content {
+            ZoneContent::Notification(n) => {
+                let style =
+                    NotificationStyle::for_zone(zone_name, self.zone_tokens(zone_name), policy);
+                Some((style.tone(n.urgency).outline, style.hairline))
+            }
+            ZoneContent::StatusBar(_) => {
+                let style =
+                    super::status_bar::StatusStyle::resolve(self.zone_tokens(zone_name), policy);
+                Some((style.outline, style.hairline))
+            }
+            _ => None,
+        }
+        .map(|(mut color, width)| {
+            color.a *= opacity;
+            RoundedRectBorder {
+                width,
+                color: self.gpu_color(color),
+            }
+        })
+        .filter(|b| b.color[3] > 0.0);
         if sdf_radius.is_some() {
-            // Notification cards keep their token opacity; others take the policy's.
-            if !is_notification_card && !matches!(content, ZoneContent::StatusBar(_)) {
+            // Notification cards and status pills keep their token opacity; others take the policy's.
+            if !is_card {
                 if let Some(o) = policy.backdrop_opacity {
                     rgba.a = o.clamp(0.0, 1.0);
                 }

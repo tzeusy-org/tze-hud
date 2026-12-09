@@ -1022,16 +1022,16 @@ mod tests {
             .await
             .unwrap();
         let err = tokens
-            .apply("tokens.color.text.primary", Edit::Text("blue".into()))
+            .apply("tokens.color.on_surface", Edit::Text("blue".into()))
             .await
             .unwrap_err();
         assert!(err.contains("color"), "{err}");
         tokens
-            .apply("tokens.color.text.primary", Edit::Text("#ff0000".into()))
+            .apply("tokens.color.on_surface", Edit::Text("#ff0000".into()))
             .await
             .unwrap();
         let rows = tokens.rows().await;
-        let primary = row(&rows, "tokens.color.text.primary");
+        let primary = row(&rows, "tokens.color.on_surface");
         assert_eq!(
             primary.control,
             Control::Field {
@@ -1052,12 +1052,12 @@ mod tests {
 
         // One row's Reset clears just that override.
         tokens
-            .apply("tokens.color.text.primary", Edit::Reset)
+            .apply("tokens.color.on_surface", Edit::Reset)
             .await
             .unwrap();
-        assert!(!tokens.tokens.table().contains_key("color.text.primary"));
+        assert!(!tokens.tokens.table().contains_key("color.on_surface"));
         tokens
-            .apply("tokens.color.text.primary", Edit::Text("#ff0000".into()))
+            .apply("tokens.color.on_surface", Edit::Text("#ff0000".into()))
             .await
             .unwrap();
         tokens
@@ -1065,11 +1065,11 @@ mod tests {
             .await
             .unwrap();
         let table = tokens.tokens.table();
-        assert!(!table.contains_key("color.text.primary"));
+        assert!(!table.contains_key("color.on_surface"));
         assert!(table.contains_key(THEME_KEY), "the theme stays");
         assert_eq!(
             saved.lock().unwrap().last().unwrap(),
-            r#"[("color.text.primary", Remove)]"#
+            r#"[("color.on_surface", Remove)]"#
         );
         assert!(
             tokens
@@ -1083,7 +1083,7 @@ mod tests {
     /// no Reset. A different one is.
     #[test]
     fn only_an_override_off_its_default_offers_reset() {
-        let key = "color.text.primary";
+        let key = "color.on_surface";
         let mut table = DesignTokenMap::new();
         assert!(!overrides_default(&table, key));
         let theme = builtin_theme(selected_theme_name(&table)).unwrap_or_default();

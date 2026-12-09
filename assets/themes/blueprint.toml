@@ -152,14 +152,8 @@
 "type.alert.body.line_height"    = "18"
 "type.alert.body.weight"         = "400"
 
-# ── Legacy keys the current renderer reads (see tonal-glass.toml) ───────────
-"color.text.primary"                  = "#F6F7F9"   # on_surface
-"color.text.accent"                   = "#4C90F0"   # primary
-"color.border.default"                = "#404854"   # outline.variant
+# ── Portal divider ───────────────────────────────────────────────────────────
 "portal.divider.color"                = "#404854"   # outline.variant
-"typography.body.size"                = "14"
-"typography.body.weight"              = "400"
-"spacing.padding.medium"              = "8"
 
 # Portal color overrides: the existing accepted portal-key exception.
 # Same-theme roles retain neutral structure and existing status meanings.
@@ -205,6 +199,8 @@
 
 # Subtitle pill: Classic keeps its outline-only presentation.
 "opacity.subtitle" = "1"
+"opacity.subtitle.backdrop" = "0"
+"color.subtitle.backdrop" = "#000000"
 "space.subtitle.horizontal" = "20"
 "space.subtitle.vertical" = "10"
 "size.subtitle.max_width" = "1280"

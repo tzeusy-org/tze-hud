@@ -8,6 +8,17 @@ fn test_alert_banner_backdrop_spans_full_display_width() {
     let zone = registry.get_by_name("alert-banner").unwrap();
     let (x, _, width, _) = Compositor::resolve_zone_geometry(&zone.geometry_policy, 1920.0, 1080.0);
     assert_eq!((x, width), (0.0, 1920.0));
+    let base = Compositor::stack_slot_height(&RenderingPolicy::default(), &HashMap::new());
+    assert!((base - 40.0).abs() < 1e-3);
+    let styled = Compositor::stack_slot_height(
+        &RenderingPolicy::default(),
+        &HashMap::from([
+            ("space.xs".into(), "6".into()),
+            ("space.s".into(), "10".into()),
+            ("type.body.m.line_height".into(), "26".into()),
+        ]),
+    );
+    assert!((styled - 52.0).abs() < 1e-3);
 }
 
 fn make_alert_banner_scene() -> SceneGraph {
