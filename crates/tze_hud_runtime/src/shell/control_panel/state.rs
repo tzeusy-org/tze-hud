@@ -199,7 +199,7 @@ impl FieldEdit {
             && self.at_capacity == other.at_capacity
     }
 
-    pub(super) fn clipboard_error(&mut self, error: String) {
+    fn clipboard_error(&mut self, error: String) {
         self.clipboard_error = Some(error);
     }
 
@@ -224,12 +224,16 @@ impl FieldEdit {
     }
 }
 
+/// Search text past this many bytes adds nothing; pastes are cut here.
+const SEARCH_MAX: usize = 256;
+
 /// Everything the panel remembers while open. Gone when it closes.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Open {
     pub opened_by: ChordRole,
     pub location: super::PanelLocation,
-    pub query: String,
+    /// The search text, with its own caret and selection.
+    search: ComposerDraft,
     pub focus: PanelFocus,
     pub hover: Option<PanelHitTarget>,
     pub scroll: f32,
@@ -239,6 +243,8 @@ pub(crate) struct Open {
     pub error: Option<(String, String)>,
     /// Windows refused (or the owner moved) keyboard focus.
     pub focus_refused: bool,
+    /// Why the last search clipboard shortcut failed, until the next edit.
+    search_notice: Option<String>,
     /// The query just changed: focus the best match on the next build.
     pub focus_first_result: bool,
     /// Ordinary typing still edits the query after automatic result focus.
@@ -265,13 +271,14 @@ impl Open {
         Self {
             opened_by,
             location: super::PanelLocation::default(),
-            query: String::new(),
+            search: ComposerDraft::new(SEARCH_MAX),
             focus: PanelFocus::Search,
             hover: None,
             scroll: 0.0,
             confirming: None,
             error: None,
             focus_refused: false,
+            search_notice: None,
             focus_first_result: false,
             typing_search: false,
             connect: None,
@@ -282,13 +289,22 @@ impl Open {
         }
     }
 
+    /// The search text typed so far.
+    pub(crate) fn query(&self) -> &str {
+        self.search.text()
+    }
+
+    fn clear_search(&mut self) {
+        self.search = ComposerDraft::new(SEARCH_MAX);
+    }
+
     /// A fresh pairing card starts a new name draft, including when it
     /// replaces another card focused on the same row.
     pub(super) fn show_connect(&mut self, page: ConnectPage) {
         self.connect = Some(page);
         self.editing = None;
         self.selected_field = None;
-        self.query.clear();
+        self.clear_search();
         self.confirming = None;
         self.scroll = 0.0;
         self.focus = PanelFocus::Row(connect::NAME.to_owned());
@@ -551,7 +567,7 @@ pub(crate) fn build(
         }
     }
 
-    let query = open.query.trim();
+    let query = open.search.text().trim();
     if query.is_empty()
         && open.connect.is_some()
         && let Some(view) = &ctx.connect
@@ -692,11 +708,13 @@ pub(crate) fn build(
         "Esc close"
     };
     let model = ControlPanelModel {
-        query: open.query.clone(),
+        query: open.query().to_owned(),
+        search_caret: search_typing(open).then(|| PanelCaret {
+            cursor: open.search.cursor(),
+            anchor: open.search.selection_anchor(),
+        }),
         placeholder: "Search every HUD setting".into(),
-        notice: open
-            .focus_refused
-            .then(|| "Click the panel to type · chords still work".to_owned()),
+        notice: notice(open),
         tiles,
         chips,
         state_line: ctx.state_line.clone(),
@@ -727,11 +745,13 @@ fn build_connect(open: &mut Open, view: &ConnectView) -> (ControlPanelModel, Nav
         open.focus = PanelFocus::Row(connect::NAME.to_owned());
     }
     let model = ControlPanelModel {
-        query: open.query.clone(),
+        query: open.query().to_owned(),
+        search_caret: search_typing(open).then(|| PanelCaret {
+            cursor: open.search.cursor(),
+            anchor: open.search.selection_anchor(),
+        }),
         placeholder: "Search every HUD setting".into(),
-        notice: open
-            .focus_refused
-            .then(|| "Click the panel to type · chords still work".to_owned()),
+        notice: notice(open),
         tiles: Vec::new(),
         chips: Vec::new(),
         state_line: String::new(),
@@ -755,9 +775,18 @@ fn build_connect(open: &mut Open, view: &ConnectView) -> (ControlPanelModel, Nav
     (model, nav)
 }
 
+/// The search field's notice: refused focus outranks a clipboard failure.
+fn notice(open: &Open) -> Option<String> {
+    if open.focus_refused {
+        Some("Click the panel to type · chords still work".to_owned())
+    } else {
+        open.search_notice.clone()
+    }
+}
+
 /// Whether typing goes to Connect's agent name rather than the search.
 fn typing_name(open: &Open) -> bool {
-    open.query.is_empty()
+    open.query().is_empty()
         && open.connect.is_some()
         && open.focus == PanelFocus::Row(connect::NAME.to_owned())
 }
@@ -807,14 +836,58 @@ pub(crate) enum Effect {
         edit: Edit,
     },
     Copy {
-        row: String,
+        target: ClipTarget,
         text: String,
         cut: bool,
     },
     Paste {
-        row: String,
+        target: ClipTarget,
     },
     Close,
+}
+
+/// Where a clipboard shortcut came from: a field's draft or the search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClipTarget {
+    Field(String),
+    Search,
+}
+
+/// The text a clipboard job started from. Its result lands only while that
+/// text is still the one being edited, unchanged.
+#[derive(Clone, Debug)]
+pub(crate) enum ClipSnapshot {
+    Field(FieldEdit),
+    Search(ComposerDraft),
+}
+
+impl ClipSnapshot {
+    pub(crate) fn target(&self) -> ClipTarget {
+        match self {
+            Self::Field(draft) => ClipTarget::Field(draft.row.clone()),
+            Self::Search(_) => ClipTarget::Search,
+        }
+    }
+
+    pub(crate) fn of(open: &Open, target: &ClipTarget) -> Option<Self> {
+        match target {
+            ClipTarget::Field(_) => open.editing.clone().map(Self::Field),
+            ClipTarget::Search => Some(Self::Search(open.search.clone())),
+        }
+    }
+
+    pub(crate) fn matches(&self, open: &Open) -> bool {
+        match self {
+            Self::Field(draft) => {
+                open.focus == PanelFocus::Row(draft.row.clone())
+                    && open
+                        .editing
+                        .as_ref()
+                        .is_some_and(|edit| edit.same_input(draft))
+            }
+            Self::Search(draft) => search_typing(open) && open.search == *draft,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -962,6 +1035,9 @@ pub(crate) fn on_key(
     if let Some(effects) = field_key(open, nav, key) {
         return effects;
     }
+    if let Some(effects) = search_key(open, key) {
+        return effects;
+    }
     let key = match key {
         PanelKey::SelectLeft => PanelKey::Left,
         PanelKey::SelectRight => PanelKey::Right,
@@ -1012,8 +1088,8 @@ pub(crate) fn on_key(
             if open.editing.take().is_some() || selected {
                 // Cancelling the edit cancels its confirmation too.
                 open.confirming = None;
-            } else if !open.query.is_empty() {
-                open.query.clear();
+            } else if !open.query().is_empty() {
+                open.clear_search();
                 // On Connect, back to the name the card asks for.
                 open.focus = if open.connect.is_some() {
                     PanelFocus::Row(connect::NAME.to_owned())
@@ -1036,7 +1112,7 @@ pub(crate) fn on_key(
             }
         }
         PanelKey::Down => match (&open.focus, row_index) {
-            (PanelFocus::Search, _) if nav.tiles.is_empty() || !open.query.is_empty() => {
+            (PanelFocus::Search, _) if nav.tiles.is_empty() || !open.query().is_empty() => {
                 focus_row(open, nav, 0, geometry)
             }
             (PanelFocus::Search, _) => open.focus = PanelFocus::Tile(0),
@@ -1045,7 +1121,7 @@ pub(crate) fn on_key(
             (PanelFocus::Row(_), None) => {}
         },
         PanelKey::Up => match (&open.focus, row_index) {
-            (PanelFocus::Row(_), Some(0)) if nav.tiles.is_empty() || !open.query.is_empty() => {
+            (PanelFocus::Row(_), Some(0)) if nav.tiles.is_empty() || !open.query().is_empty() => {
                 open.focus = PanelFocus::Search
             }
             (PanelFocus::Row(_), Some(0)) => open.focus = PanelFocus::Tile(0),
@@ -1148,7 +1224,7 @@ pub(crate) fn on_key(
             focus_row(open, nav, target, geometry);
         }
         PanelKey::Enter | PanelKey::Space => match open.focus.clone() {
-            _ if key == PanelKey::Space && open.typing_search && !open.query.is_empty() => {
+            _ if key == PanelKey::Space && open.typing_search && !open.query().is_empty() => {
                 on_text(open, nav, " ")
             }
             PanelFocus::Search if key == PanelKey::Space => on_text(open, nav, " "),
@@ -1162,7 +1238,7 @@ pub(crate) fn on_key(
                 on_text(open, nav, " ")
             }
             PanelFocus::Search => {
-                if !open.query.is_empty()
+                if !open.query().is_empty()
                     && let Some((id, _)) = nav.rows.first()
                 {
                     let id = id.clone();
@@ -1211,18 +1287,16 @@ pub(crate) fn on_key(
             }
         },
         PanelKey::Backspace => {
-            if open.query.pop().is_some() {
-                open.scroll = 0.0;
-                open.focus_first_result = true;
-                open.typing_search = true;
-            }
+            // From an explicitly chosen row, Backspace trims the query's end.
+            open.search.move_to_end();
+            edit_search(open, ComposerDraft::backspace);
         }
         PanelKey::Delete => {
             // Not while typing (a field or the search): Delete there must
             // never reset a row the owner did not pick.
             if open.editing.is_none()
                 && open.selected_field.is_none()
-                && open.query.is_empty()
+                && open.query().is_empty()
                 && let Some(id) = open.focused_row(nav).map(str::to_owned)
             {
                 return reset(open, nav, &id);
@@ -1271,7 +1345,7 @@ pub(crate) fn on_key(
 /// agents through the firewall; it scrolls into view once laid out.
 fn open_remote_row(open: &mut Open) {
     open.connect = None;
-    open.query.clear();
+    open.clear_search();
     open.confirming = None;
     open.focus = PanelFocus::Row(NetworkSection::REMOTE.to_owned());
     open.reveal = true;
@@ -1326,7 +1400,7 @@ fn reset(open: &mut Open, nav: &Nav, id: &str) -> Vec<Effect> {
 /// Unfiltered fields take typing directly. Search results need explicit
 /// selection; merely focusing the first match must keep type-to-search.
 fn editing_field(open: &Open, nav: &Nav, id: &str) -> bool {
-    (open.query.is_empty() || open.selected_field.as_deref() == Some(id))
+    (open.query().is_empty() || open.selected_field.as_deref() == Some(id))
         && matches!(nav.control(id), Some(Control::Field { .. }))
 }
 
@@ -1397,48 +1471,24 @@ fn field_key(open: &mut Open, nav: &Nav, key: PanelKey) -> Option<Vec<Effect>> {
     let edit = field_edit(open, nav)?;
     edit.clipboard_error = None;
     let mut effects = Vec::new();
+    if caret_key(&mut edit.draft, key) {
+        return Some(effects);
+    }
     match key {
-        Left => {
-            edit.draft.move_left();
-        }
-        Right => {
-            edit.draft.move_right();
-        }
-        SelectLeft => {
-            edit.draft.select_left();
-        }
-        SelectRight => {
-            edit.draft.select_right();
-        }
-        Home => {
-            edit.draft.move_to_start();
-        }
-        End => {
-            edit.draft.move_to_end();
-        }
-        SelectHome => {
-            edit.draft.select_to_start();
-        }
-        SelectEnd => {
-            edit.draft.select_to_end();
-        }
-        SelectAll => {
-            edit.draft.select_all();
-        }
         Backspace => edit.change(ComposerDraft::backspace),
         Delete => edit.change(ComposerDraft::delete_forward),
         Copy | Cut => {
             let text = edit.draft.selected_text().to_owned();
             if !text.is_empty() {
                 effects.push(Effect::Copy {
-                    row: edit.row.clone(),
+                    target: ClipTarget::Field(edit.row.clone()),
                     text,
                     cut: key == Cut,
                 });
             }
         }
         Paste => effects.push(Effect::Paste {
-            row: edit.row.clone(),
+            target: ClipTarget::Field(edit.row.clone()),
         }),
         _ => {}
     }
@@ -1446,13 +1496,41 @@ fn field_key(open: &mut Open, nav: &Nav, key: PanelKey) -> Option<Vec<Effect>> {
     Some(effects)
 }
 
+/// Move the caret or extend the selection in `draft`; `false` for a key
+/// that is not a caret key.
+fn caret_key(draft: &mut ComposerDraft, key: PanelKey) -> bool {
+    use PanelKey::*;
+    match key {
+        Left => draft.move_left(),
+        Right => draft.move_right(),
+        Home => draft.move_to_start(),
+        End => draft.move_to_end(),
+        SelectLeft => draft.select_left(),
+        SelectRight => draft.select_right(),
+        SelectHome => draft.select_to_start(),
+        SelectEnd => draft.select_to_end(),
+        SelectAll => draft.select_all(),
+        _ => return false,
+    };
+    true
+}
+
 /// Complete a successful copy before cutting. Failed writes leave the text
 /// selected and intact; a stale target cannot mutate a different field.
-pub(crate) fn copied(open: &mut Open, row: &str, text: &str, cut: bool) {
+pub(crate) fn copied(open: &mut Open, target: &ClipTarget, text: &str, cut: bool) {
+    let row = match target {
+        ClipTarget::Field(row) => row,
+        ClipTarget::Search => {
+            if cut && search_typing(open) && open.search.selected_text() == text {
+                edit_search(open, ComposerDraft::cut);
+            }
+            return;
+        }
+    };
     if cut
         && open.focus == PanelFocus::Row(row.to_owned())
         && let Some(edit) = &mut open.editing
-        && edit.row == row
+        && edit.row == *row
         && edit.draft.selected_text() == text
     {
         edit.change(ComposerDraft::cut);
@@ -1460,18 +1538,36 @@ pub(crate) fn copied(open: &mut Open, row: &str, text: &str, cut: bool) {
     }
 }
 
-pub(crate) fn on_paste(open: &mut Open, nav: &Nav, row: &str, text: &str) {
-    if open.focus == PanelFocus::Row(row.to_owned()) && field_edit(open, nav).is_some() {
+/// Show a failed clipboard operation where it was asked for.
+pub(crate) fn clipboard_failed(open: &mut Open, target: &ClipTarget, error: String) {
+    match target {
+        ClipTarget::Field(_) => {
+            if let Some(edit) = &mut open.editing {
+                edit.clipboard_error(error);
+            }
+        }
+        ClipTarget::Search => open.search_notice = Some(error),
+    }
+}
+
+pub(crate) fn on_paste(open: &mut Open, nav: &Nav, target: &ClipTarget, text: &str) {
+    let lands = match target {
+        ClipTarget::Field(row) => {
+            open.focus == PanelFocus::Row(row.to_owned()) && field_edit(open, nav).is_some()
+        }
+        ClipTarget::Search => search_typing(open),
+    };
+    if lands {
         on_text(open, nav, text);
     }
 }
 
 /// Typed text goes to an eligible local field, else to the search query.
 pub(crate) fn on_text(open: &mut Open, nav: &Nav, text: &str) {
-    let in_field = matches!(&open.focus, PanelFocus::Row(id) if open.connect.is_none() && editing_field(open, nav, id));
     let typed: String = if typing_name(open) {
         text.chars().filter_map(connect::name_character).collect()
-    } else if in_field {
+    } else {
+        // Pasted lines and tabs become spaces, in a field or the search.
         text.replace("\r\n", "\n")
             .chars()
             .filter_map(|c| match c {
@@ -1480,8 +1576,6 @@ pub(crate) fn on_text(open: &mut Open, nav: &Nav, text: &str) {
                 _ => None,
             })
             .collect()
-    } else {
-        text.chars().filter(|c| !c.is_control()).collect()
     };
     if typed.is_empty() {
         return;
@@ -1492,16 +1586,90 @@ pub(crate) fn on_text(open: &mut Open, nav: &Nav, text: &str) {
         sync_name(open);
         return;
     }
-    if open.query.is_empty() && typed.trim().is_empty() {
+    if open.query().is_empty() && typed.trim().is_empty() {
         return;
+    }
+    if !search_typing(open) {
+        // Typing from an explicitly chosen row appends, whatever the search
+        // last had selected.
+        open.search.move_to_end();
     }
     open.editing = None;
     open.selected_field = None;
-    open.query.push_str(&typed);
-    open.scroll = 0.0;
-    open.confirming = None;
-    open.focus_first_result = true;
-    open.typing_search = true;
+    edit_search(open, |draft| draft.insert(&typed));
+}
+
+/// Whether typing and the search's editing keys go to the search text: its
+/// field is focused, or the query is still being typed onto an automatic
+/// result. A field being edited, or Connect's name, takes them instead.
+fn search_typing(open: &Open) -> bool {
+    open.editing.is_none()
+        && open.selected_field.is_none()
+        && !typing_name(open)
+        && (open.focus == PanelFocus::Search || open.typing_search && !open.query().is_empty())
+}
+
+/// Change the search text; a changed query refocuses its best match. Text
+/// that is only spaces searches nothing, so it clears: no blank query may
+/// leave the sections showing while Enter and Esc act as if searching.
+fn edit_search(open: &mut Open, change: impl FnOnce(&mut ComposerDraft) -> EditOutcome) {
+    let before = open.query().to_owned();
+    change(&mut open.search);
+    if open.query().trim().is_empty() {
+        open.clear_search();
+    }
+    open.search_notice = None;
+    if open.query() != before {
+        open.scroll = 0.0;
+        open.confirming = None;
+        open.focus_first_result = true;
+        open.typing_search = true;
+    }
+}
+
+/// Caret, selection and clipboard keys for the search text. Plain caret keys
+/// act on the text only in the focused search field: on an automatic result
+/// ←→ still change it and Home/End still jump, as the hints say.
+fn search_key(open: &mut Open, key: PanelKey) -> Option<Vec<Effect>> {
+    use PanelKey::*;
+    if !search_typing(open) {
+        return None;
+    }
+    let in_field = open.focus == PanelFocus::Search;
+    let has_text = !open.query().is_empty();
+    match key {
+        Left | Right if in_field => {}
+        // In an empty field Home/End (Shift or not) still jump to the rows.
+        Home | End if in_field && has_text => {}
+        SelectHome | SelectEnd if has_text => {}
+        SelectLeft | SelectRight | SelectAll | Copy | Cut | Paste | Backspace | Delete => {}
+        _ => return None,
+    }
+    open.search_notice = None;
+    if caret_key(&mut open.search, key) {
+        return Some(Vec::new());
+    }
+    match key {
+        Backspace => edit_search(open, ComposerDraft::backspace),
+        Delete => edit_search(open, ComposerDraft::delete_forward),
+        Copy | Cut => {
+            let text = open.search.selected_text().to_owned();
+            if !text.is_empty() {
+                return Some(vec![Effect::Copy {
+                    target: ClipTarget::Search,
+                    text,
+                    cut: key == Cut,
+                }]);
+            }
+        }
+        Paste => {
+            return Some(vec![Effect::Paste {
+                target: ClipTarget::Search,
+            }]);
+        }
+        _ => {}
+    }
+    Some(Vec::new())
 }
 
 /// A click (press and release on the same target).
@@ -1829,14 +1997,14 @@ mod tests {
             on_key(&mut open, &nav, PanelKey::Enter, None),
             apply("network.mcp_port", Edit::Text("9191".into()))
         );
-        assert_eq!(open.query, "MCP");
+        assert_eq!(open.query(), "MCP");
         on_click(&mut open, &nav, &field, None);
         on_text(&mut open, &nav, "9292");
         assert!(on_key(&mut open, &nav, PanelKey::Enter, None).is_empty());
         assert!(on_key(&mut open, &nav, PanelKey::Escape, None).is_empty());
         assert!(open.editing.is_none());
         assert!(open.confirming.is_none());
-        assert_eq!(open.query, "MCP");
+        assert_eq!(open.query(), "MCP");
     }
 
     /// A field row takes typing while focused: the first key replaces the
@@ -1905,7 +2073,10 @@ mod tests {
             }
         );
         assert_eq!(item.detail.as_deref(), Some("Enter saves · Esc cancels"));
-        assert!(open.query.is_empty(), "typing into a field is not a search");
+        assert!(
+            open.query().is_empty(),
+            "typing into a field is not a search"
+        );
         assert_eq!(
             on_key(&mut open, &nav, PanelKey::Enter, None),
             apply("network.mcp_port", Edit::Text("92 9".into()))
@@ -1933,7 +2104,7 @@ mod tests {
             let (_, nav) = shown(&mut open);
             on_text(&mut open, &nav, " port");
             let (_, nav) = shown(&mut open);
-            assert_eq!(open.query, "MCP port");
+            assert_eq!(open.query(), "MCP port");
             let field = PanelHitTarget::Row("network.mcp_port".into(), PanelPart::Body);
             if pointer {
                 assert!(on_click(&mut open, &nav, &field, None).is_empty());
@@ -1945,7 +2116,8 @@ mod tests {
             }
             on_text(&mut open, &nav, "9191");
             assert_eq!(
-                open.query, "MCP port",
+                open.query(),
+                "MCP port",
                 "explicit selection routes typing to the field"
             );
             let (item, nav) = shown(&mut open);
@@ -1959,7 +2131,7 @@ mod tests {
                 apply("network.mcp_port", Edit::Text("9191".into())),
                 "a repeated click preserves the draft"
             );
-            assert_eq!(open.query, "MCP port");
+            assert_eq!(open.query(), "MCP port");
             // The section reports rejected values on this same row; a
             // completed editor must not hide its validation feedback.
             open.error = Some(("network.mcp_port".into(), "Invalid port".into()));
@@ -1969,7 +2141,7 @@ mod tests {
 
             // No new selection after save: typing resumes searching.
             on_text(&mut open, &nav, "x");
-            assert_eq!(open.query, "MCP portx");
+            assert_eq!(open.query(), "MCP portx");
             on_key(&mut open, &nav, PanelKey::Backspace, None);
             let (_, nav) = shown(&mut open);
             on_click(&mut open, &nav, &field, None);
@@ -1980,7 +2152,8 @@ mod tests {
             );
             assert!(on_key(&mut open, &nav, PanelKey::Backspace, None).is_empty());
             assert_eq!(
-                open.query, "MCP port",
+                open.query(),
+                "MCP port",
                 "Backspace cannot edit the retained query"
             );
             assert_eq!(
@@ -1991,19 +2164,21 @@ mod tests {
             );
             assert!(on_key(&mut open, &nav, PanelKey::Escape, None).is_empty());
             assert_eq!(
-                open.query, "MCP port",
+                open.query(),
+                "MCP port",
                 "Esc cancels editing before clearing search"
             );
             on_click(&mut open, &nav, &field, None);
             assert!(on_key(&mut open, &nav, PanelKey::Escape, None).is_empty());
             assert_eq!(
-                open.query, "MCP port",
+                open.query(),
+                "MCP port",
                 "Esc also cancels an untouched selection"
             );
             on_click(&mut open, &nav, &field, None);
             on_text(&mut open, &nav, "9292");
             assert!(on_key(&mut open, &nav, PanelKey::Escape, None).is_empty());
-            assert_eq!(open.query, "MCP port");
+            assert_eq!(open.query(), "MCP port");
             assert!(open.editing.is_none());
             assert!(
                 matches!(shown(&mut open).0.control, PanelControl::Field { ref text, .. } if text == "9090")
@@ -2019,7 +2194,7 @@ mod tests {
             on_text(&mut open, &nav, "9494");
             on_click(&mut open, &nav, &PanelHitTarget::Search, None);
             on_text(&mut open, &nav, "x");
-            assert_eq!(open.query, "MCP portx");
+            assert_eq!(open.query(), "MCP portx");
             assert!(open.editing.is_none());
         }
 
@@ -2030,7 +2205,8 @@ mod tests {
         assert!(on_key(&mut open, &nav, PanelKey::Space, None).is_empty());
         on_text(&mut open, &nav, "port");
         assert_eq!(
-            open.query, "MCP port",
+            open.query(),
+            "MCP port",
             "Space in an automatically focused field keeps searching"
         );
 
@@ -2317,7 +2493,7 @@ mod tests {
         on_text(&mut open, &nav, "pc");
         on_key(&mut open, &nav, PanelKey::Backspace, None);
         assert_eq!(open.connect.as_ref().unwrap().name, "claude-p");
-        assert!(open.query.is_empty(), "the name is not a search");
+        assert!(open.query().is_empty(), "the name is not a search");
         assert_eq!(
             on_key(&mut open, &nav, PanelKey::Enter, None),
             apply(connect::NAME, Edit::Activate)
@@ -2344,7 +2520,7 @@ mod tests {
         assert!(matches!(model.body, PanelBody::Connect(_)));
         on_text(&mut open, &nav, "x");
         assert_eq!(open.connect.as_ref().unwrap().name, "claude-px");
-        assert!(open.query.is_empty());
+        assert!(open.query().is_empty());
 
         assert!(on_key(&mut open, &nav, PanelKey::Escape, None).is_empty());
         assert!(open.connect.is_none(), "Esc leaves Connect");
@@ -2392,16 +2568,16 @@ mod tests {
         );
         assert_eq!(open.focus, PanelFocus::Search);
         on_key(&mut open, &nav, PanelKey::Backspace, None);
-        assert_eq!(open.query, "pazz");
+        assert_eq!(open.query(), "pazz");
         assert!(on_key(&mut open, &nav, PanelKey::Escape, None).is_empty());
-        assert_eq!(open.query, "");
+        assert_eq!(open.query(), "");
         assert_eq!(
             on_key(&mut open, &nav, PanelKey::Escape, None),
             vec![Effect::Close]
         );
         // Leading spaces and control characters are not typed.
         on_text(&mut open, &nav, " \u{8}");
-        assert_eq!(open.query, "");
+        assert_eq!(open.query(), "");
 
         // An automatically focused result still belongs to the query being
         // typed. Its Space must not toggle, preview, or confirm that result.
@@ -2427,7 +2603,7 @@ mod tests {
             assert!(open.preview.is_none());
             on_text(&mut open, &nav, rest);
             let (_, nav) = built(&mut open);
-            assert_eq!(open.query, format!("{first} {rest}"));
+            assert_eq!(open.query(), format!("{first} {rest}"));
             assert_eq!(open.focus, PanelFocus::Row(row.into()));
 
             // Deliberate keyboard selection restores Space activation even
@@ -2435,7 +2611,7 @@ mod tests {
             on_key(&mut open, &nav, PanelKey::Up, None);
             on_key(&mut open, &nav, PanelKey::Down, None);
             let effects = on_key(&mut open, &nav, PanelKey::Space, None);
-            assert_eq!(open.query, format!("{first} {rest}"));
+            assert_eq!(open.query(), format!("{first} {rest}"));
             if row == "agents.clear" {
                 assert!(effects.is_empty());
                 assert_eq!(open.confirming.as_deref(), Some(row));
@@ -2443,6 +2619,163 @@ mod tests {
                 assert!(!effects.is_empty());
             }
         }
+    }
+
+    /// The search text selects and edits like a field: Ctrl+A and Shift+
+    /// arrows select, typing or Backspace replaces the selection, and the
+    /// clipboard keys work, without acting on the automatic result.
+    #[test]
+    fn search_text_selects_and_edits_at_its_caret() {
+        let caret = |cursor, anchor| Some(PanelCaret { cursor, anchor });
+        let mut open = Open::new(PANEL);
+        let (model, nav) = built(&mut open);
+        assert_eq!(
+            model.search_caret,
+            caret(0, 0),
+            "an empty search shows its caret"
+        );
+        on_text(&mut open, &nav, "pause");
+        let (model, nav) = built(&mut open);
+        let result = open.focus.clone();
+        assert!(matches!(result, PanelFocus::Row(_)));
+        assert_eq!(
+            model.search_caret,
+            caret(5, 5),
+            "typing still goes to the search"
+        );
+
+        // Ctrl+A and Shift+arrows select the query, not the focused result.
+        assert!(on_key(&mut open, &nav, PanelKey::SelectAll, None).is_empty());
+        assert_eq!(built(&mut open).0.search_caret, caret(5, 0));
+        for key in [
+            PanelKey::SelectLeft,
+            PanelKey::SelectRight,
+            PanelKey::SelectHome,
+        ] {
+            assert!(on_key(&mut open, &nav, key, None).is_empty(), "{key:?}");
+            assert_eq!(open.focus, result, "{key:?} leaves the result alone");
+        }
+        on_key(&mut open, &nav, PanelKey::SelectEnd, None);
+        on_key(&mut open, &nav, PanelKey::SelectLeft, None);
+        on_key(&mut open, &nav, PanelKey::SelectLeft, None);
+        assert_eq!(built(&mut open).0.search_caret, caret(3, 0));
+
+        // Typing replaces the selection; Backspace deletes it.
+        on_text(&mut open, &nav, "PAU");
+        assert_eq!(open.query(), "PAUse");
+        on_key(&mut open, &nav, PanelKey::SelectAll, None);
+        on_text(&mut open, &nav, "theme");
+        let (_, nav) = built(&mut open);
+        assert_eq!(open.query(), "theme");
+        assert_eq!(open.focus, PanelFocus::Row("input.theme".into()));
+        on_key(&mut open, &nav, PanelKey::SelectAll, None);
+        assert!(on_key(&mut open, &nav, PanelKey::Backspace, None).is_empty());
+        let (model, nav) = built(&mut open);
+        assert_eq!(open.query(), "");
+        assert_eq!(open.focus, PanelFocus::Search);
+        assert_eq!(model.search_caret, caret(0, 0));
+
+        // In the focused field, plain caret keys move within the text.
+        on_text(&mut open, &nav, "pase");
+        open.focus = PanelFocus::Search;
+        on_key(&mut open, &nav, PanelKey::Left, None);
+        on_key(&mut open, &nav, PanelKey::Left, None);
+        on_text(&mut open, &nav, "u");
+        assert_eq!(open.query(), "pause");
+        open.focus = PanelFocus::Search;
+        on_key(&mut open, &nav, PanelKey::Home, None);
+        on_key(&mut open, &nav, PanelKey::Delete, None);
+        assert_eq!(open.query(), "ause");
+        open.focus = PanelFocus::Search;
+        on_key(&mut open, &nav, PanelKey::End, None);
+        assert_eq!(built(&mut open).0.search_caret, caret(4, 4));
+
+        // Clipboard keys copy, cut and paste the search text.
+        on_key(&mut open, &nav, PanelKey::SelectAll, None);
+        assert_eq!(
+            on_key(&mut open, &nav, PanelKey::Copy, None),
+            vec![Effect::Copy {
+                target: ClipTarget::Search,
+                text: "ause".into(),
+                cut: false,
+            }]
+        );
+        let cut = on_key(&mut open, &nav, PanelKey::Cut, None);
+        assert_eq!(
+            cut,
+            vec![Effect::Copy {
+                target: ClipTarget::Search,
+                text: "ause".into(),
+                cut: true,
+            }]
+        );
+        let from = ClipSnapshot::of(&open, &ClipTarget::Search).unwrap();
+        assert!(from.matches(&open));
+        copied(&mut open, &ClipTarget::Search, "ause", true);
+        assert_eq!(open.query(), "");
+        assert!(!from.matches(&open), "a later result sees the changed text");
+        let (_, nav) = built(&mut open);
+        assert_eq!(
+            on_key(&mut open, &nav, PanelKey::Paste, None),
+            vec![Effect::Paste {
+                target: ClipTarget::Search
+            }]
+        );
+        on_paste(&mut open, &nav, &ClipTarget::Search, "pause\nagents");
+        assert_eq!(open.query(), "pause agents");
+
+        // A failed search clipboard shortcut shows in the search field
+        // until the next search key.
+        clipboard_failed(&mut open, &ClipTarget::Search, "Clipboard is busy".into());
+        assert_eq!(
+            built(&mut open).0.notice.as_deref(),
+            Some("Clipboard is busy")
+        );
+        let (_, nav) = built(&mut open);
+        on_key(&mut open, &nav, PanelKey::SelectAll, None);
+        assert_eq!(built(&mut open).0.notice, None);
+
+        // From a row chosen with the arrows, typing appends whatever the
+        // search last selected.
+        let (_, nav) = built(&mut open);
+        on_key(&mut open, &nav, PanelKey::SelectHome, None);
+        on_key(&mut open, &nav, PanelKey::Down, None);
+        assert_eq!(open.focus, PanelFocus::Row("agents.pause".into()));
+        assert!(!open.typing_search);
+        assert_eq!(built(&mut open).0.search_caret, None);
+        on_text(&mut open, &nav, "!");
+        assert_eq!(open.query(), "pause agents!");
+    }
+
+    /// Search text that is only spaces clears: it must not show the
+    /// sections while Enter still acts on the first row as a match.
+    #[test]
+    fn blank_search_text_clears_and_enter_acts_on_nothing() {
+        let mut open = Open::new(PANEL);
+        let (_, nav) = built(&mut open);
+        on_text(&mut open, &nav, "pa");
+        let (_, nav) = built(&mut open);
+        on_key(&mut open, &nav, PanelKey::SelectAll, None);
+        assert!(on_key(&mut open, &nav, PanelKey::Space, None).is_empty());
+        assert_eq!(open.query(), "");
+        let (model, nav) = built(&mut open);
+        assert_eq!(open.focus, PanelFocus::Search);
+        assert_eq!(model.hint_end, "Esc close");
+        assert!(on_key(&mut open, &nav, PanelKey::Enter, None).is_empty());
+
+        // Deleting the letters around a typed space clears it too.
+        on_text(&mut open, &nav, "pa");
+        open.focus = PanelFocus::Search;
+        on_key(&mut open, &nav, PanelKey::Home, None);
+        on_key(&mut open, &nav, PanelKey::Space, None);
+        assert_eq!(open.query(), " pa");
+        open.focus = PanelFocus::Search;
+        on_key(&mut open, &nav, PanelKey::End, None);
+        on_key(&mut open, &nav, PanelKey::Backspace, None);
+        on_key(&mut open, &nav, PanelKey::Backspace, None);
+        assert_eq!(open.query(), "");
+        let (_, nav) = built(&mut open);
+        assert!(on_key(&mut open, &nav, PanelKey::Enter, None).is_empty());
     }
 
     /// Focus survives a rebuild when its row is still there and falls back to
@@ -2476,9 +2809,12 @@ mod tests {
         assert_eq!(open.focus, PanelFocus::Search);
         assert!(open.editing.is_none());
         on_text(&mut open, &nav, "pause");
-        assert_eq!(open.query, "pause");
+        assert_eq!(open.query(), "pause");
         assert!(on_key(&mut open, &nav, PanelKey::Escape, None).is_empty());
-        assert!(open.query.is_empty(), "no vanished selection consumes Esc");
+        assert!(
+            open.query().is_empty(),
+            "no vanished selection consumes Esc"
+        );
     }
 
     /// Clicks on parts step and cycle; the wheel scrolls within bounds; a
@@ -2738,7 +3074,7 @@ mod tests {
             );
             on_text(&mut open, &nav, "Seg");
             assert!(on_key(&mut open, &nav, PanelKey::Delete, None).is_empty());
-            assert_eq!(open.query, query);
+            assert_eq!(open.query(), query);
             assert_eq!(
                 open.editing
                     .as_ref()
@@ -2752,7 +3088,8 @@ mod tests {
             );
             assert!(open.editing.is_none());
             assert_eq!(
-                open.query, query,
+                open.query(),
+                query,
                 "the explicit per-row Reset retains the filter"
             );
         }

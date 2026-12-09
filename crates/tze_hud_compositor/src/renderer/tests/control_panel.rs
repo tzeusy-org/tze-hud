@@ -23,6 +23,10 @@ fn item(id: &str, label: &str, control: PanelControl) -> PanelItem {
 fn panel() -> ControlPanelModel {
     ControlPanelModel {
         query: String::new(),
+        search_caret: Some(crate::PanelCaret {
+            cursor: 0,
+            anchor: 0,
+        }),
         placeholder: "Search every HUD setting".into(),
         notice: None,
         tiles: vec![item(
