@@ -79,6 +79,8 @@ pub(crate) struct LiveSettings {
     /// Hide from screen capture; the main thread applies it, the compositor
     /// never reads it.
     pub(crate) capture: std::sync::Arc<crate::capture_exclusion::CaptureExclusion>,
+    /// Network › Remote agents; the MCP and gRPC servers follow it.
+    pub(crate) remote_agents: crate::net_addrs::RemoteAgents,
 }
 
 impl LiveSettings {
@@ -94,6 +96,7 @@ impl LiveSettings {
             generation: 0.into(),
             wake,
             capture: Default::default(),
+            remote_agents: Default::default(),
         }
     }
 

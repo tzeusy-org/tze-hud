@@ -316,6 +316,8 @@ pub struct Pairing {
     endpoint_seen: Mutex<Option<(Instant, SocketAddr, bool)>>,
     /// This PC's addresses ([`crate::net_addrs::local_ips`]; fixed in tests).
     local_ips: fn() -> Vec<std::net::IpAddr>,
+    /// Network › Remote agents; off leaves only loopback in `binds`.
+    pub(crate) remote: crate::net_addrs::RemoteAgents,
 }
 
 /// How long [`Pairing::reach`] trusts its last interface check.
@@ -330,10 +332,16 @@ pub(crate) struct Reach {
     pub tailnet: bool,
     /// The other IP family's tailnet bind: some clients route only one.
     pub other: Option<SocketAddr>,
+    /// Network › Remote agents is off: only this PC can connect.
+    pub remote_off: bool,
     /// Windows Firewall's verdict for the tailnet address; `None` while it
     /// is being checked.
     pub firewall: Option<crate::firewall::TailnetInbound>,
 }
+
+/// The open card's line while Network › Remote agents is off.
+pub(crate) const REMOTE_OFF: &str =
+    "Remote agents is off: turn it on in Network to pair from another machine";
 
 /// The card's warning, only when Windows Firewall blocks the tailnet address.
 fn firewall_warning(firewall: Option<&crate::firewall::TailnetInbound>) -> Option<String> {
@@ -358,6 +366,7 @@ impl Pairing {
         agents: Arc<AgentStore>,
         card: SystemCardHandle,
         grpc_port: u16,
+        remote: crate::net_addrs::RemoteAgents,
     ) -> Self {
         let binds: Arc<Mutex<Vec<SocketAddr>>> = Arc::default();
         Self {
@@ -368,6 +377,7 @@ impl Pairing {
             clock,
             firewall: Arc::new(crate::firewall::FirewallProbe::system(
                 Arc::clone(&binds),
+                remote.clone(),
                 vec![grpc_port],
             )),
             binds,
@@ -376,6 +386,7 @@ impl Pairing {
             probing: Default::default(),
             endpoint_seen: Mutex::default(),
             local_ips: crate::net_addrs::local_ips,
+            remote,
         }
     }
 
@@ -388,13 +399,19 @@ impl Pairing {
         Arc::clone(&self.firewall)
     }
 
-    pub(crate) fn system(agents: Arc<AgentStore>, card: SystemCardHandle, grpc_port: u16) -> Self {
+    pub(crate) fn system(
+        agents: Arc<AgentStore>,
+        card: SystemCardHandle,
+        grpc_port: u16,
+        remote: crate::net_addrs::RemoteAgents,
+    ) -> Self {
         Self::new(
             PairingState::system(),
             Arc::new(SystemPairClock),
             agents,
             card,
             grpc_port,
+            remote,
         )
     }
 
@@ -442,7 +459,7 @@ impl Pairing {
             title: "Pair an agent".to_owned(),
             code: issued.code.clone(),
             mcp_url: endpoint.map(|a| format!("http://{a}/mcp")),
-            warning: firewall_warning(known.as_ref()),
+            warning: self.warning(known.as_ref()),
             // Named local identity only, no discovery or lookup in the render loop.
             host: std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -541,7 +558,7 @@ impl Pairing {
             // Keep an in-flight warning for the same address. A new address
             // uses the same cached/background policy as initial presentation.
             if new.mcp_url != current.mcp_url || known.is_some() || !on_tailnet {
-                new.warning = firewall_warning(known.as_ref());
+                new.warning = self.warning(known.as_ref());
             }
             if new == *current {
                 return None;
@@ -552,6 +569,14 @@ impl Pairing {
         drop(state);
         if let Some(card) = refreshed {
             self.warn_in_background(card, issued.expires_at, on_tailnet, known.is_none());
+        }
+    }
+
+    /// Remote agents off, else a blocking firewall.
+    fn warning(&self, firewall: Option<&crate::firewall::TailnetInbound>) -> Option<String> {
+        match self.remote.is_on() {
+            true => firewall_warning(firewall),
+            false => Some(REMOTE_OFF.to_owned()),
         }
     }
 
@@ -680,6 +705,7 @@ impl Pairing {
             tailnet,
             other: binds.iter().copied().find(other).filter(|_| tailnet),
             firewall,
+            remote_off: !self.remote.is_on(),
         }
     }
 
@@ -1017,6 +1043,7 @@ pub(crate) mod tests {
             Arc::clone(&store),
             card.clone(),
             50051,
+            Default::default(),
         ));
         pairing.binds(&["127.0.0.1:9090".parse().unwrap()]);
         Rig {
@@ -1064,7 +1091,7 @@ pub(crate) mod tests {
             assert!(warned.contains(part), "{part}");
         }
         for quiet in [
-            TailnetInbound::Allowed,
+            TailnetInbound::Allowed { rule: None },
             TailnetInbound::NotApplicable,
             TailnetInbound::Unknown { error: "e".into() },
         ] {
@@ -1120,8 +1147,9 @@ pub(crate) mod tests {
         }
         let mut rig = rig();
         // A cached verdict uses the same warning assembly as a background one.
-        Arc::get_mut(&mut rig.pairing).unwrap().firewall =
-            Arc::new(FirewallProbe::new(|| TailnetInbound::Allowed));
+        Arc::get_mut(&mut rig.pairing).unwrap().firewall = Arc::new(FirewallProbe::new(|| {
+            TailnetInbound::Allowed { rule: None }
+        }));
         rig.pairing.firewall.current();
         rig.pairing.open();
         let original_deadline = rig.card.frame_state(rig.clock.wall_us()).wake_at_wall_us;
@@ -1230,7 +1258,7 @@ pub(crate) mod tests {
         let mut rig = rig();
         Arc::get_mut(&mut rig.pairing).unwrap().firewall =
             Arc::new(crate::firewall::FirewallProbe::new(|| {
-                crate::firewall::TailnetInbound::Allowed
+                crate::firewall::TailnetInbound::Allowed { rule: None }
             }));
         rig.pairing.refresh_open_system_card();
         assert_eq!(rig.wakes.load(Ordering::SeqCst), 0, "closed stays closed");
@@ -1319,6 +1347,19 @@ pub(crate) mod tests {
             "222222",
             "refresh consumes no generator draw"
         );
+    }
+
+    /// Remote agents off refreshes an open card to say so; on clears it.
+    #[test]
+    fn remote_agents_off_refreshes_an_open_card() {
+        let rig = rig();
+        rig.pairing.open();
+        let says_off = |rig: &Rig| card_lines(rig).unwrap().1.iter().any(|l| l == REMOTE_OFF);
+        for on in [false, true] {
+            rig.pairing.remote.set(on);
+            rig.pairing.refresh_open_system_card();
+            assert_eq!(says_off(&rig), !on);
+        }
     }
 
     #[test]

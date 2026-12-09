@@ -125,7 +125,14 @@ clears when the code expires. The code is on screen, so an agent holding an
 The HUD listens on loopback and on each Tailscale address of the machine
 (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), on the MCP/pairing port (9090) and the
 gRPC port (50051). It never binds a wildcard address. Agents on other tailnet
-machines reach it only if Windows Firewall lets inbound TCP to those ports in.
+machines reach it only while Network › Remote agents is on (the default;
+`[runtime] remote_agents = false` saves it off) and Windows Firewall lets
+inbound TCP to those ports in. Remote agents off closes the tailnet listeners
+and connections at once, so a tailnet client gets connection refused while
+loopback agents keep working; it changes no firewall rule. Tailscale's own
+`Tailscale-In` rule admits every program on the tailnet, so `--disallow-remote`
+alone does not stop tailnet agents when that rule exists: switch Remote agents
+off instead.
 Both transports keep following Windows address-change notifications after startup,
 including a second Tailscale address family appearing later. Failed Tailscale
 binds (including after restart/update handoff) retry every 10 seconds for the
@@ -141,10 +148,10 @@ and when `/admin/status` is requested, never per frame, and reports
 
 | State | Meaning |
 |---|---|
-| `allowed` | an enabled inbound allow rule covers `tze_hud.exe` or its ports for the tailnet, or the firewall is off for the active profile |
+| `allowed` | an enabled inbound allow rule covers `tze_hud.exe` or its ports for the tailnet (`rule` names the first in port order), or the firewall is off or defaults to allow for the active profile (`rule: null`); rules scoped to a UWP package or a Windows service never count |
 | `blocked` | an enabled inbound block rule matches (`reason: block_rule`, `rule` names it), or no allow rule exists and the default inbound action is Block (`no_allow_rule`) |
 | `unknown` | the policy could not be read (`error`), for example a third-party firewall |
-| `not_applicable` | no Tailscale address is bound, or not Windows |
+| `not_applicable` | Remote agents is off, this PC has no Tailscale address, or not Windows |
 
 When `blocked`, the pairing card adds the same `--allow-remote` hint as
 `/admin/status`. The diagnostic is a policy classification, not a connection
@@ -251,7 +258,7 @@ the MCP port with its PSK as the bearer:
 
 | Request | Response |
 |---|---|
-| `GET /admin/status` | JSON: `version`, `sha`, `channel`, `pid`, `uptime_s`, `binds`, `tailnet_inbound` (`state`: `allowed`, `blocked`, `unknown` or `not_applicable`; when `blocked`, also `reason` (`block_rule` or `no_allow_rule`), `rule` (the blocking rule's name, or `null`) and `fix`; `unknown` carries `error`; cached for 5 s), `agents` (`id`, `admin`), `safe_mode`, `safe_mode_hotkey` (`chord`, `registered`, `error`; `null` when no hotkey is active (non-Windows, or no network runtime); `registered: null` means registration is still pending; `registered: false` means another program owns the chord and there is no human override, also shown in the startup banner and logged at error level), `frames_presented`, `cpu_pct_2s` (sampled over 2 s, so the call takes about 2 s), `cpu_pct_avg` (percent of one core), `last_update` (null until an update outcome is recorded), `last_restart` (`null`, or `{ok, pid, error}` for the last restart that did not hand over), `config_reload` (`null`, or `{ok, error?, at_ms}` for the last `[design_tokens]` edit to the config file that changed the tokens or was refused; such edits apply without a restart) |
+| `GET /admin/status` | JSON: `version`, `sha`, `channel`, `pid`, `uptime_s`, `binds`, `remote_agents` (Network › Remote agents; when `false`, `binds` lists only loopback and `tailnet_inbound` is `not_applicable`), `tailnet_inbound` (`state`: `allowed`, `blocked`, `unknown` or `not_applicable`; when `blocked`, also `reason` (`block_rule` or `no_allow_rule`), `rule` (the blocking rule's name, or `null`) and `fix`; `allowed` carries `rule` (the first admitting rule in port order, or `null` when the firewall does not filter); `unknown` carries `error`; rules scoped to a UWP package or a Windows service never count; cached for 5 s), `agents` (`id`, `admin`), `safe_mode`, `safe_mode_hotkey` (`chord`, `registered`, `error`; `null` when no hotkey is active (non-Windows, or no network runtime); `registered: null` means registration is still pending; `registered: false` means another program owns the chord and there is no human override, also shown in the startup banner and logged at error level), `frames_presented`, `cpu_pct_2s` (sampled over 2 s, so the call takes about 2 s), `cpu_pct_avg` (percent of one core), `last_update` (null until an update outcome is recorded), `last_restart` (`null`, or `{ok, pid, error}` for the last restart that did not hand over), `config_reload` (`null`, or `{ok, error?, at_ms}` for the last `[design_tokens]` edit to the config file that changed the tokens or was refused; such edits apply without a restart) |
 | `GET /admin/logs?tail=N` | `text/plain`, the last N lines (default 100, max 2000) across the rotation |
 | `GET /admin/screenshot` | `image/png` of the HUD's own frame at the window size (what the compositor draws, not an OS capture); rendered once per request, so idle cost is unchanged. One at a time (429), 503 if the compositor does not answer within 3 s |
 | `POST /admin/restart` | 202 `{"restarting":true}`, then the HUD relaunches itself (see below). POST only; the request body is ignored. 429 `BUSY` while one is in progress |

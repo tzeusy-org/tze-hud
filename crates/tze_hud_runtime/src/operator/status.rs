@@ -597,6 +597,7 @@ impl StatusSource {
             "pid": std::process::id(),
             "uptime_s": uptime.as_secs(),
             "binds": binds,
+            "remote_agents": self.pairing.as_ref().is_none_or(|p| p.remote.is_on()),
             // Whether Windows Firewall lets remote agents reach the tailnet bind.
             "tailnet_inbound": tailnet_inbound.to_json(),
             "agents": agents,

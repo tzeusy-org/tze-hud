@@ -50,6 +50,8 @@ pub(crate) struct Rule {
     pub local_ports: Option<String>,
     /// Comma list of addresses, CIDRs and ranges; empty or `*` means any.
     pub remote_addresses: String,
+    /// Limited to a UWP package or a Windows service, so never tze_hud.
+    pub scoped: bool,
 }
 
 /// The firewall policy state that matters for inbound decisions.
@@ -66,7 +68,11 @@ pub(crate) struct FirewallSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TailnetInbound {
-    Allowed,
+    /// `rule` is the first admitting rule in port order; `None` when the
+    /// firewall does not filter (off, or inbound defaults to allow).
+    Allowed {
+        rule: Option<String>,
+    },
     Blocked {
         reason: BlockReason,
         rule: Option<String>,
@@ -91,7 +97,7 @@ impl TailnetInbound {
     /// The `tailnet_inbound` object of `/admin/status`.
     pub(crate) fn to_json(&self) -> Value {
         match self {
-            Self::Allowed => json!({"state": "allowed"}),
+            Self::Allowed { rule } => json!({"state": "allowed", "rule": rule}),
             Self::NotApplicable => json!({"state": "not_applicable"}),
             Self::Unknown { error } => json!({"state": "unknown", "error": error}),
             Self::Blocked { reason, rule } => json!({
@@ -110,7 +116,8 @@ impl TailnetInbound {
 /// Classify tailnet inbound reachability for this program and its ports.
 ///
 /// Windows rule precedence: a matching block rule wins over any allow rule.
-/// Only rules on a profile that is both active and enabled count. `tailnet_bound`
+/// Only rules on a profile that is both active and enabled count; package- and
+/// service-scoped rules never apply to tze_hud. `tailnet_bound`
 /// false (nothing listens on a tailnet address) is `NotApplicable`; a failed
 /// snapshot read is `Unknown`.
 pub(crate) fn decide(
@@ -132,10 +139,10 @@ pub(crate) fn decide(
     };
     let active = snap.current & snap.enabled;
     if active == 0 {
-        return TailnetInbound::Allowed;
+        return TailnetInbound::Allowed { rule: None };
     }
     let exe = normalize_path(&exe.to_string_lossy());
-    let applicable = |r: &&Rule| r.enabled && r.inbound && r.profiles & active != 0;
+    let applicable = |r: &&Rule| r.enabled && r.inbound && !r.scoped && r.profiles & active != 0;
     let proto_ok = |r: &Rule| r.protocol == PROTO_TCP || r.protocol == PROTO_ANY;
     let app_ok = |r: &Rule| {
         r.application
@@ -164,15 +171,18 @@ pub(crate) fn decide(
             .clone()
             .filter(|r| r.allow && app_ok(r) && remote_hits(&r.remote_addresses, true))
     };
-    let covered = if ports.is_empty() {
-        allows().next().is_some()
+    let admitting: Option<Vec<&Rule>> = if ports.is_empty() {
+        allows().next().map(|r| vec![r])
     } else {
         ports
             .iter()
-            .all(|p| allows().any(|r| port_in(r.local_ports.as_deref().unwrap_or("*"), *p)))
+            .map(|p| allows().find(|r| port_in(r.local_ports.as_deref().unwrap_or("*"), *p)))
+            .collect()
     };
-    if covered {
-        return TailnetInbound::Allowed;
+    if let Some(first) = admitting.as_ref().and_then(|rules| rules.first()) {
+        return TailnetInbound::Allowed {
+            rule: Some(first.name.clone()),
+        };
     }
     if snap.default_block & active != 0 {
         return TailnetInbound::Blocked {
@@ -180,7 +190,7 @@ pub(crate) fn decide(
             rule: None,
         };
     }
-    TailnetInbound::Allowed
+    TailnetInbound::Allowed { rule: None }
 }
 
 /// Expand `%VAR%` references (rule paths such as `%ProgramFiles%\\x.exe`);
@@ -213,14 +223,16 @@ fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// Ports to check: those of the tailnet binds plus `extra`, minus 0 (a
-/// disabled listener) and duplicates.
-fn probe_ports(tailnet: &[SocketAddr], extra: &[u16]) -> Vec<u16> {
-    let mut ports: Vec<u16> = tailnet
-        .iter()
-        .map(SocketAddr::port)
-        .chain(extra.iter().copied())
-        .collect();
+/// The MCP port once this host has a Tailscale address, whether or not the
+/// tailnet listeners have rebound yet (binds lag a switch to on).
+fn probe_target(binds: &[SocketAddr], ips: &[IpAddr]) -> Option<u16> {
+    let up = !crate::net_addrs::tailnet_addrs(ips).is_empty();
+    binds.first().map(SocketAddr::port).filter(|_| up)
+}
+
+/// Ports to check: `mcp` and `extra`, without 0 (disabled) or duplicates.
+fn probe_ports(mcp: u16, extra: &[u16]) -> Vec<u16> {
+    let mut ports: Vec<u16> = std::iter::once(mcp).chain(extra.iter().copied()).collect();
     ports.retain(|p| *p != 0);
     ports.sort_unstable();
     ports.dedup();
@@ -329,6 +341,8 @@ fn remote_hits(spec: &str, cover: bool) -> bool {
 pub(crate) struct FirewallProbe {
     eval: Box<dyn Fn() -> TailnetInbound + Send + Sync>,
     cache: Mutex<Option<(Instant, TailnetInbound)>>,
+    /// Bumped by [`Self::forget`]: an evaluation it overlapped is not cached.
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 impl FirewallProbe {
@@ -336,26 +350,31 @@ impl FirewallProbe {
         Self {
             eval: Box::new(eval),
             cache: Mutex::new(None),
+            epoch: Default::default(),
         }
     }
 
-    /// The real probe: tailnet addresses come from `binds` at evaluation time,
-    /// `extra_ports` (e.g. the gRPC port) are checked alongside their ports.
-    pub(crate) fn system(binds: Arc<Mutex<Vec<SocketAddr>>>, extra_ports: Vec<u16>) -> Self {
+    /// The real probe for the MCP port in `binds`, with `extra_ports` (e.g.
+    /// the gRPC port) checked alongside; see [`probe_target`].
+    pub(crate) fn system(
+        binds: Arc<Mutex<Vec<SocketAddr>>>,
+        remote: crate::net_addrs::RemoteAgents,
+        extra_ports: Vec<u16>,
+    ) -> Self {
         Self::new(move || {
-            let tailnet: Vec<SocketAddr> = binds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|a| !crate::net_addrs::tailnet_addrs(&[a.ip()]).is_empty())
-                .collect();
-            if !cfg!(target_os = "windows") || tailnet.is_empty() {
+            let binds = binds.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let on = cfg!(target_os = "windows") && remote.is_on();
+            let target = || probe_target(&binds, &crate::net_addrs::local_ips());
+            let Some(mcp) = on.then(target).flatten() else {
                 return TailnetInbound::NotApplicable;
-            }
-            let ports = probe_ports(&tailnet, &extra_ports);
+            };
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tze_hud.exe"));
-            decide(true, &read_snapshot(), &exe, &ports)
+            decide(
+                true,
+                &read_snapshot(),
+                &exe,
+                &probe_ports(mcp, &extra_ports),
+            )
         })
     }
 
@@ -375,6 +394,7 @@ impl FirewallProbe {
     /// Drop the cached answer, so the next check reads the firewall again
     /// (after the HUD changed its rules).
     pub(crate) fn forget(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -395,8 +415,12 @@ impl FirewallProbe {
         if let Some(v) = self.cached_with_clock(&now) {
             return v;
         }
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
         let v = (self.eval)();
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now(), v.clone()));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) == epoch {
+            *cache = Some((now(), v.clone()));
+        }
         v
     }
 }
@@ -431,6 +455,8 @@ mod diagnostic {
         fn protocol(&self) -> Result<i32, String>;
         fn local_ports(&self) -> Result<String, String>;
         fn remote_addresses(&self) -> Result<String, String>;
+        fn service_name(&self) -> Result<String, String>;
+        fn package_id(&self) -> Result<String, String>;
     }
 
     pub(super) fn snapshot<R: RuleReader>(
@@ -456,6 +482,10 @@ mod diagnostic {
                 protocol,
                 local_ports,
                 remote_addresses: rule.remote_addresses()?,
+                scoped: {
+                    let (service, package) = (rule.service_name()?, rule.package_id()?);
+                    !service.is_empty() || !package.is_empty()
+                },
             });
         }
         Ok(snapshot)
@@ -492,7 +522,7 @@ mod diagnostic {
 mod win {
     use super::{FirewallSnapshot, PROFILE_DOMAIN, PROFILE_PRIVATE, PROFILE_PUBLIC, diagnostic};
     use windows::Win32::NetworkManagement::WindowsFirewall::{
-        INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_PROFILE_TYPE2,
+        INetFwPolicy2, INetFwRule3, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_PROFILE_TYPE2,
         NET_FW_RULE_DIR_IN, NetFwPolicy2,
     };
     use windows::Win32::System::Com::{
@@ -564,7 +594,7 @@ mod win {
         })
     }
 
-    unsafe fn rule_of(v: &VARIANT) -> Result<INetFwRule, String> {
+    unsafe fn rule_of(v: &VARIANT) -> Result<INetFwRule3, String> {
         let raw = v.as_raw();
         // SAFETY: the union member is read only after checking `vt`; the pointer
         // is borrowed from the VARIANT, which outlives this call.
@@ -582,7 +612,7 @@ mod win {
     }
 
     // SAFETY: each getter reads a live, owned COM rule on the reader thread.
-    impl diagnostic::RuleReader for INetFwRule {
+    impl diagnostic::RuleReader for INetFwRule3 {
         fn name(&self) -> Result<String, String> {
             unsafe { self.Name() }
                 .map(|s| s.to_string())
@@ -626,6 +656,16 @@ mod win {
                 .map(|s| s.to_string())
                 .map_err(|e| failure("RemoteAddresses", e))
         }
+        fn service_name(&self) -> Result<String, String> {
+            unsafe { self.ServiceName() }
+                .map(|s| s.to_string())
+                .map_err(|e| failure("ServiceName", e))
+        }
+        fn package_id(&self) -> Result<String, String> {
+            unsafe { self.LocalAppPackageId() }
+                .map(|s| s.to_string())
+                .map_err(|e| failure("LocalAppPackageId", e))
+        }
     }
 }
 
@@ -649,6 +689,13 @@ mod tests {
             protocol: PROTO_ANY,
             local_ports: None,
             remote_addresses: "*".into(),
+            scoped: false,
+        }
+    }
+
+    fn allowed(rule: Option<&str>) -> TailnetInbound {
+        TailnetInbound::Allowed {
+            rule: rule.map(Into::into),
         }
     }
 
@@ -697,14 +744,14 @@ mod tests {
     fn program_allow_rule_allows_case_insensitively() {
         assert_eq!(
             run(snap(vec![program(rule("exe", true))])),
-            TailnetInbound::Allowed
+            allowed(Some("exe"))
         );
     }
 
     #[test]
     fn port_allow_rule_allows_only_when_all_our_ports_are_covered() {
         let all = ports(rule("ports", true), "9090,50000-50100");
-        assert_eq!(run(snap(vec![all])), TailnetInbound::Allowed);
+        assert_eq!(run(snap(vec![all])), allowed(Some("ports")));
         let some = ports(rule("one-port", true), "9090");
         assert!(run(snap(vec![some])).is_blocked());
     }
@@ -716,7 +763,7 @@ mod tests {
         assert!(run(snap(vec![lan])).is_blocked());
         let mut tail = program(rule("tailnet", true));
         tail.remote_addresses = "100.64.0.0/255.192.0.0".into();
-        assert_eq!(run(snap(vec![tail])), TailnetInbound::Allowed);
+        assert_eq!(run(snap(vec![tail])), allowed(Some("tailnet")));
         let mut narrow = program(rule("one-peer", true));
         narrow.remote_addresses = "100.100.1.1".into();
         assert!(run(snap(vec![narrow])).is_blocked());
@@ -733,14 +780,14 @@ mod tests {
         );
         let mut open = snap(vec![]);
         open.default_block = 0;
-        assert_eq!(run(open), TailnetInbound::Allowed);
+        assert_eq!(run(open), allowed(None));
     }
 
     #[test]
     fn disabled_firewall_allows_even_with_a_block_rule() {
         let mut s = snap(vec![program(rule("deny-exe", false))]);
         s.enabled = 0;
-        assert_eq!(run(s), TailnetInbound::Allowed);
+        assert_eq!(run(s), allowed(None));
     }
 
     #[test]
@@ -773,9 +820,30 @@ mod tests {
             ports(rule("mcp", true), "9090"),
             ports(rule("grpc", true), "50051"),
         ];
-        assert_eq!(run(snap(split)), TailnetInbound::Allowed);
+        assert_eq!(run(snap(split)), allowed(Some("mcp")));
         // Both ports must be covered by some rule.
         assert!(run(snap(vec![ports(rule("mcp", true), "9090")])).is_blocked());
+    }
+
+    #[test]
+    fn package_and_service_scoped_rules_never_apply() {
+        let scoped = |mut r: Rule| {
+            r.scoped = true;
+            r
+        };
+        // UWP package and `*` service allow rules with no program do not cover us.
+        let uwp = scoped(rule("Teams", true));
+        let service = scoped(ports(rule("svc", true), "9090,50051"));
+        assert!(run(snap(vec![uwp.clone(), service])).is_blocked());
+        // Nor does a scoped block rule stop a program rule; the admitting rule
+        // is the first one in port order.
+        let s = snap(vec![
+            scoped(rule("deny-pkg", false)),
+            uwp,
+            ports(rule("grpc", true), "50051"),
+            ports(rule("both", true), "9090,50051"),
+        ]);
+        assert_eq!(run(s), allowed(Some("both")));
     }
 
     #[test]
@@ -789,10 +857,20 @@ mod tests {
         assert_eq!(expand_env(r"%Nope%\x", &lookup), r"%Nope%\x");
     }
 
+    /// Just switched on, only loopback is bound yet: the probe still checks
+    /// the MCP port once this host has a Tailscale address.
     #[test]
-    fn probe_ports_are_the_bound_ones_without_zero_or_duplicates() {
-        let binds: Vec<SocketAddr> = vec!["100.100.1.2:9290".parse().unwrap()];
-        assert_eq!(probe_ports(&binds, &[50051, 0, 9290]), vec![9290, 50051]);
+    fn probe_targets_the_mcp_port_before_the_tailnet_rebind() {
+        let loopback: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        let tailscale = ["100.100.1.2".parse().unwrap()];
+        assert_eq!(probe_target(&[loopback], &tailscale), Some(9090));
+        assert_eq!(probe_target(&[loopback], &[loopback.ip()]), None);
+        assert_eq!(probe_target(&[], &tailscale), None);
+    }
+
+    #[test]
+    fn probe_ports_drop_zero_and_duplicates() {
+        assert_eq!(probe_ports(9290, &[50051, 0, 9290]), vec![9290, 50051]);
     }
 
     #[test]
@@ -851,6 +929,16 @@ mod tests {
             }
             fn remote_addresses(&self) -> Result<String, String> {
                 self.get("RemoteAddresses", self.rule.remote_addresses.clone())
+            }
+            fn service_name(&self) -> Result<String, String> {
+                let service = self.rule.name.strip_prefix("svc:").unwrap_or_default();
+                self.get("ServiceName", service.into())
+            }
+            fn package_id(&self) -> Result<String, String> {
+                self.get(
+                    "LocalAppPackageId",
+                    if self.rule.scoped { "pkg" } else { "" }.into(),
+                )
             }
         }
         let reading = |rule, failure| Reading { rule, failure };
@@ -954,6 +1042,8 @@ mod tests {
                 "Protocol",
                 "LocalPorts",
                 "RemoteAddresses",
+                "ServiceName",
+                "LocalAppPackageId",
             ] {
                 unknown(assemble(prefix.clone(), &mut || {
                     diagnostic::next(0, 1, || {
@@ -985,6 +1075,16 @@ mod tests {
                 }
             }
         }
+
+        // Any service (`*` too) or a package scopes the rule Windows returns.
+        for (name, package) in [("svc:*", false), ("svc:Dnscache", false), ("Teams", true)] {
+            let mut candidate = ports(rule(name, true), "9090,50051");
+            candidate.scoped = package;
+            let read = || Ok(reading(candidate.clone(), None));
+            let result = assemble(vec![], &mut || diagnostic::next(0, 1, read));
+            assert!(result.as_ref().is_ok_and(|s| s.rules[0].scoped), "{name}");
+            assert!(verdict(result).is_blocked(), "{name}");
+        }
     }
 
     #[test]
@@ -995,11 +1095,30 @@ mod tests {
         );
     }
 
+    /// A switch forgets the verdict while a read is in flight: that read's
+    /// answer is not cached, so it cannot outlive the switch.
+    #[test]
+    fn forget_discards_an_overlapping_read() {
+        let probe = Arc::new(std::sync::OnceLock::<Arc<FirewallProbe>>::new());
+        let this = Arc::clone(&probe);
+        let read = Arc::new(FirewallProbe::new(move || {
+            this.get().unwrap().forget();
+            allowed(None)
+        }));
+        probe.set(Arc::clone(&read)).ok().unwrap();
+        assert_eq!(read.current(), allowed(None));
+        assert_eq!(read.last(), None);
+    }
+
     #[test]
     fn json_shape_and_probe_caching() {
         assert_eq!(
-            TailnetInbound::Allowed.to_json(),
-            json!({"state": "allowed"})
+            allowed(None).to_json(),
+            json!({"state": "allowed", "rule": null})
+        );
+        assert_eq!(
+            allowed(Some("Tailscale-In")).to_json()["rule"],
+            "Tailscale-In"
         );
         let j = blocked_by("deny-exe").to_json();
         assert_eq!(j["state"], "blocked");
@@ -1016,7 +1135,7 @@ mod tests {
                 // A slow evaluation must get a full TTL after it completes.
                 *eval_clock.lock().unwrap() += Duration::from_millis(2_000);
             }
-            TailnetInbound::Allowed
+            allowed(None)
         });
         let now = || *clock.lock().unwrap();
         let started = now();
@@ -1026,8 +1145,8 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         *clock.lock().unwrap() = started + Duration::from_millis(4_999);
-        assert_eq!(probe.cached_with_clock(now), Some(TailnetInbound::Allowed));
-        assert_eq!(probe.current_with_clock(now), TailnetInbound::Allowed);
+        assert_eq!(probe.cached_with_clock(now), Some(allowed(None)));
+        assert_eq!(probe.current_with_clock(now), allowed(None));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         for elapsed_ms in [5_000, 5_001] {
             *clock.lock().unwrap() = started + Duration::from_millis(elapsed_ms);
@@ -1035,15 +1154,15 @@ mod tests {
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        assert_eq!(probe.current_with_clock(now), TailnetInbound::Allowed);
+        assert_eq!(probe.current_with_clock(now), allowed(None));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         let completed = now();
-        assert_eq!(probe.cached_with_clock(now), Some(TailnetInbound::Allowed));
+        assert_eq!(probe.cached_with_clock(now), Some(allowed(None)));
         *clock.lock().unwrap() = completed + Duration::from_millis(4_999);
-        assert_eq!(probe.cached_with_clock(now), Some(TailnetInbound::Allowed));
+        assert_eq!(probe.cached_with_clock(now), Some(allowed(None)));
         assert_eq!(
             probe.current_with_clock(now).to_json(),
-            json!({"state": "allowed"})
+            json!({"state": "allowed", "rule": null})
         );
         for elapsed_ms in [5_000, 5_001] {
             *clock.lock().unwrap() = completed + Duration::from_millis(elapsed_ms);
@@ -1057,7 +1176,7 @@ mod tests {
     fn system_probe_off_windows_is_not_applicable() {
         let binds = Arc::new(Mutex::new(vec!["100.100.1.2:9090".parse().unwrap()]));
         assert_eq!(
-            FirewallProbe::system(binds, vec![]).current(),
+            FirewallProbe::system(binds, Default::default(), vec![]).current(),
             TailnetInbound::NotApplicable
         );
     }

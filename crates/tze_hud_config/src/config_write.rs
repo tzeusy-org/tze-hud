@@ -341,6 +341,7 @@ pub enum RuntimeUpdate {
     QuestionPlacement(Option<String>),
     DebugZones(Option<bool>),
     ExcludeFromCapture(Option<bool>),
+    RemoteAgents(Option<bool>),
     Hotkey(ChordRole, Option<String>),
 }
 
@@ -356,6 +357,7 @@ impl RuntimeUpdate {
             Self::QuestionPlacement(_) => "question_placement",
             Self::DebugZones(_) => "debug_zones",
             Self::ExcludeFromCapture(_) => "exclude_from_capture",
+            Self::RemoteAgents(_) => "remote_agents",
             Self::Hotkey(role, _) => role.config_key(),
         }
     }
@@ -367,7 +369,9 @@ impl RuntimeUpdate {
             Self::LogLevel(v) | Self::QuestionPlacement(v) | Self::Hotkey(_, v) => {
                 v.as_deref().map(Value::from)
             }
-            Self::DebugZones(v) | Self::ExcludeFromCapture(v) => v.map(Value::from),
+            Self::DebugZones(v) | Self::ExcludeFromCapture(v) | Self::RemoteAgents(v) => {
+                v.map(Value::from)
+            }
         }
     }
 }

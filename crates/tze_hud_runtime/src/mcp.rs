@@ -33,6 +33,7 @@ use tze_hud_mcp::{McpConfig, McpServer};
 use tze_hud_scene::config::SharedAgents;
 use tze_hud_scene::graph::SceneGraph;
 
+use crate::net_addrs::{Cut, cut_off};
 use crate::operator::status::StatusSource;
 use crate::threads::ShutdownToken;
 
@@ -324,6 +325,7 @@ async fn start_mcp_http_server_inner(
             Some(pairing) => pairing.firewall(),
             None => Arc::new(crate::firewall::FirewallProbe::system(
                 Arc::clone(&binds),
+                Default::default(),
                 Vec::new(),
             )),
         },
@@ -332,6 +334,9 @@ async fn start_mcp_http_server_inner(
     });
 
     let mut loops = Vec::with_capacity(listeners.len() + 1);
+    // Tailnet listeners (all but loopback) end with Remote agents' session.
+    let session = tokio::sync::watch::channel(()).0;
+    let cut = |i: usize| (i > 0 && config.late_tailnet_port.is_some()).then(|| session.subscribe());
     if let Some(gate) = config.bind_gate.clone() {
         loops.push(tokio::spawn(run_deferred_listeners(
             gate,
@@ -344,24 +349,31 @@ async fn start_mcp_http_server_inner(
             tailnet_fixture.take(),
         )));
     }
-    for (listener, addr) in listeners.into_iter().zip(local_addrs.iter().copied()) {
+    for (i, (listener, addr)) in listeners
+        .into_iter()
+        .zip(local_addrs.iter().copied())
+        .enumerate()
+    {
         loops.push(tokio::spawn(run_accept_loop(
             listener,
             Arc::clone(&server),
             Arc::clone(&admin),
             shutdown.clone(),
             addr,
+            cut(i),
         )));
     }
 
     if config.bind_gate.is_none()
         && let Some(port) = config.late_tailnet_port
     {
+        let tailnet = local_addrs.get(1..).unwrap_or_default().to_vec();
         loops.push(spawn_tailnet_watcher(
             port,
             server,
             admin,
             shutdown,
+            (session, tailnet),
             #[cfg(test)]
             tailnet_fixture,
         ));
@@ -378,26 +390,30 @@ async fn start_mcp_http_server_inner(
 
 /// Every successful bind shares the status/pairing list. Seed the manager
 /// from that list after eager or deferred startup to avoid duplicate listeners.
+/// Remote agents off ends `startup`'s session and drops its addresses.
 fn spawn_tailnet_watcher(
     port: u16,
     server: Arc<McpServer>,
     admin: Arc<StatusSource>,
     shutdown: ShutdownToken,
+    startup: (tokio::sync::watch::Sender<()>, Vec<SocketAddr>),
     #[cfg(test)] fixture: Option<crate::net_addrs::TailnetFixture>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         #[cfg(test)]
         let injected = fixture.as_ref().map(|fixture| fixture.bind.clone());
-        let bound = admin
-            .binds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|a| a.ip())
-            .collect();
-        let watcher = crate::net_addrs::watch_for_tailnet(
-            bound,
-            |ip| {
+        let binds = || admin.binds.lock().unwrap_or_else(|e| e.into_inner());
+        let switched = || {
+            if let Some(pairing) = &admin.pairing {
+                pairing.refresh_open_system_card();
+            }
+        };
+        let remote = admin.pairing.as_ref().map(|p| p.remote.clone());
+        let watcher = crate::net_addrs::serve_tailnet(
+            remote.unwrap_or_default(),
+            startup,
+            || binds().iter().map(|a| a.ip()).collect(),
+            |ip, cut| {
                 let addr = SocketAddr::new(ip, port);
                 match crate::net_addrs::bind_listener(
                     addr,
@@ -411,28 +427,28 @@ fn spawn_tailnet_watcher(
                             .local_addr()
                             .expect("bound listener has an address");
                         tracing::info!(addr = %local, "MCP HTTP listener bound (address change/retry)");
-                        admin
-                            .binds
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(local);
-                        if let Some(pairing) = &admin.pairing {
-                            pairing.refresh_open_system_card();
-                        }
+                        binds().push(local);
+                        switched();
                         tokio::spawn(run_accept_loop(
                             listener,
                             Arc::clone(&server),
                             Arc::clone(&admin),
                             shutdown.clone(),
                             local,
+                            Some(cut.clone()),
                         ));
-                        true
+                        Some(local)
                     }
                     Err(e) => {
                         tracing::warn!(addr = %addr, error = %e, "MCP HTTP: failed to bind Tailscale address");
-                        false
+                        None
                     }
                 }
+            },
+            |cut| {
+                tracing::info!(addrs = ?cut, "MCP HTTP: Remote agents off, tailnet listeners closed");
+                binds().retain(|a| !cut.contains(a));
+                switched();
             },
             #[cfg(test)]
             fixture,
@@ -462,6 +478,7 @@ async fn run_deferred_listeners(
         return;
     }
     let mut loops = Vec::new();
+    let (session, mut tailnet) = (tokio::sync::watch::channel(()).0, Vec::new());
     for (i, addr) in addrs.iter().enumerate() {
         let bound = retry_bind(BIND_RETRY, || {
             let l = std::net::TcpListener::bind(addr)?;
@@ -481,12 +498,15 @@ async fn run_deferred_listeners(
                 if let Some(pairing) = &admin.pairing {
                     pairing.refresh_open_system_card();
                 }
+                let cut = (i > 0 && late_tailnet_port.is_some()).then(|| session.subscribe());
+                tailnet.extend(cut.as_ref().map(|_| local));
                 loops.push(tokio::spawn(run_accept_loop(
                     listener,
                     Arc::clone(&server),
                     Arc::clone(&admin),
                     shutdown.clone(),
                     local,
+                    cut,
                 )));
             }
             Err(e) if i == 0 => {
@@ -502,6 +522,7 @@ async fn run_deferred_listeners(
             server,
             admin,
             shutdown,
+            (session, tailnet),
             #[cfg(test)]
             tailnet_fixture,
         ));
@@ -520,16 +541,19 @@ async fn wait_shutdown(shutdown: &ShutdownToken) {
     }
 }
 
-/// Internal accept loop — runs until the shutdown token is triggered or the
-/// listener returns an unrecoverable error.
+/// Internal accept loop — runs until the shutdown token is triggered, `cut`
+/// ends (with its connections), or the listener returns an unrecoverable error.
 async fn run_accept_loop(
     listener: TcpListener,
     server: Arc<McpServer>,
     admin: Arc<StatusSource>,
     shutdown: ShutdownToken,
     local_addr: SocketAddr,
+    cut: Option<Cut>,
 ) {
     let mut shutdown_rx = shutdown.subscribe();
+    let ended = cut_off(cut.clone());
+    tokio::pin!(ended);
 
     tracing::info!(addr = %local_addr, "MCP HTTP accept loop started");
 
@@ -549,13 +573,18 @@ async fn run_accept_loop(
                 break;
             }
 
+            _ = &mut ended => {
+                tracing::info!(addr = %local_addr, "MCP HTTP: tailnet listener closed");
+                break;
+            }
+
             // Accept a new connection.
             accept_result = listener.accept() => {
                 match accept_result {
                     Ok((stream, peer)) => {
                         let srv = Arc::clone(&server);
                         let admin = Arc::clone(&admin);
-                        let connection = handle_connection(stream, peer, srv, admin);
+                        let connection = handle_connection(stream, peer, srv, admin, cut.clone());
                         if tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG) {
                             // One HTTP request per connection. The subscriber owns
                             // this process-local ID; it is not a JSON-RPC or agent ID.
@@ -591,6 +620,20 @@ async fn run_accept_loop(
 
 /// Handle a single HTTP connection: read request, route, write response.
 async fn handle_connection(
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    server: Arc<McpServer>,
+    admin: Arc<StatusSource>,
+    cut: Option<Cut>,
+) {
+    // A tailnet connection, waiting or not, ends with Remote agents.
+    tokio::select! {
+        _ = serve_connection(stream, peer, server, admin) => {}
+        _ = cut_off(cut) => tracing::debug!(peer = %peer, "MCP: Remote agents off, connection closed"),
+    }
+}
+
+async fn serve_connection(
     mut stream: tokio::net::TcpStream,
     peer: SocketAddr,
     server: Arc<McpServer>,
@@ -1472,6 +1515,7 @@ mod tests {
             "pid",
             "uptime_s",
             "binds",
+            "remote_agents",
             "tailnet_inbound",
             "agents",
             "safe_mode",
@@ -2359,6 +2403,108 @@ mod tests {
             code,
             "same code and monotonic deadline"
         );
+        shutdown.trigger(crate::threads::ShutdownReason::Clean);
+        handle.await.expect("task");
+    }
+
+    /// Network › Remote agents at the real listener seam: off at startup
+    /// binds no tailnet address and runs no watcher; on late-binds IPv4 and
+    /// IPv6; off ends a waiting tailnet connection and closes both listeners
+    /// within a second, while loopback serves and pairs loopback-only.
+    #[tokio::test]
+    async fn remote_agents_switch_cuts_and_rebinds_tailnet_listeners() {
+        use std::sync::atomic::Ordering::Release;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+        let second = std::time::Duration::from_secs(1);
+        let rig = crate::pairing::tests::rig();
+        rig.pairing.binds(&[]).lock().unwrap().clear();
+        let remote = rig.pairing.remote.clone();
+        remote.set(false);
+        let mut config = make_config(0, "root-psk");
+        (config.late_tailnet_port, config.pairing) = (Some(9090), Some(Arc::clone(&rig.pairing)));
+        config.agents = admin_source(std::env::temp_dir().join("no-log")).agents;
+        let (fixture, mut control) = crate::net_addrs::tailnet_fixture();
+        fixture.already_bound.lock().unwrap().clear();
+        control.fail.store(false, Release);
+        let shutdown = ShutdownToken::new();
+        let (handle, addrs) = start_mcp_http_server_inner(
+            make_scene(),
+            config,
+            shutdown.clone(),
+            None,
+            Default::default(),
+            Default::default(),
+            Arc::default(),
+            None,
+            Some(fixture),
+        )
+        .await
+        .unwrap();
+        let idle_while_off = async |control: &mut crate::net_addrs::TailnetControl| {
+            let both = vec![control.v4, control.v6];
+            control.addresses.send(both).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(control.attempts.try_recv().is_err(), "no watcher while off");
+            assert_eq!(*rig.pairing.binds(&[]).lock().unwrap(), addrs);
+        };
+        idle_while_off(&mut control).await;
+
+        remote.set(true);
+        let v4 = control.next_bound(control.v4).await;
+        let v6 = control.next_bound(control.v6).await;
+        let mut waiting = TcpStream::connect(v6).await.unwrap();
+        remote.set(false);
+        let ended = tokio::time::timeout(second, waiting.read(&mut [0u8; 1])).await;
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        drop(waiting);
+        let free = |a: SocketAddr| std::net::TcpListener::bind(a).is_ok();
+        tokio::time::timeout(second, async {
+            while !(free(v4) && free(v6)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listeners closed (not refusals, which Windows retries ~2 s) in 1 s");
+        assert!(TcpStream::connect(v4).await.is_err() && TcpStream::connect(v6).await.is_err());
+        let body = r#"{"jsonrpc":"2.0","method":"tools/list","params":{},"id":1}"#;
+        assert!(
+            http_post(addrs[0], body, Some("root-psk"))
+                .await
+                .contains("HTTP/1.1 200")
+        );
+        idle_while_off(&mut control).await;
+        let status = http_raw(
+            addrs[0],
+            "GET /admin/status?cpu=0 HTTP/1.1\r\nAuthorization: Bearer root-psk\r\n\r\n",
+        )
+        .await;
+        let status: serde_json::Value =
+            serde_json::from_str(status.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(status["remote_agents"], false, "{status}");
+        assert_eq!(status["tailnet_inbound"]["state"], "not_applicable");
+        rig.pairing.open();
+        let reach = rig.pairing.reach();
+        assert!(reach.remote_off && !reach.tailnet && reach.endpoint == addrs[0]);
+        let pair = format!(
+            r#"{{"agent":"remote-x","code":"{}"}}"#,
+            rig.pairing.code().unwrap().0
+        );
+        let paired = http_raw(
+            addrs[0],
+            &format!(
+                "POST /pair HTTP/1.1\r\nContent-Length: {}\r\n\r\n{pair}",
+                pair.len()
+            ),
+        )
+        .await;
+        assert!(
+            paired.contains(&format!("\"mcp\":\"http://{}/mcp\"", addrs[0])),
+            "{paired}"
+        );
+
+        remote.set(true);
+        control.next_bound(control.v4).await;
         shutdown.trigger(crate::threads::ShutdownReason::Clean);
         handle.await.expect("task");
     }

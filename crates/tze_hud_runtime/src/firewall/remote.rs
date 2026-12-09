@@ -8,7 +8,7 @@ mod windows;
 
 pub const CHILD_FLAG: &str = "--tze-hud-firewall-child";
 const VERSION: u32 = 1;
-const NAME: &str = "tze_hud (tailnet)";
+pub(crate) const NAME: &str = "tze_hud (tailnet)";
 const GROUP: &str = "tze_hud/firewall/v1";
 const TAILNET: &str = "100.64.0.0/10,fd7a:115c:a1e0::/48";
 const MAX_PAYLOAD: usize = 16_384;

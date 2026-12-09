@@ -381,6 +381,7 @@ impl HeadlessEventLoopHarness {
                 Arc::clone(&store),
                 state.system_card.clone(),
                 grpc_addr.port(),
+                Default::default(),
             ))
         });
         let render_wake = state.wake.render_notifier();
