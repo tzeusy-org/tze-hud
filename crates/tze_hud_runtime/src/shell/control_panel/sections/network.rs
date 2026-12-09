@@ -112,7 +112,7 @@ impl NetworkSection {
             Some(TailnetInbound::NotApplicable) => {
                 return read_only("This PC only", "Not listening on a tailnet address");
             }
-            Some(TailnetInbound::Allowed) => {
+            Some(TailnetInbound::Allowed { .. }) => {
                 (true, "Windows Firewall lets tailnet agents in".to_owned())
             }
             Some(TailnetInbound::Blocked { .. }) => {
@@ -289,7 +289,7 @@ mod tests {
         let verdict = Arc::clone(&allowed);
         let probe = Arc::new(FirewallProbe::new(move || {
             if verdict.load(Ordering::SeqCst) {
-                TailnetInbound::Allowed
+                TailnetInbound::Allowed { rule: None }
             } else {
                 TailnetInbound::Blocked {
                     reason: crate::firewall::BlockReason::NoAllowRule,

@@ -1064,7 +1064,7 @@ pub(crate) mod tests {
             assert!(warned.contains(part), "{part}");
         }
         for quiet in [
-            TailnetInbound::Allowed,
+            TailnetInbound::Allowed { rule: None },
             TailnetInbound::NotApplicable,
             TailnetInbound::Unknown { error: "e".into() },
         ] {
@@ -1120,8 +1120,9 @@ pub(crate) mod tests {
         }
         let mut rig = rig();
         // A cached verdict uses the same warning assembly as a background one.
-        Arc::get_mut(&mut rig.pairing).unwrap().firewall =
-            Arc::new(FirewallProbe::new(|| TailnetInbound::Allowed));
+        Arc::get_mut(&mut rig.pairing).unwrap().firewall = Arc::new(FirewallProbe::new(|| {
+            TailnetInbound::Allowed { rule: None }
+        }));
         rig.pairing.firewall.current();
         rig.pairing.open();
         let original_deadline = rig.card.frame_state(rig.clock.wall_us()).wake_at_wall_us;
@@ -1230,7 +1231,7 @@ pub(crate) mod tests {
         let mut rig = rig();
         Arc::get_mut(&mut rig.pairing).unwrap().firewall =
             Arc::new(crate::firewall::FirewallProbe::new(|| {
-                crate::firewall::TailnetInbound::Allowed
+                crate::firewall::TailnetInbound::Allowed { rule: None }
             }));
         rig.pairing.refresh_open_system_card();
         assert_eq!(rig.wakes.load(Ordering::SeqCst), 0, "closed stays closed");

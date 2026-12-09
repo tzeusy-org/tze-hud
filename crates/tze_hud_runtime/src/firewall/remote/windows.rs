@@ -1549,11 +1549,12 @@ impl Store for NativeStore<'_> {
                 protocol: rule.protocol,
                 local_ports: rule.local_ports,
                 remote_addresses: rule.remote_addresses,
+                scoped: !rule.service.is_empty() || !rule.package_id.is_empty(),
             });
         }
         Ok(matches!(
             decide(true, &Ok(snapshot), Path::new(&spec.program), &spec.ports),
-            TailnetInbound::Allowed
+            TailnetInbound::Allowed { .. }
         ))
     }
 }
