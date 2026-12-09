@@ -21,8 +21,9 @@ use tze_hud_scene::types::*;
 use super::Compositor;
 use super::draw_cmds::DragHandleEntry;
 use super::token_colors::{
-    canonical_number, resolve_jump_to_latest_tokens, resolve_scroll_indicator_tokens,
-    resolve_tile_close_tokens, tile_close_button_bounds,
+    canonical_color, canonical_number, resolve_jump_to_latest_tokens,
+    resolve_scroll_indicator_tokens, resolve_tile_close_tokens, resolve_token_color,
+    tile_close_button_bounds,
 };
 use crate::pipeline::{RectVertex, rect_vertices};
 
@@ -90,13 +91,18 @@ impl Compositor {
         let scale = menu
             .px_scale
             .unwrap_or_else(|| tze_hud_config::tokens::px_scale(&self.token_map));
-        let font_px = self
-            .token_map
-            .get("type.body.m.size")
-            .and_then(|s| tze_hud_config::tokens::parse_numeric(s))
-            .filter(|n| *n > 0.0)
-            .unwrap_or_else(|| canonical_number("type.body.m.size"))
-            * scale;
+        let token_num = |key: &str| {
+            self.token_map
+                .get(key)
+                .and_then(|s| tze_hud_config::tokens::parse_numeric(s))
+                .filter(|n| *n > 0.0)
+                .unwrap_or_else(|| canonical_number(key))
+        };
+        let font_px = token_num("type.body.m.size") * scale;
+        let line_h = token_num("type.body.m.line_height") * scale;
+        let weight = (token_num("type.body.m.weight") as u16).clamp(100, 900);
+        let padding = token_num("space.s") * scale;
+        let min_h = token_num("space.xxl") * scale;
         let Some(tr) = self.text_rasterizer.as_mut() else {
             // A plate without its label is not an actionable menu.
             scene
@@ -108,14 +114,14 @@ impl Compositor {
             return (Vec::new(), Vec::new());
         };
         let label = "Reset to default";
-        let label_w = tr.measure_single_line(label, font_px, FontFamily::SystemSansSerif, 400);
-        let padding = 8.0 * scale;
-        let w = (160.0 * scale)
-            .max(label_w + padding * 2.0)
+        let label_w = tr
+            .measure_single_line(label, font_px, FontFamily::SystemSansSerif, weight)
+            .ceil()
+            + 1.0;
+        let w = (label_w + padding * 2.0)
+            .max(min_h)
             .min(viewport.width.max(1.0));
-        let h = (32.0 * scale)
-            .max(font_px * crate::text::LINE_HEIGHT_MULTIPLIER + padding)
-            .min(viewport.height.max(1.0));
+        let h = min_h.max(line_h + padding).min(viewport.height.max(1.0));
         let rect = Rect::new(
             menu.anchor_x
                 .clamp(viewport.x, viewport.x + (viewport.width - w).max(0.0)),
@@ -124,32 +130,31 @@ impl Compositor {
             w,
             h,
         );
-        let color = |key, fallback| {
-            super::token_colors::resolve_token_color(&self.token_map, key).unwrap_or(fallback)
+        let color = |key| {
+            resolve_token_color(&self.token_map, key)
+                .or_else(|| canonical_color(key))
+                .expect("canonical context menu color")
         };
-        let background = color(
-            "color.surface.container.highest",
-            Rgba::new(0.165, 0.192, 0.239, 1.0),
-        );
-        let foreground = color("color.on_surface", Rgba::new(0.91, 0.922, 0.941, 1.0));
+        let background = color("color.surface.container.highest");
+        let foreground = color("color.on_surface");
         let policy = RenderingPolicy {
             font_size_px: Some(font_px),
-            font_weight: Some(400),
+            font_weight: Some(weight),
             text_color: Some(foreground),
             margin_px: Some(0.0),
             ..Default::default()
         };
-        let text_h = font_px * crate::text::LINE_HEIGHT_MULTIPLIER;
         let mut text = crate::text::TextItem::from_zone_policy(
             label,
             rect.x + padding,
-            rect.y + (rect.height - text_h) * 0.5,
+            rect.y + (rect.height - line_h) * 0.5,
             (w - padding * 2.0).max(1.0),
-            text_h,
+            line_h,
             &policy,
             1.0,
             1.0,
         );
+        text.line_height_multiplier = if font_px > 0.0 { line_h / font_px } else { 1.0 };
         text.clip_pixel_x = rect.x;
         text.clip_pixel_y = rect.y;
         text.clip_bounds_width = rect.width;

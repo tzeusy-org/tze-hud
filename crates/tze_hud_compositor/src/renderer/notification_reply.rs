@@ -12,7 +12,7 @@ use tze_hud_scene::{
 use super::{
     Compositor,
     notification_layout::NotificationLayoutCache,
-    notification_style::{NotificationStyle, TextRole},
+    notification_style::{NotificationStyle, TextRole, dp, number},
     tile_render::composer_draft_base_color,
     token_colors::{ComposerOverlayTokens, resolve_composer_overlay_tokens, srgb_to_linear},
 };
@@ -38,6 +38,9 @@ pub(super) struct ReplyStyle {
     pub(super) chrome: ComposerOverlayTokens,
     pub(super) text: TextRole,
     pub(super) font_family: FontFamily,
+    pub(super) scroll_thumb_width: f32,
+    pub(super) scroll_thumb_inset: f32,
+    pub(super) scroll_thumb_opacity: f32,
 }
 
 pub(super) fn reply_style(
@@ -45,10 +48,14 @@ pub(super) fn reply_style(
     tokens: &HashMap<String, String>,
     policy: &RenderingPolicy,
 ) -> ReplyStyle {
+    let inset = dp(tokens, "stroke.border.width");
     ReplyStyle {
         chrome: resolve_composer_overlay_tokens(tokens),
         text: NotificationStyle::for_zone(zone_name, tokens, policy).body,
         font_family: policy.font_family.unwrap_or(FontFamily::SystemSansSerif),
+        scroll_thumb_width: dp(tokens, "focus.ring.width").max(inset),
+        scroll_thumb_inset: inset,
+        scroll_thumb_opacity: number(tokens, "opacity.drag.hover").clamp(0.0, 1.0),
     }
 }
 
@@ -102,7 +109,6 @@ pub(super) fn resolve_reply_geometry(
     let style = reply_style(zone_name, tokens, policy);
     let inset = style.chrome.content_inset_px;
     let line_height = style.text.line_height.max(1.0);
-    let scale = tze_hud_config::tokens::px_scale(tokens);
     let clip = Rect::new(
         field.x + inset,
         field.y + inset,
@@ -178,12 +184,12 @@ pub(super) fn resolve_reply_geometry(
         )
     });
     let scroll_thumb = (total_rows > visible_rows && max_first > 0).then(|| {
-        let w = (2.0 * scale).max(1.5);
+        let w = style.scroll_thumb_width;
         let h = (clip.height * (visible_rows as f32 / total_rows as f32))
             .max(line_height * 0.5)
             .min(clip.height);
         Rect::new(
-            (field.x + field.width - scale - w).max(field.x),
+            (field.x + field.width - style.scroll_thumb_inset - w).max(field.x),
             clip.y + (clip.height - h) * (first_row as f32 / max_first as f32),
             w,
             h,
@@ -323,7 +329,11 @@ impl Compositor {
             cmds.push(cmd(caret, rgba(c.caret_color, 1.0), 0.0));
         }
         if let Some(thumb) = geometry.scroll_thumb {
-            cmds.push(cmd(thumb, rgba(c.caret_color, 0.35), thumb.width * 0.5));
+            cmds.push(cmd(
+                thumb,
+                rgba(c.caret_color, style.scroll_thumb_opacity),
+                thumb.width * 0.5,
+            ));
         }
         cmds
     }

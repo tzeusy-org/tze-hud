@@ -12,6 +12,12 @@ async fn notification_reveal_flips_within_the_display_and_keeps_the_button_clear
     compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
     let label = format!("{} last visible words", "a long choice label ".repeat(70));
     for near_bottom in [false, true] {
+        if near_bottom {
+            compositor.set_token_map(HashMap::from([
+                ("type.notification.body.weight".into(), "600".into()),
+                ("type.notification.body.line_height".into(), "28".into()),
+            ]));
+        }
         let mut scene = SceneGraph::new(SIZE as f32, SIZE as f32);
         let mut zone = ZoneRegistry::with_defaults().zones.remove(ZONE).unwrap();
         zone.geometry_policy = GeometryPolicy::Relative {
@@ -73,11 +79,14 @@ async fn notification_reveal_flips_within_the_display_and_keeps_the_button_clear
             "the viewport draws a different part of the complete label"
         );
         let sources = compositor.collect_encode_sources(&scene, SIZE, SIZE, true);
-        assert!(
-            sources
-                .affordance_items
-                .iter()
-                .any(|item| item.text.as_ref() == label)
-        );
+        let item = sources
+            .affordance_items
+            .iter()
+            .find(|item| item.text.as_ref() == label)
+            .expect("reveal text item present");
+        if near_bottom {
+            assert_eq!(item.font_weight, 600);
+            assert!((item.line_height_multiplier - 28.0 / item.font_size_px).abs() < 1e-3);
+        }
     }
 }

@@ -10,12 +10,7 @@ use super::*;
 // is a method on Compositor, which requires a GPU device at construction.
 // The method itself is pure geometry — it does not issue GPU commands.
 
-/// `populate_zone_hit_regions()` MUST produce exactly one dismiss region for a
-/// single notification with no actions in a Stack zone.
-#[tokio::test]
-async fn zone_hit_single_notification_produces_dismiss_region() {
-    let (compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
-
+fn notif_hit_scene(text: &str, actions: Vec<NotificationAction>) -> SceneGraph {
     let mut scene = SceneGraph::new(1920.0, 1080.0);
     let _tab = scene.create_tab("Main", 0).unwrap();
     scene.register_zone(tze_hud_scene::types::ZoneDefinition {
@@ -43,14 +38,10 @@ async fn zone_hit_single_notification_produces_dismiss_region() {
         .publish_to_zone(
             "notif",
             ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                text: "Hello".to_string(),
-                icon: String::new(),
+                text: text.to_string(),
                 urgency: 1,
-                ttl_ms: None,
-
-                title: String::new(),
-                actions: Vec::new(),
+                actions,
+                ..Default::default()
             }),
             "agent-a",
             None,
@@ -58,6 +49,15 @@ async fn zone_hit_single_notification_produces_dismiss_region() {
             None,
         )
         .unwrap();
+    scene
+}
+
+/// `populate_zone_hit_regions()` MUST produce exactly one dismiss region for a
+/// single notification with no actions in a Stack zone.
+#[tokio::test]
+async fn zone_hit_single_notification_produces_dismiss_region() {
+    let (compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
+    let mut scene = notif_hit_scene("Hello", Vec::new());
 
     compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
 
@@ -86,51 +86,8 @@ async fn zone_hit_single_notification_produces_dismiss_region() {
 #[tokio::test]
 async fn zone_hit_dismiss_region_at_top_right_of_slot() {
     let (compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
-
-    let sw = 1920.0f32;
-    let sh = 1080.0f32;
-    let mut scene = SceneGraph::new(sw, sh);
-    let _tab = scene.create_tab("Main", 0).unwrap();
-    scene.register_zone(tze_hud_scene::types::ZoneDefinition {
-        id: SceneId::new(),
-        name: "notif".to_string(),
-        description: "Stack zone".to_string(),
-        geometry_policy: tze_hud_scene::types::GeometryPolicy::Relative {
-            x_pct: 0.75,
-            y_pct: 0.0,
-            width_pct: 0.24,
-            height_pct: 0.30,
-        },
-        accepted_media_types: vec![tze_hud_scene::types::ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: tze_hud_scene::types::RenderingPolicy {
-            font_size_px: Some(16.0),
-            ..Default::default()
-        },
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        layer_attachment: tze_hud_scene::types::LayerAttachment::Chrome,
-        ephemeral: false,
-    });
-    scene
-        .publish_to_zone(
-            "notif",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                text: "Test".to_string(),
-                icon: String::new(),
-                urgency: 1,
-                ttl_ms: None,
-
-                title: String::new(),
-                actions: Vec::new(),
-            }),
-            "agent-a",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+    let (sw, sh) = (1920.0f32, 1080.0f32);
+    let mut scene = notif_hit_scene("Test", Vec::new());
 
     compositor.populate_zone_hit_regions(&mut scene, sw, sh);
 
@@ -170,66 +127,21 @@ async fn zone_hit_dismiss_region_at_top_right_of_slot() {
 #[tokio::test]
 async fn zone_hit_notification_with_two_actions_produces_three_regions() {
     let (compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
-
-    let mut scene = SceneGraph::new(1920.0, 1080.0);
-    let _tab = scene.create_tab("Main", 0).unwrap();
-    scene.register_zone(tze_hud_scene::types::ZoneDefinition {
-        id: SceneId::new(),
-        name: "notif".to_string(),
-        description: "Stack zone".to_string(),
-        geometry_policy: tze_hud_scene::types::GeometryPolicy::Relative {
-            x_pct: 0.75,
-            y_pct: 0.0,
-            width_pct: 0.24,
-            height_pct: 0.30,
-        },
-        accepted_media_types: vec![tze_hud_scene::types::ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: tze_hud_scene::types::RenderingPolicy {
-            font_size_px: Some(16.0),
-            ..Default::default()
-        },
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        layer_attachment: tze_hud_scene::types::LayerAttachment::Chrome,
-        ephemeral: false,
-    });
-    scene
-        .publish_to_zone(
-            "notif",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                text: "Confirm?".to_string(),
-                icon: String::new(),
-                urgency: 1,
-                ttl_ms: None,
-
-                title: String::new(),
-                actions: vec![
-                    NotificationAction {
-                        copy: None,
-                        reply: None,
-                        label: "Yes".to_string(),
-                        callback_id: Some("yes".to_string()),
-                        url: None,
-                        role: None,
-                    },
-                    NotificationAction {
-                        copy: None,
-                        reply: None,
-                        label: "No".to_string(),
-                        callback_id: Some("no".to_string()),
-                        url: None,
-                        role: None,
-                    },
-                ],
-            }),
-            "agent-a",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+    let mut scene = notif_hit_scene(
+        "Confirm?",
+        vec![
+            NotificationAction {
+                label: "Yes".to_string(),
+                callback_id: Some("yes".to_string()),
+                ..Default::default()
+            },
+            NotificationAction {
+                label: "No".to_string(),
+                callback_id: Some("no".to_string()),
+                ..Default::default()
+            },
+        ],
+    );
 
     compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
 
@@ -1900,6 +1812,14 @@ async fn owner_placed_widget_handles_hover_hairline_frozen_corner_and_exclusions
     c.drag_handle_hover = Some(w_id);
     c.append_drag_handle_vertices(&s, &h, &mut v, 1920.0, 1080.0);
     assert!(v.len() >= 60);
+    let top_h = |verts: &[crate::pipeline::RectVertex]| {
+        (verts[0].position[1] - verts[2].position[1]).abs() * 540.0
+    };
+    assert!((top_h(&v) - 1.0).abs() < 1e-2);
+    c.set_token_map(HashMap::from([("stroke.border.width".into(), "4".into())]));
+    let mut v2 = Vec::new();
+    c.append_drag_handle_vertices(&s, &h, &mut v2, 1920.0, 1080.0);
+    assert!((top_h(&v2) - 4.0).abs() < 1e-2);
 
     c.populate_drag_handle_hit_regions_from(&mut s, h);
     s.set_widget_geometry("main-gauge", rel(0.05, 0.05));

@@ -818,15 +818,35 @@ pub(crate) fn measure_raw_content_height(
     font_size_px: f32,
     font_family: FontFamily,
 ) -> f32 {
-    // Same font-size clamp `TextItem::from_text_markdown_node` applies to
-    // `node.font_size_px`.
     let font_size_px = clamp_raw_font_size(font_size_px);
-    let line_height_multiplier = crate::markdown::MarkdownTokens::default().line_height_multiplier;
-    let line_height = font_size_px * line_height_multiplier;
+    let line_height =
+        font_size_px * crate::markdown::MarkdownTokens::default().line_height_multiplier;
+    measure_raw_text_height(
+        font_system,
+        content,
+        wrap_width,
+        font_size_px,
+        line_height,
+        font_family,
+        400,
+    )
+}
+
+pub(crate) fn measure_raw_text_height(
+    font_system: &mut FontSystem,
+    content: &str,
+    wrap_width: f32,
+    font_size_px: f32,
+    line_height: f32,
+    font_family: FontFamily,
+    font_weight: u16,
+) -> f32 {
+    let font_size_px = clamp_raw_font_size(font_size_px);
+    let line_height = line_height.max(1.0);
     let mut buf = Buffer::new(font_system, Metrics::new(font_size_px, line_height));
     buf.set_size(font_system, Some(wrap_width.max(1.0)), None);
     buf.set_wrap(font_system, WRAPPED_TEXT_WRAP);
-    let base_attrs = text_attrs(font_family, 400);
+    let base_attrs = text_attrs(font_family, font_weight);
     buf.set_text(font_system, content, base_attrs, Shaping::Advanced);
     buf.shape_until_scroll(font_system, false);
     buf.layout_runs()

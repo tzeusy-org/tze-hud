@@ -2590,6 +2590,26 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
         scene.overlay.notification_reply.as_ref().unwrap(),
     );
     assert!(geom4.scroll_thumb.is_some());
+    let mut tok2 = tokens.clone();
+    tok2.extend([
+        ("focus.ring.width".into(), "5".into()),
+        ("stroke.border.width".into(), "3".into()),
+        ("opacity.drag.hover".into(), "0.8".into()),
+    ]);
+    let field4 = g4[0].reply.unwrap();
+    let (s2, g2) = super::super::notification_reply::resolve_reply_geometry(
+        &mut cache,
+        &scene,
+        "notification-area",
+        &tok2,
+        &policy,
+        field4,
+        scene.overlay.notification_reply.as_ref().unwrap(),
+    );
+    let thumb = g2.scroll_thumb.unwrap();
+    close(thumb.width, 5.0);
+    close(field4.x + field4.width - (thumb.x + thumb.width), 3.0);
+    close(s2.scroll_thumb_opacity, 0.8);
 
     // Manual scroll to row 0 while caret is on row >= 4 suppresses caret & reply_caret == None.
     scene.set_notification_reply_scroll_row(Some(0));

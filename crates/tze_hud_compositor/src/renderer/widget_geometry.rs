@@ -470,8 +470,8 @@ impl Compositor {
             .collect()
     }
 
-    /// Resize dot marks (always shown on `pip`, hover-revealed with a 1 px
-    /// bounding hairline on owner-placed widgets).
+    /// Resize dot marks (always shown on `pip`, hover-revealed with a
+    /// `stroke.border.width` bounding hairline on owner-placed widgets).
     pub(super) fn append_drag_handle_vertices(
         &self,
         scene: &SceneGraph,
@@ -501,13 +501,16 @@ impl Compositor {
                 line_color.a *= style.hover_opacity;
                 let line = self.gpu_color_raw(line_color.to_array());
                 let b = entry.element_bounds;
-                for (rx, ry, rw, rh) in [
-                    (b.x, b.y, b.width, 1.0),
-                    (b.x, (b.y + b.height - 1.0).max(b.y), b.width, 1.0),
-                    (b.x, b.y, 1.0, b.height),
-                    ((b.x + b.width - 1.0).max(b.x), b.y, 1.0, b.height),
-                ] {
-                    vertices.extend_from_slice(&rect_vertices(rx, ry, rw, rh, sw, sh, line));
+                let w = style.highlight_width;
+                if w > 0.0 {
+                    for (rx, ry, rw, rh) in [
+                        (b.x, b.y, b.width, w),
+                        (b.x, (b.y + b.height - w).max(b.y), b.width, w),
+                        (b.x, b.y, w, b.height),
+                        ((b.x + b.width - w).max(b.x), b.y, w, b.height),
+                    ] {
+                        vertices.extend_from_slice(&rect_vertices(rx, ry, rw, rh, sw, sh, line));
+                    }
                 }
             }
             let side = tokens
