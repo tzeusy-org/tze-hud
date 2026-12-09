@@ -5533,18 +5533,18 @@ fn fit_server() -> (McpServer, Arc<MarkerFit>) {
     (server.with_text_fit(fit.clone()), fit)
 }
 
+#[derive(Debug, Default)]
+struct ChangingDisplays(std::sync::atomic::AtomicUsize);
+
+impl tze_hud_scene::QuestionPlacer for ChangingDisplays {
+    fn place(&self) -> Option<String> {
+        let index = self.0.fetch_add(1, Ordering::SeqCst);
+        Some(format!("DISPLAY{}", index + 2))
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn clipping_uses_the_admitted_question_display_without_placing_twice() {
-    #[derive(Debug, Default)]
-    struct ChangingDisplays(std::sync::atomic::AtomicUsize);
-
-    impl tze_hud_scene::QuestionPlacer for ChangingDisplays {
-        fn place(&self) -> Option<String> {
-            let index = self.0.fetch_add(1, Ordering::SeqCst);
-            Some(format!("DISPLAY{}", index + 2))
-        }
-    }
-
     let (server, clock) = server();
     let fit = Arc::new(MarkerFit::default());
     let server = server.with_text_fit(fit.clone());
@@ -6314,6 +6314,379 @@ async fn mcp_admission_marks_only_the_owner_answer_window() {
         let record = &scene.zone_registry.active_for_zone("notification-area")[0];
         assert_eq!(record.answer_window, marked, "{extra}");
     }
+}
+
+/// R12.4 S1-S5, S7, S9: answer-window cards hold unpresented while locked or
+/// disconnected (getting their full window at unlock) and freeze remaining time
+/// when already visible; explicit-TTL and no-action cards stay on their own
+/// schedule; move-3 waits, key replacement, clear, `hud_surfaces`, and wire
+/// bytes follow the existing contracts with no new fields.
+#[tokio::test]
+async fn lock_aware_answer_windows_hold_freeze_and_resume() {
+    let (server, clock) = server();
+    let server = Arc::new(server);
+    let ask = |body: &str, extra: Value| {
+        let mut args = json!({
+            "surface": "zone:notification-area",
+            "content": {"body": body, "actions": [{"label": "Ship", "callback_id": "ship"}]}
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let tools_unlocked = rpc(&server, &ctx(), "tools/list", json!({}))
+        .await
+        .to_string();
+
+    // S2: visible answer-window card with 20 s remaining freezes across a 10 min lock.
+    let vis_reply = call(&server, "hud_publish", ask("visible", json!({}))).await;
+    assert_eq!(vis_reply, json!({"ok": true, "expires_in_ms": 60_000}));
+    clock.advance(40_000);
+    assert!(server.scene.lock().await.set_session_locked(true));
+    assert_eq!(
+        server.scene.lock().await.next_publication_expiry_wall_us(),
+        None
+    );
+
+    // S9: tools/list and publish reply bytes are identical while locked.
+    let tools_locked = rpc(&server, &ctx(), "tools/list", json!({}))
+        .await
+        .to_string();
+    assert_eq!(tools_locked, tools_unlocked);
+
+    // S1: immediate + delayed answer-window cards published while locked stay held.
+    let held_now = call(&server, "hud_publish", ask("held-now", json!({}))).await;
+    assert_eq!(held_now.to_string(), vis_reply.to_string());
+    let held_delayed = call(
+        &server,
+        "hud_publish",
+        ask("held-delayed", json!({"delay_ms": 5_000})),
+    )
+    .await;
+    assert_eq!(held_delayed, json!({"ok": true, "expires_in_ms": 65_000}));
+    assert_eq!(server.scene.lock().await.next_timed_content_wall_us(), None);
+
+    // S3: explicit-TTL action card and no-action card present and expire while locked.
+    let explicit = call(
+        &server,
+        "hud_publish",
+        ask("explicit-ttl", json!({"ttl_ms": 8_000})),
+    )
+    .await;
+    assert_eq!(explicit, json!({"ok": true, "expires_in_ms": 8_000}));
+    let plain = call(
+        &server,
+        "hud_publish",
+        json!({"surface": "zone:notification-area", "content": {"body": "info-only"}}),
+    )
+    .await;
+    assert_eq!(plain, json!({"ok": true, "expires_in_ms": 60_000}));
+    {
+        let scene = server.scene.lock().await;
+        assert_eq!(
+            scene
+                .zone_registry
+                .active_for_zone("notification-area")
+                .len(),
+            3,
+            "visible frozen + explicit-TTL + plain; held answer-window cards stay unpresented"
+        );
+    }
+
+    // S5: held card replaced by key or cleared before unlock is never shown.
+    let rep_wait = {
+        let srv = server.clone();
+        let req = ask("rep-old", json!({"key": "rep", "wait_ms": 5_000}));
+        tokio::spawn(async move { call(&srv, "hud_publish", req).await })
+    };
+    let clr_wait = {
+        let srv = server.clone();
+        let req = ask("clr-old", json!({"key": "clr", "wait_ms": 5_000}));
+        tokio::spawn(async move { call(&srv, "hud_publish", req).await })
+    };
+    loop {
+        if server.scene.lock().await.scheduled_publications.len() == 4 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let rep_new = call(
+        &server,
+        "hud_publish",
+        ask("rep-new", json!({"key": "rep"})),
+    )
+    .await;
+    assert_eq!(rep_new, json!({"ok": true, "expires_in_ms": 60_000}));
+    assert_eq!(
+        rep_wait.await.unwrap(),
+        json!({"ok": true, "gone": "replaced"})
+    );
+    call(
+        &server,
+        "hud_clear",
+        json!({"surface": "zone:notification-area", "key": "clr"}),
+    )
+    .await;
+    assert_eq!(
+        clr_wait.await.unwrap(),
+        json!({"ok": true, "gone": "cleared"})
+    );
+
+    // S4: move-3 armed wait on a held card returns at wait_ms with today's deadline reply.
+    let wait_reply = call(
+        &server,
+        "hud_publish",
+        ask("wait-held", json!({"key": "w", "wait_ms": 25})),
+    )
+    .await;
+    assert_eq!(wait_reply, json!({"ok": true, "expires_in_ms": 60_000}));
+
+    // Advance 10 min while locked: explicit-TTL (8 s) and plain (60 s) expire,
+    // while frozen visible card keeps 20 s remaining and held cards stay held.
+    clock.advance(600_000);
+    {
+        let mut scene = server.scene.lock().await;
+        assert!(scene.apply_due_publications().is_empty());
+        assert_eq!(scene.drain_expired_zone_publications(), 2);
+        let active = scene.zone_registry.active_for_zone("notification-area");
+        assert_eq!(active.len(), 1);
+        assert!(matches!(
+            &active[0].content,
+            ZoneContent::Notification(n) if n.text == "visible"
+        ));
+    }
+    // hud_surfaces reports frozen card's remaining time (and held cards' full window).
+    let surfaces_locked = call(&server, "hud_surfaces", json!({})).await;
+    let zone_row = surfaces_locked["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["s"] == "zone:notification-area")
+        .unwrap();
+    assert_eq!(zone_row["held"], true);
+    assert_eq!(zone_row["expires_in_ms"], 60_000);
+
+    // Unlock: frozen card resumes with 20 s; held cards present with full 60 s.
+    let unlock_us = clock.now_us();
+    {
+        let mut scene = server.scene.lock().await;
+        assert!(scene.set_session_locked(false));
+        let due = scene.apply_due_publications();
+        assert_eq!(due.len(), 4);
+        assert!(due.iter().all(|d| d.result.is_ok()));
+        let active = scene.zone_registry.active_for_zone("notification-area");
+        let texts: Vec<_> = active
+            .iter()
+            .filter_map(|r| match &r.content {
+                ZoneContent::Notification(n) => Some(n.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "visible",
+                "held-now",
+                "rep-new",
+                "wait-held",
+                "held-delayed"
+            ]
+        );
+        assert_eq!(active[0].expires_at_wall_us, Some(unlock_us + 20_000_000));
+        for card in &active[1..] {
+            assert_eq!(card.expires_at_wall_us, Some(unlock_us + 60_000_000));
+        }
+        // S4 follow-up: answering the post-unlock wait card delivers through hud_input.
+        let wait_card = &active[3];
+        let region = tze_hud_scene::ZoneHitRegion {
+            publication_id: wait_card.publication_id,
+            zone_name: "notification-area".into(),
+            published_at_wall_us: wait_card.published_at_wall_us,
+            publisher_namespace: wait_card.publisher_namespace.clone(),
+            bounds: tze_hud_scene::Rect::new(0.0, 0.0, 40.0, 20.0),
+            kind: tze_hud_scene::ZoneInteractionKind::Action { index: 0 },
+            interaction_id: "wait-held-action".into(),
+            tab_order: 0,
+        };
+        scene.overlay.zone_hit_regions.push(region.clone());
+        assert!(scene.activate_notification(&region, 0).is_some());
+    }
+    let input = call(&server, "hud_input", json!({})).await;
+    assert_eq!(input["items"][0]["action"], "ship");
+    assert_eq!(input["items"][0]["key"], "w");
+
+    // Visible frozen card expires 20 s after unlock; held cards expire 60 s after unlock.
+    clock.advance(19_999);
+    assert_eq!(
+        server.scene.lock().await.drain_expired_zone_publications(),
+        0
+    );
+    clock.advance(1);
+    assert_eq!(
+        server.scene.lock().await.drain_expired_zone_publications(),
+        1
+    );
+    // Only held cards remain; verify frozen hud_surfaces directly on a solo card
+    // after re-locking (S2/S7 remaining time check without held cards masking it).
+    clock.advance(39_999);
+    assert_eq!(
+        server.scene.lock().await.drain_expired_zone_publications(),
+        0
+    );
+    assert!(server.scene.lock().await.set_session_locked(true));
+    clock.advance(600_000);
+    let solo = call(&server, "hud_surfaces", json!({})).await;
+    let solo_row = solo["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["s"] == "zone:notification-area")
+        .unwrap();
+    assert_eq!(solo_row["expires_in_ms"], 1);
+    assert!(server.scene.lock().await.set_session_locked(false));
+    clock.advance(1);
+    assert_eq!(
+        server.scene.lock().await.drain_expired_zone_publications(),
+        3
+    );
+
+    // S1 (delayed before lock, coming due while locked): waits unpresented until unlock.
+    let prelock = call(
+        &server,
+        "hud_publish",
+        ask("prelock-delayed", json!({"delay_ms": 5_000})),
+    )
+    .await;
+    assert_eq!(prelock, json!({"ok": true, "expires_in_ms": 65_000}));
+    assert!(server.scene.lock().await.set_session_locked(true));
+    clock.advance(600_000);
+    assert!(
+        server
+            .scene
+            .lock()
+            .await
+            .apply_due_publications()
+            .is_empty()
+    );
+    let unlock2_us = clock.now_us();
+    {
+        let mut scene = server.scene.lock().await;
+        assert!(scene.set_session_locked(false));
+        let due = scene.apply_due_publications();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].result.is_ok());
+        let active = scene.zone_registry.active_for_zone("notification-area");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].expires_at_wall_us, Some(unlock2_us + 60_000_000));
+    }
+}
+
+/// R12.4 S6: seven held answer-window cards flush at unlock in arrival order
+/// through normal stack contention; questions sample placement at unlock time,
+/// url/copy-only cards stay on the notification display, and move-5 trim with
+/// displaced receipts applies.
+#[tokio::test]
+async fn lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim() {
+    let (server, clock) = server();
+    let placer = Arc::new(ChangingDisplays::default());
+    {
+        let mut scene = server.scene.lock().await;
+        scene.overlay.question_placer = Some(placer.clone());
+        assert!(scene.set_session_locked(true));
+    }
+    let items = [
+        (
+            "url-1",
+            json!([{"label": "Docs", "url": "https://example.com/1"}]),
+        ),
+        ("q-1", json!([{"label": "Yes", "callback_id": "y1"}])),
+        ("copy-1", json!([{"label": "Copy", "copy": "cmd-1"}])),
+        ("q-2", json!([{"label": "Yes", "callback_id": "y2"}])),
+        ("q-3", json!([{"label": "Other…", "reply": "r3"}])),
+        (
+            "url-2",
+            json!([{"label": "Logs", "url": "https://example.com/2"}]),
+        ),
+        ("q-4", json!([{"label": "Yes", "callback_id": "y4"}])),
+    ];
+    for (key, actions) in &items {
+        clock.advance(10);
+        let reply = call(
+            &server,
+            "hud_publish",
+            json!({
+                "surface": "zone:notification-area",
+                "key": key,
+                "content": {"body": key, "actions": actions}
+            }),
+        )
+        .await;
+        assert_eq!(reply, json!({"ok": true, "expires_in_ms": 60_000}));
+    }
+    assert_eq!(
+        placer.0.load(Ordering::SeqCst),
+        0,
+        "placement must not be sampled while locked"
+    );
+    assert!(
+        server
+            .scene
+            .lock()
+            .await
+            .zone_registry
+            .active_for_zone("notification-area")
+            .is_empty()
+    );
+
+    clock.advance(300_000);
+    let unlock_us = clock.now_us();
+    {
+        let mut scene = server.scene.lock().await;
+        assert!(scene.set_session_locked(false));
+        let due = scene.apply_due_publications();
+        assert_eq!(due.len(), 7);
+        assert!(due.iter().all(|d| d.result.is_ok()));
+        assert_eq!(
+            placer.0.load(Ordering::SeqCst),
+            4,
+            "only the four question cards sample placement at unlock"
+        );
+        let active = scene.zone_registry.active_for_zone("notification-area");
+        let summary: Vec<_> = active
+            .iter()
+            .map(|r| (r.merge_key.as_deref(), r.display.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Some("q-1"), Some("DISPLAY2")),
+                (Some("q-2"), Some("DISPLAY3")),
+                (Some("q-3"), Some("DISPLAY4")),
+                (Some("url-2"), None),
+                (Some("q-4"), Some("DISPLAY5")),
+            ],
+            "arrival order preserved; questions placed at unlock; url-only on notification display"
+        );
+        for card in active {
+            assert_eq!(card.expires_at_wall_us, Some(unlock_us + 60_000_000));
+        }
+    }
+    // Move-5 displaced receipts queued for trimmed url-1 and copy-1 in trim order.
+    let input = call(&server, "hud_input", json!({})).await;
+    let displaced: Vec<_> = input["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["kind"].as_str(), item["key"].as_str()))
+        .collect();
+    assert_eq!(
+        displaced,
+        [
+            (Some("displaced"), Some("url-1")),
+            (Some("displaced"), Some("copy-1")),
+        ]
+    );
 }
 
 mod scopes;

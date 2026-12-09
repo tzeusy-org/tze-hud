@@ -306,6 +306,7 @@ impl SceneGraph {
             true,
             None,
             None,
+            None,
             false,
         )
     }
@@ -326,6 +327,7 @@ impl SceneGraph {
         publication_origin: Option<SceneId>,
         urgency_default: bool,
         publication_id: Option<SceneId>,
+        resident_authorization: Option<crate::config::agents::PairingAuthorization>,
         resident_raster: Option<std::sync::Arc<ResidentRasterSource>>,
         answer_window: bool,
     ) -> Result<(), ValidationError> {
@@ -339,6 +341,7 @@ impl SceneGraph {
             lease_id,
             publication_origin,
             publication_id,
+            resident_authorization,
             resident_raster,
             answer_window,
             AdmissionTiming::Absolute {
@@ -361,6 +364,7 @@ impl SceneGraph {
         lease_id: Option<SceneId>,
         publication_origin: Option<SceneId>,
         publication_id: Option<SceneId>,
+        resident_authorization: Option<crate::config::agents::PairingAuthorization>,
         resident_raster: Option<std::sync::Arc<ResidentRasterSource>>,
         answer_window: bool,
         timing: AdmissionTiming<'_>,
@@ -421,6 +425,49 @@ impl SceneGraph {
             AdmissionTiming::AfterMeasurement { .. } => None,
         };
 
+        // Only a card with actions and an expiry (set below once measured)
+        // can use the owner's answer window.
+        let answer_window = answer_window
+            && matches!(&content, ZoneContent::Notification(n) if !n.actions.is_empty());
+        let has_expiry = match &timing {
+            AdmissionTiming::AfterMeasurement { ttl_us, .. } => ttl_us.is_some(),
+            AdmissionTiming::Absolute { .. } => effective_expires_at.is_some(),
+        };
+        if self.session_locked() && answer_window && has_expiry {
+            let (held_now_us, held_expires_at) = match timing {
+                AdmissionTiming::AfterMeasurement { ttl_us, measure } => {
+                    measure(self, &content, merge_key.as_deref(), None);
+                    let now = self.clock.now_us();
+                    (now, ttl_us.map(|ttl| now.saturating_add(ttl)))
+                }
+                AdmissionTiming::Absolute { .. } => (now_us, effective_expires_at),
+            };
+            let publisher = super::publish::Publisher {
+                namespace: publisher_namespace.to_string(),
+                lease_id,
+                origin: publication_origin.filter(|_| lease_id.is_none()),
+                resident_authorization,
+                resident_raster,
+            };
+            let publication = super::publish::Publication::Zone {
+                zone_name: zone_name.to_string(),
+                content,
+                merge_key,
+                expires_at_wall_us: held_expires_at,
+                content_classification,
+                breakpoints,
+                held: false,
+                answer_window: true,
+            };
+            self.schedule_lock_held_notification(
+                held_now_us,
+                publisher,
+                publication,
+                publication_id,
+            );
+            return Ok((held_now_us, held_expires_at));
+        }
+
         let publication_id = publication_id.unwrap_or_default();
         let waiting_before: Vec<_> = self
             .notification_waits
@@ -434,10 +481,6 @@ impl SceneGraph {
             })
             .collect();
         let label = self.session_labels.get(publisher_namespace);
-        // Only a card with actions and an expiry (set below once measured)
-        // can use the owner's answer window.
-        let answer_window = answer_window
-            && matches!(&content, ZoneContent::Notification(n) if !n.actions.is_empty());
         let record = ZonePublishRecord {
             publication_id,
             answer_window: false,
@@ -472,6 +515,7 @@ impl SceneGraph {
         // A question is placed once, when presented; a same-key replacement
         // keeps the display its card already has.
         let reply_holding_expiry = self.overlay.notification_reply_holding_expiry();
+        let session_locked = self.session_locked();
         record.display = match replacement {
             Some(index) => publishes[index].display.clone(),
             None if zone_name == "notification-area"
@@ -480,6 +524,7 @@ impl SceneGraph {
                     &self.overlay.notification_choices,
                     now_us,
                     reply_holding_expiry,
+                    session_locked,
                 ) =>
             {
                 self.overlay
@@ -541,7 +586,9 @@ impl SceneGraph {
                     max,
                 },
                 // A full notification stack spares unanswered questions.
-                |r| is_unanswered_question(r, choices, now_us, reply_holding_expiry),
+                |r| {
+                    is_unanswered_question(r, choices, now_us, reply_holding_expiry, session_locked)
+                },
             )?;
         }
 
@@ -686,6 +733,7 @@ impl SceneGraph {
             false,
             None,
             None,
+            None,
             false,
         )
     }
@@ -719,6 +767,7 @@ impl SceneGraph {
             false,
             Some(id),
             None,
+            None,
             answer_window,
         )
     }
@@ -751,6 +800,7 @@ impl SceneGraph {
             Some(lease),
             None,
             publication_id,
+            None,
             None,
             answer_window,
             AdmissionTiming::AfterMeasurement { ttl_us, measure },

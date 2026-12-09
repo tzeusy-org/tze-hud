@@ -752,3 +752,31 @@ signed_at = "2026-11-20"
 decision = "hud-3n24e.32"
 target = "client_skills"
 markdown = 14
+
+# hud-ljhku.12.4 lock-aware answer windows (Delivery (d), R12.4 S1-S9):
+# measured growth against origin/main 6b874e01.
+[[inflight_allowances]]
+feature = "hud-ljhku.12.4"
+approval = "hud-ljhku.12 design field (Delivery (d), R12.4 S1-S9), owner-signed 2026-11-10 (funnel-12-desktop-presence-spec = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "core"
+rust = 263
+rust_test = 56
+
+[[inflight_allowances]]
+feature = "hud-ljhku.12.4"
+approval = "hud-ljhku.12 design field (Delivery (d), R12.4 S1-S9), owner-signed 2026-11-10 (funnel-12-desktop-presence-spec = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "ui_and_shell"
+rust = 161
+rust_test = 238
+
+[[inflight_allowances]]
+feature = "hud-ljhku.12.4"
+approval = "hud-ljhku.12 design field (Delivery (d), R12.4 S1-S9), owner-signed 2026-11-10 (funnel-12-desktop-presence-spec = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "api"
+rust_test = 373

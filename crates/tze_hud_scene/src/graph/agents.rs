@@ -289,6 +289,7 @@ mod tests {
                 true,
                 None,
                 None,
+                None,
                 false,
             )
             .unwrap();

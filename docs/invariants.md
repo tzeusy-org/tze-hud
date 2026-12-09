@@ -20,21 +20,24 @@ Admission snapshots one absolute deadline for immediate and scheduled content; p
 only later accepted publications, never existing cards. `hud_publish` and `hud_surfaces` report
 that stored lifetime including delay; the setting never polls or wakes the renderer.
 
-Exception: an answer-window action card (no explicit expiry) stays while a pointer press begun on
-one of its controls before deadline remains down. That press's own activation on that control
-(release or completed destructive hold) is accepted; any other ending (release elsewhere, cancel,
-or 5 s past deadline) expires the card at once. Hover and keyboard focus never hold a card;
-explicit expiry, replace, clear, and trim win immediately, and later `hud_hold` retimes as usual.
+Exceptions for answer-window cards (actions, no explicit expiry): (a) a card stays while a pointer press
+begun on a control before deadline stays down; its own activation (release or completed destructive hold)
+is accepted, any other ending (release elsewhere, cancel, or 5 s past deadline) expires it at once (hover
+and keyboard focus never hold; explicit expiry, replace, clear, trim, and `hud_hold` win). (b) Answer-window
+time counts only while the Windows session is unlocked: cards published or coming due while locked or
+disconnected wait unpresented for unlock (full window, arrival order, unlock placement/trim) and visible
+ones freeze remaining time (`hud_surfaces` reports it; move-11 reply pause survives lock focus loss);
+explicit agent expiry always wins (`lock_aware_answer_windows_hold_freeze_and_resume`,
+`lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim`, `lock_aware_reply_pause_precedence`,
+`wts_six_codes_drive_session_lock_and_scene_answer_window`).
 
-Zone/widget Hold accepts the full u64 millisecond range with saturating duration and absolute-expiry
-arithmetic (positive TTLs never wrap to immediate expiry; 0 stays indefinite; widget owner caps
-apply). Waiting choice cards add no timer or periodic layout work. Choosing a callback retains that
-exact publication only for its finite local exit, makes controls noninteractive, and cannot be
-prolonged by hold; clear, expiry, replacement, dismiss, and hiding prune local focus and feedback
-without an answer. Admin `holdings`/`warnings` are content-free, nonblocking snapshots behind
-`admin_guard` (separate from `hud_surfaces` and agent snapshots): they never renew, apply, or sweep
-retained content, advance portal liveness, consume input, or wake rendering; busy/missing sources
-and omissions are explicit, and due retained records remain `cleanup_due` until normal cleanup.
+Zone/widget Hold accepts full u64 ms with saturating duration/expiry arithmetic (positive TTLs never wrap;
+0 stays indefinite; widget owner caps apply). Waiting choice cards add no timer or periodic layout work.
+Choosing a callback retains that publication only for its finite local exit, disables controls, and cannot
+be prolonged by hold; clear, expiry, replace, dismiss, and hiding prune focus/feedback without an answer.
+Admin `holdings`/`warnings` are content-free, nonblocking snapshots behind `admin_guard` (separate from
+`hud_surfaces`/agent snapshots): they never renew, apply, or sweep content, advance portal liveness,
+consume input, or wake rendering; omissions are explicit and due records stay `cleanup_due` until cleanup.
 
 **Anchor:** [`poc_zone_notification_ttl_disappears_unattended`](../tests/integration/poc_acceptance.rs)
 

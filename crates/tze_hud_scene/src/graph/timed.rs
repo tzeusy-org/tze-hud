@@ -20,12 +20,33 @@ pub struct ScheduledPublication {
     pub publisher: Publisher,
     pub publication: Publication,
     pub notification_publication: Option<SceneId>,
+    /// Answer-window card held past its nominal `present_at` by a locked
+    /// Windows session; its full answer window starts at presentation.
+    pub lock_held: bool,
 }
 
 impl ScheduledPublication {
     /// Preserve an already accepted widget publication until it can present.
     fn waits_for_widget_resume(&self, widgets_paused: bool) -> bool {
         widgets_paused && matches!(self.publication, Publication::Widget { .. })
+    }
+
+    /// Whether this scheduled publication is an answer-window notification card.
+    pub(crate) fn is_answer_window(&self) -> bool {
+        matches!(
+            &self.publication,
+            Publication::Zone {
+                content: crate::types::ZoneContent::Notification(_),
+                answer_window: true,
+                expires_at_wall_us: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Preserve an answer-window notification until the Windows session unlocks.
+    fn waits_for_session_unlock(&self, session_locked: bool) -> bool {
+        session_locked && self.is_answer_window()
     }
 
     /// Whether this is the agent's still-unleased resident-session content.
@@ -63,6 +84,7 @@ impl SceneGraph {
             publisher,
             publication,
             notification_publication: None,
+            lock_held: false,
         });
         id
     }
@@ -113,6 +135,31 @@ impl SceneGraph {
             },
             publication,
             notification_publication: Some(notification_id),
+            lock_held: false,
+        });
+        id
+    }
+
+    /// Hold an immediate answer-window notification while the session is locked.
+    pub(crate) fn schedule_lock_held_notification(
+        &mut self,
+        at: u64,
+        mut publisher: Publisher,
+        publication: Publication,
+        notification_id: Option<SceneId>,
+    ) -> SceneId {
+        if publisher.lease_id.is_some() {
+            publisher.origin = None;
+        }
+        self.cancel_superseded_scheduled_notification(&publisher, &publication);
+        let id = SceneId::new();
+        self.scheduled_publications.push(ScheduledPublication {
+            id,
+            present_at_wall_us: at,
+            publisher,
+            publication,
+            notification_publication: notification_id,
+            lock_held: true,
         });
         id
     }
@@ -278,6 +325,8 @@ impl SceneGraph {
         namespace: &str,
         ttl_us: Option<u64>,
     ) -> bool {
+        let now = self.now_wall_us();
+        let session_locked = self.session_locked();
         let mut held = false;
         for s in &mut self.scheduled_publications {
             if s.publisher.namespace != namespace {
@@ -292,13 +341,44 @@ impl SceneGraph {
             } = &mut s.publication
                 && zone_name == zone
             {
-                *expires_at_wall_us = ttl_us.map(|t| s.present_at_wall_us.saturating_add(t));
+                let base = if s.lock_held || (session_locked && *answer_window) {
+                    s.present_at_wall_us.max(now)
+                } else {
+                    s.present_at_wall_us
+                };
+                *expires_at_wall_us = ttl_us.map(|t| base.saturating_add(t));
                 *is_held = ttl_us.is_none();
                 *answer_window = false;
+                s.lock_held = false;
                 held = true;
             }
         }
         held
+    }
+
+    /// Wall expiry to report for a scheduled zone publication; a lock-held
+    /// answer-window card reports its full answer window from now.
+    pub fn reported_scheduled_zone_expiry(&self, scheduled: &ScheduledPublication) -> Option<u64> {
+        match &scheduled.publication {
+            Publication::Zone {
+                expires_at_wall_us,
+                answer_window,
+                ..
+            } => {
+                let expiry = (*expires_at_wall_us)?;
+                let now = self.now_wall_us();
+                if *answer_window
+                    && (scheduled.lock_held
+                        || (self.session_locked() && scheduled.present_at_wall_us <= now))
+                {
+                    let ttl = expiry.saturating_sub(scheduled.present_at_wall_us);
+                    Some(now.saturating_add(ttl))
+                } else {
+                    Some(expiry)
+                }
+            }
+            Publication::Widget { .. } => None,
+        }
     }
 
     /// Expiry of each caller-owned pending publication, for holding discovery.
@@ -309,15 +389,35 @@ impl SceneGraph {
     ) -> impl Iterator<Item = Option<u64>> + 'a {
         self.scheduled_publications
             .iter()
-            .filter(move |s| s.publisher.namespace == namespace)
-            .filter_map(move |s| match &s.publication {
-                Publication::Zone {
-                    zone_name,
-                    expires_at_wall_us,
-                    ..
-                } if zone_name == zone => Some(*expires_at_wall_us),
-                _ => None,
+            .filter(move |s| {
+                s.publisher.namespace == namespace && s.publication.zone_name() == Some(zone)
             })
+            .map(move |s| self.reported_scheduled_zone_expiry(s))
+    }
+
+    /// Count unanswered questions currently held unpresented by a locked session.
+    pub fn lock_held_question_count(&self) -> usize {
+        if !self.session_locked() {
+            return 0;
+        }
+        let now = self.now_wall_us();
+        self.scheduled_publications
+            .iter()
+            .filter(|s| {
+                s.is_answer_window()
+                    && (s.lock_held || s.present_at_wall_us <= now)
+                    && matches!(
+                        &s.publication,
+                        Publication::Zone {
+                            content: crate::types::ZoneContent::Notification(payload),
+                            ..
+                        } if payload.actions.iter().any(|action| {
+                            (action.callback_id.is_some() || action.reply.is_some())
+                                && action.validate().is_ok()
+                        })
+                    )
+            })
+            .count()
     }
 
     /// Apply every scheduled publication whose `present_at` has arrived,
@@ -328,9 +428,11 @@ impl SceneGraph {
         self.reap_orphaned_publications(self.clock.now_millis());
         let now_us = self.clock.now_us();
         let widgets_paused = self.widget_time_paused();
+        let session_locked = self.session_locked();
         let can_present_now = |scheduled: &ScheduledPublication| {
             scheduled.present_at_wall_us <= now_us
                 && !scheduled.waits_for_widget_resume(widgets_paused)
+                && !scheduled.waits_for_session_unlock(session_locked)
         };
         if !self.scheduled_publications.iter().any(can_present_now) {
             return Vec::new();
@@ -344,7 +446,17 @@ impl SceneGraph {
         let orphan_deadlines = std::mem::take(&mut self.publication_orphans);
         let results = due
             .into_iter()
-            .map(|s| {
+            .map(|mut s| {
+                if s.lock_held
+                    && let Publication::Zone {
+                        expires_at_wall_us: Some(expiry),
+                        answer_window: true,
+                        ..
+                    } = &mut s.publication
+                {
+                    let ttl = expiry.saturating_sub(s.present_at_wall_us);
+                    *expiry = now_us.saturating_add(ttl);
+                }
                 let result = self.publish_with_id(
                     s.id,
                     &s.publisher,
@@ -370,9 +482,13 @@ impl SceneGraph {
     /// Earliest wall-clock deadline among scheduled publications.
     pub fn next_timed_content_wall_us(&self) -> Option<u64> {
         let widgets_paused = self.widget_time_paused();
+        let session_locked = self.session_locked();
         self.scheduled_publications
             .iter()
-            .filter(|scheduled| !scheduled.waits_for_widget_resume(widgets_paused))
+            .filter(|scheduled| {
+                !scheduled.waits_for_widget_resume(widgets_paused)
+                    && !scheduled.waits_for_session_unlock(session_locked)
+            })
             .map(|s| s.present_at_wall_us)
             .min()
     }

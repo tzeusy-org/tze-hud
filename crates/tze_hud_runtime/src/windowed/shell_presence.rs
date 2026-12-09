@@ -36,7 +36,7 @@ pub(crate) struct Inputs {
     pub paused: bool,
     pub hidden: SurfaceClasses,
     pub visible_questions: usize,
-    /// Delivery (d) will supply lock-held questions through this same seam.
+    /// Unanswered questions held unpresented while the Windows session is locked.
     pub held_questions: usize,
     /// The panel header's connected-or-showing set, already sorted by id.
     pub agents: Vec<String>,
@@ -52,6 +52,12 @@ fn question_count(scene: &SceneGraph) -> usize {
         .flatten()
         .filter(|record| scene.is_unanswered_question(record))
         .count()
+}
+
+/// Count unanswered questions currently held unpresented while locked.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn held_question_count(scene: &SceneGraph) -> usize {
+    scene.lock_held_question_count()
 }
 
 /// What a left click on the icon does now (`/admin/status` `tray.click`).
@@ -858,5 +864,125 @@ mod tests {
             assert!(!svg.contains("{{"));
             assert_ne!(rasterize(&svg, 32).unwrap().data(), dark_pixels.data());
         }
+    }
+
+    /// AC 2 & R12.4 S7: all six WTS codes map cleanly to lock/disconnect state,
+    /// unlock only when neither locked nor disconnected, and drive the scene's
+    /// lock-aware answer windows (including fast user switching) via TestClock.
+    #[test]
+    fn wts_six_codes_drive_session_lock_and_scene_answer_window() {
+        use std::sync::Arc;
+        use tze_hud_scene::Clock;
+        use tze_hud_scene::clock::TestClock;
+        use tze_hud_scene::{NotificationAction, NotificationPayload};
+
+        const WTS_CONSOLE_CONNECT: u32 = 1;
+        const WTS_CONSOLE_DISCONNECT: u32 = 2;
+        const WTS_REMOTE_CONNECT: u32 = 3;
+        const WTS_REMOTE_DISCONNECT: u32 = 4;
+        const WTS_SESSION_LOCK: u32 = 7;
+        const WTS_SESSION_UNLOCK: u32 = 8;
+
+        let mut session = SessionState::default();
+        assert!(!session.held());
+        // Lock + disconnect: unlock alone stays held until connect.
+        assert!(session.event(WTS_SESSION_LOCK));
+        assert!(session.held());
+        assert!(!session.event(WTS_CONSOLE_DISCONNECT));
+        assert!(session.held());
+        assert!(!session.event(WTS_SESSION_UNLOCK));
+        assert!(session.held());
+        assert!(session.event(WTS_CONSOLE_CONNECT));
+        assert!(!session.held());
+        // Disconnect + lock: connect alone stays held until unlock.
+        assert!(session.event(WTS_CONSOLE_DISCONNECT));
+        assert!(!session.event(WTS_SESSION_LOCK));
+        assert!(!session.event(WTS_CONSOLE_CONNECT));
+        assert!(session.held());
+        assert!(session.event(WTS_SESSION_UNLOCK));
+        assert!(!session.held());
+        // Remote disconnect / connect pair.
+        assert!(session.event(WTS_REMOTE_DISCONNECT));
+        assert!(session.held());
+        assert!(session.event(WTS_REMOTE_CONNECT));
+        assert!(!session.held());
+
+        // S7: console disconnect (fast user switching) freezes visible answer-window
+        // cards (S2) and holds new ones unpresented (S1) until console reconnect.
+        let clock = Arc::new(TestClock::new(1_000));
+        let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, clock.clone());
+        scene.register_zone(crate::windowed::test_support::make_test_zone(
+            "notification-area",
+        ));
+        let lease = scene.grant_lease("agent", 3_600_000);
+        let q = |text: &str| {
+            ZoneContent::Notification(NotificationPayload {
+                text: text.into(),
+                actions: vec![NotificationAction {
+                    label: "OK".into(),
+                    callback_id: Some("ok".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        scene
+            .publish_notification_until_with_id(
+                "notification-area",
+                q("visible"),
+                "agent",
+                lease,
+                None,
+                Some(clock.now_us() + 60_000_000),
+                tze_hud_scene::SceneId::new(),
+                true,
+            )
+            .unwrap();
+        clock.advance(40_000); // 20 s remaining
+
+        assert!(session.event(WTS_CONSOLE_DISCONNECT));
+        assert!(scene.set_session_locked(session.held()));
+        scene
+            .publish_notification_until_with_id(
+                "notification-area",
+                q("during-switch"),
+                "agent",
+                lease,
+                None,
+                Some(clock.now_us() + 60_000_000),
+                tze_hud_scene::SceneId::new(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            scene
+                .zone_registry
+                .active_for_zone("notification-area")
+                .len(),
+            1
+        );
+        assert_eq!(held_question_count(&scene), 1);
+
+        clock.advance(600_000);
+        assert_eq!(scene.drain_expired_zone_publications(), 0);
+        assert!(scene.apply_due_publications().is_empty());
+
+        assert!(session.event(WTS_CONSOLE_CONNECT));
+        assert!(scene.set_session_locked(session.held()));
+        let reconnect_us = clock.now_us();
+        let due = scene.apply_due_publications();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].result.is_ok());
+        assert_eq!(held_question_count(&scene), 0);
+        let active = scene.zone_registry.active_for_zone("notification-area");
+        assert_eq!(active.len(), 2);
+        assert_eq!(
+            active[0].expires_at_wall_us,
+            Some(reconnect_us + 20_000_000)
+        );
+        assert_eq!(
+            active[1].expires_at_wall_us,
+            Some(reconnect_us + 60_000_000)
+        );
     }
 }

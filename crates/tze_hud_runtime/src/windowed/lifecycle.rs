@@ -1052,10 +1052,105 @@ impl WinitApp {
         self.update_overlay_cursor_hittest();
     }
 
+    /// Whether the Windows session is currently locked or disconnected.
+    fn is_session_locked(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if let Some(locked) = super::shell_presence::native::session_locked_if_installed() {
+            return locked;
+        }
+        self.state.session_locked
+    }
+
+    /// Reconcile the Windows session lock state into the scene graph.
+    pub(super) fn sync_session_lock(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(locked) = super::shell_presence::native::session_locked_if_installed() {
+            self.apply_session_lock(locked, hud_owns_foreground());
+        }
+    }
+
+    /// Apply one session lock/unlock transition (injected directly in headless
+    /// tests with an explicit foreground observation).
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) fn apply_session_lock(&mut self, locked: bool, hud_foreground: bool) {
+        if self.state.session_locked == locked {
+            return;
+        }
+        let (changed, waits) = {
+            let Some(state) = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
+            else {
+                self.schedule_shared_scene_availability_wake();
+                return;
+            };
+            let Some(mut scene) = spin_acquire(&state.scene, INTERACTION_LOCK_BUDGET) else {
+                self.schedule_shared_scene_availability_wake();
+                return;
+            };
+            let changed = scene.set_session_locked(locked);
+            if !locked {
+                // Present held answer-window cards now so placement samples at
+                // unlock and normal stack contention runs without waiting.
+                let _ = scene.apply_due_publications();
+                scene.drain_expired_zone_publications();
+            }
+            (changed, scene.take_notification_wait_notifiers())
+        };
+        let was_locked = self.state.session_locked;
+        self.state.session_locked = locked;
+        for wake in waits {
+            wake.notify();
+        }
+        if was_locked
+            && !locked
+            && self.state.notification_reply.active.is_some()
+            && !hud_foreground
+        {
+            // Focus is elsewhere after unlock: apply .11's focus-loss rule now.
+            self.blur_notification_reply();
+        }
+        if changed {
+            self.state
+                .wake
+                .notify_compositor(crate::idle_efficiency::RuntimeWakeupSource::SceneChange);
+        }
+    }
+
     /// Winit keyboard-focus transition. Global keyboard chrome survives an
     /// owned monitor handoff; only leaving the whole HUD ends that interaction.
     pub(super) fn handle_window_focus(&mut self, secondary: Option<usize>, focused: bool) {
-        self.handle_window_focus_with_foreground(secondary, focused, hud_owns_foreground());
+        self.handle_window_focus_with_lock_probe(secondary, focused, hud_owns_foreground(), || {
+            #[cfg(target_os = "windows")]
+            {
+                super::shell_presence::native::refresh_session_locked_on_blur()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                false
+            }
+        });
+    }
+
+    /// Reconcile a lock detected on reply-field blur before focus-loss cleanup,
+    /// closing the cross-thread race where Winlogon delivers `Focused(false)`
+    /// ahead of `WM_WTSSESSION_CHANGE(WTS_SESSION_LOCK)`.
+    pub(super) fn handle_window_focus_with_lock_probe(
+        &mut self,
+        secondary: Option<usize>,
+        focused: bool,
+        hud_foreground: bool,
+        blur_detects_lock: impl FnOnce() -> bool,
+    ) {
+        if !focused
+            && self.state.notification_reply.active.is_some()
+            && !hud_foreground
+            && !self.is_session_locked()
+            && blur_detects_lock()
+        {
+            #[cfg(any(target_os = "windows", test))]
+            self.apply_session_lock(true, false);
+        }
+        self.sync_session_lock();
+        self.handle_window_focus_with_foreground(secondary, focused, hud_foreground);
     }
 
     /// The OS foreground observation is passed explicitly so the event-loop
@@ -1086,7 +1181,16 @@ impl WinitApp {
             } else {
                 self.state.answer_keyboard.focus = None;
                 self.state.answer_keyboard.return_key = None;
-                self.blur_notification_reply();
+                // A lock's loss of focus is not .11's focus loss: preserve the
+                // open reply field, draft, and pause until unlock.
+                if self.is_session_locked() {
+                    if self.state.notification_reply.active.is_some() {
+                        self.state.notification_reply.abandon_ime_preedit();
+                        self.state.notification_reply.clear_pointer_drag();
+                    }
+                } else {
+                    self.blur_notification_reply();
+                }
                 self.state.input_processor.output_reading.cancel_press();
                 self.cancel_chrome_feedback();
             }

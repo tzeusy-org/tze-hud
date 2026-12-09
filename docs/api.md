@@ -484,10 +484,25 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   a default, not a cap. The accepted publication stores one absolute expiry,
   counted from presentation, and both `hud_publish` and `hud_surfaces` report
   it as `expires_in_ms`, including any delay. A later setting change does not
-  retime active or already-scheduled cards. One exception: a card with actions
-  and no explicit expiry is not removed while a pointer press that began on
-  one of its controls before its expiry is still down; it leaves when that
-  press ends, at most 5 s later. The reported `expires_in_ms` does not change.
+  retime active or already-scheduled cards. Two exceptions apply to answer-window
+  cards (actions present, no explicit `ttl_ms`, including URL/copy-only cards):
+  first, a card is not removed while a pointer press that began on one of its
+  controls before its expiry is still down; it leaves when that press ends, at
+  most 5 s later, and the reported `expires_in_ms` does not change. Second,
+  answer-window time counts only while the Windows session is unlocked and on
+  the console (or shown over Remote Desktop): an answer-window card published
+  or coming due while locked or disconnected is held unpresented like a delayed
+  publish (key replacement and `hud_clear` act on it before unlock) and presents
+  in arrival order at unlock with its full answer window (questions placed on
+  the active display then, URL/copy-only cards on the notification display;
+  stack trim and `displaced` receipts apply), while a visible one freezes its
+  remaining time and resumes at unlock. Agents see no new field: `hud_publish`
+  reports `expires_in_ms` as the answer window (including any delay), an armed
+  `wait_ms` still returns at `wait_ms` with the ordinary deadline reply and a
+  post-unlock answer arrives through `hud_input`, and `hud_surfaces` reports a
+  frozen card's remaining time. Explicit `ttl_ms`, `hud_hold`, and action-less
+  cards keep their own schedule unchanged; a lock's loss of focus never fires
+  a reply field's blur expiry (including on explicit-TTL reply cards).
   Widgets are durable unless given one. A widget's owner-set "Clears after" limit
   (`[[tabs.widgets]] auto_clear_ms`) caps every publication, held or not, at
   that long after it was published; `hud_publish`, `hud_hold` and
@@ -1537,8 +1552,9 @@ and `session_locked` false off Windows. Failed watcher creation leaves
 distinguished from overflow. Explorer restart re-adds the icon; an unsuccessful
 registration is logged and retried at the next Explorer restart. WTS lock,
 unlock and console/remote connection events update `session_locked` without
-polling. This observation alone does **not** freeze question deadlines or hold
-new cards; that separate desktop-presence delivery remains outstanding.
+polling and drive lock-aware answer windows (holding unpresented answer-window
+cards and freezing visible ones until the session is unlocked and connected;
+explicit-TTL and action-less cards keep their own schedule).
 
 `/admin/status` reports the normalized display name of the open control
 panel as `panel_display` (for example, `"DISPLAY3"`). It is `null` when
