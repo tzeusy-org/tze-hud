@@ -1605,7 +1605,7 @@ impl WinitApp {
             self.state.answer_keyboard.return_key = None;
             self.state.notification_keydowns.remove(&key_identity);
             self.state.consumed_command_keydowns.remove(&key_identity);
-            super::lifecycle::restore_foreground();
+            super::native::restore_foreground();
             return;
         }
         if self.state.notification_keydowns.remove(&key_identity)

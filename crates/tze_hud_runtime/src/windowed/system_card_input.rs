@@ -9,7 +9,7 @@ use tze_hud_compositor::{PanelRect, SystemCardControl};
 use winit::event::MouseButton;
 
 use super::WinitApp;
-use super::lifecycle::{
+use super::native::{
     begin_os_mouse_capture, end_os_mouse_capture, left_mouse_button_is_physically_down,
 };
 use crate::shell::system_card::CardHit;

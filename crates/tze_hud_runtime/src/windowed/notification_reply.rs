@@ -377,7 +377,7 @@ impl super::WinitApp {
                 .state
                 .answer_keyboard
                 .focus
-                .map_or_else(super::lifecycle::hud_owns_foreground, |focus| focus.nested);
+                .map_or_else(super::native::hud_owns_foreground, |focus| focus.nested);
         }
         self.state.notification_reply.activate(region);
         self.sync_notification_reply();
@@ -473,7 +473,7 @@ impl super::WinitApp {
             wake.notify();
         }
         if restore {
-            super::lifecycle::restore_foreground();
+            super::native::restore_foreground();
         }
         self.sync_notification_reply_ime(caret);
     }

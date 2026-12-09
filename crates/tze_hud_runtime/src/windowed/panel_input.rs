@@ -13,7 +13,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use super::WinitApp;
 use super::input_dispatch::{key_press_text, logical_key_to_str, physical_key_to_key_code_str};
 use super::keyboard::keyboard_key_identity;
-use super::lifecycle::{focus_window_for_text_input, window_is_foreground};
+use super::native::{focus_window_for_text_input, window_is_foreground};
 use crate::shell::control_panel::{ControlPanelHandle, PanelEvent, PanelKey};
 
 /// Main-thread bookkeeping for the open panel.
@@ -464,10 +464,10 @@ impl WinitApp {
             // records it. Tray visits carry the origin from click time.
             let tray_origin = location
                 .tray
-                .map(|tray| super::lifecycle::tray_focus_return(tray.origin));
+                .map(|tray| super::native::tray_focus_return(tray.origin));
             let focused = self.focus_panel_on_window(secondary);
             if let Some(origin) = tray_origin {
-                super::lifecycle::redirect_focus_return(origin);
+                super::native::redirect_focus_return(origin);
             }
             if !focused {
                 tracing::warn!(
@@ -480,7 +480,7 @@ impl WinitApp {
             if self.state.answer_keyboard.focus.is_none()
                 && self.state.answer_keyboard.return_key.is_none()
             {
-                super::lifecycle::restore_foreground();
+                super::native::restore_foreground();
             }
         }
         self.update_overlay_cursor_hittest();

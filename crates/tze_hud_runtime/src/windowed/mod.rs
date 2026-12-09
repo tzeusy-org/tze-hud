@@ -195,6 +195,7 @@ mod input_dispatch;
 mod keyboard;
 mod lifecycle;
 mod monitor_identity;
+mod native;
 mod network;
 mod notification_copy;
 mod notification_hold;
@@ -232,7 +233,7 @@ use self::input_dispatch::{
 use self::keyboard::PendingKeyboardEvent;
 use self::lifecycle::{
     PendingInputLatencySamples, WindowedQuiescentEfficiencyRunState, drain_windowed_input_latency,
-    read_windows_clipboard_text, update_surface_repaint_pending,
+    update_surface_repaint_pending,
 };
 pub use self::network::render_attach_info;
 use self::network::{
@@ -781,7 +782,7 @@ impl LoopExit for ActiveEventLoop {
 /// single-instance mutex that an update or installer is waiting for.
 /// `Poll` makes that wait return at once.
 fn leave_event_loop(event_loop: &impl LoopExit) {
-    lifecycle::disable_all_chrome_observers();
+    native::disable_all_chrome_observers();
     event_loop.set_control_flow(ControlFlow::Poll);
     event_loop.exit();
 }
@@ -1501,7 +1502,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
             }
         };
 
-        let chrome_observer = lifecycle::ChromeWindowObserver::install(
+        let chrome_observer = native::ChromeWindowObserver::install(
             &window,
             self.state.wake.main_work_notifier(),
             self.state.effective_mode == WindowMode::Overlay,
@@ -2772,7 +2773,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 }
 
                 if paste_shortcut_pressed {
-                    if let Some(text) = read_windows_clipboard_text() {
+                    if let Some(text) = native::read_windows_clipboard_text() {
                         let raw_char = RawCharacterEvent {
                             character: text,
                             timestamp_mono_us,
@@ -2911,7 +2912,7 @@ impl WindowedRuntime {
         let cfg = self.config;
         #[cfg(target_os = "windows")]
         if let Some(measurement) = cfg.quiescent_efficiency.as_ref() {
-            lifecycle::admit_quiescent_cpu_affinity(&measurement.emit_path)?;
+            native::admit_quiescent_cpu_affinity(&measurement.emit_path)?;
         }
         let runtime_context: SharedRuntimeContext = build_runtime_context(&cfg);
 
@@ -3652,7 +3653,7 @@ impl WindowedRuntime {
 
         // Create winit event loop and run.
         // winit event loop MUST run on main thread.
-        let mut chrome_observers = lifecycle::ChromeObserverScope::new();
+        let mut chrome_observers = native::ChromeObserverScope::new();
         trace_shutdown_phase("event_loop_enter");
         event_loop.run_app(&mut app)?;
         trace_shutdown_phase("event_loop_returned");

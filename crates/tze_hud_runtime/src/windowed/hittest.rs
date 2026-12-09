@@ -1204,7 +1204,7 @@ mod tests {
         app.state.cursor_x = moved.bounds.x + moved.bounds.width / 2.0;
         app.state.cursor_y = moved.bounds.y + moved.bounds.height / 2.0;
         let window = winit::window::WindowId::dummy();
-        let native = super::super::lifecycle::ChromeCaptureTestScope::new(window);
+        let native = super::super::native::ChromeCaptureTestScope::new(window);
         app.handle_mouse_button(winit::event::MouseButton::Right, false, window, None);
         {
             let shared = app.state.shared_state.try_lock().unwrap();
@@ -1288,7 +1288,7 @@ mod tests {
         ] {
             // Every delivered edge traverses the native ledger on Windows;
             // ordinary positive rows need the same receipt setup as controls.
-            let native = super::super::lifecycle::ChromeCaptureTestScope::new(window);
+            let native = super::super::native::ChromeCaptureTestScope::new(window);
             let old_grip;
             let definition;
             {
