@@ -9,16 +9,46 @@
 //! Set `TZE_HUD_SKIP_GPU_TESTS=1` to skip; run with `HEADLESS_FORCE_SOFTWARE=1`.
 
 use crate::common::{
-    Gpu, pixel_at, publish_params, register_bundle, register_instance, relative, tokens,
+    Gpu, pixel_at, publish_params, register_bundle, register_instance, register_loaded, relative,
+    tokens, unwrap_bundle,
 };
 use std::collections::HashMap;
 
 use tze_hud_compositor::Compositor;
+use tze_hud_scene::dock::{
+    DockLayout, DockMetrics, DockPointer, DockPresentation, DockProjection, DockPublishError,
+    WidgetBundleOrigin,
+};
 use tze_hud_scene::graph::SceneGraph;
 use tze_hud_scene::types::{
     GeometryPolicy, SceneId, WidgetInstance, WidgetParameterValue as Value,
 };
-use tze_hud_widget::loader::BundleScanResult;
+
+fn builtin_dock_presentation(bundle: &tze_hud_widget::LoadedBundle) -> Option<DockPresentation> {
+    let dock = bundle.dock.as_ref()?;
+    Some(
+        DockPresentation::new(
+            dock.layers.clone(),
+            dock.width,
+            dock.height,
+            dock.hover_behavior.clone(),
+            &bundle.svg_contents,
+        )
+        .with_builtin_countdown_layout(),
+    )
+}
+
+fn register_builtin_countdown_dock(compositor: &mut Compositor, scene: &mut SceneGraph) -> String {
+    let bundle = unwrap_bundle(bundle!("countdown", ["card.svg", "dock.svg"]));
+    let presentation = builtin_dock_presentation(&bundle);
+    let kind = register_loaded(compositor, scene, bundle);
+    scene.widget_registry.set_dock_presentation(
+        &kind,
+        WidgetBundleOrigin::embedded("builtin:countdown"),
+        presentation,
+    );
+    kind
+}
 
 fn token_rgb(key: &str) -> [u8; 3] {
     let value = &tokens()[key];
@@ -169,7 +199,6 @@ fn assert_widget_work(c: &mut Compositor, raster: u64, upload: u64) {
 #[tokio::test]
 async fn dock_presentation_selects_and_retires_its_own_raster() {
     use std::num::NonZeroU64;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockPresentation, WidgetBundleOrigin};
     use tze_hud_scene::types::{Rect, WidgetSvgLayer};
 
     let Some(mut gpu) = Gpu::with_widgets(512, 256).await else {
@@ -187,9 +216,7 @@ async fn dock_presentation_selects_and_retires_its_own_raster() {
         svg_file: file.into(),
         bindings: Vec::new(),
     };
-    let BundleScanResult::Ok(mut bundle) = bundle!("gauge", ["background.svg", "fill.svg"]) else {
-        panic!("gauge fixture");
-    };
+    let mut bundle = unwrap_bundle(bundle!("gauge", ["background.svg", "fill.svg"]));
     bundle.definition.layers = vec![layer("default.svg")];
     bundle.svg_contents = HashMap::from([
         ("default.svg".into(), solid("#ff0000")),
@@ -203,11 +230,7 @@ async fn dock_presentation_selects_and_retires_its_own_raster() {
         None,
         &bundle.svg_contents,
     );
-    let kind = register_bundle(
-        &mut gpu.compositor,
-        &mut scene,
-        BundleScanResult::Ok(bundle),
-    );
+    let kind = register_loaded(&mut gpu.compositor, &mut scene, bundle);
     scene
         .widget_registry
         .set_dock_presentation(&kind, origin.clone(), Some(alternate));
@@ -335,7 +358,6 @@ async fn dock_presentation_selects_and_retires_its_own_raster() {
 #[tokio::test]
 async fn builtin_compact_countdown_keeps_standalone_pixels_and_timer_cadence() {
     use std::num::NonZeroU64;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockPresentation, WidgetBundleOrigin};
     use tze_hud_scene::types::Rect;
 
     let Some(mut gpu) = Gpu::with_widgets(640, 248).await else {
@@ -344,28 +366,7 @@ async fn builtin_compact_countdown_keeps_standalone_pixels_and_timer_cadence() {
     let clock = Arc::new(TestClock::new(1_000));
     let mut scene = SceneGraph::new_with_clock(640.0, 248.0, clock.clone());
     let tab = scene.create_tab("Main", 0).unwrap();
-    let BundleScanResult::Ok(bundle) = bundle!("countdown", ["card.svg", "dock.svg"]) else {
-        panic!("countdown");
-    };
-    let alternate = bundle.dock.as_ref().unwrap();
-    let presentation = DockPresentation::new(
-        alternate.layers.clone(),
-        alternate.width,
-        alternate.height,
-        alternate.hover_behavior.clone(),
-        &bundle.svg_contents,
-    )
-    .with_builtin_countdown_layout();
-    let kind = register_bundle(
-        &mut gpu.compositor,
-        &mut scene,
-        BundleScanResult::Ok(bundle),
-    );
-    scene.widget_registry.set_dock_presentation(
-        &kind,
-        WidgetBundleOrigin::embedded("builtin:countdown"),
-        Some(presentation),
-    );
+    let kind = register_builtin_countdown_dock(&mut gpu.compositor, &mut scene);
     register_instance(
         &mut scene,
         tab,
@@ -550,7 +551,6 @@ async fn dock_draws_only_on_its_accepted_display_and_parks_overflow() {
     use tze_hud_compositor::renderer::frame::WindowedFrameBuild;
     use tze_hud_compositor::{DisplayLayout, DisplayRect, FrameTarget};
     use tze_hud_scene::Rect;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
 
     let Some(mut gpu) = Gpu::with_widgets(512, 256).await else {
         return;
@@ -573,17 +573,11 @@ async fn dock_draws_only_on_its_accepted_display_and_parks_overflow() {
         )
         .into_bytes()
     };
-    let BundleScanResult::Ok(mut bundle) = bundle!("countdown", ["card.svg", "dock.svg"]) else {
-        panic!("countdown fixture");
-    };
+    let mut bundle = unwrap_bundle(bundle!("countdown", ["card.svg", "dock.svg"]));
     // Exercise same-size default-layer updates while hidden, independent of
     // alternate descriptor changes. The adjacent fixture covers compact art.
     bundle.svg_contents = HashMap::from([("card.svg".into(), card_svg("#ff0000"))]);
-    let countdown = register_bundle(
-        &mut gpu.compositor,
-        &mut scene,
-        BundleScanResult::Ok(bundle),
-    );
+    let countdown = register_loaded(&mut gpu.compositor, &mut scene, bundle);
     register_instance(
         &mut scene,
         tab,
@@ -898,9 +892,6 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
     use tze_hud_config::themes::resolve_config_tokens;
     use tze_hud_config::tokens::{effective_scale, parse_numeric};
     use tze_hud_scene::Rect;
-    use tze_hud_scene::dock::{
-        DockLayout, DockMetrics, DockPresentation, DockProjection, DockPublishError,
-    };
     use tze_hud_scene::scope::scoped_namespace;
     use tze_hud_widget::loader::load_bundle_from_files;
 
@@ -964,22 +955,11 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
         ),
     ]
     .map(|(bundle, extent)| {
-        let BundleScanResult::Ok(bundle) = bundle else {
-            panic!("load the shipped dock bundle");
-        };
+        let bundle = unwrap_bundle(bundle);
         assert_eq!(bundle.dock_authored_extent(), Some(extent));
-        let alternate = bundle.dock.as_ref().map(|dock| {
-            DockPresentation::new(
-                dock.layers.clone(),
-                dock.width,
-                dock.height,
-                dock.hover_behavior.clone(),
-                &bundle.svg_contents,
-            )
-            .with_builtin_countdown_layout()
-        });
+        let alternate = builtin_dock_presentation(&bundle);
         let origin = bundle.origin.clone();
-        let name = register_bundle(c, &mut scene, BundleScanResult::Ok(bundle));
+        let name = register_loaded(c, &mut scene, bundle);
         assert_eq!(alternate.is_some(), name == "countdown");
         if let Some(alternate) = alternate {
             scene
@@ -1646,41 +1626,35 @@ async fn hidden_widgets_do_no_raster_work_and_draw_nothing() {
 
 #[tokio::test]
 async fn widget_raster_is_invalidated_by_size_and_source_changes() {
-    let Some(mut gpu) = Gpu::with_widgets(512, 256).await else {
+    let Some(mut gpu) = Gpu::with_widgets(512, 264).await else {
         return;
     };
-    let BundleScanResult::Ok(bundle) = bundle!("gauge", ["background.svg", "fill.svg"]) else {
-        panic!("built-in gauge bundle failed to load");
-    };
-    let mut scene = SceneGraph::new(512.0, 256.0);
+    let bundle = unwrap_bundle(bundle!("gauge", ["background.svg", "fill.svg"]));
+    let mut scene = SceneGraph::new(512.0, 264.0);
     let tab = scene.create_tab("Main", 0).unwrap();
     let mut source = bundle.svg_contents["fill.svg"].clone();
-    let name = register_bundle(
-        &mut gpu.compositor,
-        &mut scene,
-        BundleScanResult::Ok(bundle),
-    );
-    let at = |x_pct, width_pct| relative(x_pct, 0.1, width_pct, 0.5);
-    register_instance(&mut scene, tab, &name, "g", Some(at(0.1, 0.25)), false);
+    let name = register_loaded(&mut gpu.compositor, &mut scene, bundle);
+    let at = |x_pct, s: f32| relative(x_pct, 0.0, 0.25 * s, 0.5 * s);
+    register_instance(&mut scene, tab, &name, "g", Some(at(0.1, 1.0)), false);
     publish(&mut scene, "g", "level", 0.5);
-    let check = |gpu: &mut Gpu, scene: &mut SceneGraph, (rastered, count, width)| {
+    let check = |gpu: &mut Gpu, scene: &mut SceneGraph, (rastered, count, w, h)| {
         let frame = gpu.draw(scene);
         let c = &gpu.compositor;
         let expected: &[&str] = if rastered { &["g"] } else { &[] };
         assert_eq!(frame.widget_rasterized, expected);
-        let texture = c.widget_renderer().unwrap().texture_entry("g").unwrap();
-        assert_eq!(
-            (raster_count(c, "g"), texture.width, texture.height),
-            (count, width, 128)
-        );
+        let t = c.widget_renderer().unwrap().texture_entry("g").unwrap();
+        assert_eq!((raster_count(c, "g"), t.width, t.height), (count, w, h));
     };
 
-    check(&mut gpu, &mut scene, (true, 1, 128));
-    assert!(scene.set_widget_geometry("g", at(0.5, 0.25)));
-    check(&mut gpu, &mut scene, (false, 1, 128));
-    assert!(scene.set_widget_geometry("g", at(0.5, 0.5)));
-    check(&mut gpu, &mut scene, (true, 2, 256));
-    assert!(!scene.set_widget_geometry("missing", at(0.0, 0.1)));
+    check(&mut gpu, &mut scene, (true, 1, 128, 132));
+    assert!(scene.set_widget_geometry("g", at(0.5, 1.0)));
+    check(&mut gpu, &mut scene, (false, 1, 128, 132));
+    assert!(scene.set_widget_geometry("g", at(0.5, 2.0)));
+    check(&mut gpu, &mut scene, (true, 2, 256, 264));
+    // A tall stale config box (108x264) fits its raster to the 128:132 viewBox.
+    assert!(scene.set_widget_geometry("g", relative(0.0, 0.0, 108.0 / 512.0, 1.0)));
+    check(&mut gpu, &mut scene, (true, 3, 108, 111));
+    assert!(!scene.set_widget_geometry("missing", at(0.0, 0.5)));
 
     let register = |c: &mut Compositor, bytes| {
         c.widget_renderer_mut()
@@ -1688,11 +1662,11 @@ async fn widget_raster_is_invalidated_by_size_and_source_changes() {
             .register_svg(&name, "fill.svg", bytes);
     };
     register(&mut gpu.compositor, source.clone());
-    check(&mut gpu, &mut scene, (false, 2, 256));
+    check(&mut gpu, &mut scene, (false, 3, 108, 111));
     source.extend_from_slice(b"<!-- restyled -->");
     register(&mut gpu.compositor, source);
-    check(&mut gpu, &mut scene, (true, 3, 256));
-    check(&mut gpu, &mut scene, (false, 3, 256));
+    check(&mut gpu, &mut scene, (true, 4, 108, 111));
+    check(&mut gpu, &mut scene, (false, 4, 108, 111));
 }
 
 /// Render gauges sharing one box (each `(instance, level)`) in a fresh scene
@@ -2055,7 +2029,6 @@ async fn dock_session_caption_follows_only_its_accepted_display() {
     use std::sync::Arc;
     use tze_hud_compositor::renderer::frame::WindowedFrameBuild;
     use tze_hud_compositor::{DisplayLayout, DisplayRect, FrameTarget, HeadlessSurface};
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockPointer, DockProjection};
     use tze_hud_scene::scope::scoped_namespace;
     use tze_hud_scene::{Rect, TestClock};
 
@@ -2423,7 +2396,6 @@ async fn progress_dock_hover_targets_follow_only_successful_placed_rasters() {
     use tze_hud_compositor::renderer::{DockRuntimeHoverTarget, frame::WindowedFrameBuild};
     use tze_hud_compositor::{DisplayLayout, DisplayRect, FrameTarget};
     use tze_hud_scene::Rect;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
 
     let Some(mut gpu) = Gpu::with_widgets(640, 300).await else {
         return;
@@ -2746,9 +2718,6 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
     use tze_hud_compositor::renderer::DockTooltipRequest;
     use tze_hud_compositor::{DisplayLayout, DisplayRect, FrameTarget};
     use tze_hud_scene::Rect;
-    use tze_hud_scene::dock::{
-        DockLayout, DockMetrics, DockPresentation, DockProjection, WidgetBundleOrigin,
-    };
 
     let Some(mut gpu) = Gpu::with_widgets(960, 360).await else {
         return;
@@ -2758,28 +2727,7 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
     let clock = Arc::new(TestClock::new(1_000));
     let mut scene = SceneGraph::new_with_clock(960.0, 360.0, clock.clone());
     scene.create_tab("Main", 0).unwrap();
-    let BundleScanResult::Ok(bundle) = bundle!("countdown", ["card.svg", "dock.svg"]) else {
-        panic!("embedded countdown");
-    };
-    let alt = bundle.dock.as_ref().unwrap();
-    let compact = DockPresentation::new(
-        alt.layers.clone(),
-        alt.width,
-        alt.height,
-        alt.hover_behavior.clone(),
-        &bundle.svg_contents,
-    )
-    .with_builtin_countdown_layout();
-    let kind = register_bundle(
-        &mut gpu.compositor,
-        &mut scene,
-        BundleScanResult::Ok(bundle),
-    );
-    scene.widget_registry.set_dock_presentation(
-        &kind,
-        WidgetBundleOrigin::embedded("builtin:countdown"),
-        Some(compact),
-    );
+    let kind = register_builtin_countdown_dock(&mut gpu.compositor, &mut scene);
 
     let display = Rect::new(-960.0, 60.0, 960.0, 360.0);
     let target = FrameTarget {
@@ -3060,7 +3008,6 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
 async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widgets() {
     use tze_hud_compositor::{DisplayLayout, DisplayRect};
     use tze_hud_scene::Rect;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
     use tze_hud_scene::graph::SurfaceClasses;
     use tze_hud_scene::scope::{SessionLabel, scoped_namespace};
     use tze_hud_scene::types::{

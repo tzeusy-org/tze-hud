@@ -1023,7 +1023,7 @@ impl super::Compositor {
         let offset_x = (size as f32 - rendered_w) * 0.5;
         let offset_y = (size as f32 - rendered_h) * 0.5;
         let transform = tiny_skia::Transform::from_translate(offset_x, offset_y)
-            .post_scale(uniform_scale, uniform_scale);
+            .pre_scale(uniform_scale, uniform_scale);
         resvg::render(&tree, transform, &mut pixmap.as_mut());
 
         // Upload to GPU.

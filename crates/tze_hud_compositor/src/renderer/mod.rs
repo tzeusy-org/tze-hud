@@ -3576,34 +3576,6 @@ fn collect_subtree_node_ids(scene: &SceneGraph, node_id: SceneId, out: &mut Hash
     }
 }
 
-/// Resolve the pixel dimensions for a widget instance.
-///
-/// Returns (width, height) in pixels. Returns (0, 0) if the geometry cannot be
-/// resolved (e.g., zero-sized surface or unrecognized policy).
-pub(super) fn resolve_widget_pixel_size(
-    geo: &GeometryPolicy,
-    surf_w: u32,
-    surf_h: u32,
-) -> (u32, u32) {
-    let sw = surf_w as f32;
-    let sh = surf_h as f32;
-    let (w, h) = match geo {
-        GeometryPolicy::Relative {
-            width_pct,
-            height_pct,
-            ..
-        } => (sw * width_pct, sh * height_pct),
-        GeometryPolicy::EdgeAnchored {
-            width_pct,
-            height_pct,
-            ..
-        } => (sw * width_pct, sh * height_pct),
-    };
-    let w = (w.max(1.0) as u32).min(surf_w.max(1));
-    let h = (h.max(1.0) as u32).min(surf_h.max(1));
-    (w, h)
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum CompositorError {
     #[error("no suitable GPU adapter found")]

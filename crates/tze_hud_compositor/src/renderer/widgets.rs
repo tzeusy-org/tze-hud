@@ -1114,10 +1114,16 @@ impl super::Compositor {
             let (pw, ph) = if let Some(bounds) = dock_bounds {
                 (bounds.width as u32, bounds.height as u32)
             } else {
-                let Some(geometry) = registry.drawn_geometry(instance) else {
+                let Some(size) = tze_hud_widget::resolve_widget_pixel_size(
+                    registry,
+                    instance,
+                    self.width,
+                    self.height,
+                ) else {
+                    wr.remove_texture(instance_name);
                     continue;
                 };
-                super::resolve_widget_pixel_size(&geometry, self.width, self.height)
+                size
             };
             if pw == 0 || ph == 0 {
                 continue;

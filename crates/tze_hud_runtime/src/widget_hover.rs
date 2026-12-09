@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tze_hud_scene::graph::SceneGraph;
-use tze_hud_scene::types::{DisplayEdge, GeometryPolicy};
 
 use crate::window::HitRegion;
 
@@ -82,14 +81,17 @@ pub(crate) fn build_hover_trackers(
             continue;
         };
 
-        let Some((x, y, w, h)) = scene
-            .widget_registry
-            .drawn_geometry(instance)
-            .and_then(|g| resolve_widget_geometry(&g, surf_w, surf_h))
-        else {
+        let Some(rect) = tze_hud_widget::resolve_widget_drawn_rect(
+            &scene.widget_registry,
+            instance,
+            surf_w,
+            surf_h,
+        ) else {
             continue;
         };
-        let Some(region) = resolve_trigger_region(x, y, w, h, hover.trigger_rect) else {
+        let Some(region) =
+            resolve_trigger_region(rect.x, rect.y, rect.width, rect.height, hover.trigger_rect)
+        else {
             continue;
         };
 
@@ -174,46 +176,6 @@ pub(crate) fn next_hover_deadline(
         .min()
 }
 
-fn resolve_widget_geometry(
-    policy: &GeometryPolicy,
-    surf_w: f32,
-    surf_h: f32,
-) -> Option<(f32, f32, f32, f32)> {
-    let (x, y, w, h) = match policy {
-        GeometryPolicy::Relative {
-            x_pct,
-            y_pct,
-            width_pct,
-            height_pct,
-        } => (
-            surf_w * x_pct,
-            surf_h * y_pct,
-            surf_w * width_pct,
-            surf_h * height_pct,
-        ),
-        GeometryPolicy::EdgeAnchored {
-            edge,
-            height_pct,
-            width_pct,
-            margin_px,
-        } => {
-            let w = surf_w * width_pct;
-            let h = surf_h * height_pct;
-            let x = (surf_w - w) / 2.0;
-            let y = match edge {
-                DisplayEdge::Top => *margin_px,
-                DisplayEdge::Bottom => surf_h - h - margin_px,
-                DisplayEdge::Left | DisplayEdge::Right => 0.0,
-            };
-            (x, y, w, h)
-        }
-    };
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    Some((x, y, w, h))
-}
-
 fn resolve_trigger_region(
     widget_x: f32,
     widget_y: f32,
@@ -240,21 +202,38 @@ mod tests {
         WidgetHoverBehavior, WidgetInstance, WidgetNormalizedRect,
     };
 
+    fn tracker(name: &str, region: HitRegion, delay_ms: u64, visible: bool) -> WidgetHoverTracker {
+        WidgetHoverTracker {
+            instance_name: name.into(),
+            region,
+            delay: Duration::from_millis(delay_ms),
+            visibility_param: "tooltip_visible".into(),
+            hidden_value: 0.0,
+            visible_value: 1.0,
+            hover_started_at: None,
+            currently_visible: visible,
+        }
+    }
+
+    fn rel(x_pct: f32, y_pct: f32, width_pct: f32, height_pct: f32) -> GeometryPolicy {
+        GeometryPolicy::Relative {
+            x_pct,
+            y_pct,
+            width_pct,
+            height_pct,
+        }
+    }
+
     fn build_test_scene() -> SceneGraph {
         let mut scene = SceneGraph::new(1920.0, 1080.0);
         let tab_id = scene.create_tab("Main", 0).expect("create tab");
         scene.widget_registry.register_definition(WidgetDefinition {
-            id: "status-indicator".to_string(),
-            name: "status-indicator".to_string(),
-            description: "test".to_string(),
+            id: "status-indicator".into(),
+            name: "status-indicator".into(),
+            description: "test".into(),
             parameter_schema: Vec::new(),
             layers: Vec::new(),
-            default_geometry_policy: GeometryPolicy::Relative {
-                x_pct: 0.0,
-                y_pct: 0.0,
-                width_pct: 1.0,
-                height_pct: 1.0,
-            },
+            default_geometry_policy: rel(0.0, 0.0, 1.0, 1.0),
             default_rendering_policy: RenderingPolicy::default(),
             default_contention_policy: ContentionPolicy::LatestWins,
             max_publishers: WidgetDefinition::default_max_publishers(),
@@ -267,23 +246,23 @@ mod tests {
                     height_pct: 0.22,
                 },
                 delay_ms: 3_000,
-                visibility_param: "tooltip_visible".to_string(),
+                visibility_param: "tooltip_visible".into(),
                 hidden_value: 0.0,
                 visible_value: 1.0,
             }),
         });
         scene.widget_registry.register_instance(WidgetInstance {
             id: SceneId::new(),
-            widget_type_name: "status-indicator".to_string(),
+            widget_type_name: "status-indicator".into(),
             tab_id,
-            geometry_override: Some(GeometryPolicy::Relative {
-                x_pct: 1660.0 / 1920.0,
-                y_pct: 8.0 / 1080.0,
-                width_pct: 252.0 / 1920.0,
-                height_pct: 96.0 / 1080.0,
-            }),
+            geometry_override: Some(rel(
+                1660.0 / 1920.0,
+                8.0 / 1080.0,
+                252.0 / 1920.0,
+                96.0 / 1080.0,
+            )),
             contention_override: None,
-            instance_name: "main-status".to_string(),
+            instance_name: "main-status".into(),
             current_params: HashMap::new(),
             auto_clear_ms: None,
         });
@@ -292,24 +271,18 @@ mod tests {
 
     #[test]
     fn tick_hover_transitions_after_delay_and_hides_on_leave() {
-        let mut trackers = HashMap::new();
-        trackers.insert(
-            "widget-a".to_string(),
-            WidgetHoverTracker {
-                instance_name: "widget-a".to_string(),
-                region: HitRegion::new(10.0, 10.0, 20.0, 20.0),
-                delay: Duration::from_millis(3000),
-                visibility_param: "tooltip_visible".to_string(),
-                hidden_value: 0.0,
-                visible_value: 1.0,
-                hover_started_at: None,
-                currently_visible: false,
-            },
-        );
+        let mut trackers = HashMap::from([(
+            "widget-a".into(),
+            tracker(
+                "widget-a",
+                HitRegion::new(10.0, 10.0, 20.0, 20.0),
+                3000,
+                false,
+            ),
+        )]);
 
         let t0 = Instant::now();
-        let first = tick_hover_trackers(&mut trackers, 15.0, 15.0, t0);
-        assert!(first.is_empty(), "no mutation before dwell delay");
+        assert!(tick_hover_trackers(&mut trackers, 15.0, 15.0, t0).is_empty());
         assert_eq!(
             next_hover_deadline(&trackers),
             Some(t0 + Duration::from_millis(3000)),
@@ -318,9 +291,14 @@ mod tests {
 
         let second =
             tick_hover_trackers(&mut trackers, 15.0, 15.0, t0 + Duration::from_millis(3001));
-        assert_eq!(second.len(), 1, "must reveal after dwell threshold");
-        assert_eq!(second[0].value, 1.0);
-        assert_eq!(next_hover_deadline(&trackers), None);
+        assert_eq!(
+            (
+                second.len(),
+                second[0].value,
+                next_hover_deadline(&trackers)
+            ),
+            (1, 1.0, None)
+        );
 
         let third = tick_hover_trackers(
             &mut trackers,
@@ -328,8 +306,7 @@ mod tests {
             100.0,
             t0 + Duration::from_millis(3010),
         );
-        assert_eq!(third.len(), 1, "must hide on leave");
-        assert_eq!(third[0].value, 0.0);
+        assert_eq!((third.len(), third[0].value), (1, 0.0));
     }
 
     /// Hover follows the widget as zoom draws it (`drawn_geometry`).
@@ -345,71 +322,76 @@ mod tests {
         scene.widget_registry.zoom = 1.5;
         let zoomed = region(&scene);
         assert!(
-            (zoomed.width - one.width * 1.5).abs() < 0.01,
-            "{one:?} -> {zoomed:?}"
-        );
-        assert!(
-            (zoomed.height - one.height * 1.5).abs() < 0.01,
-            "{one:?} -> {zoomed:?}"
+            (zoomed.width - one.width * 1.5).abs() < 0.01
+                && (zoomed.height - one.height * 1.5).abs() < 0.01
         );
     }
 
     #[test]
     fn build_hover_trackers_resolves_widget_trigger_geometry() {
-        let scene = build_test_scene();
-        let trackers = build_hover_trackers(&scene, 1920.0, 1080.0, &HashMap::new());
-        let tracker = trackers
-            .get("main-status")
-            .expect("main-status hover tracker must exist");
+        let mut scene = build_test_scene();
+        let r =
+            &build_hover_trackers(&scene, 1920.0, 1080.0, &HashMap::new())["main-status"].region;
+        assert!(
+            (1880.0..=1905.0).contains(&r.x)
+                && (12.0..=18.0).contains(&r.y)
+                && (19.0..=21.0).contains(&r.width)
+        );
 
-        assert!(
-            tracker.region.x >= 1880.0 && tracker.region.x <= 1905.0,
-            "x should resolve to top-right trigger area"
+        // Mismatched 108x336 box fits hover target to 128:132 (no phantom margins).
+        let def = scene
+            .widget_registry
+            .definitions
+            .get_mut("status-indicator")
+            .unwrap();
+        def.hover_behavior.as_mut().unwrap().trigger_rect = WidgetNormalizedRect {
+            x_pct: 0.0,
+            y_pct: 0.0,
+            width_pct: 1.0,
+            height_pct: 1.0,
+        };
+        scene
+            .widget_registry
+            .natural_aspect_ratios
+            .insert("status-indicator".into(), 128.0 / 132.0);
+        scene.set_widget_geometry(
+            "main-status",
+            rel(
+                48.0 / 3840.0,
+                882.0 / 2160.0,
+                108.0 / 3840.0,
+                336.0 / 2160.0,
+            ),
         );
+        let fitted =
+            &build_hover_trackers(&scene, 3840.0, 2160.0, &HashMap::new())["main-status"].region;
         assert!(
-            tracker.region.y >= 12.0 && tracker.region.y <= 18.0,
-            "y should resolve near top margin"
-        );
-        assert!(
-            tracker.region.width >= 19.0 && tracker.region.width <= 21.0,
-            "width should resolve to ~20px"
+            (fitted.y - 994.3).abs() < 0.5
+                && (fitted.height - 111.375).abs() < 0.5
+                && (fitted.width - 108.0).abs() < 0.5
         );
     }
 
     #[test]
     fn hidden_mutations_for_removed_emits_hide_for_visible_trackers_only() {
-        let mut previous = HashMap::new();
-        previous.insert(
-            "widget-a".to_string(),
-            WidgetHoverTracker {
-                instance_name: "widget-a".to_string(),
-                region: HitRegion::new(0.0, 0.0, 10.0, 10.0),
-                delay: Duration::from_millis(1),
-                visibility_param: "tooltip_visible".to_string(),
-                hidden_value: 0.0,
-                visible_value: 1.0,
-                hover_started_at: None,
-                currently_visible: true,
-            },
+        let previous = HashMap::from([
+            (
+                "widget-a".into(),
+                tracker("widget-a", HitRegion::new(0.0, 0.0, 10.0, 10.0), 1, true),
+            ),
+            (
+                "widget-b".into(),
+                tracker("widget-b", HitRegion::new(0.0, 0.0, 10.0, 10.0), 1, false),
+            ),
+        ]);
+        let mutations = hidden_mutations_for_removed(&previous, &HashMap::new());
+        assert_eq!(
+            (
+                mutations.len(),
+                mutations[0].instance_name.as_str(),
+                mutations[0].value
+            ),
+            (1, "widget-a", 0.0)
         );
-        previous.insert(
-            "widget-b".to_string(),
-            WidgetHoverTracker {
-                instance_name: "widget-b".to_string(),
-                region: HitRegion::new(0.0, 0.0, 10.0, 10.0),
-                delay: Duration::from_millis(1),
-                visibility_param: "tooltip_visible".to_string(),
-                hidden_value: 0.0,
-                visible_value: 1.0,
-                hover_started_at: None,
-                currently_visible: false,
-            },
-        );
-
-        let next: HashMap<String, WidgetHoverTracker> = HashMap::new();
-        let mutations = hidden_mutations_for_removed(&previous, &next);
-        assert_eq!(mutations.len(), 1, "only visible tracker should emit hide");
-        assert_eq!(mutations[0].instance_name, "widget-a");
-        assert_eq!(mutations[0].value, 0.0);
     }
 }

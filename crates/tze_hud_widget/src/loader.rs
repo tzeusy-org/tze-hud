@@ -52,6 +52,16 @@ pub struct LoadedBundle {
 }
 
 impl LoadedBundle {
+    /// Common natural SVG viewBox aspect ratio (`width / height`) across all
+    /// default layers of this bundle, when every layer shares the same ratio.
+    pub fn natural_aspect_ratio(&self) -> Option<f32> {
+        crate::geometry::layers_natural_aspect_ratio(
+            &self.definition.layers,
+            &self.svg_contents,
+            None,
+        )
+    }
+
     /// Authored viewport for the dock presentation of this selected bundle.
     /// A standalone bundle can load even if its default layers have no common extent.
     pub fn dock_authored_extent(&self) -> Option<(f32, f32)> {

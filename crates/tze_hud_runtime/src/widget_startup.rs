@@ -209,6 +209,7 @@ fn countdown_misfit(
 pub(crate) struct WidgetRestyle {
     assets: Vec<WidgetSvgAsset>,
     alternates: Vec<(String, WidgetBundleOrigin, DockPresentation)>,
+    natural_aspects: Vec<(String, Option<f32>)>,
     pub(crate) dock_extents: DockExtents,
     /// Refreshed dock alternates whose text cannot fit one row.
     pub(crate) row_misfits: Vec<String>,
@@ -220,6 +221,19 @@ impl WidgetRestyle {
             scene
                 .widget_registry
                 .set_dock_presentation(&kind, origin, Some(presentation));
+        }
+        for (kind, ratio) in self.natural_aspects {
+            match ratio {
+                Some(ratio) => {
+                    scene
+                        .widget_registry
+                        .natural_aspect_ratios
+                        .insert(kind, ratio);
+                }
+                None => {
+                    scene.widget_registry.natural_aspect_ratios.remove(&kind);
+                }
+            }
         }
         for (kind, file, bytes) in self.assets {
             scene.enqueue_widget_svg_asset(&kind, &file, bytes);
@@ -236,6 +250,7 @@ pub(crate) fn prepare_widget_restyle(
 ) -> WidgetRestyle {
     let mut assets = Vec::new();
     let mut alternates = Vec::new();
+    let mut natural_aspects = Vec::new();
     let mut row_misfits = Vec::new();
     for bundle in bundles {
         let widget_type = &bundle.definition.id;
@@ -300,6 +315,14 @@ pub(crate) fn prepare_widget_restyle(
                 extents.all(|next| next == Some(extent)).then_some(extent)
             });
         }
+        if let Some(live) = registry.get_definition(widget_type) {
+            let ratio = tze_hud_widget::layers_natural_aspect_ratio(
+                &live.layers,
+                &available,
+                registry.natural_aspect_ratios.get(widget_type).copied(),
+            );
+            natural_aspects.push((widget_type.clone(), ratio));
+        }
         assets.extend(
             available
                 .into_iter()
@@ -309,6 +332,7 @@ pub(crate) fn prepare_widget_restyle(
     WidgetRestyle {
         assets,
         alternates,
+        natural_aspects,
         dock_extents,
         row_misfits,
     }
@@ -386,6 +410,7 @@ pub(crate) fn init_widget_registry(
                     svg_count = bundle.svg_contents.len(),
                     "widget_startup: registered widget type"
                 );
+                let natural_aspect = bundle.natural_aspect_ratio();
                 let presentation = bundle
                     .dock
                     .map(|loaded| dock_presentation(loaded, &bundle.origin, &bundle.svg_contents));
@@ -399,6 +424,12 @@ pub(crate) fn init_widget_registry(
                     bundle.origin.clone(),
                     presentation,
                 );
+                if let Some(ratio) = natural_aspect {
+                    scene
+                        .widget_registry
+                        .natural_aspect_ratios
+                        .insert(name.clone(), ratio);
+                }
                 scene.widget_registry.register_definition(bundle.definition);
             }
             BundleScanResult::Err(err) => {
