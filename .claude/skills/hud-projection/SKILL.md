@@ -16,7 +16,7 @@ metadata:
     - tze
     - OpenAI Codex
   status: active
-  last_reviewed: "2026-11-28"
+  last_reviewed: "2026-12-09"
 ---
 
 # HUD Projection
@@ -59,7 +59,8 @@ row is in the [full guide](references/guide.md).
 - `content` appends, so send only the new text, never the whole transcript.
   The same `key` replaces that line in place.
 - Put long reports, diffs and reviews on a page built for reading, and publish
-  its link.
+  its link; markdown and bare `https://` links are clickable, and text
+  selection/copy stay local.
 - Check `unread:N` before raising a separate notification.
 - ACK each handled input once. Unacked input repeats.
 - Never run a background waiter and model polling at once.

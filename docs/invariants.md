@@ -9,7 +9,10 @@ the same change; source/headless anchors run in CI, while Windows visual/feel ac
 
 Content carries its own timing: TTL/`expires_at` disappears unattended without the agent returning,
 and `present_at`/`delay_ms` is never shown early. That separates a HUD from a dashboard: one call
-can say "show this for 8 seconds."
+can say "show this for 8 seconds." Any admitted keyed notification publish (immediate or delayed,
+MCP or gRPC) cancels that publisher's not-yet-presented notification publishes with the same key in
+that zone, leaving no wake for an emptied batch; an armed wait returns `gone:"replaced"` (keyed
+clear keeps `gone:"cleared"`), while other keys, publishers, unkeyed and non-notification items stay.
 
 Action notifications with omitted expiry use the owner's live saved answer window (default 1 min).
 MCP explicit `ttl_ms` (including held 0) wins; gRPC absolute expiry then positive TTL wins.

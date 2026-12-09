@@ -55,6 +55,7 @@ impl SceneGraph {
         if publisher.lease_id.is_some() {
             publisher.origin = None;
         }
+        self.cancel_superseded_scheduled_notification(&publisher, &publication);
         let id = SceneId::new();
         self.scheduled_publications.push(ScheduledPublication {
             id,
@@ -101,6 +102,7 @@ impl SceneGraph {
                 ..
             }
         ));
+        self.cancel_superseded_scheduled_notification(&publisher, &publication);
         let id = SceneId::new();
         self.scheduled_publications.push(ScheduledPublication {
             id,
@@ -115,9 +117,35 @@ impl SceneGraph {
         id
     }
 
+    fn cancel_superseded_scheduled_notification(
+        &mut self,
+        publisher: &Publisher,
+        publication: &Publication,
+    ) {
+        if let Publication::Zone {
+            zone_name,
+            content: crate::types::ZoneContent::Notification(_),
+            merge_key: Some(key),
+            ..
+        } = publication
+            && !key.is_empty()
+        {
+            self.cancel_scheduled_notification_key(
+                zone_name,
+                &publisher.namespace,
+                key,
+                super::NotificationGone::Replaced,
+            );
+        }
+    }
+
     /// Remove the pending publications `cancel` selects, closing any
-    /// notification wait they carried. Returns how many were removed.
-    fn cancel_scheduled(&mut self, cancel: impl Fn(&ScheduledPublication) -> bool) -> usize {
+    /// notification wait they carried with `reason`. Returns how many were removed.
+    fn cancel_scheduled_with_reason(
+        &mut self,
+        reason: super::NotificationGone,
+        cancel: impl Fn(&ScheduledPublication) -> bool,
+    ) -> usize {
         let before = self.scheduled_publications.len();
         let mut closed = Vec::new();
         self.scheduled_publications.retain(|scheduled| {
@@ -128,13 +156,16 @@ impl SceneGraph {
             keep
         });
         for id in closed {
-            self.finish_notification_wait(
-                id,
-                super::NotificationOutcome::Gone(super::NotificationGone::Cleared),
-            );
+            self.finish_notification_wait(id, super::NotificationOutcome::Gone(reason));
         }
         self.prune_publication_orphans();
         before - self.scheduled_publications.len()
+    }
+
+    /// Remove the pending publications `cancel` selects, closing any
+    /// notification wait they carried as cleared. Returns how many were removed.
+    fn cancel_scheduled(&mut self, cancel: impl Fn(&ScheduledPublication) -> bool) -> usize {
+        self.cancel_scheduled_with_reason(super::NotificationGone::Cleared, cancel)
     }
 
     /// Drop `namespace`'s pending publishes to `zone` (they have not
@@ -151,14 +182,18 @@ impl SceneGraph {
         zone: &str,
         namespace: &str,
         key: &str,
-    ) {
-        self.cancel_scheduled(|s| {
+        reason: super::NotificationGone,
+    ) -> usize {
+        if key.is_empty() {
+            return 0;
+        }
+        self.cancel_scheduled_with_reason(reason, |s| {
             s.publisher.namespace == namespace
                 && matches!(&s.publication, Publication::Zone {
                     zone_name, content: crate::types::ZoneContent::Notification(_),
                     merge_key: Some(candidate), ..
                 } if zone_name == zone && candidate == key)
-        });
+        })
     }
 
     /// Cancel only this publisher's pending widget content, preserving peers.

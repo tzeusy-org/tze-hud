@@ -114,7 +114,7 @@ bounded `INTERNAL` error with a `retry hud_input` hint, releasing the
 reservation without consuming input.
 
 An unanswered card removed during the wait returns `gone:"expired"`,
-`"replaced"` (same key), `"displaced"` (contention), or `"cleared"`.
+`"replaced"` (same key, active or pending), `"displaced"` (contention), or `"cleared"`.
 `gone:"expired"` is returned when the card is actually removed, which a press
 in progress can delay; after an ordinary reply, that press's answer arrives
 through `hud_input`. These endings
@@ -205,10 +205,15 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   `type` may be
   omitted; the runtime infers it from what the zone accepts. For notifications,
   a nonempty `key` addresses one card within that zone and authenticated
-  publisher. Matching publishes replace that card in the same slot before
+  publisher. Matching publishes replace the active card in the same slot before
   capacity admission, with fresh content, expiry and activation identity;
-  the zone's enter motion does not restart. Sibling cards and another
-  publisher's identical key survive. Keys are exact, case-sensitive UTF-8,
+  the zone's enter motion does not restart. Every admitted keyed notification
+  publish (immediate or delayed) also cancels that publisher's not-yet-presented
+  notification publishes with the same key in that zone, leaving no wake for an
+  emptied batch; an armed `wait_ms` on a cancelled pending publish returns
+  `gone:"replaced"` (with nothing reaching `hud_input`), while keyed `hud_clear`
+  keeps `gone:"cleared"`. Sibling keys, other publishers' identical keys,
+  unkeyed publishes and non-notification content in mixed zones survive. Keys are exact, case-sensitive UTF-8,
   at most 256 bytes: no trimming, normalization or truncation. Missing or
   empty keys preserve existing notification behavior. Other content retains
   its existing merge-key policy. Supplied notification urgency must be an integer 0–3; only
@@ -1234,6 +1239,7 @@ owner-placed `widget:` instances declared in config (such as `main-gauge` and
 
 `Publish.key` remains wire field 7. `Clear.key` is additive string field 2;
 its empty protobuf default preserves old clients. Keyed notification replacement,
+pending-publish cancellation on immediate or delayed keyed `Publish`,
 selective clear, byte validation and authenticated publisher isolation match MCP.
 `NotificationActionProto` keeps label (1), callback_id (2), url (3) and
 optional copy (4). Optional `string reply = 5` carries the typed-answer callback
