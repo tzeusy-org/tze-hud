@@ -7,53 +7,44 @@ metadata:
     - Claude
     - OpenAI Codex
   status: active
-  last_reviewed: "2026-11-28"
+  last_reviewed: "2026-12-09"
 ---
 
 # HUD Publish
 
-One call per intent. Tokens are each canonical flow's model-visible cost
-(`docs/api.md`); keys and ids add a few. Detail: [full guide](references/guide.md).
+One call per intent ([full guide](references/guide.md), budgets in `docs/api.md`).
 
-| Intent | Call | Tokens (flow) |
+| Intent | Call | Tokens |
 |---|---|--:|
-| What can I use? | `hud_surfaces {}` | 126 (discover) |
-| Notify | `hud_publish {"surface":"zone:notification-area","content":{"title":"Tests","body":"Passed","urgency":0},"key":"<session>:tests","ttl_ms":10000}` | 39 (zone_publish) |
-| Text, color | `content` is `"Build passed"`, or `{"r":0.05,"g":0.1,"b":0.2,"a":1.0}` on a color zone | — |
-| Ask, wait for the answer | `content.actions:[{"label":"Run","callback_id":"<session>:q1:run"},…]` plus top-level `"wait_ms":30000` | 77 (notification_choice_wait) |
-| Typed answer | an action `{"label":"Other…","reply":"<session>:q1:other"}` | — |
-| Progress, copy, link | `content.progress` 0–1; action `{"label":"Copy","copy":"…"}`; action `{"label":"PR","url":"https://…"}` | — |
-| Widget / dock | `hud_publish {"surface":"widget:<name>","params":{…}}` or `"surface":"dock:progress-bar"` | 22 (widget_publish) |
-| Status entry | `{"entries":{"<session>":"testing"}}` on a status bar, with a `key` | — |
-| Extend one card | republish its `key`. `hud_hold {"surface"…}` extends every card this agent holds there | — |
-| Collect input | `hud_input {"wait_ms":30000}`, then `hud_input {"ack":["<id>"]}` | 114 (notification_choice) |
-| Remove my card | `hud_clear {"surface":"zone:notification-area","key":"<session>:tests"}` | — |
+| Discover | `hud_surfaces {}` | 126 |
+| Notify | `hud_publish {"surface":"zone:notification-area","content":{"title":"Tests","body":"Passed","urgency":0},"key":"<session>:tests","ttl_ms":10000}` | 39 |
+| Text / color | `"Build passed"` or `{"r":0.05,"g":0.1,"b":0.2,"a":1.0}` | — |
+| Ask + wait | `actions:[{"label":"Run","callback_id":"<session>:q1:run"}]`, top-level `"wait_ms":30000` | 77 |
+| Extras | `{"label":"Other…","reply":"<id>"}`; `content.progress` 0–1; `{"label":"Copy","copy":"…"}`; `{"label":"PR","url":"https://…"}` | — |
+| Widget / dock | `hud_publish {"surface":"widget:<name>","params":{…}}` or `dock:progress-bar` | 22 |
+| Status | `{"entries":{"<session>":"testing"}}` with `key` | — |
+| Extend | republish its `key`; `hud_hold {"surface"…}` extends every card | — |
+| Input / clear | `hud_input {"wait_ms":30000}`, `{"ack":["<id>"]}`; `hud_clear {"surface":"zone:notification-area","key":"<session>:tests"}` | 114 |
 
-## Routing
+## Recipes
+- [Review then decide](references/formulas.md#review-then-decide): link first, label-only answers, review `ttl_ms`, `wait_ms` (81 tok)
+- [Dead-man card](references/formulas.md#dead-man-card): delayed keyed stall alarm replaced each checkpoint (53/push, 22 clear)
+- [Run tile](references/formulas.md#run-tile): `elapsed` widget (only if discovered), then clear + outcome card (32+15+50 tok)
 
-- Discover first. Use your session's `dock:<type>` (no `key`) for standing
-  progress or countdowns; never commandeer an owner-placed `widget:`.
-- Dock vs card progress: the dock bar is this session's standing indicator; a
-  card's progress belongs to a message to notice now.
-- Cards stay brief (one milestone or question); link chat/PR for depth.
-- Transcripts, portal, replies → [hud-projection](../hud-projection/SKILL.md).
-- Screenshots, logs, updates, Windows → [user-test](../user-test/SKILL.md).
-- Tools absent → [connection](references/connection.md) or
-  [CLI fallback](references/guide.md#cli-fallback) (`scripts/publish.py`).
-- HUD unreachable → continue in chat; say so once.
-- Rules in [AGENTS.md](../../../AGENTS.md) win; prefer finite notifications.
+## Anatomy
+| Surface | On screen |
+|---|---|
+| Notification | 1 title line, 1 body line, optional progress, × dismisses; <=4 buttons in a row or stacked (first non-destructive filled); urgency 0 quieter/1 normal/2 caution/3 error; questions stay on top |
+| Text zone | Centered pill; wraps, clips/ellipsizes |
+| Status bar | Key/value pill with dividers and ellipsis |
+| Gauge / progress | Ring or bar with label, percent, severity |
+| Countdown / elapsed | Label, severity, live clock (down/up) |
+| Portal | Scrolling transcript, reply box, clickable links |
 
-## Rules
-
-- Offer buttons only when this session will consume the answer.
-- At most four actions per card (at most one reply); callback ids name
-  session, question and generation.
-- Answered `wait_ms` consumes its action (don't ACK). `gone`, timeout or
-  dismiss is not consent.
-- ACK each `hud_input` id once; validate generation even after expiry.
-- Never send a keyless `hud_clear` on a shared zone (clears all your content).
-- Set finite `ttl_ms`; no heartbeats, empty polls, or blind retries.
-- On `clipped`, shorten and republish or link out; on `displaced`, republish
-  only if still needed.
-- Follow `{code,hint}`: rediscover missing names; stop on `NOT_ALLOWED`; on
-  `SAFE_MODE_ACTIVE`, stop mutating; polling still works.
+## Routing & Rules
+- Discover first; use `dock:<type>` (no `key`) for standing progress/countdowns, never commandeer `widget:`.
+- Status: status-bar pill accepted (2026-11-29); default portal held (2026-11-04); prefer finite cards & dock ([AGENTS.md](../../../AGENTS.md)).
+- Portals → [hud-projection](../hud-projection/SKILL.md); Windows/logs → [user-test](../user-test/SKILL.md); no tools → [connect](references/connection.md) / [CLI](references/guide.md#cli-fallback); unreachable → continue in chat.
+- Offer buttons only when this session will consume them. At most four actions (1 reply); answered `wait_ms` needs no ACK; timeout/`gone`/dismiss is not consent.
+- ACK each `hud_input` id once. Never keyless `hud_clear` on shared zones. Finite `ttl_ms`; no heartbeats.
+- On `clipped`, shorten/link out; on `displaced`, republish if needed. Follow `{code,hint}`: stop on `NOT_ALLOWED`; on `SAFE_MODE_ACTIVE`, stop mutating (polling still works).

@@ -950,3 +950,95 @@ async fn test_durable_zone_publish_result() {
     }
     drop(handle);
 }
+
+/// R10.1 S1 on gRPC: admitting a delayed or immediate keyed notification cancels
+/// only the same publisher's pending notifications with that key in that zone.
+#[tokio::test]
+async fn grpc_keyed_notification_reschedules_pending_same_key() {
+    let (mut client, server, state) =
+        setup_test_with_state_and_render_wake(Default::default()).await;
+    let scene = state.lock().await.scene.clone();
+    {
+        let mut s = scene.lock().await;
+        s.zone_registry = tze_hud_scene::types::ZoneRegistry::with_defaults();
+        s.zone_registry
+            .zones
+            .get_mut("notification-area")
+            .unwrap()
+            .ephemeral = false;
+    }
+    let (tx, _, mut stream) = handshake(&mut client, "zone-publisher", "test-key").await;
+    let (other_tx, _, mut other_stream) =
+        handshake(&mut client, "other-publisher", "test-key").await;
+    let keyed = |text: &str, delay_us: u64| {
+        ClientPayload::Publish(Publish {
+            surface: "zone:notification-area".into(),
+            key: "stall".into(),
+            content: Some(crate::proto::ZoneContent {
+                payload: Some(crate::proto::zone_content::Payload::Notification(
+                    crate::proto::NotificationPayload {
+                        text: text.into(),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            present_at_us: if delay_us == 0 {
+                0
+            } else {
+                now_wall_us() + delay_us
+            },
+            ..Default::default()
+        })
+    };
+
+    assert!(
+        request(&other_tx, &mut other_stream, 2, keyed("peer", 60_000_000))
+            .await
+            .ok
+    );
+    assert!(
+        request(&tx, &mut stream, 2, keyed("first", 60_000_000))
+            .await
+            .ok
+    );
+    assert!(
+        request(&tx, &mut stream, 3, keyed("second", 120_000_000))
+            .await
+            .ok
+    );
+    {
+        let s = scene.lock().await;
+        let own: Vec<_> = s
+            .scheduled_publications
+            .iter()
+            .filter(|p| p.publisher.namespace == "zone-publisher")
+            .collect();
+        assert_eq!(own.len(), 1, "second delayed publish cancels first");
+        assert!(matches!(
+            &own[0].publication,
+            tze_hud_scene::Publication::Zone {
+                content: tze_hud_scene::ZoneContent::Notification(n),
+                ..
+            } if n.text == "second"
+        ));
+        assert!(
+            s.scheduled_publications
+                .iter()
+                .any(|p| p.publisher.namespace == "other-publisher"),
+            "other publisher's same key survives"
+        );
+    }
+
+    assert!(request(&tx, &mut stream, 4, keyed("immediate", 0)).await.ok);
+    {
+        let s = scene.lock().await;
+        assert!(
+            !s.scheduled_publications
+                .iter()
+                .any(|p| p.publisher.namespace == "zone-publisher"),
+            "immediate keyed publish cancels pending same key"
+        );
+        assert_eq!(s.scheduled_publications.len(), 1, "peer still pending");
+    }
+    server.abort();
+}

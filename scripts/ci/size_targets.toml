@@ -694,3 +694,38 @@ decision = "hud-3n24e.32"
 target = "ui_and_shell"
 rust = 43
 rust_test = 234
+
+# hud-ohgc9.10 keyed notification reschedule + skill recipes/anatomy:
+# measured growth against origin/main 6eca8984.
+[[inflight_allowances]]
+feature = "hud-ohgc9.10"
+approval = "hud-ohgc9.10 design owner-signed 2026-11-20 (funnel-r3-10-formulae-spec, Q1=A, Q2=A)"
+signed_at = "2026-11-20"
+decision = "hud-3n24e.32"
+target = "core"
+rust = 48
+rust_test = 156
+
+[[inflight_allowances]]
+feature = "hud-ohgc9.10"
+approval = "hud-ohgc9.10 design owner-signed 2026-11-20 (funnel-r3-10-formulae-spec, Q1=A, Q2=A)"
+signed_at = "2026-11-20"
+decision = "hud-3n24e.32"
+target = "api"
+rust_test = 167
+
+[[inflight_allowances]]
+feature = "hud-ohgc9.10"
+approval = "hud-ohgc9.10 design owner-signed 2026-11-20 (funnel-r3-10-formulae-spec, Q1=A, Q2=A)"
+signed_at = "2026-11-20"
+decision = "hud-3n24e.32"
+target = "integration"
+rust_test = 56
+
+[[inflight_allowances]]
+feature = "hud-ohgc9.10"
+approval = "hud-ohgc9.10 design owner-signed 2026-11-20 (funnel-r3-10-formulae-spec, Q1=A, Q2=A)"
+signed_at = "2026-11-20"
+decision = "hud-3n24e.32"
+target = "client_skills"
+markdown = 14

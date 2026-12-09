@@ -1058,6 +1058,62 @@ async fn poc_zone_delay_ms_appears_on_schedule() {
     assert_eq!(poc.shown(SUBTITLE), 0);
 }
 
+/// R10.1 dead-man sequence against production.toml: push, push (rescheduling
+/// past the first deadline), then keyed clear — no card ever presents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poc_dead_man_notification_push_push_clear_never_presents() {
+    let mut poc = Poc::boot().await;
+    let first = poc
+        .call(
+            "hud_publish",
+            json!({
+                "surface": NOTIFICATION,
+                "key": "sess:stall",
+                "content": {"body": "Stalled", "urgency": 2},
+                "delay_ms": 5_000,
+                "ttl_ms": 10_000,
+            }),
+        )
+        .await;
+    assert_eq!(first.body, json!({"ok": true, "expires_in_ms": 15_000}));
+    assert_eq!(poc.shown(NOTIFICATION), 0);
+
+    poc.advance(3_000).await;
+    assert_eq!(poc.shown(NOTIFICATION), 0);
+
+    let second = poc
+        .call(
+            "hud_publish",
+            json!({
+                "surface": NOTIFICATION,
+                "key": "sess:stall",
+                "content": {"body": "Stalled", "urgency": 2},
+                "delay_ms": 5_000,
+                "ttl_ms": 10_000,
+            }),
+        )
+        .await;
+    assert_eq!(second.body, json!({"ok": true, "expires_in_ms": 15_000}));
+
+    // Past the first publish's 5s deadline, before the second's 8s deadline.
+    poc.advance(3_000).await;
+    assert_eq!(poc.shown(NOTIFICATION), 0);
+
+    let cleared = poc
+        .call(
+            "hud_clear",
+            json!({"surface": NOTIFICATION, "key": "sess:stall"}),
+        )
+        .await;
+    assert_eq!(cleared.body, json!({"ok": true}));
+
+    // Well past the second deadline: nothing presents and nothing stays held.
+    poc.advance(10_000).await;
+    assert_eq!(poc.shown(NOTIFICATION), 0);
+    let surface = poc.surface(NOTIFICATION).await.expect("zone listed");
+    assert_eq!(surface.get("held"), None, "{surface}");
+}
+
 /// hud-ljhku.5 R5.1: publish replies count the characters
 /// the production renderer draws of each cut field, measured with the real
 /// shaper at production tokens; that many characters, republished, are drawn

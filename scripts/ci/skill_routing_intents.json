@@ -112,6 +112,18 @@
     {
       "intent": "safe mode: stop mutating, polling works",
       "marker": "polling still"
+    },
+    {
+      "intent": "review then decide",
+      "marker": "references/formulas.md#review-then-decide"
+    },
+    {
+      "intent": "stall alarm",
+      "marker": "references/formulas.md#dead-man-card"
+    },
+    {
+      "intent": "run tile",
+      "marker": "references/formulas.md#run-tile"
     }
   ],
   "hud-projection": [

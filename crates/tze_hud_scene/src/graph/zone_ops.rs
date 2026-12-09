@@ -573,6 +573,14 @@ impl SceneGraph {
         for victim in trimmed {
             self.queue_displaced_receipt(victim, now_us);
         }
+        if notification && let Some(key) = merge_key.as_deref() {
+            self.cancel_scheduled_notification_key(
+                zone_name,
+                publisher_namespace,
+                key,
+                super::NotificationGone::Replaced,
+            );
+        }
         self.prune_publication_orphans();
         self.version += 1;
         Ok((now_us, expires_at))
@@ -1318,7 +1326,12 @@ impl SceneGraph {
                 self.zone_registry.active_publishes.remove(zone_name);
             }
         }
-        self.cancel_scheduled_notification_key(zone_name, publisher_namespace, key);
+        self.cancel_scheduled_notification_key(
+            zone_name,
+            publisher_namespace,
+            key,
+            super::NotificationGone::Cleared,
+        );
         self.prune_publication_orphans();
         if removed {
             self.version += 1;

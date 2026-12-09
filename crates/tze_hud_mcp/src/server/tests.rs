@@ -3004,6 +3004,73 @@ async fn publish_wait_ends_cleared_when_its_lease_is_revoked_or_expires() {
     }
 }
 
+/// R10.1 S5: a later-then-earlier pair of keyed delayed pushes leaves only the
+/// second publish pending: `hud_surfaces` reports the second `expires_in_ms`,
+/// and one card presents at the second deadline (none at the first).
+#[tokio::test]
+async fn keyed_delayed_reschedule_updates_surfaces_expiry_and_presents_once() {
+    let (server, clock) = self::server();
+    let first = call(
+        &server,
+        "hud_publish",
+        json!({
+            "surface": "zone:notification-area",
+            "key": "stall",
+            "content": {"body": "first"},
+            "delay_ms": 10_000,
+            "ttl_ms": 5_000,
+        }),
+    )
+    .await;
+    assert_eq!(first, json!({"ok": true, "expires_in_ms": 15_000}));
+
+    let second = call(
+        &server,
+        "hud_publish",
+        json!({
+            "surface": "zone:notification-area",
+            "key": "stall",
+            "content": {"body": "second"},
+            "delay_ms": 2_000,
+            "ttl_ms": 5_000,
+        }),
+    )
+    .await;
+    assert_eq!(second, json!({"ok": true, "expires_in_ms": 7_000}));
+
+    let surfaces = call(&server, "hud_surfaces", json!({})).await;
+    let notif = surfaces["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["s"] == "zone:notification-area")
+        .expect("notification-area listed");
+    assert_eq!(notif["held"], true);
+    assert_eq!(notif["expires_in_ms"], 7_000, "second deadline owns expiry");
+
+    clock.advance(2_000);
+    {
+        let mut scene = server.scene.lock().await;
+        assert_eq!(scene.apply_due_publications().len(), 1);
+        assert_eq!(scene.next_timed_content_wall_us(), None);
+        let active = scene.zone_registry.active_for_zone("notification-area");
+        assert_eq!(active.len(), 1);
+        assert!(matches!(
+            &active[0].content,
+            tze_hud_scene::ZoneContent::Notification(n) if n.text == "second"
+        ));
+    }
+
+    clock.advance(8_000);
+    {
+        let mut scene = server.scene.lock().await;
+        assert!(
+            scene.apply_due_publications().is_empty(),
+            "first deadline was cancelled"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn publish_wait_endings_deadline_delay_and_validation() {
     use std::{
@@ -3011,12 +3078,14 @@ async fn publish_wait_endings_deadline_delay_and_validation() {
         task::{Context, Poll, Waker},
     };
     let mut context = Context::from_waker(Waker::noop());
-    for (ending, delayed) in [
-        ("expired", false),
-        ("replaced", false),
-        ("displaced", false),
-        ("cleared", false),
-        ("cleared", true),
+    for (ending, delayed, delayed_replacement) in [
+        ("expired", false, false),
+        ("replaced", false, false),
+        ("replaced", true, false),
+        ("replaced", true, true),
+        ("displaced", false, false),
+        ("cleared", false, false),
+        ("cleared", true, false),
     ] {
         let (server, clock) = self::server();
         let mut args = question(30000);
@@ -3042,7 +3111,11 @@ async fn publish_wait_endings_deadline_delay_and_validation() {
                 }
             }
             "replaced" => {
-                call(&server, "hud_publish", json!({"surface":"zone:notification-area","key":"question","content":{"title":"Replacement"}})).await;
+                let mut replacement = json!({"surface":"zone:notification-area","key":"question","content":{"title":"Replacement"}});
+                if delayed_replacement {
+                    replacement["delay_ms"] = json!(25000);
+                }
+                call(&server, "hud_publish", replacement).await;
             }
             "displaced" => {
                 // Exercise the configured real stack's trim. Questions are
@@ -3067,7 +3140,9 @@ async fn publish_wait_endings_deadline_delay_and_validation() {
             }
         }
         let Poll::Ready(answer) = ask.as_mut().poll(&mut context) else {
-            panic!("immediate {ending}, delayed={delayed}");
+            panic!(
+                "immediate {ending}, delayed={delayed}, delayed_replacement={delayed_replacement}"
+            );
         };
         assert_eq!(answer, json!({"ok":true,"gone":ending}));
         assert_eq!(

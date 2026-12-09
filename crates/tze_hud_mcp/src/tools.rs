@@ -1005,7 +1005,7 @@ async fn publish_zone<'a>(
         let publication = Publication::Zone {
             zone_name: zone.to_string(),
             content,
-            merge_key: p.key,
+            merge_key: p.key.filter(|key| !key.is_empty()),
             expires_at_wall_us: expires_at,
             content_classification: None,
             breakpoints: Vec::new(),

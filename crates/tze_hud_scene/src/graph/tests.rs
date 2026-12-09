@@ -1980,6 +1980,162 @@ fn active_zone_clear_does_not_cancel_later_pending_publish() {
     assert_eq!(scene.scheduled_publications.len(), 1, "B stays scheduled");
 }
 
+/// R10.1 S1–S4: admitting a keyed notification (delayed or immediate) cancels
+/// that publisher's not-yet-presented notifications with that key in that zone,
+/// leaves no wake for an emptied batch, and preserves other keys, publishers,
+/// unkeyed publishes, non-notification content, and other zones.
+#[test]
+fn keyed_notification_publish_cancels_pending_same_key_only() {
+    let (mut scene, clock) = scene_with_test_clock();
+    let mut mixed = make_notification_zone();
+    mixed.contention_policy = ContentionPolicy::Stack { max_depth: 8 };
+    mixed.max_publishers = 8;
+    mixed.accepted_media_types.push(ZoneMediaType::StreamText);
+    scene.register_zone(mixed);
+    let mut other_zone = make_notification_zone();
+    other_zone.name = "alerts".into();
+    scene.register_zone(other_zone);
+
+    let notif = |zone: &str, text: &str, key: Option<&str>| crate::Publication::Zone {
+        zone_name: zone.into(),
+        content: ZoneContent::Notification(NotificationPayload {
+            text: text.into(),
+            ..Default::default()
+        }),
+        merge_key: key.map(str::to_owned),
+        expires_at_wall_us: None,
+        content_classification: None,
+        breakpoints: Vec::new(),
+        held: true,
+        answer_window: false,
+    };
+
+    // S1: second delayed keyed publish cancels first pending; only second presents.
+    let t0 = scene.now_wall_us();
+    scene.schedule_publication(
+        t0 + 10_000_000,
+        crate::Publisher::namespace("a1"),
+        notif("notifications", "first", Some("slot")),
+    );
+    scene.schedule_publication(
+        t0 + 20_000_000,
+        crate::Publisher::namespace("a1"),
+        notif("notifications", "second", Some("slot")),
+    );
+    assert_eq!(scene.scheduled_publications.len(), 1);
+    assert_eq!(scene.next_timed_content_wall_us(), Some(t0 + 20_000_000));
+    clock.advance(10_000);
+    assert!(scene.apply_due_publications().is_empty());
+    clock.advance(10_000);
+    assert_eq!(scene.apply_due_publications().len(), 1);
+    let active = scene.zone_registry.active_for_zone("notifications");
+    assert_eq!(active.len(), 1);
+    assert!(matches!(&active[0].content, ZoneContent::Notification(n) if n.text == "second"));
+
+    // S2: immediate keyed publish cancels pending same key; emptied batch leaves no wake.
+    let t1 = scene.now_wall_us();
+    scene.schedule_publication(
+        t1 + 5_000_000,
+        crate::Publisher::namespace("a1"),
+        notif("notifications", "pending", Some("slot")),
+    );
+    assert_eq!(scene.next_timed_content_wall_us(), Some(t1 + 5_000_000));
+    scene
+        .publish_to_zone(
+            "notifications",
+            ZoneContent::Notification(NotificationPayload {
+                text: "immediate".into(),
+                ..Default::default()
+            }),
+            "a1",
+            Some("slot".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(scene.scheduled_publications.is_empty());
+    assert_eq!(scene.next_timed_content_wall_us(), None);
+    clock.advance(5_000);
+    assert!(scene.apply_due_publications().is_empty());
+    let active = scene.zone_registry.active_for_zone("notifications");
+    assert_eq!(active.len(), 1);
+    assert!(matches!(&active[0].content, ZoneContent::Notification(n) if n.text == "immediate"));
+
+    // S3/S4: other keys, other publishers, unkeyed/empty-key, non-notification
+    // content in a mixed zone, and other zones survive untouched.
+    let t2 = scene.now_wall_us() + 5_000_000;
+    let a1 = crate::Publisher::namespace("a1");
+    let a2 = crate::Publisher::namespace("a2");
+    scene.schedule_publication(
+        t2,
+        a1.clone(),
+        notif("notifications", "drop-me", Some("slot")),
+    );
+    scene.schedule_publication(t2, a1.clone(), notif("notifications", "sib", Some("other")));
+    scene.schedule_publication(t2, a1.clone(), notif("notifications", "unkeyed", None));
+    scene.schedule_publication(t2, a1.clone(), notif("notifications", "empty", Some("")));
+    scene.schedule_publication(t2, a1.clone(), notif("alerts", "other-zone", Some("slot")));
+    scene.schedule_publication(t2, a2, notif("notifications", "peer", Some("slot")));
+    scene.schedule_publication(
+        t2,
+        a1,
+        crate::Publication::Zone {
+            zone_name: "notifications".into(),
+            content: ZoneContent::StreamText("mixed-text".into()),
+            merge_key: Some("slot".into()),
+            expires_at_wall_us: None,
+            content_classification: None,
+            breakpoints: Vec::new(),
+            held: true,
+            answer_window: false,
+        },
+    );
+    assert_eq!(scene.scheduled_publications.len(), 7);
+    // Unkeyed and empty-key immediate publishes cancel nothing pending (S4).
+    for key in [None, Some(String::new())] {
+        scene
+            .publish_to_zone(
+                "notifications",
+                ZoneContent::Notification(NotificationPayload {
+                    text: "unkeyed-now".into(),
+                    ..Default::default()
+                }),
+                "a1",
+                key,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(scene.scheduled_publications.len(), 7);
+    scene
+        .publish_to_zone(
+            "notifications",
+            ZoneContent::Notification(NotificationPayload {
+                text: "winner".into(),
+                ..Default::default()
+            }),
+            "a1",
+            Some("slot".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(scene.scheduled_publications.len(), 6);
+    assert!(!scene.scheduled_publications.iter().any(|s| {
+        s.publisher.namespace == "a1"
+            && matches!(
+                &s.publication,
+                crate::Publication::Zone {
+                    zone_name,
+                    content: ZoneContent::Notification(n),
+                    merge_key: Some(k),
+                    ..
+                } if zone_name == "notifications" && k == "slot" && n.text == "drop-me"
+            )
+    }));
+}
+
 #[test]
 fn test_clear_zone_for_publisher() {
     // ClearZone clears publications by this publisher.
