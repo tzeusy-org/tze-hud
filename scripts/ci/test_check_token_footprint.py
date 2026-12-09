@@ -389,6 +389,14 @@ class CandidatePacketTests(unittest.TestCase):
                     self.assertEqual(actual["client_layer"], {
                         "skill_body_ceiling": 1000, **measurement["client_layer"]
                     })
+                    self.assertEqual(
+                        actual["session_flows"]["one_question_session"]["model_visible"]["tokens"],
+                        1000 + 655 + 244 + 77,
+                    )
+                    self.assertEqual(
+                        actual["session_flows"]["twenty_turn_portal_session"]["model_visible"]["tokens"],
+                        900 + 655 + 244 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
+                    )
 
             # A body at the ceiling passes (above); one token over fails, as
             # does missing or malformed measurement evidence.
@@ -417,6 +425,153 @@ class CandidatePacketTests(unittest.TestCase):
                             "skill body th-hud-publish is 1001 tokens, over the 1000-token ceiling",
                             " ".join(failed["incompatibilities"]),
                         )
+
+    def test_session_flows_enforce_budgets_regressions_and_fail_closed(self):
+        def make_pair():
+            baseline = copy.deepcopy(self.candidate)
+            baseline["approval"]["status"] = "owner_approved"
+            measurement = copy.deepcopy(self.candidate)
+            measurement["client_layer"] = {
+                "skill_bodies": {
+                    "th-hud-publish": {"bytes": 3450, "tokens": 972},
+                    "hud-projection": {"bytes": 3742, "tokens": 985},
+                },
+                "model_turns": {
+                    name: 0 if name == "tools_list" else len(flow["operations"])
+                    for name, flow in measurement["flows"].items()
+                },
+            }
+            return measurement, baseline
+
+        def empty_report(status="passed"):
+            return {
+                "status": status,
+                "incompatibilities": [],
+                "budget_violations": [],
+                "regressions": [],
+                "warnings": [],
+                "improvements": [],
+            }
+
+        # Exact baseline match passes cleanly with expected headroom and target.
+        measurement, baseline = make_pair()
+        report = empty_report()
+        checker.check_session_flows(measurement, baseline, report)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["budget_violations"], [])
+        self.assertEqual(report["regressions"], [])
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(
+            report["session_flows"]["one_question_session"]["model_visible"],
+            {"bytes": 7425, "tokens": 1948},
+        )
+        self.assertEqual(
+            report["session_flows"]["one_question_session"]["budget"], 2050
+        )
+        self.assertEqual(
+            report["session_flows"]["one_question_session"]["headroom_tokens"], 102
+        )
+        self.assertEqual(
+            report["session_flows"]["one_question_session"]["post_cheaper_ask_target"],
+            1750,
+        )
+        self.assertEqual(
+            report["session_flows"]["twenty_turn_portal_session"]["model_visible"],
+            {"bytes": 11958, "tokens": 3186},
+        )
+        self.assertEqual(
+            report["session_flows"]["twenty_turn_portal_session"]["budget"], 3346
+        )
+        self.assertEqual(
+            report["session_flows"]["twenty_turn_portal_session"]["headroom_tokens"],
+            160,
+        )
+
+        # Budget violation fails closed on either session flow.
+        for flow_name, skill_key, ceiling in (
+            ("one_question_session", "th-hud-publish", 2050),
+            ("twenty_turn_portal_session", "hud-projection", 3346),
+        ):
+            with self.subTest(budget_violation=flow_name):
+                measurement, baseline = make_pair()
+                # Pin baseline equal to ceiling so this checks budget independently.
+                baseline["session_flows"][flow_name]["model_visible"]["tokens"] = ceiling
+                delta_needed = (
+                    ceiling
+                    - self.candidate["session_flows"][flow_name]["model_visible"]["tokens"]
+                    + 1
+                )
+                measurement["client_layer"]["skill_bodies"][skill_key]["tokens"] += delta_needed
+                report = empty_report()
+                checker.check_session_flows(measurement, baseline, report)
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(
+                    report["budget_violations"],
+                    [
+                        {
+                            "flow": f"session_flows.{flow_name}",
+                            "budget": ceiling,
+                            "measured": ceiling + 1,
+                        }
+                    ],
+                )
+
+        # Regression (>5% fails), warning (<=5% warns), and improvement (<0 passes).
+        for label, delta, expected_status, bucket in (
+            ("improvement", -20, "passed", "improvements"),
+            ("within_5pct_warning", 40, "warning", "warnings"),
+            ("over_5pct_regression", 110, "failed", "regressions"),
+        ):
+            with self.subTest(drift=label):
+                measurement, baseline = make_pair()
+                baseline["budgets"]["session_flows"]["one_question_session"] = 5000
+                measurement["client_layer"]["skill_bodies"]["th-hud-publish"]["tokens"] += delta
+                report = empty_report()
+                checker.check_session_flows(measurement, baseline, report)
+                self.assertEqual(report["status"], expected_status)
+                self.assertEqual(
+                    [entry["path"] for entry in report[bucket]],
+                    ["session_flows.one_question_session.model_visible.tokens"],
+                )
+
+        # Missing or malformed baseline/measurement inputs fail closed and preserve
+        # baseline_incompatible status.
+        for mutation in (
+            "missing_budgets",
+            "bool_budget",
+            "missing_session_flows",
+            "invalid_target_bool",
+            "invalid_target_negative",
+            "missing_prod_discovery",
+            "missing_portal_op",
+        ):
+            with self.subTest(fail_closed=mutation):
+                measurement, baseline = make_pair()
+                if mutation == "missing_budgets":
+                    del baseline["budgets"]["session_flows"]
+                elif mutation == "bool_budget":
+                    baseline["budgets"]["session_flows"]["one_question_session"] = True
+                elif mutation == "missing_session_flows":
+                    del baseline["session_flows"]
+                elif mutation == "invalid_target_bool":
+                    baseline["session_flows"]["one_question_session"]["post_cheaper_ask_target"] = True
+                elif mutation == "invalid_target_negative":
+                    baseline["session_flows"]["one_question_session"]["post_cheaper_ask_target"] = -1
+                elif mutation == "missing_prod_discovery":
+                    del baseline["production_discovery"]["new"]["model_visible"]
+                elif mutation == "missing_portal_op":
+                    del measurement["flows"]["portal"]["operations"]["4_clear"]
+                report = empty_report(status="baseline_incompatible")
+                report["incompatibilities"].append("original")
+                checker.check_session_flows(measurement, baseline, report)
+                self.assertEqual(report["status"], "baseline_incompatible")
+                self.assertEqual(report["incompatibilities"][0], "original")
+                self.assertGreater(len(report["incompatibilities"]), 1)
+
+                passed_report = empty_report(status="passed")
+                checker.check_session_flows(measurement, baseline, passed_report)
+                self.assertEqual(passed_report["status"], "failed")
+                self.assertTrue(passed_report["incompatibilities"])
 
     def test_owner_approval_makes_candidate_pass(self):
         approved = copy.deepcopy(self.candidate)

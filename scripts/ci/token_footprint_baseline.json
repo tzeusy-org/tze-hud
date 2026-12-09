@@ -425,6 +425,10 @@
       "notification_choice": 120,
       "notification_choice_wait": 90,
       "notification_choice_labels": 85
+    },
+    "session_flows": {
+      "one_question_session": 2050,
+      "twenty_turn_portal_session": 3346
     }
   },
   "approval": {
@@ -464,6 +468,39 @@
       "old": 285,
       "new": 285,
       "basis": "Fresh production discovery drops 245->244 tokens (<=250 ceiling); 244 + 40-token state allowance = 284 <= 285, so the existing 285-token live-state fixture envelope and all canonical flow ceilings stay unchanged."
+    }
+  },
+  "session_flows": {
+    "basis": "Whole-session model-visible o200k token sums composed from calibration skill_bodies, canonical flows, and production_discovery; canonical flow fingerprints and per-call budgets are unchanged.",
+    "one_question_session": {
+      "model_visible": {
+        "bytes": 7425,
+        "tokens": 1948
+      },
+      "components": {
+        "skill_body": "client_layer.skill_bodies.th-hud-publish",
+        "tools_list": "flows.tools_list.model_visible",
+        "discovery": "production_discovery.new.model_visible",
+        "ask_answer": "flows.notification_choice_wait.model_visible"
+      },
+      "post_cheaper_ask_target": 1750,
+      "notes": "Measured on production.toml discovery (972 + 655 + 244 + 77 = 1,948 model-visible tokens). Budget is measured + 5% rounded up to the nearest 10/50 (2,050). Target drops to 1,750 after hud-ywji8.10 drops mandatory discovery and uses label-only asks (972 + 655 + 65 = 1,692)."
+    },
+    "twenty_turn_portal_session": {
+      "model_visible": {
+        "bytes": 11958,
+        "tokens": 3186
+      },
+      "components": {
+        "skill_body": "client_layer.skill_bodies.hud-projection",
+        "tools_list": "flows.tools_list.model_visible",
+        "discovery": "production_discovery.new.model_visible",
+        "portal_publishes": "20 * flows.portal.operations.1_publish_attach.model_visible",
+        "portal_reply_polls": "2 * flows.portal.operations.2_input_poll.model_visible",
+        "portal_reply_acks": "2 * flows.portal.operations.3_input_ack.model_visible",
+        "portal_clear": "1 * flows.portal.operations.4_clear.model_visible"
+      },
+      "notes": "Measured on production.toml discovery plus 20 portal turns (20 publishes, 2 owner replies polled and ACKed, 1 clear: 985 + 655 + 244 + 20*58 + 2*43 + 2*20 + 16 = 3,186 model-visible tokens). Budget is ceil(3,186 * 1.05) = 3,346."
     }
   }
 }

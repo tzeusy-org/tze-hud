@@ -79,3 +79,31 @@ approval status, a missing decision reference or budgets, or a change to the
 compatibility identity
 (tokenizer, fixture fingerprint, flow version, flow fingerprint, or operation
 set). An intentional change re-records the baseline with owner approval.
+
+## Whole-session flows and transcript meter
+
+Beside the nine per-call canonical flows, `scripts/ci/check_token_footprint.py`
+composes and gates two whole-session model-visible flows from existing measured
+artifacts (`client_layer.skill_bodies`, `flows`, and `production_discovery.new`)
+without altering canonical flow fingerprints or per-call budgets:
+
+| Session flow | Composition (model-visible o200k tokens) | Baseline | Budget |
+|---|---|--:|--:|
+| `one_question_session` | `th-hud-publish` skill + `tools_list` + `production_discovery` + `notification_choice_wait` | 1,948 | ≤ 2,050 (target ≤ 1,750 after cheaper-ask) |
+| `twenty_turn_portal_session` | `hud-projection` skill + `tools_list` + `production_discovery` + 20× `portal.1_publish_attach` + 2× `portal.2_input_poll` + 2× `portal.3_input_ack` + `portal.4_clear` | 3,186 | ≤ 3,346 |
+
+Both session flows enforce hard ceilings (`budgets.session_flows`) and the same
+exact 5% regression rule against `session_flows` in
+`scripts/ci/token_footprint_baseline.json`, failing closed on missing or
+malformed inputs.
+
+To measure real local Claude Code sessions by stage (`skill_load`, `tools_list`,
+`discovery`, `publish`, `input_wait`, `clear_hold`, and `total_hud`), run:
+
+```bash
+python3 scripts/hud_transcript_tokens.py --last 10
+```
+
+Pass `--json` for machine-readable output, `--only-hud` to filter to sessions
+with HUD activity, or `--approx` for the deterministic `chars/4` offline
+estimator when `tiktoken` is not installed.

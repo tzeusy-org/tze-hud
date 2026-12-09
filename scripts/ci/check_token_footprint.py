@@ -325,6 +325,189 @@ def check_notification_error_result(measurement, baseline, report):
 # Each complete SKILL.md, frontmatter included, in o200k tokens. Owner decision
 # funnel-6-client-layer-spec = A (2026-11-09): armed by the skill diet.
 SKILL_BODY_CEILING = 1000
+SESSION_FLOW_NAMES = ("one_question_session", "twenty_turn_portal_session")
+
+
+def _scale_counts(counts, multiplier):
+    return {
+        "bytes": counts["bytes"] * multiplier,
+        "tokens": counts["tokens"] * multiplier,
+    }
+
+
+def _nested_get(mapping, *keys):
+    current = mapping
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _is_non_negative_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def check_session_flows(measurement, baseline, report):
+    """Compose, report, and gate whole-session model-visible token flows.
+
+    Whole-session flows sum existing measured components (skill bodies,
+    tools/list, production discovery, and canonical interaction operations)
+    without altering canonical flow fingerprints or per-call budgets.
+    """
+    reasons = []
+    skill_publish = _nested_get(
+        measurement, "client_layer", "skill_bodies", "th-hud-publish"
+    )
+    skill_portal = _nested_get(
+        measurement, "client_layer", "skill_bodies", "hud-projection"
+    )
+    tools_list = _nested_get(measurement, "flows", "tools_list", "model_visible")
+    ask_answer = _nested_get(
+        measurement, "flows", "notification_choice_wait", "model_visible"
+    )
+    portal_attach = _nested_get(
+        measurement, "flows", "portal", "operations", "1_publish_attach", "model_visible"
+    )
+    portal_poll = _nested_get(
+        measurement, "flows", "portal", "operations", "2_input_poll", "model_visible"
+    )
+    portal_ack = _nested_get(
+        measurement, "flows", "portal", "operations", "3_input_ack", "model_visible"
+    )
+    portal_clear = _nested_get(
+        measurement, "flows", "portal", "operations", "4_clear", "model_visible"
+    )
+    prod_discovery = _nested_get(
+        baseline, "production_discovery", "new", "model_visible"
+    )
+
+    for label, counts in (
+        ("measurement:client_layer.skill_bodies.th-hud-publish", skill_publish),
+        ("measurement:client_layer.skill_bodies.hud-projection", skill_portal),
+        ("measurement:flows.tools_list.model_visible", tools_list),
+        ("measurement:flows.notification_choice_wait.model_visible", ask_answer),
+        ("measurement:flows.portal.operations.1_publish_attach.model_visible", portal_attach),
+        ("measurement:flows.portal.operations.2_input_poll.model_visible", portal_poll),
+        ("measurement:flows.portal.operations.3_input_ack.model_visible", portal_ack),
+        ("measurement:flows.portal.operations.4_clear.model_visible", portal_clear),
+        ("baseline:production_discovery.new.model_visible", prod_discovery),
+    ):
+        reasons.extend(_validate_counts(counts, label))
+
+    session_budgets = _nested_get(baseline, "budgets", "session_flows")
+    if not isinstance(session_budgets, dict) or set(session_budgets) != set(
+        SESSION_FLOW_NAMES
+    ):
+        reasons.append("baseline is missing budgets.session_flows")
+    else:
+        for name in SESSION_FLOW_NAMES:
+            if not _is_non_negative_int(session_budgets.get(name)):
+                reasons.append(f"invalid session flow budget: {name}")
+
+    baseline_sessions = baseline.get("session_flows")
+    if not isinstance(baseline_sessions, dict):
+        reasons.append("baseline is missing session_flows")
+    else:
+        for name in SESSION_FLOW_NAMES:
+            entry = baseline_sessions.get(name)
+            if not isinstance(entry, dict):
+                reasons.append(f"missing baseline session flow: {name}")
+            else:
+                reasons.extend(
+                    _validate_counts(
+                        entry.get("model_visible"),
+                        f"baseline:session_flows.{name}.model_visible",
+                    )
+                )
+                if "post_cheaper_ask_target" in entry and not _is_non_negative_int(
+                    entry["post_cheaper_ask_target"]
+                ):
+                    reasons.append(f"invalid post_cheaper_ask_target: {name}")
+
+    if reasons:
+        report["incompatibilities"].extend(reasons)
+        if report["status"] in {"passed", "warning"}:
+            report["status"] = "failed"
+        return
+
+    composed = {
+        "one_question_session": {
+            "skill_body": dict(skill_publish),
+            "tools_list": dict(tools_list),
+            "discovery": dict(prod_discovery),
+            "ask_answer": dict(ask_answer),
+        },
+        "twenty_turn_portal_session": {
+            "skill_body": dict(skill_portal),
+            "tools_list": dict(tools_list),
+            "discovery": dict(prod_discovery),
+            "portal_publishes": {**_scale_counts(portal_attach, 20), "count": 20},
+            "portal_reply_polls": {**_scale_counts(portal_poll, 2), "count": 2},
+            "portal_reply_acks": {**_scale_counts(portal_ack, 2), "count": 2},
+            "portal_clear": {**_scale_counts(portal_clear, 1), "count": 1},
+        },
+    }
+
+    session_report = {}
+    new_failure = False
+    new_warning = False
+    for name in SESSION_FLOW_NAMES:
+        components = composed[name]
+        total_bytes = sum(part["bytes"] for part in components.values())
+        total_tokens = sum(part["tokens"] for part in components.values())
+        ceiling = session_budgets[name]
+        baseline_tokens = baseline_sessions[name]["model_visible"]["tokens"]
+        delta_tokens = total_tokens - baseline_tokens
+        percentage_delta = (
+            None
+            if baseline_tokens == 0
+            else round(delta_tokens * 100 / baseline_tokens, 6)
+        )
+        summary = {
+            "components": components,
+            "model_visible": {"bytes": total_bytes, "tokens": total_tokens},
+            "baseline_tokens": baseline_tokens,
+            "delta_tokens": delta_tokens,
+            "budget": ceiling,
+            "headroom_tokens": ceiling - total_tokens,
+        }
+        target = baseline_sessions[name].get("post_cheaper_ask_target")
+        if _is_non_negative_int(target):
+            summary["post_cheaper_ask_target"] = target
+        session_report[name] = summary
+
+        if total_tokens > ceiling:
+            report["budget_violations"].append(
+                {
+                    "flow": f"session_flows.{name}",
+                    "budget": ceiling,
+                    "measured": total_tokens,
+                }
+            )
+            new_failure = True
+
+        diff_entry = {
+            "path": f"session_flows.{name}.model_visible.tokens",
+            "baseline": baseline_tokens,
+            "measured": total_tokens,
+            "absolute_delta": delta_tokens,
+            "percentage_delta": percentage_delta,
+        }
+        if total_tokens * 100 > baseline_tokens * 105:
+            report["regressions"].append(diff_entry)
+            new_failure = True
+        elif total_tokens > baseline_tokens:
+            report["warnings"].append(diff_entry)
+            new_warning = True
+        elif total_tokens < baseline_tokens:
+            report["improvements"].append(diff_entry)
+
+    report["session_flows"] = session_report
+    if new_failure and report["status"] in {"passed", "warning"}:
+        report["status"] = "failed"
+    elif new_warning and report["status"] == "passed":
+        report["status"] = "warning"
 
 
 def report_client_layer(measurement, report):
@@ -385,6 +568,7 @@ def main():
     report = compare(measurement, baseline)
     check_notification_error_result(measurement, baseline, report)
     report_client_layer(measurement, report)
+    check_session_flows(measurement, baseline, report)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True))
