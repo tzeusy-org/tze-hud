@@ -20,9 +20,9 @@ pub struct ScheduledPublication {
     pub publisher: Publisher,
     pub publication: Publication,
     pub notification_publication: Option<SceneId>,
-    /// Answer-window card held past its nominal `present_at` by a locked
-    /// Windows session; its full answer window starts at presentation.
-    pub lock_held: bool,
+    /// Answer-window card held past its nominal `present_at` while the owner is
+    /// away; its full answer window starts at presentation.
+    pub away_held: bool,
 }
 
 impl ScheduledPublication {
@@ -44,9 +44,9 @@ impl ScheduledPublication {
         )
     }
 
-    /// Preserve an answer-window notification until the Windows session unlocks.
-    fn waits_for_session_unlock(&self, session_locked: bool) -> bool {
-        session_locked && self.is_answer_window()
+    /// Preserve an answer-window notification until the owner returns.
+    fn waits_for_owner_return(&self, owner_away: bool) -> bool {
+        owner_away && self.is_answer_window()
     }
 
     /// Whether this is the agent's still-unleased resident-session content.
@@ -84,7 +84,7 @@ impl SceneGraph {
             publisher,
             publication,
             notification_publication: None,
-            lock_held: false,
+            away_held: false,
         });
         id
     }
@@ -135,13 +135,13 @@ impl SceneGraph {
             },
             publication,
             notification_publication: Some(notification_id),
-            lock_held: false,
+            away_held: false,
         });
         id
     }
 
-    /// Hold an immediate answer-window notification while the session is locked.
-    pub(crate) fn schedule_lock_held_notification(
+    /// Hold an immediate answer-window notification while the owner is away.
+    pub(crate) fn schedule_away_held_notification(
         &mut self,
         at: u64,
         mut publisher: Publisher,
@@ -159,7 +159,7 @@ impl SceneGraph {
             publisher,
             publication,
             notification_publication: notification_id,
-            lock_held: true,
+            away_held: true,
         });
         id
     }
@@ -326,7 +326,7 @@ impl SceneGraph {
         ttl_us: Option<u64>,
     ) -> bool {
         let now = self.now_wall_us();
-        let session_locked = self.session_locked();
+        let owner_away = self.owner_away();
         let mut held = false;
         for s in &mut self.scheduled_publications {
             if s.publisher.namespace != namespace {
@@ -341,7 +341,7 @@ impl SceneGraph {
             } = &mut s.publication
                 && zone_name == zone
             {
-                let base = if s.lock_held || (session_locked && *answer_window) {
+                let base = if s.away_held || (owner_away && *answer_window) {
                     s.present_at_wall_us.max(now)
                 } else {
                     s.present_at_wall_us
@@ -349,14 +349,14 @@ impl SceneGraph {
                 *expires_at_wall_us = ttl_us.map(|t| base.saturating_add(t));
                 *is_held = ttl_us.is_none();
                 *answer_window = false;
-                s.lock_held = false;
+                s.away_held = false;
                 held = true;
             }
         }
         held
     }
 
-    /// Wall expiry to report for a scheduled zone publication; a lock-held
+    /// Wall expiry to report for a scheduled zone publication; an away-held
     /// answer-window card reports its full answer window from now.
     pub fn reported_scheduled_zone_expiry(&self, scheduled: &ScheduledPublication) -> Option<u64> {
         match &scheduled.publication {
@@ -368,8 +368,8 @@ impl SceneGraph {
                 let expiry = (*expires_at_wall_us)?;
                 let now = self.now_wall_us();
                 if *answer_window
-                    && (scheduled.lock_held
-                        || (self.session_locked() && scheduled.present_at_wall_us <= now))
+                    && (scheduled.away_held
+                        || (self.owner_away() && scheduled.present_at_wall_us <= now))
                 {
                     let ttl = expiry.saturating_sub(scheduled.present_at_wall_us);
                     Some(now.saturating_add(ttl))
@@ -395,9 +395,9 @@ impl SceneGraph {
             .map(move |s| self.reported_scheduled_zone_expiry(s))
     }
 
-    /// Count unanswered questions currently held unpresented by a locked session.
-    pub fn lock_held_question_count(&self) -> usize {
-        if !self.session_locked() {
+    /// Count unanswered questions currently held unpresented while the owner is away.
+    pub fn away_held_question_count(&self) -> usize {
+        if !self.owner_away() {
             return 0;
         }
         let now = self.now_wall_us();
@@ -405,7 +405,7 @@ impl SceneGraph {
             .iter()
             .filter(|s| {
                 s.is_answer_window()
-                    && (s.lock_held || s.present_at_wall_us <= now)
+                    && (s.away_held || s.present_at_wall_us <= now)
                     && matches!(
                         &s.publication,
                         Publication::Zone {
@@ -428,11 +428,11 @@ impl SceneGraph {
         self.reap_orphaned_publications(self.clock.now_millis());
         let now_us = self.clock.now_us();
         let widgets_paused = self.widget_time_paused();
-        let session_locked = self.session_locked();
+        let owner_away = self.owner_away();
         let can_present_now = |scheduled: &ScheduledPublication| {
             scheduled.present_at_wall_us <= now_us
                 && !scheduled.waits_for_widget_resume(widgets_paused)
-                && !scheduled.waits_for_session_unlock(session_locked)
+                && !scheduled.waits_for_owner_return(owner_away)
         };
         if !self.scheduled_publications.iter().any(can_present_now) {
             return Vec::new();
@@ -447,7 +447,7 @@ impl SceneGraph {
         let results = due
             .into_iter()
             .map(|mut s| {
-                if s.lock_held
+                if s.away_held
                     && let Publication::Zone {
                         expires_at_wall_us: Some(expiry),
                         answer_window: true,
@@ -482,12 +482,12 @@ impl SceneGraph {
     /// Earliest wall-clock deadline among scheduled publications.
     pub fn next_timed_content_wall_us(&self) -> Option<u64> {
         let widgets_paused = self.widget_time_paused();
-        let session_locked = self.session_locked();
+        let owner_away = self.owner_away();
         self.scheduled_publications
             .iter()
             .filter(|scheduled| {
                 !scheduled.waits_for_widget_resume(widgets_paused)
-                    && !scheduled.waits_for_session_unlock(session_locked)
+                    && !scheduled.waits_for_owner_return(owner_away)
             })
             .map(|s| s.present_at_wall_us)
             .min()

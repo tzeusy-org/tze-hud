@@ -159,7 +159,7 @@ impl WindowedRuntimeState {
             display_targets: Default::default(),
             placement_layout: Default::default(),
             displays_dirty: Default::default(),
-            session_locked: false,
+            owner_away: false,
             surface_factory: None,
             zone_displays: Default::default(),
             display_keys: Vec::new(),
@@ -6879,18 +6879,33 @@ mod tests {
         assert!(take_action_ids(&harness).is_empty());
     }
 
-    /// R12.4 S8: a lock's focus loss is not .11's focus loss. A reply field
-    /// holding text with focus survives a lock outlasting its deadline for both
-    /// answer-window and explicit-TTL cards; at unlock, .11 resumes from the
-    /// post-unlock focus state (kept -> stays paused until later blur; lost ->
-    /// applies .11's focus-loss rule at unlock).
+    /// R12.4 S8 & S17: away transitions (lock with OS focus loss, or console
+    /// display off without focus loss) preserve a focused nonempty reply field
+    /// and its draft past remaining time; on return, .11 resumes from the
+    /// post-return focus state (kept -> stays .11-paused until later blur;
+    /// lost -> applies .11's focus-loss rule on return).
     #[test]
     fn lock_aware_reply_pause_precedence() {
         use tze_hud_scene::TestClock;
 
+        #[derive(Clone, Copy, Debug)]
+        enum AwayMode {
+            LockWtsFirst,
+            LockBlurBeforeWts,
+            DisplayOffNoBlur,
+        }
+
         for answer_window in [true, false] {
-            for focus_kept_at_unlock in [true, false] {
-                for blur_before_wts in [false, true] {
+            for mode in [
+                AwayMode::LockWtsFirst,
+                AwayMode::LockBlurBeforeWts,
+                AwayMode::DisplayOffNoBlur,
+            ] {
+                let focus_outcomes: &[bool] = match mode {
+                    AwayMode::DisplayOffNoBlur => &[true],
+                    AwayMode::LockWtsFirst | AwayMode::LockBlurBeforeWts => &[true, false],
+                };
+                for &focus_kept_at_return in focus_outcomes {
                     let clock = Arc::new(TestClock::new(1_000));
                     let mut harness = approve_reject_notification_harness_on(clock.clone());
                     let expiry = clock.now_us() + 20_000_000;
@@ -6910,26 +6925,33 @@ mod tests {
                     harness.type_text("staging");
                     harness.drain();
 
-                    // Lock begins and OS delivers window focus loss (either WTS
-                    // arrives first, or blur races ahead and detects lock via
-                    // WTS probe); card & draft must survive in both orderings.
-                    if blur_before_wts {
-                        harness
-                            .app
-                            .handle_window_focus_with_lock_probe(None, false, false, || true);
-                    } else {
-                        harness.app.apply_session_lock(true, false);
-                        harness
-                            .app
-                            .handle_window_focus_with_foreground(None, false, false);
+                    match mode {
+                        AwayMode::LockBlurBeforeWts => {
+                            harness.app.handle_window_focus_with_lock_probe(
+                                None,
+                                false,
+                                false,
+                                || true,
+                            );
+                        }
+                        AwayMode::LockWtsFirst => {
+                            harness.app.apply_owner_away(true, false);
+                            harness
+                                .app
+                                .handle_window_focus_with_foreground(None, false, false);
+                        }
+                        AwayMode::DisplayOffNoBlur => {
+                            // S17: display off does not move OS focus.
+                            harness.app.apply_owner_away(true, true);
+                        }
                     }
-                    clock.advance(600_000); // 10 min lock outlasts the 20 s remaining time
+                    clock.advance(1_800_000); // 30 min away outlasts the 20 s remaining time
                     {
                         let mut scene = harness.scene();
                         assert_eq!(
                             scene.drain_expired_zone_publications(),
                             0,
-                            "answer_window={answer_window} focus_kept={focus_kept_at_unlock} blur_before_wts={blur_before_wts}"
+                            "answer_window={answer_window} mode={mode:?} focus_kept={focus_kept_at_return}"
                         );
                         assert_eq!(
                             scene.overlay.notification_reply.as_ref().unwrap().text,
@@ -6937,9 +6959,9 @@ mod tests {
                         );
                     }
 
-                    // Unlock: resume .11 from post-unlock focus state.
-                    harness.app.apply_session_lock(false, focus_kept_at_unlock);
-                    if focus_kept_at_unlock {
+                    // Return: resume .11 from post-return focus state.
+                    harness.app.apply_owner_away(false, focus_kept_at_return);
+                    if focus_kept_at_return {
                         let mut scene = harness.scene();
                         assert_eq!(scene.drain_expired_zone_publications(), 0);
                         assert_eq!(
@@ -6965,7 +6987,7 @@ mod tests {
                                 .is_empty()
                         );
                     } else {
-                        // Focus is elsewhere after unlock: .11's focus-loss rule applied.
+                        // Focus is elsewhere after return: .11's focus-loss rule applied.
                         let mut scene = harness.scene();
                         assert!(scene.overlay.notification_reply.is_none());
                         if answer_window {
@@ -6982,7 +7004,7 @@ mod tests {
                             clock.advance(1);
                             assert_eq!(scene.drain_expired_zone_publications(), 1);
                         } else {
-                            // Explicit-TTL card's original deadline passed during lock -> expired now.
+                            // Explicit-TTL card's original deadline passed while away -> expired now.
                             assert!(
                                 scene
                                     .zone_registry

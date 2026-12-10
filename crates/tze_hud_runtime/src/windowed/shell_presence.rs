@@ -22,6 +22,11 @@ pub(crate) fn session_locked() -> bool {
     native::session_locked()
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn owner_away_status() -> serde_json::Value {
+    native::owner_away_status()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GlyphState {
@@ -54,10 +59,10 @@ fn question_count(scene: &SceneGraph) -> usize {
         .count()
 }
 
-/// Count unanswered questions currently held unpresented while locked.
+/// Count unanswered questions currently held unpresented while away.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn held_question_count(scene: &SceneGraph) -> usize {
-    scene.lock_held_question_count()
+    scene.away_held_question_count()
 }
 
 /// What a left click on the icon does now (`/admin/status` `tray.click`).
@@ -321,29 +326,118 @@ impl Registration {
     }
 }
 
-/// Track lock and connection independently: a connect event alone must not
-/// unlock a locked session, nor may unlock expose a disconnected session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SessionState {
-    pub locked: bool,
-    pub disconnected: bool,
+/// Console display power state from `GUID_CONSOLE_DISPLAY_STATE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DisplayState {
+    Off,
+    #[default]
+    On,
+    Dimmed,
 }
 
-impl SessionState {
-    pub(crate) fn held(self) -> bool {
-        self.locked || self.disconnected
+/// Independent Windows away inputs: lock, WTS connection, remote session,
+/// console display power state, and system suspend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AwayInputs {
+    pub locked: bool,
+    pub connected: bool,
+    pub remote: bool,
+    pub display: DisplayState,
+    pub suspended: bool,
+}
+
+impl Default for AwayInputs {
+    fn default() -> Self {
+        Self {
+            locked: false,
+            connected: true,
+            remote: false,
+            display: DisplayState::On,
+            suspended: false,
+        }
+    }
+}
+
+impl AwayInputs {
+    /// Owner is away when locked, disconnected, suspended, or on the console
+    /// with the console display off (dimmed counts as on; remote ignores it).
+    pub(crate) fn away(self) -> bool {
+        self.locked
+            || !self.connected
+            || (!self.remote && self.display == DisplayState::Off)
+            || self.suspended
     }
 
-    pub(crate) fn event(&mut self, code: u32) -> bool {
-        let before = self.held();
+    /// Legacy `session_locked` meaning: locked or disconnected.
+    pub(crate) fn session_locked(self) -> bool {
+        self.locked || !self.connected
+    }
+
+    pub(crate) fn status_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "away": self.away(),
+            "locked": self.locked,
+            "remote": self.remote,
+            "display": self.display,
+        })
+    }
+
+    pub(crate) fn to_u8(self) -> u8 {
+        let display = match self.display {
+            DisplayState::Off => 0,
+            DisplayState::On => 1,
+            DisplayState::Dimmed => 2,
+        };
+        u8::from(self.locked)
+            | (u8::from(self.connected) << 1)
+            | (u8::from(self.remote) << 2)
+            | (display << 3)
+            | (u8::from(self.suspended) << 5)
+    }
+
+    pub(crate) fn from_u8(bits: u8) -> Self {
+        let display = match (bits >> 3) & 0b11 {
+            0 => DisplayState::Off,
+            2 => DisplayState::Dimmed,
+            _ => DisplayState::On,
+        };
+        Self {
+            locked: (bits & 1) != 0,
+            connected: (bits & (1 << 1)) != 0,
+            remote: (bits & (1 << 2)) != 0,
+            display,
+            suspended: (bits & (1 << 5)) != 0,
+        }
+    }
+
+    pub(crate) fn wts_event(&mut self, code: u32) -> bool {
+        let before = self.away();
         match code {
-            1 | 3 => self.disconnected = false, // console / remote connect
-            2 | 4 => self.disconnected = true,  // console / remote disconnect
+            1 => {
+                self.connected = true;
+                self.remote = false;
+            }
+            2 | 4 => self.connected = false,
+            3 => {
+                self.connected = true;
+                self.remote = true;
+            }
             7 => self.locked = true,
             8 => self.locked = false,
             _ => {}
         }
-        before != self.held()
+        before != self.away()
+    }
+
+    pub(super) fn power_event(&mut self, event: super::displays::PowerEvent) -> bool {
+        let before = self.away();
+        match event {
+            super::displays::PowerEvent::Suspend => self.suspended = true,
+            super::displays::PowerEvent::Resume => self.suspended = false,
+            super::displays::PowerEvent::ConsoleDisplay(state) => self.display = state,
+        }
+        before != self.away()
     }
 }
 
@@ -559,7 +653,7 @@ mod tests {
             "idempotent clean teardown"
         );
 
-        let mut session = SessionState::default();
+        let mut session = AwayInputs::default();
         for (code, held) in [
             (7, true),
             (2, true),
@@ -568,10 +662,10 @@ mod tests {
             (4, true),
             (3, false),
         ] {
-            session.event(code);
-            assert_eq!(session.held(), held, "WTS code {code}");
+            session.wts_event(code);
+            assert_eq!(session.session_locked(), held, "WTS code {code}");
         }
-        assert!(!session.event(99));
+        assert!(!session.wts_event(99));
         // Ids name commands, so the answer item cannot shift the others.
         for (command, _) in menu_items(&view, |_| HotkeyStatus::NotApplicable) {
             let id = u32::try_from(command.menu_id()).unwrap();
@@ -866,11 +960,101 @@ mod tests {
         }
     }
 
-    /// AC 2 & R12.4 S7: all six WTS codes map cleanly to lock/disconnect state,
-    /// unlock only when neither locked nor disconnected, and drive the scene's
-    /// lock-aware answer windows (including fast user switching) via TestClock.
+    /// R12.4 S12-S16, S19: pure `away()` truth table, bit-packed round-trip,
+    /// `/admin/status` `owner_away` JSON shape, and overlapping-cause transitions.
+    #[test]
+    fn owner_away_truth_table_and_overlapping_causes() {
+        use super::super::displays::PowerEvent;
+
+        for locked in [false, true] {
+            for connected in [false, true] {
+                for remote in [false, true] {
+                    for display in [DisplayState::Off, DisplayState::On, DisplayState::Dimmed] {
+                        for suspended in [false, true] {
+                            let inputs = AwayInputs {
+                                locked,
+                                connected,
+                                remote,
+                                display,
+                                suspended,
+                            };
+                            assert_eq!(AwayInputs::from_u8(inputs.to_u8()), inputs);
+                            let expected = locked
+                                || !connected
+                                || (!remote && display == DisplayState::Off)
+                                || suspended;
+                            assert_eq!(inputs.away(), expected, "{inputs:?}");
+                            assert_eq!(inputs.session_locked(), locked || !connected, "{inputs:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        let default = AwayInputs::default();
+        assert!(!default.away());
+        assert_eq!(
+            default.status_json(),
+            serde_json::json!({"away": false, "locked": false, "remote": false, "display": "on"})
+        );
+        // S12: console dimmed counts as on.
+        let mut s = default;
+        assert!(!s.power_event(PowerEvent::ConsoleDisplay(DisplayState::Dimmed)));
+        assert!(!s.away());
+        assert_eq!(
+            s.status_json(),
+            serde_json::json!({"away": false, "locked": false, "remote": false, "display": "dimmed"})
+        );
+        // Console display off without lock: away=true, session_locked=false.
+        assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
+        assert!(s.away());
+        assert!(!s.session_locked());
+        assert_eq!(
+            s.status_json(),
+            serde_json::json!({"away": true, "locked": false, "remote": false, "display": "off"})
+        );
+        // S13: Remote Desktop ignores console display off.
+        assert!(s.wts_event(3)); // WTS_REMOTE_CONNECT
+        assert!(!s.away());
+        assert_eq!(
+            s.status_json(),
+            serde_json::json!({"away": false, "locked": false, "remote": true, "display": "off"})
+        );
+        // S14: REMOTE_DISCONNECT holds/freezes as a lock.
+        assert!(s.wts_event(4));
+        assert!(s.away());
+        assert!(s.session_locked());
+        // Returning to console while display is still off stays away until display on.
+        assert!(!s.wts_event(1)); // WTS_CONSOLE_CONNECT
+        assert!(s.away());
+        assert!(!s.session_locked());
+        assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
+        assert!(!s.away());
+        // S15: suspend -> away, resume unlocked -> back; with lock -> stays away until unlock.
+        assert!(s.power_event(PowerEvent::Suspend));
+        assert!(s.away());
+        assert!(s.power_event(PowerEvent::Resume));
+        assert!(!s.away());
+        assert!(s.power_event(PowerEvent::Suspend));
+        assert!(!s.wts_event(7)); // sign-in on wake lock
+        assert!(!s.power_event(PowerEvent::Resume));
+        assert!(s.away());
+        assert!(s.wts_event(8)); // unlock
+        assert!(!s.away());
+        // S16: overlapping display-off + lock clears only when both clear.
+        assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
+        assert!(!s.wts_event(7));
+        assert!(!s.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
+        assert!(s.away());
+        assert!(s.wts_event(8));
+        assert!(!s.away());
+    }
+
+    /// R12.4 S7, S10-S16, S18: WTS and power events drive `AwayInputs` and the
+    /// scene's away-aware answer windows (parameterised over cause) via TestClock.
     #[test]
     fn wts_six_codes_drive_session_lock_and_scene_answer_window() {
+        use super::super::displays::PowerEvent;
         use std::sync::Arc;
         use tze_hud_scene::Clock;
         use tze_hud_scene::clock::TestClock;
@@ -883,38 +1067,37 @@ mod tests {
         const WTS_SESSION_LOCK: u32 = 7;
         const WTS_SESSION_UNLOCK: u32 = 8;
 
-        let mut session = SessionState::default();
-        assert!(!session.held());
+        let mut session = AwayInputs::default();
+        assert!(!session.away());
         // Lock + disconnect: unlock alone stays held until connect.
-        assert!(session.event(WTS_SESSION_LOCK));
-        assert!(session.held());
-        assert!(!session.event(WTS_CONSOLE_DISCONNECT));
-        assert!(session.held());
-        assert!(!session.event(WTS_SESSION_UNLOCK));
-        assert!(session.held());
-        assert!(session.event(WTS_CONSOLE_CONNECT));
-        assert!(!session.held());
+        assert!(session.wts_event(WTS_SESSION_LOCK));
+        assert!(session.away());
+        assert!(!session.wts_event(WTS_CONSOLE_DISCONNECT));
+        assert!(session.away());
+        assert!(!session.wts_event(WTS_SESSION_UNLOCK));
+        assert!(session.away());
+        assert!(session.wts_event(WTS_CONSOLE_CONNECT));
+        assert!(!session.away());
         // Disconnect + lock: connect alone stays held until unlock.
-        assert!(session.event(WTS_CONSOLE_DISCONNECT));
-        assert!(!session.event(WTS_SESSION_LOCK));
-        assert!(!session.event(WTS_CONSOLE_CONNECT));
-        assert!(session.held());
-        assert!(session.event(WTS_SESSION_UNLOCK));
-        assert!(!session.held());
+        assert!(session.wts_event(WTS_CONSOLE_DISCONNECT));
+        assert!(!session.wts_event(WTS_SESSION_LOCK));
+        assert!(!session.wts_event(WTS_CONSOLE_CONNECT));
+        assert!(session.away());
+        assert!(session.wts_event(WTS_SESSION_UNLOCK));
+        assert!(!session.away());
         // Remote disconnect / connect pair.
-        assert!(session.event(WTS_REMOTE_DISCONNECT));
-        assert!(session.held());
-        assert!(session.event(WTS_REMOTE_CONNECT));
-        assert!(!session.held());
+        assert!(session.wts_event(WTS_REMOTE_DISCONNECT));
+        assert!(session.away());
+        assert!(session.wts_event(WTS_REMOTE_CONNECT));
+        assert!(!session.away());
 
-        // S7: console disconnect (fast user switching) freezes visible answer-window
-        // cards (S2) and holds new ones unpresented (S1) until console reconnect.
-        let clock = Arc::new(TestClock::new(1_000));
-        let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, clock.clone());
-        scene.register_zone(crate::windowed::test_support::make_test_zone(
-            "notification-area",
-        ));
-        let lease = scene.grant_lease("agent", 3_600_000);
+        enum Cause {
+            ConsoleDisconnect,
+            DisplayOff,
+            SuspendUnlocked,
+            SuspendSignInOnWake,
+            OverlapDisplayOffAndLock,
+        }
         let q = |text: &str| {
             ZoneContent::Notification(NotificationPayload {
                 text: text.into(),
@@ -926,63 +1109,154 @@ mod tests {
                 ..Default::default()
             })
         };
-        scene
-            .publish_notification_until_with_id(
+        for (cause, label, away_ms) in [
+            (
+                Cause::ConsoleDisconnect,
+                "S7 console disconnect",
+                600_000u64,
+            ),
+            (
+                Cause::DisplayOff,
+                "S10/S11/S18 display off 30 min",
+                1_800_000,
+            ),
+            (
+                Cause::SuspendUnlocked,
+                "S15 suspend 8 h unlocked",
+                28_800_000,
+            ),
+            (
+                Cause::SuspendSignInOnWake,
+                "S15 suspend 8 h sign-in",
+                28_800_000,
+            ),
+            (
+                Cause::OverlapDisplayOffAndLock,
+                "S16 overlap display off + lock",
+                1_800_000,
+            ),
+        ] {
+            let mut away = AwayInputs::default();
+            let clock = Arc::new(TestClock::new(1_000));
+            let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, clock.clone());
+            scene.register_zone(crate::windowed::test_support::make_test_zone(
                 "notification-area",
-                q("visible"),
-                "agent",
-                lease,
-                None,
-                Some(clock.now_us() + 60_000_000),
-                tze_hud_scene::SceneId::new(),
-                true,
-            )
-            .unwrap();
-        clock.advance(40_000); // 20 s remaining
-
-        assert!(session.event(WTS_CONSOLE_DISCONNECT));
-        assert!(scene.set_session_locked(session.held()));
-        scene
-            .publish_notification_until_with_id(
-                "notification-area",
-                q("during-switch"),
-                "agent",
-                lease,
-                None,
-                Some(clock.now_us() + 60_000_000),
-                tze_hud_scene::SceneId::new(),
-                true,
-            )
-            .unwrap();
-        assert_eq!(
+            ));
+            let lease = scene.grant_lease("agent", 86_400_000);
+            // Visible answer-window card (60 s), advance 40 s -> 20 s remaining.
             scene
-                .zone_registry
-                .active_for_zone("notification-area")
-                .len(),
-            1
-        );
-        assert_eq!(held_question_count(&scene), 1);
+                .publish_notification_until_with_id(
+                    "notification-area",
+                    q("visible"),
+                    "agent",
+                    lease,
+                    None,
+                    Some(clock.now_us() + 60_000_000),
+                    tze_hud_scene::SceneId::new(),
+                    true,
+                )
+                .unwrap();
+            // S18: explicit ttl_ms 8000 shown before going away expires on schedule.
+            scene
+                .publish_notification_until_with_id(
+                    "notification-area",
+                    q("explicit-8s"),
+                    "agent",
+                    lease,
+                    None,
+                    Some(clock.now_us() + 48_000_000),
+                    tze_hud_scene::SceneId::new(),
+                    false,
+                )
+                .unwrap();
+            clock.advance(40_000); // visible has 20 s left; explicit-8s has 8 s left.
 
-        clock.advance(600_000);
-        assert_eq!(scene.drain_expired_zone_publications(), 0);
-        assert!(scene.apply_due_publications().is_empty());
+            match cause {
+                Cause::ConsoleDisconnect => assert!(away.wts_event(WTS_CONSOLE_DISCONNECT)),
+                Cause::DisplayOff => {
+                    assert!(away.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
+                }
+                Cause::SuspendUnlocked => assert!(away.power_event(PowerEvent::Suspend)),
+                Cause::SuspendSignInOnWake => {
+                    assert!(away.power_event(PowerEvent::Suspend));
+                    assert!(!away.wts_event(WTS_SESSION_LOCK));
+                }
+                Cause::OverlapDisplayOffAndLock => {
+                    assert!(away.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
+                    assert!(!away.wts_event(WTS_SESSION_LOCK));
+                }
+            }
+            assert!(scene.set_owner_away(away.away()), "{label}");
 
-        assert!(session.event(WTS_CONSOLE_CONNECT));
-        assert!(scene.set_session_locked(session.held()));
-        let reconnect_us = clock.now_us();
-        let due = scene.apply_due_publications();
-        assert_eq!(due.len(), 1);
-        assert!(due[0].result.is_ok());
-        assert_eq!(held_question_count(&scene), 0);
-        let active = scene.zone_registry.active_for_zone("notification-area");
-        assert_eq!(active.len(), 2);
-        assert_eq!(
-            active[0].expires_at_wall_us,
-            Some(reconnect_us + 20_000_000)
-        );
-        assert_eq!(
-            active[1].expires_at_wall_us,
-            Some(reconnect_us + 60_000_000)
-        );
+            // S11: answer-window card published while away is held unpresented.
+            scene
+                .publish_notification_until_with_id(
+                    "notification-area",
+                    q("during-away"),
+                    "agent",
+                    lease,
+                    None,
+                    Some(clock.now_us() + 60_000_000),
+                    tze_hud_scene::SceneId::new(),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                scene
+                    .zone_registry
+                    .active_for_zone("notification-area")
+                    .len(),
+                2,
+                "{label}"
+            );
+            assert_eq!(held_question_count(&scene), 1, "{label}");
+
+            clock.advance(away_ms);
+            // Explicit-8s expires while away; visible stays frozen; held stays held.
+            assert_eq!(scene.drain_expired_zone_publications(), 1, "{label}");
+            assert!(scene.apply_due_publications().is_empty(), "{label}");
+
+            // Partial clears for overlapping causes stay away.
+            match cause {
+                Cause::SuspendSignInOnWake => {
+                    assert!(!away.power_event(PowerEvent::Resume));
+                    assert!(!scene.set_owner_away(away.away()));
+                    assert!(scene.apply_due_publications().is_empty());
+                    assert_eq!(scene.drain_expired_zone_publications(), 0);
+                    assert!(away.wts_event(WTS_SESSION_UNLOCK));
+                }
+                Cause::OverlapDisplayOffAndLock => {
+                    assert!(!away.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
+                    assert!(!scene.set_owner_away(away.away()));
+                    assert!(scene.apply_due_publications().is_empty());
+                    assert_eq!(scene.drain_expired_zone_publications(), 0);
+                    assert!(away.wts_event(WTS_SESSION_UNLOCK));
+                }
+                Cause::ConsoleDisconnect => assert!(away.wts_event(WTS_CONSOLE_CONNECT)),
+                Cause::DisplayOff => {
+                    assert!(away.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
+                }
+                Cause::SuspendUnlocked => assert!(away.power_event(PowerEvent::Resume)),
+            }
+
+            assert!(scene.set_owner_away(away.away()), "{label}");
+            let return_us = clock.now_us();
+            let due = scene.apply_due_publications();
+            assert_eq!(due.len(), 1, "{label}");
+            assert!(due[0].result.is_ok(), "{label}");
+            assert_eq!(held_question_count(&scene), 0, "{label}");
+            let active = scene.zone_registry.active_for_zone("notification-area");
+            assert_eq!(active.len(), 2, "{label}");
+            assert_eq!(
+                active[0].expires_at_wall_us,
+                Some(return_us + 20_000_000),
+                "{label}: visible card keeps 20 s"
+            );
+            assert_eq!(
+                active[1].expires_at_wall_us,
+                Some(return_us + 60_000_000),
+                "{label}: held card gets full 60 s"
+            );
+        }
     }
 }

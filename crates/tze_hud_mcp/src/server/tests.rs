@@ -6339,11 +6339,11 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
         .await
         .to_string();
 
-    // S2: visible answer-window card with 20 s remaining freezes across a 10 min lock.
+    // S2: visible answer-window card with 20 s remaining freezes across a 10 min away period.
     let vis_reply = call(&server, "hud_publish", ask("visible", json!({}))).await;
     assert_eq!(vis_reply, json!({"ok": true, "expires_in_ms": 60_000}));
     clock.advance(40_000);
-    assert!(server.scene.lock().await.set_session_locked(true));
+    assert!(server.scene.lock().await.set_owner_away(true));
     assert_eq!(
         server.scene.lock().await.next_publication_expiry_wall_us(),
         None
@@ -6471,7 +6471,7 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
     let unlock_us = clock.now_us();
     {
         let mut scene = server.scene.lock().await;
-        assert!(scene.set_session_locked(false));
+        assert!(scene.set_owner_away(false));
         let due = scene.apply_due_publications();
         assert_eq!(due.len(), 4);
         assert!(due.iter().all(|d| d.result.is_ok()));
@@ -6534,7 +6534,7 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
         server.scene.lock().await.drain_expired_zone_publications(),
         0
     );
-    assert!(server.scene.lock().await.set_session_locked(true));
+    assert!(server.scene.lock().await.set_owner_away(true));
     clock.advance(600_000);
     let solo = call(&server, "hud_surfaces", json!({})).await;
     let solo_row = solo["surfaces"]
@@ -6544,7 +6544,7 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
         .find(|s| s["s"] == "zone:notification-area")
         .unwrap();
     assert_eq!(solo_row["expires_in_ms"], 1);
-    assert!(server.scene.lock().await.set_session_locked(false));
+    assert!(server.scene.lock().await.set_owner_away(false));
     clock.advance(1);
     assert_eq!(
         server.scene.lock().await.drain_expired_zone_publications(),
@@ -6559,7 +6559,7 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
     )
     .await;
     assert_eq!(prelock, json!({"ok": true, "expires_in_ms": 65_000}));
-    assert!(server.scene.lock().await.set_session_locked(true));
+    assert!(server.scene.lock().await.set_owner_away(true));
     clock.advance(600_000);
     assert!(
         server
@@ -6572,7 +6572,7 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
     let unlock2_us = clock.now_us();
     {
         let mut scene = server.scene.lock().await;
-        assert!(scene.set_session_locked(false));
+        assert!(scene.set_owner_away(false));
         let due = scene.apply_due_publications();
         assert_eq!(due.len(), 1);
         assert!(due[0].result.is_ok());
@@ -6593,7 +6593,7 @@ async fn lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim() {
     {
         let mut scene = server.scene.lock().await;
         scene.overlay.question_placer = Some(placer.clone());
-        assert!(scene.set_session_locked(true));
+        assert!(scene.set_owner_away(true));
     }
     let items = [
         (
@@ -6643,7 +6643,7 @@ async fn lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim() {
     let unlock_us = clock.now_us();
     {
         let mut scene = server.scene.lock().await;
-        assert!(scene.set_session_locked(false));
+        assert!(scene.set_owner_away(false));
         let due = scene.apply_due_publications();
         assert_eq!(due.len(), 7);
         assert!(due.iter().all(|d| d.result.is_ok()));

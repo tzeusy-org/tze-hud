@@ -37,6 +37,17 @@ fn session_locked() -> bool {
     }
 }
 
+fn owner_away() -> Value {
+    #[cfg(target_os = "windows")]
+    {
+        crate::windowed::shell_presence::owner_away_status()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Value::Null
+    }
+}
+
 /// Build identity, registered once by the binary at startup.
 #[derive(Debug, Clone)]
 pub struct BuildInfo {
@@ -655,6 +666,7 @@ impl StatusSource {
                 .as_ref()
                 .map_or(Value::Null, |a| a.os_prefs_json()),
         });
+        status["owner_away"] = owner_away();
         if let Some(dock) = surfaces.dock {
             status["dock"] = dock;
         }
@@ -745,6 +757,7 @@ mod tests {
         {
             assert_eq!(tray_status(), Value::Null);
             assert!(!session_locked());
+            assert_eq!(owner_away(), Value::Null);
             assert_eq!(crate::capture_exclusion::status(), Value::Null);
         }
     }

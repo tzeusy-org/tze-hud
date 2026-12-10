@@ -308,7 +308,7 @@ pub(super) fn make_windowed_keyboard_test_app(
         display_targets: Default::default(),
         placement_layout: Default::default(),
         displays_dirty: Default::default(),
-        session_locked: false,
+        owner_away: false,
         surface_factory: None,
         zone_displays: Default::default(),
         display_keys: Vec::new(),

@@ -128,10 +128,11 @@ pub struct RuntimeOverlayState {
     /// Current global safe-mode pause, independent of wall-time countdowns.
     #[serde(skip, default)]
     pub widget_ttls_paused_at_wall_us: Option<u64>,
-    /// Wall-clock instant the Windows session locked or disconnected. While
-    /// `Some`, answer-window cards are held unpresented or frozen in place.
+    /// Wall-clock instant the owner became away (session locked/disconnected,
+    /// console display off, or suspended). While `Some`, answer-window cards
+    /// are held unpresented or frozen in place.
     #[serde(skip, default)]
-    pub session_locked_at_wall_us: Option<u64>,
+    pub owner_away_at_wall_us: Option<u64>,
     /// Owner placement of a zone slot for this runtime session, independent
     /// of publications. Restart and the human Reset restore its policy.
     #[serde(skip, default)]

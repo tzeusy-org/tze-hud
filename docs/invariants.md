@@ -23,13 +23,13 @@ that stored lifetime including delay; the setting never polls or wakes the rende
 Exceptions for answer-window cards (actions, no explicit expiry): (a) a card stays while a pointer press
 begun on a control before deadline stays down; its own activation (release or completed destructive hold)
 is accepted, any other ending (release elsewhere, cancel, or 5 s past deadline) expires it at once (hover
-and keyboard focus never hold; explicit expiry, replace, clear, trim, and `hud_hold` win). (b) Answer-window
-time counts only while the Windows session is unlocked: cards published or coming due while locked or
-disconnected wait unpresented for unlock (full window, arrival order, unlock placement/trim) and visible
-ones freeze remaining time (`hud_surfaces` reports it; move-11 reply pause survives lock focus loss);
-explicit agent expiry always wins (`lock_aware_answer_windows_hold_freeze_and_resume`,
-`lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim`, `lock_aware_reply_pause_precedence`,
-`wts_six_codes_drive_session_lock_and_scene_answer_window`).
+and keyboard focus never hold; explicit expiry, replace, clear, trim, and `hud_hold` win). (b) Exception:
+answer-window time counts only while the owner can see the HUD — the Windows session is unlocked and
+connected (at the console or over Remote Desktop), the machine is awake, and, at the console, the display
+is on (dimmed counts as on). An answer-window card due while the owner is away is held unshown and gets
+its full window on return; a shown one keeps its remaining time. Explicit expiry always wins (arrival
+order, return placement/trim, `hud_surfaces`, move-11 reply pause: `power_broadcast_parse_covers_display_states_short_payload_suspend_and_resumes`,
+`owner_away_truth_table_and_overlapping_causes`, `wts_six_codes_drive_session_lock_and_scene_answer_window`, `lock_aware_answer_windows_hold_freeze_and_resume`, `lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim`, `lock_aware_reply_pause_precedence`).
 
 Zone/widget Hold accepts full u64 ms with saturating duration/expiry arithmetic (positive TTLs never wrap;
 0 stays indefinite; widget owner caps apply). Waiting choice cards add no timer or periodic layout work.
