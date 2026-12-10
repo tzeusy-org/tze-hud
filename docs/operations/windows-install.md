@@ -178,11 +178,15 @@ the target, ports and original owner's rule environment remain those of the
 invoking process. A failed identity/token check refuses the change.
 
 `--allow-remote` resolves ports from `--mcp-port` / `--grpc-port`, then the invoking
-process's `TZE_HUD_MCP_PORT` / `TZE_HUD_GRPC_PORT`, then 9090 / 50051. Pass the same
-overrides used to start the HUD. Port zero disables that listener; both zero is
-refused. Config TOML has no listen-port keys. An explicit `--config` is validated,
-but does not select a different executable or port. Undo uses its protected journal
-and needs neither the original config nor port overrides.
+process's `TZE_HUD_MCP_PORT` / `TZE_HUD_GRPC_PORT`, then 9090 / 50051. Port zero
+disables that listener; both zero is refused. `--allow-remote` does not read
+`[runtime].mcp_port` / `grpc_port` from `config.toml` (an explicit `--config` is
+validated only and does not select a different executable or port), so pass
+`--mcp-port` / `--grpc-port` or environment variables matching the HUD's running
+ports when customized in the Control Panel or config file (the Control Panel's
+**Allow through Windows Firewall** action uses the running ports automatically).
+Undo uses its protected journal and needs neither the original config nor port
+overrides.
 
 The helper creates one enabled inbound TCP rule, `tze_hud (tailnet)`, for that
 exact executable, the resolved nonzero ports, both `100.64.0.0/10` and
