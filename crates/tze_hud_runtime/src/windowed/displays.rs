@@ -2072,6 +2072,76 @@ pub(super) fn take_dirty(flag: &DisplaysDirty) -> bool {
     flag.swap(false, Ordering::AcqRel)
 }
 
+#[cfg(any(target_os = "windows", test))]
+use super::shell_presence::DisplayState;
+
+#[cfg(any(target_os = "windows", test))]
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+#[cfg(any(target_os = "windows", test))]
+const PBT_APMSUSPEND_CODE: u32 = 0x0004;
+#[cfg(any(target_os = "windows", test))]
+const PBT_APMRESUMECRITICAL_CODE: u32 = 0x0006;
+#[cfg(any(target_os = "windows", test))]
+const PBT_APMRESUMESUSPEND_CODE: u32 = 0x0007;
+#[cfg(any(target_os = "windows", test))]
+const PBT_APMRESUMEAUTOMATIC_CODE: u32 = 0x0012;
+#[cfg(any(target_os = "windows", test))]
+const PBT_POWERSETTINGCHANGE_CODE: u32 = 0x8013;
+#[cfg(any(target_os = "windows", test))]
+const CONSOLE_DISPLAY_STATE_GUID: (u32, u16, u16, [u8; 8]) = (
+    0x6FE6_9556,
+    0x704A,
+    0x47A0,
+    [0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47],
+);
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PowerEvent {
+    Suspend,
+    Resume,
+    ConsoleDisplay(DisplayState),
+}
+
+/// Pure parse of a `WM_POWERBROADCAST` arm over `(msg, wparam, setting_guid, payload)`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn parse_power_broadcast(
+    msg: u32,
+    wparam: u32,
+    setting_guid: Option<(u32, u16, u16, [u8; 8])>,
+    payload: &[u8],
+) -> Option<PowerEvent> {
+    if msg != WM_POWERBROADCAST_MSG {
+        return None;
+    }
+    match wparam {
+        PBT_APMSUSPEND_CODE => Some(PowerEvent::Suspend),
+        PBT_APMRESUMEAUTOMATIC_CODE | PBT_APMRESUMESUSPEND_CODE | PBT_APMRESUMECRITICAL_CODE => {
+            Some(PowerEvent::Resume)
+        }
+        PBT_POWERSETTINGCHANGE_CODE
+            if setting_guid == Some(CONSOLE_DISPLAY_STATE_GUID) && payload.len() == 4 =>
+        {
+            match u32::from_le_bytes(payload.try_into().ok()?) {
+                0 => Some(PowerEvent::ConsoleDisplay(DisplayState::Off)),
+                1 => Some(PowerEvent::ConsoleDisplay(DisplayState::On)),
+                2 => Some(PowerEvent::ConsoleDisplay(DisplayState::Dimmed)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Only resume and display-on trigger the display-reconciliation dirty/wake path.
+#[cfg(any(target_os = "windows", test))]
+fn power_event_wakes_displays(event: PowerEvent) -> bool {
+    matches!(
+        event,
+        PowerEvent::Resume | PowerEvent::ConsoleDisplay(DisplayState::On)
+    )
+}
+
 /// Watch for display changes, system resume and console display power-on on a
 /// hidden top-level window owned by a dedicated thread, blocked in
 /// `GetMessageW` (zero idle cost). Each change sets `dirty` and calls `wake`.
@@ -2097,11 +2167,29 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW,
         GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, MSG, PBT_APMRESUMEAUTOMATIC,
-        PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, PostQuitMessage,
-        RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_DESTROY, WM_DISPLAYCHANGE,
-        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_UNLOCK,
+        PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
+        PostQuitMessage, RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_DESTROY,
+        WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
+        WTS_SESSION_UNLOCK,
     };
     use windows::core::w;
+
+    const _: () = {
+        assert!(WM_POWERBROADCAST == WM_POWERBROADCAST_MSG);
+        assert!(PBT_APMSUSPEND == PBT_APMSUSPEND_CODE);
+        assert!(PBT_APMRESUMECRITICAL == PBT_APMRESUMECRITICAL_CODE);
+        assert!(PBT_APMRESUMESUSPEND == PBT_APMRESUMESUSPEND_CODE);
+        assert!(PBT_APMRESUMEAUTOMATIC == PBT_APMRESUMEAUTOMATIC_CODE);
+        assert!(PBT_POWERSETTINGCHANGE == PBT_POWERSETTINGCHANGE_CODE);
+        assert!(GUID_CONSOLE_DISPLAY_STATE.data1 == CONSOLE_DISPLAY_STATE_GUID.0);
+        assert!(GUID_CONSOLE_DISPLAY_STATE.data2 == CONSOLE_DISPLAY_STATE_GUID.1);
+        assert!(GUID_CONSOLE_DISPLAY_STATE.data3 == CONSOLE_DISPLAY_STATE_GUID.2);
+        let mut i = 0;
+        while i < 8 {
+            assert!(GUID_CONSOLE_DISPLAY_STATE.data4[i] == CONSOLE_DISPLAY_STATE_GUID.3[i]);
+            i += 1;
+        }
+    };
 
     struct Watch {
         dirty: DisplaysDirty,
@@ -2135,33 +2223,57 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             unsafe { PostQuitMessage(0) };
             return LRESULT(0);
         }
-        let resumed = msg == WM_POWERBROADCAST
-            && matches!(
-                wparam.0 as u32,
-                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
-            );
-        let display_on = if msg == WM_POWERBROADCAST
-            && wparam.0 as u32 == PBT_POWERSETTINGCHANGE
-            && lparam.0 != 0
-        {
-            // SAFETY: Windows supplies this structure for PBT_POWERSETTINGCHANGE;
-            // the GUID carries a DWORD. Read it unaligned from the byte payload.
-            let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
-            setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE
-                && setting.DataLength == std::mem::size_of::<u32>() as u32
-                && unsafe { std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>()) } == 1
+        let power_event = if msg == WM_POWERBROADCAST {
+            let (guid, payload) = if wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+                let ptr = lparam.0 as *const POWERBROADCAST_SETTING;
+                // SAFETY: Windows passes a valid `POWERBROADCAST_SETTING` header
+                // followed inline by `DataLength` payload bytes (`Data: [u8; 1]`
+                // is a flexible array member, so stay in raw pointers to avoid
+                // narrowing provenance to 1 byte or reading past a 0-byte payload).
+                let (setting_guid, len, data_ptr) = unsafe {
+                    let setting_guid = std::ptr::addr_of!((*ptr).PowerSetting).read_unaligned();
+                    let data_len = std::ptr::addr_of!((*ptr).DataLength).read_unaligned();
+                    let data_ptr = std::ptr::addr_of!((*ptr).Data).cast::<u8>();
+                    (setting_guid, (data_len as usize).min(8), data_ptr)
+                };
+                // SAFETY: `data_ptr` derives from the full `lparam` allocation
+                // and `len <= data_len`; Windows keeps it initialized for wndproc.
+                let bytes = if len == 0 {
+                    &[][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(data_ptr, len) }
+                };
+                (
+                    Some((
+                        setting_guid.data1,
+                        setting_guid.data2,
+                        setting_guid.data3,
+                        setting_guid.data4,
+                    )),
+                    bytes,
+                )
+            } else {
+                (None, &[][..])
+            };
+            parse_power_broadcast(msg, wparam.0 as u32, guid, payload)
         } else {
-            false
+            None
         };
+        if let Some(event) = power_event
+            && let Some(host) = watch.and_then(|w| w.presence.as_ref())
+        {
+            host.on_power_event(event);
+        }
+        let power_wake = power_event.is_some_and(power_event_wakes_displays);
         let unlocked = msg == WM_WTSSESSION_CHANGE && wparam.0 as u32 == WTS_SESSION_UNLOCK;
-        if msg == WM_DISPLAYCHANGE || resumed || display_on || unlocked {
+        if msg == WM_DISPLAYCHANGE || power_wake || unlocked {
             if let Some(watch) = watch {
                 watch.dirty.store(true, Ordering::Release);
                 (watch.wake)();
             }
-            if msg == WM_POWERBROADCAST {
-                return LRESULT(1);
-            }
+        }
+        if power_event.is_some() {
+            return LRESULT(1);
         }
         // SAFETY: default handling for everything else.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -3207,5 +3319,81 @@ mod tests {
             legacy_identity(raw, &suffixed),
             LegacyIdentity::Replacement(suffixed[0].key.key.clone())
         );
+    }
+
+    #[test]
+    fn power_broadcast_parse_covers_display_states_short_payload_suspend_and_resumes() {
+        let g = Some(CONSOLE_DISPLAY_STATE_GUID);
+        let parse_display = |bytes: &[u8]| {
+            parse_power_broadcast(WM_POWERBROADCAST_MSG, PBT_POWERSETTINGCHANGE_CODE, g, bytes)
+        };
+        assert_eq!(
+            parse_display(&0u32.to_le_bytes()),
+            Some(PowerEvent::ConsoleDisplay(DisplayState::Off))
+        );
+        assert_eq!(
+            parse_display(&1u32.to_le_bytes()),
+            Some(PowerEvent::ConsoleDisplay(DisplayState::On))
+        );
+        assert_eq!(
+            parse_display(&2u32.to_le_bytes()),
+            Some(PowerEvent::ConsoleDisplay(DisplayState::Dimmed))
+        );
+        assert_eq!(parse_display(&3u32.to_le_bytes()), None);
+        for bad in [&[][..], &[1], &[1, 0, 0], &[1, 0, 0, 0, 0]] {
+            assert_eq!(parse_display(bad), None, "payload len {}", bad.len());
+        }
+        assert_eq!(
+            parse_power_broadcast(
+                WM_POWERBROADCAST_MSG,
+                PBT_POWERSETTINGCHANGE_CODE,
+                Some((0, 0, 0, [0; 8])),
+                &1u32.to_le_bytes(),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_power_broadcast(
+                WM_POWERBROADCAST_MSG,
+                PBT_POWERSETTINGCHANGE_CODE,
+                None,
+                &1u32.to_le_bytes(),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_power_broadcast(WM_POWERBROADCAST_MSG, PBT_APMSUSPEND_CODE, None, &[]),
+            Some(PowerEvent::Suspend)
+        );
+        for code in [
+            PBT_APMRESUMEAUTOMATIC_CODE,
+            PBT_APMRESUMESUSPEND_CODE,
+            PBT_APMRESUMECRITICAL_CODE,
+        ] {
+            assert_eq!(
+                parse_power_broadcast(WM_POWERBROADCAST_MSG, code, None, &[]),
+                Some(PowerEvent::Resume),
+                "resume code {code:#x}"
+            );
+        }
+        assert_eq!(
+            parse_power_broadcast(0x0001, PBT_APMSUSPEND_CODE, None, &[]),
+            None
+        );
+        assert_eq!(
+            parse_power_broadcast(WM_POWERBROADCAST_MSG, 0x9999, None, &[]),
+            None
+        );
+        assert!(power_event_wakes_displays(PowerEvent::Resume));
+        assert!(power_event_wakes_displays(PowerEvent::ConsoleDisplay(
+            DisplayState::On
+        )));
+        assert!(!power_event_wakes_displays(PowerEvent::Suspend));
+        assert!(!power_event_wakes_displays(PowerEvent::ConsoleDisplay(
+            DisplayState::Off
+        )));
+        assert!(!power_event_wakes_displays(PowerEvent::ConsoleDisplay(
+            DisplayState::Dimmed
+        )));
     }
 }

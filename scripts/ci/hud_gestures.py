@@ -5026,6 +5026,16 @@ def main(argv: list[str] | None = None) -> int:
         # would make every pixel check vacuous.
         if (status.get("capture_exclusion") or {}).get("on"):
             raise Refused("Hide from screen capture is on; gesture scenarios read desktop pixels")
+        # Tier W (informational per hud-ljhku.16): fail loudly before running
+        # scenarios if Windows reports the owner away (e.g. virtual display off),
+        # which would hold answer-window cards instead of presenting them.
+        if tier_w:
+            owner_away = status.get("owner_away")
+            if not isinstance(owner_away, dict) or owner_away.get("away") is not False:
+                raise Refused(
+                    f"Windows owner_away is not clear before gesture scenarios (owner_away={owner_away!r}); "
+                    "answer-window cards would hold instead of presenting"
+                )
         run.step(f"owned HUD pid {run.pid} on display {run.display or 'primary'} via {args.injector}")
         results = run_scenarios(run, names)
         unacked = 0 if dock_witness else run.smoke.ok("hud_input", {"max_items": 0}).get("remaining", 0)

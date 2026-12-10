@@ -433,7 +433,7 @@ impl SceneGraph {
             AdmissionTiming::AfterMeasurement { ttl_us, .. } => ttl_us.is_some(),
             AdmissionTiming::Absolute { .. } => effective_expires_at.is_some(),
         };
-        if self.session_locked() && answer_window && has_expiry {
+        if self.owner_away() && answer_window && has_expiry {
             let (held_now_us, held_expires_at) = match timing {
                 AdmissionTiming::AfterMeasurement { ttl_us, measure } => {
                     measure(self, &content, merge_key.as_deref(), None);
@@ -459,7 +459,7 @@ impl SceneGraph {
                 held: false,
                 answer_window: true,
             };
-            self.schedule_lock_held_notification(
+            self.schedule_away_held_notification(
                 held_now_us,
                 publisher,
                 publication,
@@ -515,7 +515,7 @@ impl SceneGraph {
         // A question is placed once, when presented; a same-key replacement
         // keeps the display its card already has.
         let reply_holding_expiry = self.overlay.notification_reply_holding_expiry();
-        let session_locked = self.session_locked();
+        let owner_away = self.owner_away();
         record.display = match replacement {
             Some(index) => publishes[index].display.clone(),
             None if zone_name == "notification-area"
@@ -524,7 +524,7 @@ impl SceneGraph {
                     &self.overlay.notification_choices,
                     now_us,
                     reply_holding_expiry,
-                    session_locked,
+                    owner_away,
                 ) =>
             {
                 self.overlay
@@ -586,9 +586,7 @@ impl SceneGraph {
                     max,
                 },
                 // A full notification stack spares unanswered questions.
-                |r| {
-                    is_unanswered_question(r, choices, now_us, reply_holding_expiry, session_locked)
-                },
+                |r| is_unanswered_question(r, choices, now_us, reply_holding_expiry, owner_away),
             )?;
         }
 

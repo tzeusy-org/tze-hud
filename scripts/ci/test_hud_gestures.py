@@ -467,7 +467,14 @@ class WindowsDockProgressWitnessTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
             start.assert_not_called()
             with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(g, "git_sha", return_value=sha[:12]),
-                  mock.patch.object(g.Run, "status", return_value={"pid": 4242}),
+                  mock.patch.object(
+                      g.Run,
+                      "status",
+                      return_value={
+                          "pid": 4242,
+                          "owner_away": {"away": False, "locked": False, "remote": False, "display": "on"},
+                      },
+                  ),
                   mock.patch.object(g, "scenario_windows_dock_progress_hover") as proof):
                 out = Path(tmp) / "absent"
                 g.WIN.screen_size.return_value = (1024, 768)
@@ -1496,7 +1503,9 @@ class WindowsGuardTests(unittest.TestCase):
             fake.timeline = []
             fake.owned_pids = []
             fake.pid = 4242
-            fake.status.return_value = {}
+            fake.status.return_value = {
+                "owner_away": {"away": False, "locked": False, "remote": False, "display": "on"},
+            }
             fake.inj = None
             fake.smoke.ok.return_value = {}
             for mode, diagnostics in (("fullscreen", False), ("overlay", False), ("fullscreen", True)):
@@ -1554,7 +1563,9 @@ class RequiredGateTests(unittest.TestCase):
             fake.timeline = []
             fake.owned_pids = []
             fake.pid = 4242
-            fake.status.return_value = {}
+            fake.status.return_value = {
+                "owner_away": {"away": False, "locked": False, "remote": False, "display": "on"},
+            }
             fake.inj = None
             fake.smoke.ok.return_value = {}
             fake.stop.return_value = []
@@ -1617,6 +1628,42 @@ class RequiredGateTests(unittest.TestCase):
                 self.assertRaises(SystemExit) as failure:
             g.main(["--exe", "unused.exe", "--injector", "sendinput", "--required", "no-such-scenario"])
         self.assertEqual(failure.exception.code, 2)
+
+    def test_tier_w_refuses_when_owner_away_is_active_or_missing(self) -> None:
+        for label, status, expected_code in (
+            ("away display off", {"owner_away": {"away": True, "locked": False, "remote": False, "display": "off"}}, 1),
+            ("owner_away null", {"owner_away": None}, 1),
+            ("owner_away missing", {}, 1),
+            ("owner_away clear", {"owner_away": {"away": False, "locked": False, "remote": False, "display": "on"}}, 0),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                fake = mock.Mock(home=Path(directory), log=None, display="", port=0)
+                fake.exe = Path("target/release-dev/tze_hud.exe")
+                fake.timeline = []
+                fake.owned_pids = []
+                fake.pid = 4242
+                fake.status.return_value = status
+                fake.inj = None
+                fake.smoke.ok.return_value = {}
+                fake.stop.return_value = []
+                with mock.patch.object(g, "WINDOWS", True), mock.patch.object(g, "Run", return_value=fake), \
+                        mock.patch.object(
+                            g,
+                            "run_scenarios",
+                            return_value=[{"scenario": "composer", "outcome": "PASS", "seconds": 0}],
+                        ) as scenarios, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    code = g.main([
+                        "--exe", "unused.exe", "--injector", "sendinput", "--out", directory,
+                        "--required=composer", "composer",
+                    ])
+                self.assertEqual(code, expected_code, label)
+                if expected_code:
+                    scenarios.assert_not_called()
+                    verdict = json.loads((Path(directory) / "verdict.json").read_text())
+                    self.assertIn("owner_away", verdict["harness_failure"])
+                else:
+                    scenarios.assert_called_once()
 
     def test_overlay_wrapper_passes_the_list_and_gates_setup_failure_on_it(self) -> None:
         for required, expected in ((None, 1), ("", 0), ("composer", 0), ("composer,tray", 1)):

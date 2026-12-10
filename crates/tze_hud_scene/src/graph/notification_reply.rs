@@ -2,26 +2,26 @@ use super::{SceneGraph, overlay::NotificationReplyView};
 use crate::types::{SceneId, ZoneContent, ZonePublishRecord};
 use std::collections::HashMap;
 
-/// Whether a visible answer-window card is currently frozen by a locked session.
+/// Whether a visible answer-window card is currently frozen while the owner is away.
 pub(super) fn is_answer_window_frozen(
     record: &ZonePublishRecord,
     choices: &HashMap<SceneId, String>,
-    session_locked: bool,
+    owner_away: bool,
 ) -> bool {
-    session_locked && record.answer_window && !choices.contains_key(&record.publication_id)
+    owner_away && record.answer_window && !choices.contains_key(&record.publication_id)
 }
 
-/// A focused, nonempty reply field or a locked session (for answer-window cards)
+/// A focused, nonempty reply field or owner-away state (for answer-window cards)
 /// defers removal without rewriting the publisher's original wall deadline or
 /// the independent MCP wait deadline.
 pub(super) fn zone_publication_expiry(
     record: &ZonePublishRecord,
     reply_holding_expiry: Option<SceneId>,
     choices: &HashMap<SceneId, String>,
-    session_locked: bool,
+    owner_away: bool,
 ) -> Option<u64> {
     if reply_holding_expiry == Some(record.publication_id)
-        || is_answer_window_frozen(record, choices, session_locked)
+        || is_answer_window_frozen(record, choices, owner_away)
     {
         None
     } else {
@@ -30,28 +30,29 @@ pub(super) fn zone_publication_expiry(
 }
 
 impl SceneGraph {
-    /// Whether the owner's Windows session is currently locked or disconnected.
-    pub fn session_locked(&self) -> bool {
-        self.overlay.session_locked_at_wall_us.is_some()
+    /// Whether the owner is currently away (locked, disconnected, console
+    /// display off, or suspended).
+    pub fn owner_away(&self) -> bool {
+        self.overlay.owner_away_at_wall_us.is_some()
     }
 
-    /// Transition the Windows session lock state at the current injected clock.
+    /// Transition the owner-away state at the current injected clock.
     /// Returns whether the state changed.
-    pub fn set_session_locked(&mut self, locked: bool) -> bool {
-        if locked {
-            if self.overlay.session_locked_at_wall_us.is_some() {
+    pub fn set_owner_away(&mut self, away: bool) -> bool {
+        if away {
+            if self.overlay.owner_away_at_wall_us.is_some() {
                 return false;
             }
             self.drain_expired_zone_publications();
-            self.overlay.session_locked_at_wall_us = Some(self.now_wall_us());
+            self.overlay.owner_away_at_wall_us = Some(self.now_wall_us());
             self.version += 1;
             true
         } else {
-            let Some(lock_start) = self.overlay.session_locked_at_wall_us.take() else {
+            let Some(away_start) = self.overlay.owner_away_at_wall_us.take() else {
                 return false;
             };
             let now_us = self.now_wall_us();
-            let elapsed = now_us.saturating_sub(lock_start);
+            let elapsed = now_us.saturating_sub(away_start);
             let choices = &self.overlay.notification_choices;
             for record in self.zone_registry.active_publishes.values_mut().flatten() {
                 if record.answer_window && !choices.contains_key(&record.publication_id) {
@@ -62,7 +63,7 @@ impl SceneGraph {
             }
             for scheduled in &mut self.scheduled_publications {
                 if scheduled.is_answer_window() && scheduled.present_at_wall_us <= now_us {
-                    scheduled.lock_held = true;
+                    scheduled.away_held = true;
                 }
             }
             self.version += 1;
@@ -76,17 +77,17 @@ impl SceneGraph {
             record,
             self.overlay.notification_reply_holding_expiry(),
             &self.overlay.notification_choices,
-            self.session_locked(),
+            self.owner_away(),
         )
     }
 
     /// Wall expiry to report to agents (`hud_surfaces` and `wait_ms` deadline),
-    /// preserving a frozen answer-window card's remaining time while locked.
+    /// preserving a frozen answer-window card's remaining time while away.
     pub fn reported_zone_publication_expiry(&self, record: &ZonePublishRecord) -> Option<u64> {
         let expiry = record.expires_at_wall_us?;
         let pause = self
             .overlay
-            .session_locked_at_wall_us
+            .owner_away_at_wall_us
             .filter(|_| {
                 record.answer_window
                     && !self
@@ -400,7 +401,7 @@ mod tests {
         let clock = Arc::new(TestClock::from_us(1_000_000));
         let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, clock.clone());
         scene.zone_registry = ZoneRegistry::with_defaults();
-        assert!(scene.set_session_locked(true));
+        assert!(scene.set_owner_away(true));
 
         let dir = AgentDirectory::unrestricted("dev");
         let auth = dir.resolve("dev", "resident-a").unwrap().authorization;
@@ -436,7 +437,7 @@ mod tests {
         // Revoke the resident's pairing while the session is locked.
         let _ = dir.with_agent_change(dir.clone(), Some("resident-a"));
         clock.advance(60_000);
-        assert!(scene.set_session_locked(false));
+        assert!(scene.set_owner_away(false));
         let due = scene.apply_due_publications();
         assert_eq!(due.len(), 1);
         assert!(due[0].result.is_err());

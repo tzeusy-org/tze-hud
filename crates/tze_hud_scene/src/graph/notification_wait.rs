@@ -21,9 +21,9 @@ pub(crate) fn is_unanswered_question(
     choices: &HashMap<SceneId, String>,
     now_wall_us: u64,
     reply_holding_expiry: Option<SceneId>,
-    session_locked: bool,
+    owner_away: bool,
 ) -> bool {
-    zone_publication_expiry(record, reply_holding_expiry, choices, session_locked)
+    zone_publication_expiry(record, reply_holding_expiry, choices, owner_away)
         .is_none_or(|end| end > now_wall_us)
         && !choices.contains_key(&record.publication_id)
         && matches!(&record.content, ZoneContent::Notification(payload)
@@ -113,7 +113,7 @@ impl SceneGraph {
             &self.overlay.notification_choices,
             self.now_wall_us(),
             self.overlay.notification_reply_holding_expiry(),
-            self.session_locked(),
+            self.owner_away(),
         )
     }
 

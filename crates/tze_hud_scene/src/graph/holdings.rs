@@ -41,7 +41,7 @@ impl SceneGraph {
             let frozen = super::notification_reply::is_answer_window_frozen(
                 record,
                 &self.overlay.notification_choices,
-                self.session_locked(),
+                self.owner_away(),
             );
             let life = self.holding_lifetime(
                 if frozen {
@@ -101,7 +101,7 @@ impl SceneGraph {
                     zone_name,
                     "zone",
                     *expires_at_wall_us,
-                    (self.session_locked() && pending.is_answer_window())
+                    (self.owner_away() && pending.is_answer_window())
                         || (!held
                             && expires_at_wall_us.is_none()
                             && matches!(content, crate::types::ZoneContent::Notification(_))),
@@ -128,7 +128,7 @@ impl SceneGraph {
                 }
             };
             let paused = (kind == "widget" && self.widget_time_paused())
-                || (kind == "zone" && self.session_locked() && pending.is_answer_window());
+                || (kind == "zone" && self.owner_away() && pending.is_answer_window());
             let content = if uncertain {
                 None
             } else {

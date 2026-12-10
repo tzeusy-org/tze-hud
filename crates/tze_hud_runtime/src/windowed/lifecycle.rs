@@ -1052,28 +1052,29 @@ impl WinitApp {
         self.update_overlay_cursor_hittest();
     }
 
-    /// Whether the Windows session is currently locked or disconnected.
-    fn is_session_locked(&self) -> bool {
+    /// Whether the owner is currently away (locked, disconnected, console
+    /// display off, or suspended).
+    fn is_owner_away(&self) -> bool {
         #[cfg(target_os = "windows")]
-        if let Some(locked) = super::shell_presence::native::session_locked_if_installed() {
-            return locked;
+        if let Some(away) = super::shell_presence::native::owner_away_if_installed() {
+            return away;
         }
-        self.state.session_locked
+        self.state.owner_away
     }
 
-    /// Reconcile the Windows session lock state into the scene graph.
-    pub(super) fn sync_session_lock(&mut self) {
+    /// Reconcile the Windows owner-away state into the scene graph.
+    pub(super) fn sync_owner_away(&mut self) {
         #[cfg(target_os = "windows")]
-        if let Some(locked) = super::shell_presence::native::session_locked_if_installed() {
-            self.apply_session_lock(locked, hud_owns_foreground());
+        if let Some(away) = super::shell_presence::native::owner_away_if_installed() {
+            self.apply_owner_away(away, hud_owns_foreground());
         }
     }
 
-    /// Apply one session lock/unlock transition (injected directly in headless
-    /// tests with an explicit foreground observation).
+    /// Apply one owner-away transition (injected directly in headless tests
+    /// with an explicit foreground observation).
     #[cfg(any(target_os = "windows", test))]
-    pub(super) fn apply_session_lock(&mut self, locked: bool, hud_foreground: bool) {
-        if self.state.session_locked == locked {
+    pub(super) fn apply_owner_away(&mut self, away: bool, hud_foreground: bool) {
+        if self.state.owner_away == away {
             return;
         }
         let (changed, waits) = {
@@ -1086,26 +1087,22 @@ impl WinitApp {
                 self.schedule_shared_scene_availability_wake();
                 return;
             };
-            let changed = scene.set_session_locked(locked);
-            if !locked {
-                // Present held answer-window cards now so placement samples at
-                // unlock and normal stack contention runs without waiting.
+            let changed = scene.set_owner_away(away);
+            if !away {
+                // Present held answer-window cards now so placement samples on
+                // return and normal stack contention runs without waiting.
                 let _ = scene.apply_due_publications();
                 scene.drain_expired_zone_publications();
             }
             (changed, scene.take_notification_wait_notifiers())
         };
-        let was_locked = self.state.session_locked;
-        self.state.session_locked = locked;
+        let was_away = self.state.owner_away;
+        self.state.owner_away = away;
         for wake in waits {
             wake.notify();
         }
-        if was_locked
-            && !locked
-            && self.state.notification_reply.active.is_some()
-            && !hud_foreground
-        {
-            // Focus is elsewhere after unlock: apply .11's focus-loss rule now.
+        if was_away && !away && self.state.notification_reply.active.is_some() && !hud_foreground {
+            // Focus is elsewhere after return: apply .11's focus-loss rule now.
             self.blur_notification_reply();
         }
         if changed {
@@ -1121,7 +1118,7 @@ impl WinitApp {
         self.handle_window_focus_with_lock_probe(secondary, focused, hud_owns_foreground(), || {
             #[cfg(target_os = "windows")]
             {
-                super::shell_presence::native::refresh_session_locked_on_blur()
+                super::shell_presence::native::refresh_owner_away_on_blur()
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -1143,13 +1140,13 @@ impl WinitApp {
         if !focused
             && self.state.notification_reply.active.is_some()
             && !hud_foreground
-            && !self.is_session_locked()
+            && !self.is_owner_away()
             && blur_detects_lock()
         {
             #[cfg(any(target_os = "windows", test))]
-            self.apply_session_lock(true, false);
+            self.apply_owner_away(true, false);
         }
-        self.sync_session_lock();
+        self.sync_owner_away();
         self.handle_window_focus_with_foreground(secondary, focused, hud_foreground);
     }
 
@@ -1181,9 +1178,9 @@ impl WinitApp {
             } else {
                 self.state.answer_keyboard.focus = None;
                 self.state.answer_keyboard.return_key = None;
-                // A lock's loss of focus is not .11's focus loss: preserve the
-                // open reply field, draft, and pause until unlock.
-                if self.is_session_locked() {
+                // Away focus loss is not .11's focus loss: preserve the open
+                // reply field, draft, and pause until return.
+                if self.is_owner_away() {
                     if self.state.notification_reply.active.is_some() {
                         self.state.notification_reply.abandon_ime_preedit();
                         self.state.notification_reply.clear_pointer_drag();

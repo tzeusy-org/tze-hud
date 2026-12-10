@@ -489,20 +489,22 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   first, a card is not removed while a pointer press that began on one of its
   controls before its expiry is still down; it leaves when that press ends, at
   most 5 s later, and the reported `expires_in_ms` does not change. Second,
-  answer-window time counts only while the Windows session is unlocked and on
-  the console (or shown over Remote Desktop): an answer-window card published
-  or coming due while locked or disconnected is held unpresented like a delayed
-  publish (key replacement and `hud_clear` act on it before unlock) and presents
-  in arrival order at unlock with its full answer window (questions placed on
-  the active display then, URL/copy-only cards on the notification display;
-  stack trim and `displaced` receipts apply), while a visible one freezes its
-  remaining time and resumes at unlock. Agents see no new field: `hud_publish`
-  reports `expires_in_ms` as the answer window (including any delay), an armed
-  `wait_ms` still returns at `wait_ms` with the ordinary deadline reply and a
-  post-unlock answer arrives through `hud_input`, and `hud_surfaces` reports a
-  frozen card's remaining time. Explicit `ttl_ms`, `hud_hold`, and action-less
-  cards keep their own schedule unchanged; a lock's loss of focus never fires
-  a reply field's blur expiry (including on explicit-TTL reply cards).
+  answer-window time counts only while you can see the HUD (not while you are
+  away: locked, disconnected, asleep, or the console display off; dimmed counts
+  as on, and a Remote Desktop session ignores the console display): an
+  answer-window card published or coming due while away is held unpresented like
+  a delayed publish (key replacement and `hud_clear` act on it before return)
+  and presents in arrival order on return with its full answer window (questions
+  placed on the active display then, URL/copy-only cards on the notification
+  display; stack trim and `displaced` receipts apply), while a visible one
+  freezes its remaining time and resumes on return. Agents see no new field:
+  `hud_publish` reports `expires_in_ms` as the answer window (including any
+  delay), an armed `wait_ms` still returns at `wait_ms` with the ordinary
+  deadline reply and a post-return answer arrives through `hud_input`, and
+  `hud_surfaces` reports a frozen card's remaining time. Explicit `ttl_ms`,
+  `hud_hold`, and action-less cards keep their own schedule unchanged; away
+  focus loss never fires a reply field's blur expiry (including on explicit-TTL
+  reply cards).
   Widgets are durable unless given one. A widget's owner-set "Clears after" limit
   (`[[tabs.widgets]] auto_clear_ms`) caps every publication, held or not, at
   that long after it was published; `hud_publish`, `hud_hold` and
@@ -1546,15 +1548,19 @@ Windows 11 initially places new icons in overflow; pin this one through
 `/admin/status` reports `tray` with `registered`, `glyph`, `tooltip`,
 `click` (`answer` or `panel`: what a left click does now), `all_hidden`,
 `hidden_notice` (the pill's text, or null when no pill shows)
-and native test identity, plus `session_locked`. `tray` is null
-and `session_locked` false off Windows. Failed watcher creation leaves
-`registered` and `session_locked` false; a missing icon can therefore be
-distinguished from overflow. Explorer restart re-adds the icon; an unsuccessful
-registration is logged and retried at the next Explorer restart. WTS lock,
-unlock and console/remote connection events update `session_locked` without
-polling and drive lock-aware answer windows (holding unpresented answer-window
-cards and freezing visible ones until the session is unlocked and connected;
-explicit-TTL and action-less cards keep their own schedule).
+and native test identity, plus `session_locked` (locked or disconnected) and
+`owner_away` (`{"away": bool, "locked": bool, "remote": bool, "display": "on"|"dimmed"|"off"}`).
+`tray` and `owner_away` are null and `session_locked` is false off Windows.
+Failed watcher creation leaves `registered` and `session_locked` false and
+`owner_away` clear (`away: false`, `display: "on"`); a missing icon can
+therefore be distinguished from overflow. Explorer restart re-adds the icon; an
+unsuccessful registration is logged and retried at the next Explorer restart.
+WTS lock, unlock and console/remote connection events plus power broadcasts
+(`GUID_CONSOLE_DISPLAY_STATE` off/on/dimmed and `PBT_APMSUSPEND`/`PBT_APMRESUME*`)
+update `session_locked` and `owner_away` without polling and drive away-aware
+answer windows (holding unpresented answer-window cards and freezing visible
+ones until the owner returns; explicit-TTL and action-less cards keep their own
+schedule).
 
 `/admin/status` reports the normalized display name of the open control
 panel as `panel_display` (for example, `"DISPLAY3"`). It is `null` when

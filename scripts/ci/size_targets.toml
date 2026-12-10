@@ -790,3 +790,13 @@ signed_at = "2026-11-10T13:18:13Z"
 decision = "hud-3n24e.32"
 target = "client_skills"
 markdown = 14
+
+# hud-rf026.1 away clock (R12.4 S10-S19): measured growth against origin/main 220aa55a.
+[[inflight_allowances]]
+feature = "hud-rf026.1"
+approval = "hud-rf026.1 design field (R12.4 S10-S19), owner-signed 2026-11-10T13:18:09Z (funnel-rf026-1-away-clock-spec = A; pursuit-2026-11-10-amend-away-clock = A)"
+signed_at = "2026-11-10"
+decision = "hud-3n24e.32"
+target = "ui_and_shell"
+rust = 280
+rust_test = 308
