@@ -119,8 +119,22 @@ the session, question and fresh generation; a reusable visual key is not a nonce
 
 <!-- tool: hud_publish -->
 ```json
-{"surface":"zone:notification-area","content":{"title":"Release tests","body":"Run the soak now?","actions":[{"label":"Run","callback_id":"session-a:soak:q1:run"},{"label":"Later","callback_id":"session-a:soak:q1:later"}]},"key":"session-a:soak"}
+{"surface":"zone:notification-area","content":{"title":"Release tests","body":"Run the soak now?","actions":[{"label":"Run","callback_id":"session-a:soak:q1:run"},{"label":"Later","callback_id":"session-a:soak:q1:later"},{"label":"Always run","callback_id":"session-a:soak:q1:always-run"}]},"key":"session-a:soak"}
 ```
+
+**Recurring question:** if you will ask the same reversible question again this
+task, add a last action `Always <choice>` (within the four-action limit). That
+press answers this instance with `<choice>` and applies to later instances of
+the same action on the same kind of target until the task ends (request done,
+owner changes instruction, or session ends); another session never inherits it.
+Say once in chat that you will keep applying it without asking, and persist
+nothing to the repo, `AGENTS.md`/`CLAUDE.md`, auto-memory, `bd remember`,
+settings, or hooks (propose standing guidance in chat or the PR instead). The
+owner revokes it in chat; losing it on compaction or restart is safe (ask again).
+Never offer it for deletes, resets/overwrites, migrations, pushes, PR/issue
+writes, outward messages, publishes, deploys, merges, secrets/permissions/config,
+billed/quota spend, or anything repository or owner instructions say to confirm
+each time. A "skip"/"no" choice is always safe to make standing.
 
 `hud_input {"wait_ms":30000,"max_items":20}` returns `items` and `remaining`.
 Items have `id`, `s`, and `action` (or portal `text`); keyed notification events
