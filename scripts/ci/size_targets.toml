@@ -780,3 +780,13 @@ signed_at = "2026-11-10"
 decision = "hud-3n24e.32"
 target = "api"
 rust_test = 373
+
+# hud-rf026.4 "Always, for this task" answers (R6.5 S1-S7):
+# measured growth against origin/main 62e687a9 (client_skills markdown +14 lines).
+[[inflight_allowances]]
+feature = "hud-rf026.4"
+approval = "hud-rf026.4 design field (R6.5 S1-S7), owner-signed 2026-11-10T13:18:13Z (funnel-rf026-4-always-answers-spec = A)"
+signed_at = "2026-11-10T13:18:13Z"
+decision = "hud-3n24e.32"
+target = "client_skills"
+markdown = 14

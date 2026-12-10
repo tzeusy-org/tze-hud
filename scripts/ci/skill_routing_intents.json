@@ -124,6 +124,10 @@
     {
       "intent": "run tile",
       "marker": "references/formulas.md#run-tile"
+    },
+    {
+      "intent": "always-answer",
+      "marker": "Always <choice>"
     }
   ],
   "hud-projection": [
