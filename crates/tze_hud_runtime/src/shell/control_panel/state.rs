@@ -1341,8 +1341,8 @@ pub(crate) fn on_key(
     Vec::new()
 }
 
-/// Leave Connect for Network › Remote agents, the row that lets tailnet
-/// agents through the firewall; it scrolls into view once laid out.
+/// Leave Connect for Network › Remote agents, which controls tailnet
+/// listening; it scrolls into view once laid out.
 fn open_remote_row(open: &mut Open) {
     open.connect = None;
     open.clear_search();

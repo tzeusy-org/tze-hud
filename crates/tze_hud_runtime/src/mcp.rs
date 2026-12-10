@@ -404,15 +404,19 @@ fn spawn_tailnet_watcher(
         let injected = fixture.as_ref().map(|fixture| fixture.bind.clone());
         let binds = || admin.binds.lock().unwrap_or_else(|e| e.into_inner());
         let switched = || {
-            if let Some(pairing) = &admin.pairing {
-                pairing.refresh_open_system_card();
+            admin.firewall.forget();
+            if let Some(p) = &admin.pairing {
+                p.refresh_open_system_card();
             }
         };
         let remote = admin.pairing.as_ref().map(|p| p.remote.clone());
         let watcher = crate::net_addrs::serve_tailnet(
             remote.unwrap_or_default(),
             startup,
-            || binds().iter().map(|a| a.ip()).collect(),
+            || {
+                switched();
+                binds().iter().map(|a| a.ip()).collect()
+            },
             |ip, cut| {
                 let addr = SocketAddr::new(ip, port);
                 match crate::net_addrs::bind_listener(
@@ -423,9 +427,7 @@ fn spawn_tailnet_watcher(
                 .and_then(TcpListener::from_std)
                 {
                     Ok(listener) => {
-                        let local = listener
-                            .local_addr()
-                            .expect("bound listener has an address");
+                        let local = listener.local_addr().unwrap_or(addr);
                         tracing::info!(addr = %local, "MCP HTTP listener bound (address change/retry)");
                         binds().push(local);
                         switched();
@@ -490,11 +492,8 @@ async fn run_deferred_listeners(
             Ok(listener) => {
                 let local = listener.local_addr().unwrap_or(*addr);
                 tracing::info!(addr = %local, "MCP HTTP listener bound (after handoff)");
-                admin
-                    .binds
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(local);
+                let binds = &admin.binds;
+                binds.lock().unwrap_or_else(|e| e.into_inner()).push(local);
                 if let Some(pairing) = &admin.pairing {
                     pairing.refresh_open_system_card();
                 }
@@ -2414,8 +2413,7 @@ mod tests {
     #[tokio::test]
     async fn remote_agents_switch_cuts_and_rebinds_tailnet_listeners() {
         use std::sync::atomic::Ordering::Release;
-        use tokio::io::AsyncReadExt;
-        use tokio::net::TcpStream;
+        use tokio::{io::AsyncReadExt, net::TcpStream};
         let second = std::time::Duration::from_secs(1);
         let rig = crate::pairing::tests::rig();
         rig.pairing.binds(&[]).lock().unwrap().clear();
@@ -2458,27 +2456,25 @@ mod tests {
         let ended = tokio::time::timeout(second, waiting.read(&mut [0u8; 1])).await;
         assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
         drop(waiting);
+        let wait_for = async |done: &dyn Fn() -> bool, msg| {
+            tokio::time::timeout(second, async {
+                while !done() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect(msg);
+        };
         let free = |a: SocketAddr| std::net::TcpListener::bind(a).is_ok();
-        tokio::time::timeout(second, async {
-            while !(free(v4) && free(v6)) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("listeners closed (not refusals, which Windows retries ~2 s) in 1 s");
+        let closed = "listeners closed (not refusals, which Windows retries ~2 s) in 1 s";
+        wait_for(&|| free(v4) && free(v6), closed).await;
         assert!(TcpStream::connect(v4).await.is_err() && TcpStream::connect(v6).await.is_err());
         let body = r#"{"jsonrpc":"2.0","method":"tools/list","params":{},"id":1}"#;
-        assert!(
-            http_post(addrs[0], body, Some("root-psk"))
-                .await
-                .contains("HTTP/1.1 200")
-        );
+        let ok = http_post(addrs[0], body, Some("root-psk")).await;
+        assert!(ok.contains("HTTP/1.1 200"));
         idle_while_off(&mut control).await;
-        let status = http_raw(
-            addrs[0],
-            "GET /admin/status?cpu=0 HTTP/1.1\r\nAuthorization: Bearer root-psk\r\n\r\n",
-        )
-        .await;
+        let req = "GET /admin/status?cpu=0 HTTP/1.1\r\nAuthorization: Bearer root-psk\r\n\r\n";
+        let status = http_raw(addrs[0], req).await;
         let status: serde_json::Value =
             serde_json::from_str(status.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(status["remote_agents"], false, "{status}");
@@ -2486,24 +2482,26 @@ mod tests {
         rig.pairing.open();
         let reach = rig.pairing.reach();
         assert!(reach.remote_off && !reach.tailnet && reach.endpoint == addrs[0]);
-        let pair = format!(
-            r#"{{"agent":"remote-x","code":"{}"}}"#,
-            rig.pairing.code().unwrap().0
-        );
-        let paired = http_raw(
-            addrs[0],
-            &format!(
-                "POST /pair HTTP/1.1\r\nContent-Length: {}\r\n\r\n{pair}",
-                pair.len()
-            ),
-        )
-        .await;
-        assert!(
-            paired.contains(&format!("\"mcp\":\"http://{}/mcp\"", addrs[0])),
-            "{paired}"
-        );
+        let code = rig.pairing.code().unwrap().0;
+        let pair = format!(r#"{{"agent":"remote-x","code":"{code}"}}"#);
+        let len = pair.len();
+        let req = format!("POST /pair HTTP/1.1\r\nContent-Length: {len}\r\n\r\n{pair}");
+        let paired = http_raw(addrs[0], &req).await;
+        let expect = format!("\"mcp\":\"http://{}/mcp\"", addrs[0]);
+        assert!(paired.contains(&expect), "{paired}");
 
+        control.addresses.send(Vec::new()).unwrap();
+        rig.pairing.open();
+        let says_off = || {
+            let now = crate::pairing::PairClock::wall_us(rig.clock.as_ref());
+            let lines = rig.card.frame_state(now).model.expect("open card").lines;
+            lines.iter().any(|l| l == crate::pairing::REMOTE_OFF)
+        };
+        assert!(says_off() && rig.pairing.firewall().last().is_some());
         remote.set(true);
+        wait_for(&|| !says_off(), "Off -> On cleared REMOTE_OFF").await;
+        assert!(control.attempts.try_recv().is_err() && rig.pairing.firewall().last().is_none());
+        control.addresses.send(vec![control.v4]).unwrap();
         control.next_bound(control.v4).await;
         shutdown.trigger(crate::threads::ShutdownReason::Clean);
         handle.await.expect("task");
