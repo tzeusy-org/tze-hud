@@ -2,7 +2,7 @@
 //! No callback waits for a scene lock, an agent, or the main window thread.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Value, json};
@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, PWSTR, w};
 
 use super::{
-    AwayInputs, GlyphColors, Inputs, Presentation, Registration, ShellIcon, ShellOperation,
-    TrayClick, WindowFacts,
+    AtomicAwayInputs, AwayInputs, GlyphColors, Inputs, Presentation, Registration, ShellIcon,
+    ShellOperation, TrayClick, WindowFacts,
 };
 use crate::question_placement::Win32Probe;
 use crate::shell::control_panel::{
@@ -62,7 +62,7 @@ pub(in crate::windowed) struct Bridge {
     wts_registered: AtomicBool,
     menu_open: AtomicBool,
     stopping: AtomicBool,
-    away_inputs: AtomicU8,
+    away_inputs: AtomicAwayInputs,
     session_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
     panel: Option<ControlPanelHandle>,
     quit: crate::operator::handoff::Quit,
@@ -101,18 +101,18 @@ pub(crate) fn status() -> Value {
 pub(crate) fn session_locked() -> bool {
     BRIDGE
         .get()
-        .is_some_and(|b| b.away_inputs().session_locked())
+        .is_some_and(|b| b.away_inputs.load().session_locked())
 }
 
 pub(crate) fn owner_away_status() -> Value {
     BRIDGE
         .get()
-        .map_or_else(AwayInputs::default, |b| b.away_inputs())
+        .map_or_else(AwayInputs::default, |b| b.away_inputs.load())
         .status_json()
 }
 
 pub(in crate::windowed) fn owner_away_if_installed() -> Option<bool> {
-    BRIDGE.get().map(|b| b.away_inputs().away())
+    BRIDGE.get().map(|b| b.away_inputs.load().away())
 }
 
 /// Re-query WTS once on a reply-field blur in case Winlogon delivered
@@ -125,14 +125,18 @@ pub(in crate::windowed) fn refresh_owner_away_on_blur() -> bool {
     if !bridge.wts_registered.load(Ordering::Acquire) {
         return false;
     }
-    if bridge.away_inputs().away() {
+    if bridge.away_inputs.load().away() {
         return true;
     }
     if let Some((locked, connected)) = initial_session()
         && (locked || !connected)
     {
-        bridge.latch_wts_session(locked, connected);
-        bridge.session_wake.notify();
+        if bridge.away_inputs.update(|inputs| {
+            inputs.locked |= locked;
+            inputs.connected &= connected;
+        }) {
+            bridge.session_wake.notify();
+        }
         return true;
     }
     false
@@ -156,7 +160,7 @@ impl Bridge {
             wts_registered: AtomicBool::new(false),
             menu_open: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            away_inputs: AtomicU8::new(AwayInputs::default().to_u8()),
+            away_inputs: AtomicAwayInputs::default(),
             session_wake,
             panel,
             quit,
@@ -165,29 +169,6 @@ impl Bridge {
             .set(Arc::clone(&bridge))
             .unwrap_or_else(|_| panic!("shell presence installed twice"));
         bridge
-    }
-
-    fn away_inputs(&self) -> AwayInputs {
-        AwayInputs::from_u8(self.away_inputs.load(Ordering::Acquire))
-    }
-
-    fn store_away_inputs(&self, inputs: AwayInputs) {
-        self.away_inputs.store(inputs.to_u8(), Ordering::Release);
-    }
-
-    fn swap_away_inputs(&self, inputs: AwayInputs) -> AwayInputs {
-        AwayInputs::from_u8(self.away_inputs.swap(inputs.to_u8(), Ordering::AcqRel))
-    }
-
-    fn latch_wts_session(&self, locked: bool, connected: bool) {
-        let _ = self
-            .away_inputs
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
-                let mut inputs = AwayInputs::from_u8(bits);
-                inputs.locked |= locked;
-                inputs.connected &= connected;
-                Some(inputs.to_u8())
-            });
     }
 
     pub(in crate::windowed) fn publish(&self, input: Inputs, colors: GlyphColors) {
@@ -347,7 +328,6 @@ pub(in crate::windowed) struct Host {
     hwnd: HWND,
     bridge: Arc<Bridge>,
     taskbar_created: u32,
-    away: Cell<AwayInputs>,
     registration: Cell<Registration>,
     wts_registered: bool,
     applied: RefCell<Option<(Snapshot, bool, i32)>>,
@@ -362,9 +342,6 @@ impl Host {
             unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
                 .inspect_err(|e| tracing::warn!(%e, "Windows session notifications unavailable"))
                 .is_ok();
-        bridge
-            .wts_registered
-            .store(wts_registered, Ordering::Release);
         let mut away = AwayInputs {
             remote: crate::capture_exclusion::platform_remote(),
             ..Default::default()
@@ -377,7 +354,12 @@ impl Host {
             // Seeded at start; catch a connect before notifications began.
             capture.set_remote(away.remote);
         }
-        bridge.store_away_inputs(away);
+        // Seed initial state before publishing `wts_registered` so a main-thread
+        // blur latch cannot race with startup initialization.
+        bridge.away_inputs.store(away);
+        bridge
+            .wts_registered
+            .store(wts_registered, Ordering::Release);
         if away.away() {
             bridge.session_wake.notify();
         }
@@ -386,7 +368,6 @@ impl Host {
             hwnd,
             bridge,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
-            away: Cell::new(away),
             registration: Cell::new(Registration::default()),
             wts_registered,
             applied: RefCell::new(None),
@@ -513,12 +494,9 @@ impl Host {
                     );
                     capture.set_remote(remote);
                 }
-                let mut away = self.away.get();
-                let changed = away.wts_event(wparam.0 as u32);
-                self.away.set(away);
-                let prev = self.bridge.swap_away_inputs(away).away();
-                let now = away.away();
-                if changed || prev != now {
+                if self.bridge.away_inputs.update(|inputs| {
+                    inputs.wts_event(wparam.0 as u32);
+                }) {
                     self.bridge.session_wake.notify();
                 }
                 // Let the display watcher also observe WTS_SESSION_UNLOCK and
@@ -641,12 +619,9 @@ impl Host {
     }
 
     pub(in crate::windowed) fn on_power_event(&self, event: super::super::displays::PowerEvent) {
-        let mut away = self.away.get();
-        let changed = away.power_event(event);
-        self.away.set(away);
-        let prev = self.bridge.swap_away_inputs(away).away();
-        let now = away.away();
-        if changed || prev != now {
+        if self.bridge.away_inputs.update(|inputs| {
+            inputs.power_event(event);
+        }) {
             self.bridge.session_wake.notify();
         }
     }
@@ -658,7 +633,7 @@ impl Host {
         self.bridge.hwnd.store(0, Ordering::Release);
         self.bridge.registered.store(false, Ordering::Release);
         self.bridge.wts_registered.store(false, Ordering::Release);
-        self.bridge.store_away_inputs(AwayInputs::default());
+        self.bridge.away_inputs.store(AwayInputs::default());
         // SAFETY: all registrations and resources belong to this thread/HWND.
         unsafe {
             let mut registration = self.registration.get();

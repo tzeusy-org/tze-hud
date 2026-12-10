@@ -41,7 +41,7 @@ pub(crate) struct Inputs {
     pub paused: bool,
     pub hidden: SurfaceClasses,
     pub visible_questions: usize,
-    /// Unanswered questions held unpresented while the Windows session is locked.
+    /// Unanswered questions held unpresented while the owner is away.
     pub held_questions: usize,
     /// The panel header's connected-or-showing set, already sorted by id.
     pub agents: Vec<String>,
@@ -438,6 +438,47 @@ impl AwayInputs {
             super::displays::PowerEvent::ConsoleDisplay(state) => self.display = state,
         }
         before != self.away()
+    }
+}
+
+/// Lock-free single source of truth for `AwayInputs` shared between the
+/// watcher thread (WTS + power broadcasts) and the main thread (blur latch).
+pub(crate) struct AtomicAwayInputs(std::sync::atomic::AtomicU8);
+
+impl Default for AtomicAwayInputs {
+    fn default() -> Self {
+        Self::new(AwayInputs::default())
+    }
+}
+
+impl AtomicAwayInputs {
+    pub(crate) fn new(inputs: AwayInputs) -> Self {
+        Self(std::sync::atomic::AtomicU8::new(inputs.to_u8()))
+    }
+
+    pub(crate) fn load(&self) -> AwayInputs {
+        AwayInputs::from_u8(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub(crate) fn store(&self, inputs: AwayInputs) {
+        self.0
+            .store(inputs.to_u8(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Atomically transform the stored inputs and report whether `away()` flipped.
+    pub(crate) fn update(&self, mut f: impl FnMut(&mut AwayInputs)) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut flipped = false;
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                let before = AwayInputs::from_u8(bits);
+                let mut after = before;
+                f(&mut after);
+                flipped = before.away() != after.away();
+                Some(after.to_u8())
+            });
+        flipped
     }
 }
 
@@ -1048,6 +1089,35 @@ mod tests {
         assert!(s.away());
         assert!(s.wts_event(8));
         assert!(!s.away());
+
+        // Atomic single source of truth: a main-thread blur latch (`locked=true`)
+        // survives interleaved watcher-thread power/WTS events without a spurious wake.
+        let atomic = AtomicAwayInputs::default();
+        assert!(atomic.update(|i| {
+            i.locked |= true;
+            i.connected &= true;
+        }));
+        assert!(atomic.load().away());
+        for ev in [
+            PowerEvent::ConsoleDisplay(DisplayState::Dimmed),
+            PowerEvent::ConsoleDisplay(DisplayState::Off),
+            PowerEvent::ConsoleDisplay(DisplayState::On),
+        ] {
+            assert!(!atomic.update(|i| {
+                i.power_event(ev);
+            }));
+            assert!(atomic.load().locked);
+            assert!(atomic.load().away());
+        }
+        assert!(!atomic.update(|i| {
+            i.wts_event(7);
+        }));
+        assert!(atomic.update(|i| {
+            i.wts_event(8);
+        }));
+        assert!(!atomic.load().away());
+        atomic.store(AwayInputs::default());
+        assert_eq!(atomic.load(), AwayInputs::default());
     }
 
     /// R12.4 S7, S10-S16, S18: WTS and power events drive `AwayInputs` and the

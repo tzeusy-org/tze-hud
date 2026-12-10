@@ -2225,16 +2225,30 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
         }
         let power_event = if msg == WM_POWERBROADCAST {
             let (guid, payload) = if wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
-                // SAFETY: Windows supplies POWERBROADCAST_SETTING with `DataLength` bytes.
-                let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
-                let len = (setting.DataLength as usize).min(8);
-                let bytes = unsafe { std::slice::from_raw_parts(setting.Data.as_ptr(), len) };
+                let ptr = lparam.0 as *const POWERBROADCAST_SETTING;
+                // SAFETY: Windows passes a valid `POWERBROADCAST_SETTING` header
+                // followed inline by `DataLength` payload bytes (`Data: [u8; 1]`
+                // is a flexible array member, so stay in raw pointers to avoid
+                // narrowing provenance to 1 byte or reading past a 0-byte payload).
+                let (setting_guid, len, data_ptr) = unsafe {
+                    let setting_guid = std::ptr::addr_of!((*ptr).PowerSetting).read_unaligned();
+                    let data_len = std::ptr::addr_of!((*ptr).DataLength).read_unaligned();
+                    let data_ptr = std::ptr::addr_of!((*ptr).Data).cast::<u8>();
+                    (setting_guid, (data_len as usize).min(8), data_ptr)
+                };
+                // SAFETY: `data_ptr` derives from the full `lparam` allocation
+                // and `len <= data_len`; Windows keeps it initialized for wndproc.
+                let bytes = if len == 0 {
+                    &[][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(data_ptr, len) }
+                };
                 (
                     Some((
-                        setting.PowerSetting.data1,
-                        setting.PowerSetting.data2,
-                        setting.PowerSetting.data3,
-                        setting.PowerSetting.data4,
+                        setting_guid.data1,
+                        setting_guid.data2,
+                        setting_guid.data3,
+                        setting_guid.data4,
                     )),
                     bytes,
                 )
