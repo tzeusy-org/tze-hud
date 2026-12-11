@@ -402,8 +402,9 @@ Prompt submission, a new main tool call, or session exit cancels the nudge
 before a press is delivered. Dismissal, expiry, replacement, and failed
 delivery also leave Claude idle. Under option D, a queued × or delayed clear
 may cancel the next nudge with the same key. An old callback cannot select
-its instruction. A prompt and an already delivered press may both reach
-Claude. This hook is for main interactive sessions. Claude tears down the
+its instruction. An unconfirmed publication gets a best-effort keyed
+clear. A prompt and an already delivered press may both reach Claude.
+This hook is for main interactive sessions. Claude tears down the
 background hook when a print-mode session exits. Remove this
 `idle_prompt` entry to disable nudges.
 

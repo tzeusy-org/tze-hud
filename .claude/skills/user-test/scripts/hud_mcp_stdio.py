@@ -421,12 +421,13 @@ class Adapter:
                     self.log_presence_failure(task.presence)
                 task.abort_phase, task.abort_deadline = "term", now + TERM_SECONDS
                 self.signal_task(task, signal.SIGTERM)
+                job_sent = not task.payload
                 if task.process.stdin is not None:
                     self.unregister(task.process.stdin)
                     task.process.stdin.close()
                     task.payload = memoryview(b"")
                 if task.card is not None and card_failure and not self.stop:
-                    self.cards.result(task.card, None, None, False)
+                    self.cards.result(task.card, None, None, False, ambiguous=job_sent)
         if lost_reinitialize and self.reinitializing:
             # Every abort site (deadline, broken job pipe, oversized result)
             # reports here: the abandoned worker's exit no longer does.
@@ -717,7 +718,7 @@ class Adapter:
             response = failure(task.request.get("id"), message)
         if task.card is not None:
             if not task.cancelled and not self.stop:
-                self.cards.result(task.card, response, opened, False)
+                self.cards.result(task.card, response, opened, False, ambiguous=worker_failed)
             return
         if task.reply is not None:
             if not task.cancelled and task.session == self.session and not self.stop and self.replies is not None:

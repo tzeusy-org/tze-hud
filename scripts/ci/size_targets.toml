@@ -818,5 +818,5 @@ approval = "hud-o4ixb.2/hud-f5s4t owner-approved 2026-11-02; hud-o4ixb.5 text am
 signed_at = "2026-11-10T15:12:00Z"
 decision = "hud-3n24e.32"
 target = "client_skills"
-python = 189
-markdown = 62
+python = 204
+markdown = 63

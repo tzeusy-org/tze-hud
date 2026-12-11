@@ -172,7 +172,8 @@ def test_unsafe_instruction_file_refuses_card_with_content_free_diagnostic(adapt
 
 @pytest.mark.parametrize("mode", ["dismiss", "refusal", "stale-prompt", "foreign-session", "subagent",
                                   "missing-stop", "expired", "invalid-expiry", "malformed-expiry", "signal",
-                                  "UserPromptSubmit", "PreToolUse", "SessionEnd", "pending", "in-flight"])
+                                  "UserPromptSubmit", "PreToolUse", "SessionEnd", "pending", "in-flight",
+                                  "admission-timeout", "in-flight-disconnect"])
 def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
     request = idle_payload()
     if mode != "missing-stop":
@@ -193,7 +194,7 @@ def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
         FakeHud.card_publish_expiry = "bad"
     elif mode == "pending":
         FakeHud.modes["tze-hud-card"] = "hold"
-    elif mode == "in-flight":
+    elif mode in {"in-flight", "admission-timeout", "in-flight-disconnect"}:
         reached, release = threading.Event(), threading.Event()
         FakeHud.card_publish_gate = (reached, release)
     with nudge_process(request, adapter.env) as proc:
@@ -216,11 +217,16 @@ def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
                 assert clear["body"]["params"]["arguments"]["key"] == "nudge"
             return
         scope, card = wait_card("nudge")
-        if mode == "in-flight":
+        if mode in {"in-flight", "admission-timeout", "in-flight-disconnect"}:
             assert reached.wait(timeout=3)
             try:
-                hook_event(adapter, "UserPromptSubmit", prompt_id=NEW_PROMPT)
+                if mode == "in-flight":
+                    hook_event(adapter, "UserPromptSubmit", prompt_id=NEW_PROMPT)
+                elif mode == "in-flight-disconnect":
+                    proc.send_signal(signal.SIGTERM)
                 assert_exit(proc)
+                if mode == "admission-timeout":
+                    wait_call(lambda call: call["body"].get("params", {}).get("name") == "hud_clear")
             finally:
                 release.set()
         elif mode == "dismiss":
@@ -246,19 +252,42 @@ def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
             deliver_card_action(scope, "nudge", "late", card["content"]["actions"][0]["callback_id"])
 
 
-@pytest.mark.parametrize("stale_x", [True, False])
-def test_replacement_cannot_turn_old_input_into_new_instruction(adapter, stale_x):
+@pytest.mark.parametrize("mode", ["stale-x", "answer", "refused", "lost-replacement"])
+def test_replacement_cannot_turn_old_input_into_new_instruction(adapter, mode):
     settle(adapter)
     with nudge_process(idle_payload(), adapter.env) as first:
         scope, old = wait_card("nudge")
         old_action = old["content"]["actions"][0]["callback_id"]
+        if mode in {"refused", "lost-replacement"}:
+            reached, release = threading.Event(), threading.Event()
+            FakeHud.card_publish_gate = (reached, release)
+            FakeHud.card_refusal = mode == "refused"
         with nudge_process(idle_payload(), adapter.env) as second:
+            if mode in {"refused", "lost-replacement"}:
+                assert reached.wait(timeout=3)
+                try:
+                    if mode == "refused":
+                        second.send_signal(signal.SIGTERM)
+                        assert_exit(second)
+                        release.set()
+                        deliver_card_action(scope, "nudge", "incumbent", old_action)
+                        assert_exit(first, 2, (DEFAULTS[0][1] + "\n").encode())
+                        assert not card_calls("hud_clear")
+                    else:
+                        assert_exit(second)
+                        assert_exit(first)
+                        clear = wait_call(lambda call: call["body"].get("params", {}).get("name") == "hud_clear")
+                        assert clear["session"] == scope
+                        assert clear["body"]["params"]["arguments"]["key"] == "nudge"
+                finally:
+                    release.set()
+                return
             assert_exit(first)
             _, card = wait_card("nudge")
             callback = card["content"]["actions"][1]["callback_id"]
             assert callback != old["content"]["actions"][1]["callback_id"]
             deliver_card_action(scope, "nudge", "stale", old_action)
-            if stale_x:
+            if mode == "stale-x":
                 deliver_card_action(scope, "nudge", "old-x", "dismiss", kind="dismiss")
                 assert_exit(second)
             else:

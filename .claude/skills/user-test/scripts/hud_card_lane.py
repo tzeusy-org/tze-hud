@@ -75,7 +75,19 @@ class CardLane:
                 self.final_ack = not self.cards.live
                 self.interrupt_poll()
                 return
-        # A published-but-unacknowledged waiter is cleared by its result handler.
+        task = self.task()
+        if task is not None and task.card.name == "publish":
+            waiter = task.card.waiter
+            if waiter.peer is peer and "idle" in waiter.request:
+                waiter.cancelled = True
+
+    def clear_nudge(self):
+        live = self.cards.live.get("nudge")
+        if live is not None and self.cards.pop(live):
+            self.finish(live, {"end": "cancelled"})
+        self.clears["nudge"] = None
+        self.final_ack = not self.cards.live
+        self.interrupt_poll()
 
     def cancel_nudge(self):
         pending = self.pending.pop("nudge", None)
@@ -88,12 +100,8 @@ class CardLane:
                 # Keep the publication serialized. Its response can still commit a card.
                 waiter.cancelled = True
                 self.finish(waiter, {"end": "cancelled"})
-        live = self.cards.live.get("nudge")
-        if live is not None and self.cards.pop(live):
-            self.clears["nudge"] = None
-            self.finish(live, {"end": "cancelled"})
-            self.final_ack = not self.cards.live
-            self.interrupt_poll()
+        if "nudge" in self.cards.live:
+            self.clear_nudge()
 
     def reset(self, *, probe_parent=False):
         self.session = None
@@ -182,7 +190,7 @@ class CardLane:
         if not self.adapter.admit(request, deadline, card=op, card_session=session):
             self.result(op, None, None, False)
 
-    def result(self, op, response, opened, unknown, *, now=None):
+    def result(self, op, response, opened, unknown, *, now=None, ambiguous=False):
         now = monotonic() if now is None else now
         if unknown:
             if op.waiter is not None:
@@ -207,13 +215,19 @@ class CardLane:
         result = tool_result(response)
         if op.name == "publish":
             waiter = op.waiter
-            if waiter.cancelled and waiter.kind == "nudge":
-                self.clears["nudge"] = None
+            accepted = result is not None and result.get("ok") is True
+            expires = result.get("expires_in_ms") if accepted else None
+            valid_expiry = type(expires) is int and 0 <= expires <= (1 << 64) - 1
+            if "idle" in waiter.request:
+                valid_expiry = valid_expiry and 0 < expires <= waiter.request["ttl_ms"]
+                if ambiguous or (accepted and (waiter.cancelled or not valid_expiry)):
+                    # An accepted or unconfirmed publish can replace the old key.
+                    self.clear_nudge()
+            elif waiter.cancelled and accepted:
+                self.clear_nudge()
+            if waiter.cancelled:
                 return
-            expires = result.get("expires_in_ms") if result is not None and result.get("ok") is True else None
-            if type(expires) is not int or not 0 <= expires <= (1 << 64) - 1:
-                if "idle" in waiter.request and result is not None and result.get("ok") is True:
-                    self.clears["nudge"] = None
+            if not valid_expiry:
                 self.log_failure(op)
                 self.finish(waiter, {"end": "error"})
                 return
