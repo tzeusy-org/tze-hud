@@ -2024,6 +2024,9 @@ pub(super) mod panel_task_tests {
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
+        // Two live dispatches force per-thread filtering. Otherwise a sibling
+        // test without a subscriber can reach the callsite first and cache Interest::never.
+        let _inert_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         // Current-thread runtime: the panel task logs on this thread.
         let _guard = tracing::subscriber::set_default(subscriber);
 
@@ -2051,13 +2054,10 @@ pub(super) mod panel_task_tests {
             .filter(|l| l.contains("control panel: applied"))
             .collect();
         assert_eq!(lines.len(), 1, "{log}");
-        assert!(
-            lines[0].contains(r#"row="visibility.portals""#)
-                && lines[0].contains(r#"old="on""#)
-                && lines[0].contains(r#"new="off""#),
-            "{}",
-            lines[0]
-        );
+        let line = lines[0];
+        assert!(line.contains(r#"row="visibility.portals""#), "{line}");
+        assert!(line.contains(r#"old="on""#), "{line}");
+        assert!(line.contains(r#"new="off""#), "{line}");
     }
 
     /// The winit-side routing: while the panel is open it owns every key
