@@ -1,5 +1,6 @@
 """hud_pair.py against a fake HUD: file mode, rotation, and PSK never printed."""
 
+from contextlib import contextmanager
 import json
 import hashlib
 import os
@@ -41,6 +42,8 @@ class FakeHud(BaseHTTPRequestHandler):
     card_slots = {}
     card_refusal = False
     card_encoded_gate = None
+    card_publish_gate = None
+    card_publish_expiry = None
     card_inspect_gate = None
     card_delayed_clears = None
     card_clipped = None
@@ -166,6 +169,9 @@ class FakeHud(BaseHTTPRequestHandler):
                     if self.card_encoded_gate and value and value.get("items"):
                         gate = self.card_encoded_gate
                         type(self).card_encoded_gate = None
+                    if self.card_publish_gate and body["params"]["name"] == "hud_publish":
+                        gate = self.card_publish_gate
+                        type(self).card_publish_gate = None
                 if gate:
                     gate[0].set()
                     gate[1].wait(3)
@@ -239,7 +245,8 @@ class FakeHud(BaseHTTPRequestHandler):
                 ttl_ms = args.get("ttl_ms", self.card_default_ttl_ms)
                 slots[args["key"]] = {**args, "ttl_ms": ttl_ms}
                 self.condition.notify_all()
-                response = {"ok": True, "expires_in_ms": ttl_ms}
+                expires = ttl_ms if self.card_publish_expiry is None else self.card_publish_expiry
+                response = {"ok": True, "expires_in_ms": expires}
                 if self.card_clipped is not None:
                     response["clipped"] = self.card_clipped
                 return response
@@ -275,6 +282,7 @@ def hud(tmp_path):
     FakeHud.sessions, FakeHud.opened, FakeHud.deletes, FakeHud.inputs = set(), 0, [], {}
     FakeHud.parents, FakeHud.card_slots, FakeHud.card_refusal = {}, {}, False
     FakeHud.card_encoded_gate, FakeHud.card_delayed_clears = None, None
+    FakeHud.card_publish_gate, FakeHud.card_publish_expiry = None, None
     FakeHud.card_inspect_gate = None
     FakeHud.card_clipped = None
     FakeHud.card_default_ttl_ms = 60_000
@@ -489,6 +497,22 @@ def psk_file(home):
 HOOK = SCRIPTS.parents[1] / "hud-projection/scripts/portal_hook.py"
 PROMPT = "e53cb2ed-891a-4c88-9a7b-c64a41f06cf2"
 STATE_METHOD = "notifications/tze/session_state"
+
+
+@contextmanager
+def hook_process(hook_input, env, *, hook, command=None):
+    raw = hook_input if isinstance(hook_input, bytes) else json.dumps(hook_input).encode()
+    proc = subprocess.Popen(command or [sys.executable, str(hook)], env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc.stdin.write(raw)
+        proc.stdin.close()
+        proc.stdin = None
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
 
 
 def hook_event(adapter, event, **fields):

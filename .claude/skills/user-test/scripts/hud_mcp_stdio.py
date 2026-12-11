@@ -44,6 +44,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -280,6 +281,16 @@ class Adapter:
         except BlockingIOError:
             return
         if event is not None and event.get("op") == "card":
+            if "idle" in event:
+                snippet = self.presence.idle_snippet(event["idle"])
+                if snippet is None:
+                    self.reply_card(peer, {"end": "error"}, terminal=True)
+                    return
+                first_line = (session_label().splitlines() or [""])[0]
+                label = "".join(char for char in first_line if unicodedata.category(char)[0] != "C")
+                discriminator = hashlib.sha256(event["idle"]["session"].encode("ascii")).hexdigest()[:8]
+                event["title"] = f"{discriminator} · {label.strip() or 'Session'} is idle"
+                event["body"] = snippet
             if self.initialized and (self.had_session or self.unscoped):
                 self.peers[peer] = None
                 self.cards.offer(event, peer, deadline)
@@ -313,7 +324,10 @@ class Adapter:
             self.stop = True
             return
         prior_prompt = self.presence.prompt
+        prior_idle = self.presence.idle
         self.presence.event(event)
+        if prior_idle is not None and self.presence.idle is not prior_idle:
+            self.cards.cancel_nudge()
         if self.replies is not None:
             accepted_stop = (event["event"] == "Stop" and event["session"] == self.presence.session
                              and (event.get("prompt") == prior_prompt or self.presence.state == ("done", None)))

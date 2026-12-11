@@ -77,6 +77,24 @@ class CardLane:
                 return
         # A published-but-unacknowledged waiter is cleared by its result handler.
 
+    def cancel_nudge(self):
+        pending = self.pending.pop("nudge", None)
+        if pending is not None:
+            self.finish(pending, {"end": "cancelled"})
+        task = self.task()
+        if task is not None and task.card.name == "publish":
+            waiter = task.card.waiter
+            if waiter.kind == "nudge":
+                # Keep the publication serialized. Its response can still commit a card.
+                waiter.cancelled = True
+                self.finish(waiter, {"end": "cancelled"})
+        live = self.cards.live.get("nudge")
+        if live is not None and self.cards.pop(live):
+            self.clears["nudge"] = None
+            self.finish(live, {"end": "cancelled"})
+            self.final_ack = not self.cards.live
+            self.interrupt_poll()
+
     def reset(self, *, probe_parent=False):
         self.session = None
         self.check_parent = probe_parent
@@ -189,8 +207,13 @@ class CardLane:
         result = tool_result(response)
         if op.name == "publish":
             waiter = op.waiter
+            if waiter.cancelled and waiter.kind == "nudge":
+                self.clears["nudge"] = None
+                return
             expires = result.get("expires_in_ms") if result is not None and result.get("ok") is True else None
             if type(expires) is not int or not 0 <= expires <= (1 << 64) - 1:
+                if "idle" in waiter.request and result is not None and result.get("ok") is True:
+                    self.clears["nudge"] = None
                 self.log_failure(op)
                 self.finish(waiter, {"end": "error"})
                 return

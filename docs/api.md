@@ -654,6 +654,10 @@ The gRPC `Hold` and `Clear` behave the same on zones. An internal scene
   publishes through the paired adapter's sibling scope, where the adapter
   consumes and ACKs the presses. It uses the reported answer window plus the
   five-second press grace as its local wall-clock bound.
+- The opt-in [idle nudge hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#one-tap-idle-nudges-opt-in)
+  publishes a ten-minute button card through the same sibling scope. The
+  adapter matches the idle notice to the completed main prompt and clears the
+  nudge on new main activity. A selected button wakes only its Claude session.
 - `wait_ms` defaults to 0 and caps at 55000. The caller's armed readiness wait
   wakes on committed input and uses one absolute deadline with a final queue
   check. It neither polls every 150 ms nor changes the stdio adapter's 60 s cap.

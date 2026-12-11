@@ -96,28 +96,32 @@ def unique_object(pairs):
     return obj
 
 
-def receive_question_reply(peer, limit):
+def receive_card_reply(peer, limit, *, strict):
     import socket
 
+    if not strict:
+        return json.loads(peer.recv(limit))
     raw, _, flags, _ = peer.recvmsg(limit)
     if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
         raise ValueError("truncated hook reply")
     return json.loads(raw, object_pairs_hook=unique_object)
 
 
-def card_packet(transport, kind, title, body, actions, *, ttl_ms=None, reject_clipped=False):
+def card_packet(transport, kind, title, body, actions, *, ttl_ms=None, reject_clipped=False, idle=None):
     request = {"v": 1, "op": "card", "kind": kind, "title": title,
                "body": body, "actions": actions}
     if ttl_ms is not None:
         request["ttl_ms"] = ttl_ms
     if reject_clipped:
         request["reject_clipped"] = True
+    if idle is not None:
+        request["idle"] = idle
     if not transport.valid_card(request):
         raise ValueError("invalid hook card")
     return transport.packet_bytes(request)
 
 
-def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None, reject_clipped=False):
+def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None, reject_clipped=False, idle=None):
     """Request a local hook card and return its terminal IPC result."""
     import socket
     import time
@@ -129,8 +133,9 @@ def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None, reject_
     try:
         transport = hook_transport()
         packet = card_packet(transport, kind, title, body, actions,
-                             ttl_ms=ttl_ms, reject_clipped=reject_clipped)
+                             ttl_ms=ttl_ms, reject_clipped=reject_clipped, idle=idle)
         question = kind == "question"
+        strict = question or idle is not None
         start = time.monotonic()
         deadline = start + timeout_ms / 1_000
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
@@ -141,16 +146,15 @@ def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None, reject_
             if remaining <= 0:
                 return error
             peer.settimeout(remaining)
-            reply = (receive_question_reply(peer, transport.MAX_PACKET) if question
-                     else json.loads(peer.recv(transport.MAX_PACKET)))
+            reply = receive_card_reply(peer, transport.MAX_PACKET, strict=strict)
             if time.monotonic() >= admission_deadline:
                 return error
             if isinstance(reply, dict) and reply.get("end") == "clipped":
-                return {"end": "error"} if question and reply.keys() != {"end"} else {"end": "clipped"}
+                return {"end": "error"} if strict and reply.keys() != {"end"} else {"end": "clipped"}
             if (not isinstance(reply, dict) or reply.get("ok") is not True
                     or type(reply.get("expires_in_ms")) is not int or reply["expires_in_ms"] < 0):
                 return error
-            if question and reply.keys() != {"ok", "expires_in_ms"}:
+            if strict and reply.keys() != {"ok", "expires_in_ms"}:
                 return error
             if question and ttl_ms is None:
                 expires = reply["expires_in_ms"]
@@ -158,13 +162,17 @@ def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None, reject_
                     return error
                 # The HUD reports the answer window without the in-progress press grace.
                 deadline = min(deadline, start + (expires + CARD_PRESS_GRACE_MS) / 1_000)
+            if idle is not None:
+                expires = reply["expires_in_ms"]
+                if not 0 < expires <= ttl_ms:
+                    return error
+                deadline = min(deadline, start + expires / 1_000)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {"end": "expired"}
             peer.settimeout(remaining)
             try:
-                result = (receive_question_reply(peer, transport.MAX_PACKET) if question
-                          else json.loads(peer.recv(transport.MAX_PACKET)))
+                result = receive_card_reply(peer, transport.MAX_PACKET, strict=strict)
                 if time.monotonic() >= deadline:
                     return {"end": "expired"}
             except TimeoutError:
@@ -172,7 +180,7 @@ def request_card(kind, title, body, actions, *, timeout_ms, ttl_ms=None, reject_
         if not isinstance(result, dict):
             return error
         end = result.get("end")
-        if question and result.keys() != ({"end", "index"} if end == "answer" else {"end"}):
+        if strict and result.keys() != ({"end", "index"} if end == "answer" else {"end"}):
             return error
         if end == "answer":
             index = result.get("index")
