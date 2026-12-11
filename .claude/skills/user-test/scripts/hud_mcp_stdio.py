@@ -104,6 +104,7 @@ def worker(parent: int, deadline: float) -> int:
     request_id = None
     notification = False
     failed = False
+    may_have_dispatched = False
     initializing = False
     opened = None
     phase = "protocol"
@@ -141,6 +142,7 @@ def worker(parent: int, deadline: float) -> int:
             phase = "TCP"
             connection.connect()
             phase = "response/read"
+            may_have_dispatched = True
             connection.request("DELETE" if ending else "POST", "/mcp",
                                body=None if ending else body, headers=headers)
             response = connection.getresponse()
@@ -156,7 +158,11 @@ def worker(parent: int, deadline: float) -> int:
                 return 0
             opened = response.getheader(SESSION_HEADER) if initializing else None
             if response.status != 200 and not (notification and response.status == 202):
-                phase = "auth" if response.status in (401, 403) else "HTTP"
+                if response.status in (401, 403):
+                    phase = "auth"
+                    may_have_dispatched = False
+                else:
+                    phase = "HTTP"
                 raise ValueError("HTTP refusal or redirect")
             raw = response.read(MAX_RESPONSE + 1)
         finally:
@@ -184,6 +190,7 @@ def worker(parent: int, deadline: float) -> int:
     envelope = {"response": result}
     if failed:
         envelope["failed"] = True
+        envelope["may_have_dispatched"] = may_have_dispatched
     if not failed and opened is not None and re_session(opened):
         envelope["session"] = opened
     sys.stdout.buffer.write(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
@@ -704,6 +711,7 @@ class Adapter:
             response = envelope.get("response")
             opened = envelope.get("session")
             worker_failed = envelope.get("failed") is True
+            ambiguous = worker_failed and envelope.get("may_have_dispatched") is True
             if "id" in task.request:
                 if not isinstance(response, dict) or response.get("jsonrpc") != "2.0" or not valid_id(response.get("id")) or response.get("id") != task.request["id"]:
                     raise ValueError("invalid worker response")
@@ -711,6 +719,7 @@ class Adapter:
                 raise ValueError("invalid worker notification response")
         except (TypeError, ValueError, UnicodeError):
             worker_failed = True
+            ambiguous = not task.payload
             message = "HUD connection failed"
             if task.request["method"] == "initialize":
                 message = (INITIALIZE_TIMEOUT if task.process.returncode == -signal.SIGALRM
@@ -718,7 +727,7 @@ class Adapter:
             response = failure(task.request.get("id"), message)
         if task.card is not None:
             if not task.cancelled and not self.stop:
-                self.cards.result(task.card, response, opened, False, ambiguous=worker_failed)
+                self.cards.result(task.card, response, opened, False, ambiguous=ambiguous)
             return
         if task.reply is not None:
             if not task.cancelled and task.session == self.session and not self.stop and self.replies is not None:

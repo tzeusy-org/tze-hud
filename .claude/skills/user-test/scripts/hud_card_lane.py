@@ -13,6 +13,7 @@ PARENT_META_KEY = "tze.hud/parent"
 CARD_CALL_ID = "tze-hud-card"
 CARD_ADMISSION_SECONDS = 1.0
 CARD_INPUT_GRACE = 0.75
+CLEAR_ON_UNCONFIRMED = {"question", "nudge"}
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,13 @@ def tool_result(response):
         return decoded if isinstance(decoded, dict) else None
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return None
+
+
+def publish_refused(response):
+    result = response.get("result")
+    return isinstance(response.get("error"), dict) or (
+        isinstance(result, dict) and result.get("isError") is True
+    )
 
 
 class CardLane:
@@ -78,14 +86,14 @@ class CardLane:
         task = self.task()
         if task is not None and task.card.name == "publish":
             waiter = task.card.waiter
-            if waiter.peer is peer and "idle" in waiter.request:
+            if waiter.peer is peer and waiter.kind in CLEAR_ON_UNCONFIRMED:
                 waiter.cancelled = True
 
-    def clear_nudge(self):
-        live = self.cards.live.get("nudge")
+    def clear_card(self, kind):
+        live = self.cards.live.get(kind)
         if live is not None and self.cards.pop(live):
             self.finish(live, {"end": "cancelled"})
-        self.clears["nudge"] = None
+        self.clears[kind] = None
         self.final_ack = not self.cards.live
         self.interrupt_poll()
 
@@ -101,7 +109,7 @@ class CardLane:
                 waiter.cancelled = True
                 self.finish(waiter, {"end": "cancelled"})
         if "nudge" in self.cards.live:
-            self.clear_nudge()
+            self.clear_card("nudge")
 
     def reset(self, *, probe_parent=False):
         self.session = None
@@ -220,11 +228,11 @@ class CardLane:
             valid_expiry = type(expires) is int and 0 <= expires <= (1 << 64) - 1
             if "idle" in waiter.request:
                 valid_expiry = valid_expiry and 0 < expires <= waiter.request["ttl_ms"]
-                if ambiguous or (accepted and (waiter.cancelled or not valid_expiry)):
-                    # An accepted or unconfirmed publish can replace the old key.
-                    self.clear_nudge()
-            elif waiter.cancelled and accepted:
-                self.clear_nudge()
+            needs_clear = ambiguous or (response is not None and not publish_refused(response)
+                                        and (waiter.cancelled or not valid_expiry))
+            if waiter.kind in CLEAR_ON_UNCONFIRMED and needs_clear:
+                # An accepted or unconfirmed publish can replace the old key.
+                self.clear_card(waiter.kind)
             if waiter.cancelled:
                 return
             if not valid_expiry:

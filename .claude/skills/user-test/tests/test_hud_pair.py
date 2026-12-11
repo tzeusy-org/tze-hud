@@ -163,6 +163,8 @@ class FakeHud(BaseHTTPRequestHandler):
                 value = self.card_call(session, body["params"])
                 result = {"content": [{"type": "text", "text": json.dumps(value)}]}
                 if value is None:
+                    if self.card_refusal == "forbidden":
+                        return self.reply(403, {"code": "FORBIDDEN"})
                     result["isError"] = True
                 gate = None
                 with self.condition:

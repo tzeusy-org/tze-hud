@@ -13,6 +13,7 @@ import threading
 
 import pytest
 
+from test_hud_ask import ask_process, payload as ask_payload
 from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     AdapterProcess,
     FakeHud,
@@ -173,7 +174,7 @@ def test_unsafe_instruction_file_refuses_card_with_content_free_diagnostic(adapt
 @pytest.mark.parametrize("mode", ["dismiss", "refusal", "stale-prompt", "foreign-session", "subagent",
                                   "missing-stop", "expired", "invalid-expiry", "malformed-expiry", "signal",
                                   "UserPromptSubmit", "PreToolUse", "SessionEnd", "pending", "in-flight",
-                                  "admission-timeout", "in-flight-disconnect"])
+                                  "in-flight-disconnect"])
 def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
     request = idle_payload()
     if mode != "missing-stop":
@@ -194,7 +195,7 @@ def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
         FakeHud.card_publish_expiry = "bad"
     elif mode == "pending":
         FakeHud.modes["tze-hud-card"] = "hold"
-    elif mode in {"in-flight", "admission-timeout", "in-flight-disconnect"}:
+    elif mode in {"in-flight", "in-flight-disconnect"}:
         reached, release = threading.Event(), threading.Event()
         FakeHud.card_publish_gate = (reached, release)
     with nudge_process(request, adapter.env) as proc:
@@ -217,16 +218,14 @@ def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
                 assert clear["body"]["params"]["arguments"]["key"] == "nudge"
             return
         scope, card = wait_card("nudge")
-        if mode in {"in-flight", "admission-timeout", "in-flight-disconnect"}:
+        if mode in {"in-flight", "in-flight-disconnect"}:
             assert reached.wait(timeout=3)
             try:
                 if mode == "in-flight":
                     hook_event(adapter, "UserPromptSubmit", prompt_id=NEW_PROMPT)
-                elif mode == "in-flight-disconnect":
+                else:
                     proc.send_signal(signal.SIGTERM)
                 assert_exit(proc)
-                if mode == "admission-timeout":
-                    wait_call(lambda call: call["body"].get("params", {}).get("name") == "hud_clear")
             finally:
                 release.set()
         elif mode == "dismiss":
@@ -252,7 +251,40 @@ def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
             deliver_card_action(scope, "nudge", "late", card["content"]["actions"][0]["callback_id"])
 
 
-@pytest.mark.parametrize("mode", ["stale-x", "answer", "refused", "lost-replacement"])
+@pytest.mark.parametrize("mode", ["timeout", "unreadable"])
+@pytest.mark.parametrize(("start", "make_payload", "kind"), [
+    (ask_process, partial(ask_payload, False), "question"),
+    (nudge_process, idle_payload, "nudge"),
+], ids=["question", "nudge"])
+def test_unconfirmed_hook_publication_clears_its_key(adapter, monkeypatch, start, make_payload, kind, mode):
+    if kind == "nudge":
+        settle(adapter)
+    reached, release = threading.Event(), threading.Event()
+    FakeHud.card_publish_gate = (reached, release)
+    if mode == "unreadable":
+        card_call = FakeHud.card_call
+
+        def unreadable_publish(self, session, params):
+            result = card_call(self, session, params)
+            return [] if params["name"] == "hud_publish" else result
+
+        monkeypatch.setattr(FakeHud, "card_call", unreadable_publish)
+        release.set()
+    with start(make_payload(), adapter.env) as proc:
+        try:
+            scope, _ = wait_card(kind)
+            assert reached.wait(timeout=3)
+            assert_exit(proc)
+            clear = wait_call(lambda call: call["body"].get("params", {}).get("name") == "hud_clear")
+            assert clear["session"] == scope
+            assert clear["body"]["params"]["arguments"] == {
+                "surface": "zone:notification-area", "key": kind,
+            }
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("mode", ["stale-x", "answer", "refused", "http-refused", "lost-replacement"])
 def test_replacement_cannot_turn_old_input_into_new_instruction(adapter, mode):
     settle(adapter)
     with nudge_process(idle_payload(), adapter.env) as first:
@@ -262,7 +294,15 @@ def test_replacement_cannot_turn_old_input_into_new_instruction(adapter, mode):
             reached, release = threading.Event(), threading.Event()
             FakeHud.card_publish_gate = (reached, release)
             FakeHud.card_refusal = mode == "refused"
+        elif mode == "http-refused":
+            FakeHud.card_refusal = "forbidden"
         with nudge_process(idle_payload(), adapter.env) as second:
+            if mode == "http-refused":
+                assert_exit(second)
+                deliver_card_action(scope, "nudge", "incumbent", old_action)
+                assert_exit(first, 2, (DEFAULTS[0][1] + "\n").encode())
+                assert not card_calls("hud_clear")
+                return
             if mode in {"refused", "lost-replacement"}:
                 assert reached.wait(timeout=3)
                 try:

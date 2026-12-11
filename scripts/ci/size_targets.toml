@@ -811,12 +811,12 @@ target = "client_skills"
 python = 150
 markdown = 42
 
-# hud-o4ixb.2 idle nudge hook: measured growth against origin/main 5ac8cc8d.
+# Idle nudge and shared question cleanup: measured growth against origin/main 5ac8cc8d.
 [[inflight_allowances]]
 feature = "hud-o4ixb.2"
-approval = "hud-o4ixb.2/hud-f5s4t owner-approved 2026-11-02; hud-o4ixb.5 text amendment owner-signed 2026-11-03; hud-rf026.3 adapter re-home owner-signed 2026-11-10T15:12:00Z"
+approval = "hud-o4ixb.2/hud-f5s4t owner-approved 2026-11-02; hud-o4ixb.5 text amendment owner-signed 2026-11-03; hud-rf026.3 adapter re-home owner-signed 2026-11-10T15:12:00Z; hud-bz9bv.3 question fallback owner-approved 2026-11-02"
 signed_at = "2026-11-10T15:12:00Z"
 decision = "hud-3n24e.32"
 target = "client_skills"
-python = 204
+python = 221
 markdown = 63
