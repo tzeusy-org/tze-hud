@@ -800,3 +800,13 @@ decision = "hud-3n24e.32"
 target = "ui_and_shell"
 rust = 280
 rust_test = 308
+
+# hud-bz9bv.3 AskUserQuestion hook: measured growth against origin/main b3817066.
+[[inflight_allowances]]
+feature = "hud-bz9bv.3"
+approval = "hud-bz9bv.3 owner-approved 2026-11-02, re-homed by hud-rf026.3 owner sign-off 2026-11-10, amended by hud-ohgc9.13 Q2=B owner-signed 2026-11-20"
+signed_at = "2026-11-20"
+decision = "hud-3n24e.32"
+target = "client_skills"
+python = 150
+markdown = 42

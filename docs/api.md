@@ -650,6 +650,10 @@ The gRPC `Hold` and `Clear` behave the same on zones. An internal scene
   (portal replies, typed card answers, presses and human dismisses on its cards;
   not displaced receipts) to its PostToolBatch hook and ACK them as that
   session; that session's `hud_input` then never returns them.
+- The opt-in [AskUserQuestion hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#askuserquestion-choice-cards-opt-in)
+  publishes through the paired adapter's sibling scope, where the adapter
+  consumes and ACKs the presses. It uses the reported answer window plus the
+  five-second press grace as its local wall-clock bound.
 - `wait_ms` defaults to 0 and caps at 55000. The caller's armed readiness wait
   wakes on committed input and uses one absolute deadline with a final queue
   check. It neither polls every 150 ms nor changes the stdio adapter's 60 s cap.
