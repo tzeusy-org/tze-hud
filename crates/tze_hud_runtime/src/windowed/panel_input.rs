@@ -2024,6 +2024,10 @@ pub(super) mod panel_task_tests {
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
+        // Keep a second dispatch alive so tracing checks the thread-local
+        // subscriber. A sibling test can reach the callsite first and cache
+        // Interest::never when the log capture is the only registered dispatch.
+        let _inert_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         // Current-thread runtime: the panel task logs on this thread.
         let _guard = tracing::subscriber::set_default(subscriber);
 
