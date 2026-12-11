@@ -226,9 +226,10 @@ An `answer` includes the zero-based action `index`. Other outcomes are
 Setting `reject_clipped=True` skips waiter admission, supersedes any prior
 waiter of that kind, queues an immediate keyed clear, and returns `clipped`
 whenever `hud_publish` reports any clipped field. A caller that
-disconnects before an answer requests one keyed clear. The caller owns its
-terminal fallback and timeout. Hook cards fall back to the terminal until the
-adapter holds a session scope.
+disconnects before an answer requests one keyed clear. The adapter also
+attempts a keyed clear for an unconfirmed question or nudge publication.
+The caller owns its terminal fallback and timeout. Hook cards fall back
+to the terminal until the adapter holds a session scope.
 
 The adapter publishes under a sibling scope with the primary session's
 caption and reads only the sibling's input while a card is live. Model
@@ -344,6 +345,68 @@ measured from the start of the request. This wall-clock cap also applies
 when the HUD freezes or defers a card while you're away. Hidden notifications
 can consume the same window with only the hidden-content pill visible.
 Remove just the `AskUserQuestion` entry to disable this hook.
+
+## One-tap idle nudges (opt-in)
+
+Append this separate `Notification` entry alongside the existing
+[session state hooks](#enable-this-block). The session's paired stdio adapter
+uses the existing Stop hook to match the idle notice to the last completed
+main prompt. Portal mirroring is optional. Claude Code 2.1.340 was verified to
+wake the same interactive session when a genuine `idle_prompt` hook with
+`asyncRewake` exits 2. The nudge hook uses that path under the owner-approved
+exception (`hud-o4ixb.2`).
+
+<!-- example: partial -->
+```json
+{
+  "hooks": {
+    "Notification": [{
+      "matcher": "idle_prompt",
+      "hooks": [{
+        "type": "command",
+        "command": "/absolute/path/to/python3",
+        "args": ["/absolute/path/to/tze-hud/.claude/skills/hud-projection/scripts/hud_nudge.py"],
+        "asyncRewake": true,
+        "timeout": 630
+      }]
+    }]
+  }
+}
+```
+
+Claude sends this notice roughly a minute after it finishes, while you
+haven't typed and no background agent is running. The card title combines
+a short session fingerprint and the project label, so sessions in the same
+checkout have distinct titles. The card body can show up to 120 characters
+of the safe first line of the reply. Its snippet stays in memory. Admission has a
+one-second budget and the card gets a ten-minute lifetime. A press sends
+the selected instruction as a system reminder to that session. The card
+takes no additional model work, and the selected instruction wakes Claude
+to continue.
+
+| Button | Instruction |
+|---|---|
+| Keep going | Continue with the next step of your plan. |
+| Verify | Run the project's checks and fix what fails. |
+| Wrap up | Summarize what changed and what is left, then stop. |
+| Open a PR | Commit your work on a new branch, open a pull request, then run `hud_pr.py hold <number>`. Do not merge. |
+
+To customize the buttons, create `~/.config/tze-hud/nudges.toml` as an
+owner-owned regular file with mode `0600`. Each `[[nudges]]` row has a
+`label` (up to 16 characters) and an `instruction` string. Supply one to
+four unique labels in display order. Python 3.11+ can load this file with
+the standard library. Python 3.10 can load it with `tomli` installed. An
+unsafe or malformed file produces a content-free diagnostic and no card.
+An absent file uses the built-in choices.
+
+Prompt submission, a new main tool call, or session exit cancels the nudge
+before a press is delivered. Dismissal, expiry, replacement, and failed
+delivery also leave Claude idle. Under option D, a queued × or delayed clear
+may cancel the next nudge with the same key. An old callback cannot select
+its instruction. A prompt and an already delivered press may both reach Claude.
+This hook is for main interactive sessions. Claude tears down the
+background hook when a print-mode session exits. Remove this
+`idle_prompt` entry to disable nudges.
 
 ## Disable
 

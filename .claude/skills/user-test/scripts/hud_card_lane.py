@@ -13,6 +13,7 @@ PARENT_META_KEY = "tze.hud/parent"
 CARD_CALL_ID = "tze-hud-card"
 CARD_ADMISSION_SECONDS = 1.0
 CARD_INPUT_GRACE = 0.75
+CLEAR_ON_UNCONFIRMED = {"question", "nudge"}
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,13 @@ def tool_result(response):
         return decoded if isinstance(decoded, dict) else None
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return None
+
+
+def publish_refused(response):
+    result = response.get("result")
+    return isinstance(response.get("error"), dict) or (
+        isinstance(result, dict) and result.get("isError") is True
+    )
 
 
 class CardLane:
@@ -75,7 +83,33 @@ class CardLane:
                 self.final_ack = not self.cards.live
                 self.interrupt_poll()
                 return
-        # A published-but-unacknowledged waiter is cleared by its result handler.
+        task = self.task()
+        if task is not None and task.card.name == "publish":
+            waiter = task.card.waiter
+            if waiter.peer is peer and waiter.kind in CLEAR_ON_UNCONFIRMED:
+                waiter.cancelled = True
+
+    def clear_card(self, kind):
+        live = self.cards.live.get(kind)
+        if live is not None and self.cards.pop(live):
+            self.finish(live, {"end": "cancelled"})
+        self.clears[kind] = None
+        self.final_ack = not self.cards.live
+        self.interrupt_poll()
+
+    def cancel_nudge(self):
+        pending = self.pending.pop("nudge", None)
+        if pending is not None:
+            self.finish(pending, {"end": "cancelled"})
+        task = self.task()
+        if task is not None and task.card.name == "publish":
+            waiter = task.card.waiter
+            if waiter.kind == "nudge":
+                # Keep the publication serialized. Its response can still commit a card.
+                waiter.cancelled = True
+                self.finish(waiter, {"end": "cancelled"})
+        if "nudge" in self.cards.live:
+            self.clear_card("nudge")
 
     def reset(self, *, probe_parent=False):
         self.session = None
@@ -164,7 +198,7 @@ class CardLane:
         if not self.adapter.admit(request, deadline, card=op, card_session=session):
             self.result(op, None, None, False)
 
-    def result(self, op, response, opened, unknown, *, now=None):
+    def result(self, op, response, opened, unknown, *, now=None, ambiguous=False):
         now = monotonic() if now is None else now
         if unknown:
             if op.waiter is not None:
@@ -189,8 +223,19 @@ class CardLane:
         result = tool_result(response)
         if op.name == "publish":
             waiter = op.waiter
-            expires = result.get("expires_in_ms") if result is not None and result.get("ok") is True else None
-            if type(expires) is not int or not 0 <= expires <= (1 << 64) - 1:
+            accepted = result is not None and result.get("ok") is True
+            expires = result.get("expires_in_ms") if accepted else None
+            valid_expiry = type(expires) is int and 0 <= expires <= (1 << 64) - 1
+            if "idle" in waiter.request:
+                valid_expiry = valid_expiry and 0 < expires <= waiter.request["ttl_ms"]
+            needs_clear = ambiguous or (response is not None and not publish_refused(response)
+                                        and (waiter.cancelled or not valid_expiry))
+            if waiter.kind in CLEAR_ON_UNCONFIRMED and needs_clear:
+                # An accepted or unconfirmed publish can replace the old key.
+                self.clear_card(waiter.kind)
+            if waiter.cancelled:
+                return
+            if not valid_expiry:
                 self.log_failure(op)
                 self.finish(waiter, {"end": "error"})
                 return

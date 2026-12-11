@@ -22,6 +22,7 @@ class CardWait:
     nonce: str
     admission_deadline: float
     deadline: float | None = None
+    cancelled: bool = False
 
     @property
     def kind(self):
@@ -135,6 +136,7 @@ class SessionPresence:
         self.mirror = mirror
         self.session = None
         self.prompt = None
+        self.idle = None  # (completed prompt, display snippet), local memory only
         self.closed = deque(maxlen=16)
         self.state = None
         self.asker = None
@@ -190,6 +192,7 @@ class SessionPresence:
             self.mirror_op("clear", "hud_clear", terminal=True)
         self.close_prompt()
         self.prompt = None
+        self.idle = None
         self.stages = {}
         self.finals = {}
         self.last_hold = None
@@ -212,6 +215,11 @@ class SessionPresence:
         elif op.method == "hud_publish" and (self.last_hold is None or now - self.last_hold >= HOLD_REFRESH_SECONDS):
             self.mirror_op("hold", "hud_hold", ttl_ms=HOLD_MS)
 
+    def idle_snippet(self, origin):
+        if self.idle is not None and self.session == origin["session"] and self.idle[0] == origin["prompt"]:
+            return self.idle[1]
+        return None
+
     def event(self, item):
         event, session = item["event"], item["session"]
         prompt, actor = item.get("prompt"), item.get("agent")
@@ -223,6 +231,7 @@ class SessionPresence:
             if item["clear"] and self.prompt is not None:
                 self.reset_mirror()
             self.session = session
+            self.idle = None
             return
         if self.session is None:
             self.session = session
@@ -250,11 +259,14 @@ class SessionPresence:
                 self.adopt_prompt(prompt)
             if self.prompt != prompt:
                 return
+            content = item["content"]
+            if prompt not in self.closed:
+                first = ((content or "").splitlines() or [""])[0]
+                self.idle = (prompt, first.replace("\t", " ")[:120])
             self.close_prompt()
             self.set_state("done")
             if not self.mirror:
                 return
-            content = item["content"]
             final_hash = hashlib.sha256(repr(content).encode()).digest()
             if self.finals.get(prompt) != final_hash:
                 self.finals[prompt] = final_hash
@@ -266,6 +278,8 @@ class SessionPresence:
             return
         if prompt in self.closed:
             return
+        if event == "UserPromptSubmit" or (event == "PreToolUse" and actor is None):
+            self.idle = None
         self.adopt_prompt(prompt)
         if event == "UserPromptSubmit":
             self.set_state("working")

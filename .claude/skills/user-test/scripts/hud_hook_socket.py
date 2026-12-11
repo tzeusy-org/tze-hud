@@ -81,8 +81,14 @@ def valid_card(message):
     if message["kind"] not in CARD_KINDS:
         return False
     required = {"v", "op", "kind", "title", "body", "actions"}
-    if not (required <= message.keys() <= required | {"ttl_ms", "reject_clipped"}):
+    if not (required <= message.keys() <= required | {"ttl_ms", "reject_clipped", "idle"}):
         return False
+    if "idle" in message:
+        idle = message["idle"]
+        if (message["kind"] != "nudge" or message.get("ttl_ms") != CARD_TTL_MS
+                or not isinstance(idle, dict) or idle.keys() != {"session", "prompt"}
+                or not matches(SESSION_ID, idle["session"]) or not matches(PROMPT_ID, idle["prompt"])):
+            return False
     title, body, actions = message["title"], message["body"], message["actions"]
     if not isinstance(title, str) or not isinstance(body, str) or not (title.strip() or body.strip()):
         return False

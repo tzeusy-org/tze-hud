@@ -78,6 +78,10 @@ tier-W results narrow them but do not close them.
   timing. The active-monitor placement is implemented by `hud-ljhku.12.3`.
 - **Choice cards (T12).** Live Claude Code and Windows AskUserQuestion
   acceptance (`hud-bz9bv.3`), including press-to-answer latency.
+- **One-tap idle nudges.** The opt-in notification hook is in source
+  (`hud-o4ixb.2`). Claude Code 2.1.340 wakes on the genuine idle notification
+  path. The two-session Windows check covers placement, chosen feedback,
+  prompt cancellation, dismissal and expiry.
 - **Windows experience (T14).**
   - Ask-and-wait on Windows (`hud-ljhku.3`); real multi-app focus with a
     browser and the feel of focus return (`hud-ljhku.1`).

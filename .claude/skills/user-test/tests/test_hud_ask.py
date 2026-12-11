@@ -1,11 +1,11 @@
 """AskUserQuestion subprocess tests using synthetic inputs from the Claude hook docs."""
 
-from contextlib import contextmanager, suppress
+from contextlib import suppress
+from functools import partial
 import json
 import os
 from pathlib import Path
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -18,6 +18,7 @@ from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     SCRIPTS,
     card_calls,
     deliver_card_action,
+    hook_process,
     hud,
     pair,
     wait_call,
@@ -52,20 +53,7 @@ def payload(second=True):
     }
 
 
-@contextmanager
-def ask_process(hook_input, env, *, command=None):
-    raw = hook_input if isinstance(hook_input, bytes) else json.dumps(hook_input).encode()
-    proc = subprocess.Popen(command or [sys.executable, str(ASK_HOOK)], env=env, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        proc.stdin.write(raw)
-        proc.stdin.close()
-        proc.stdin = None
-        yield proc
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=3)
+ask_process = partial(hook_process, hook=ASK_HOOK)
 
 
 def assert_fallback(proc, *, timeout=3):

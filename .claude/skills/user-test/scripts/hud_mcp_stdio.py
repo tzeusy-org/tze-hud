@@ -44,6 +44,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -103,6 +104,7 @@ def worker(parent: int, deadline: float) -> int:
     request_id = None
     notification = False
     failed = False
+    may_have_dispatched = False
     initializing = False
     opened = None
     phase = "protocol"
@@ -140,6 +142,7 @@ def worker(parent: int, deadline: float) -> int:
             phase = "TCP"
             connection.connect()
             phase = "response/read"
+            may_have_dispatched = True
             connection.request("DELETE" if ending else "POST", "/mcp",
                                body=None if ending else body, headers=headers)
             response = connection.getresponse()
@@ -155,7 +158,11 @@ def worker(parent: int, deadline: float) -> int:
                 return 0
             opened = response.getheader(SESSION_HEADER) if initializing else None
             if response.status != 200 and not (notification and response.status == 202):
-                phase = "auth" if response.status in (401, 403) else "HTTP"
+                if response.status in (401, 403):
+                    phase = "auth"
+                    may_have_dispatched = False
+                else:
+                    phase = "HTTP"
                 raise ValueError("HTTP refusal or redirect")
             raw = response.read(MAX_RESPONSE + 1)
         finally:
@@ -183,6 +190,7 @@ def worker(parent: int, deadline: float) -> int:
     envelope = {"response": result}
     if failed:
         envelope["failed"] = True
+        envelope["may_have_dispatched"] = may_have_dispatched
     if not failed and opened is not None and re_session(opened):
         envelope["session"] = opened
     sys.stdout.buffer.write(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
@@ -280,6 +288,16 @@ class Adapter:
         except BlockingIOError:
             return
         if event is not None and event.get("op") == "card":
+            if "idle" in event:
+                snippet = self.presence.idle_snippet(event["idle"])
+                if snippet is None:
+                    self.reply_card(peer, {"end": "error"}, terminal=True)
+                    return
+                first_line = (session_label().splitlines() or [""])[0]
+                label = "".join(char for char in first_line if unicodedata.category(char)[0] != "C")
+                discriminator = hashlib.sha256(event["idle"]["session"].encode("ascii")).hexdigest()[:8]
+                event["title"] = f"{discriminator} · {label.strip() or 'Session'} is idle"
+                event["body"] = snippet
             if self.initialized and (self.had_session or self.unscoped):
                 self.peers[peer] = None
                 self.cards.offer(event, peer, deadline)
@@ -313,7 +331,10 @@ class Adapter:
             self.stop = True
             return
         prior_prompt = self.presence.prompt
+        prior_idle = self.presence.idle
         self.presence.event(event)
+        if prior_idle is not None and self.presence.idle is not prior_idle:
+            self.cards.cancel_nudge()
         if self.replies is not None:
             accepted_stop = (event["event"] == "Stop" and event["session"] == self.presence.session
                              and (event.get("prompt") == prior_prompt or self.presence.state == ("done", None)))
@@ -407,12 +428,13 @@ class Adapter:
                     self.log_presence_failure(task.presence)
                 task.abort_phase, task.abort_deadline = "term", now + TERM_SECONDS
                 self.signal_task(task, signal.SIGTERM)
+                job_sent = not task.payload
                 if task.process.stdin is not None:
                     self.unregister(task.process.stdin)
                     task.process.stdin.close()
                     task.payload = memoryview(b"")
                 if task.card is not None and card_failure and not self.stop:
-                    self.cards.result(task.card, None, None, False)
+                    self.cards.result(task.card, None, None, False, ambiguous=job_sent)
         if lost_reinitialize and self.reinitializing:
             # Every abort site (deadline, broken job pipe, oversized result)
             # reports here: the abandoned worker's exit no longer does.
@@ -689,6 +711,7 @@ class Adapter:
             response = envelope.get("response")
             opened = envelope.get("session")
             worker_failed = envelope.get("failed") is True
+            ambiguous = worker_failed and envelope.get("may_have_dispatched") is True
             if "id" in task.request:
                 if not isinstance(response, dict) or response.get("jsonrpc") != "2.0" or not valid_id(response.get("id")) or response.get("id") != task.request["id"]:
                     raise ValueError("invalid worker response")
@@ -696,6 +719,7 @@ class Adapter:
                 raise ValueError("invalid worker notification response")
         except (TypeError, ValueError, UnicodeError):
             worker_failed = True
+            ambiguous = not task.payload
             message = "HUD connection failed"
             if task.request["method"] == "initialize":
                 message = (INITIALIZE_TIMEOUT if task.process.returncode == -signal.SIGALRM
@@ -703,7 +727,7 @@ class Adapter:
             response = failure(task.request.get("id"), message)
         if task.card is not None:
             if not task.cancelled and not self.stop:
-                self.cards.result(task.card, response, opened, False)
+                self.cards.result(task.card, response, opened, False, ambiguous=ambiguous)
             return
         if task.reply is not None:
             if not task.cancelled and task.session == self.session and not self.stop and self.replies is not None:
