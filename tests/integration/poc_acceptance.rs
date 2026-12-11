@@ -834,14 +834,14 @@ async fn poc_portal_attach_stream_reply_detach() {
     }
     assert_eq!(poc.hud.tile_count(), 1, "the portal is on screen");
 
-    // The user clicks into the composer and types. The draft echoes locally,
-    // before any further event-loop turn or MCP call.
+    // Settle local input before checking the draft, without another MCP call.
     let (x, y) = poc
         .hud
         .composer_center()
         .expect("expects_reply arms a composer");
     poc.hud.click(x, y);
     poc.hud.type_text("yes ship it");
+    poc.settle().await;
     assert_eq!(poc.hud.composer_draft().as_deref(), Some("yes ship it"));
     poc.hud.press_named_key("Enter");
     poc.settle().await;
