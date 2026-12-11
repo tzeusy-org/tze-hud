@@ -268,7 +268,7 @@ requires the separate mirrored portal acceptance.
 Any paired Linux/WSL2 Claude Code session can opt in to answering single-line
 permission prompts from a HUD card (`TZE_HUD_MIRROR=1` not required). This hook
 holds two narrow owner-signed exceptions to the default rules above: it emits
-`PermissionRequest` decision JSON (`hud-bz9bv.3`/`hud-x38zn.2`) and reads
+`PermissionRequest` decision JSON (`hud-x38zn.2`) and reads
 `tool_input` solely for a bounded summary (`signoff-2026-12-07-permission-prompt-trust = A`);
 default presence hooks stay silent and drop `tool_input`. Verified on Claude
 Code `2.1.333` (Linux): stdin omits `tool_use_id`, stdout `hookSpecificOutput.decision`
@@ -302,6 +302,48 @@ the HUD `60 s` answer window, `+5 s` press grace, lock-freeze), sets
 `reject_clipped=True` to clear clipped cards, caps wall time via `--max-wait-s`
 or `TZE_HUD_PERMISSION_MAX_WAIT_S` (default `105 s`, `5..330 s`; keep `<= timeout - 15`),
 and traps `SIGTERM`/`SIGINT` to clear live cards. Remove `PermissionRequest` to disable.
+
+## AskUserQuestion choice cards (opt-in)
+
+The same paired Linux/WSL2 session can collect Claude Code's single-select
+answers on the HUD. Start the [paired stdio adapter](#enable-this-block) and
+append this separate synchronous entry to your `PreToolUse` list. This
+owner-approved entry (`hud-bz9bv.3`) returns a
+[Claude Code tool answer](https://code.claude.com/docs/en/hooks#tools-that-require-user-interaction)
+only after all the selections arrive. It uses the session's sibling card lane
+with the adapter's existing permissions and does not require the portal mirror.
+
+<!-- example: partial -->
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "AskUserQuestion",
+      "hooks": [{
+        "type": "command",
+        "command": "/absolute/path/to/python3",
+        "args": ["/absolute/path/to/tze-hud/.claude/skills/hud-projection/scripts/hud_ask.py"],
+        "timeout": 1260,
+        "statusMessage": "Answer on the HUD, or wait for the terminal prompt"
+      }]
+    }]
+  }
+}
+```
+
+Single-line questions appear in order with up to four buttons. Descriptions, previews
+and free-text answers are available in the terminal. A multi-select,
+unsupported, or malformed question sends the whole call to the terminal.
+If a card is clipped, dismissed by ×, superseded, or unavailable, the
+terminal asks all the questions again, including any already answered on
+the HUD. Another session's cards remain independent.
+
+The hook gives each card one second for admission. Its local deadline is
+the HUD-reported answer window plus five seconds for a press in progress,
+measured from the start of the request. This wall-clock cap also applies
+when the HUD freezes or defers a card while you're away. Hidden notifications
+can consume the same window with only the hidden-content pill visible.
+Remove just the `AskUserQuestion` entry to disable this hook.
 
 ## Disable
 
