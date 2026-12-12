@@ -1847,7 +1847,19 @@ impl Drop for InputPollLease {
 /// Ack earlier items, then return input from every held surface, oldest
 /// first. Unacked items are redelivered.
 pub async fn hud_input(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
+    hud_input_with_meta(ctx, args, None).await
+}
+
+pub(crate) async fn hud_input_with_meta(
+    ctx: &ToolCtx<'_>,
+    args: Value,
+    meta: Option<&Value>,
+) -> McpResult<Value> {
     let p: InputParams = parse_args(args)?;
+    let turn = meta
+        .and_then(|m| m.get("tze-hud/turn"))
+        .and_then(Value::as_u64);
+    let dock_only = turn.is_some() && meta.is_some_and(|m| m["tze-hud/dock-only"] == true);
     let ns = ctx.owner.to_owned();
 
     // Acks first, so a poll+ack is one round trip.
@@ -1873,9 +1885,18 @@ pub async fn hud_input(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
         // the check and await then leaves this waiter ready, not a lost wake.
         let mut notified = std::pin::pin!(input_ready.notified());
         notified.as_mut().enable();
-        let (mut items, mut backlog) = {
+        let (mut items, mut backlog, instruction) = {
             let mut scene = lock_scene(ctx, deadline).await?;
-            ctx.state.try_with(&ns, |s| {
+            let prior = scene.version;
+            let instruction = scene.poll_dock_reply(&ns, turn, &ack);
+            if scene.version != prior {
+                ctx.render_wake.notify()
+            }
+            let max_items = max_items.saturating_sub(usize::from(instruction.is_some()));
+            let (items, backlog) = if dock_only {
+                (Vec::new(), 0)
+            } else {
+                ctx.state.try_with(&ns, |s| {
                 // Both guards exist before removal. No await occurs between
                 // destructive take and retained-until-ack state commit.
                 for a in scene.take_pending_actions(&ns) {
@@ -1911,14 +1932,19 @@ pub async fn hud_input(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
                 let backlog = s.delivered.len() - items.len();
                 (items, backlog)
             })?
+            };
+            (items, backlog, instruction)
         };
-        if portals_enabled(ctx) {
+        if !dock_only && portals_enabled(ctx) {
             let portals = ctx.portals.expect("enabled portal handle");
             let (batch, changed) = with_input_hub(portals, deadline, |hub| {
                 Ok(hub.poll_input_with_changes(
                     &ns,
                     &std::mem::take(&mut ack),
-                    Some(max_items - items.len()),
+                    Some(
+                        (max_items - items.len())
+                            .saturating_sub(usize::from(instruction.is_some())),
+                    ),
                     portals.clock.now_us(),
                 ))
             })
@@ -1932,6 +1958,13 @@ pub async fn hud_input(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
             ));
         }
         let now = tokio::time::Instant::now();
+        if let Some((id, text)) = instruction {
+            if max_items > 0 {
+                items.insert(0, json!({"id":id,"s":"dock:session","text":text}));
+            } else {
+                backlog += 1;
+            }
+        }
         // A released session's wait ends at once with its deadline reply.
         let released = ctx.scope.is_some_and(crate::scopes::Scope::is_released);
         if !items.is_empty() || backlog > 0 || now >= deadline || released {

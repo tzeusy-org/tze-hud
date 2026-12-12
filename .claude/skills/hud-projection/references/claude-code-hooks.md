@@ -250,6 +250,15 @@ stay in `hud_input`). Confirmed items are ACKed by the adapter; subagents,
 unscoped sessions and idle sessions get nothing. `SKILL.md:66` ("A silent
 portal degrades after 30 s") stays true outside an armed reply-lane wait.
 
+## Roster instructions
+
+Set `TZE_HUD_ROSTER_REPLY=1` for the paired stdio adapter with the main
+presence and PostToolBatch hooks above. After the first main reply hook,
+hover an active session, press **Reply**, type one line (512 UTF-8 bytes)
+and press **Send**. Esc cancels. **Queued** means the next eligible hook
+can collect the line. Waiting pauses delivery. End of turn, /clear and
+disconnect discard it. Sending never wakes a session.
+
 ## Verification and remaining acceptance
 
 Production-path tests cover silent delivery, runtime path and peer checks,

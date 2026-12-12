@@ -2160,6 +2160,8 @@ pub enum ZoneInteractionKind {
         /// Scoped namespace (`<agent>\x1f<session_id>`) of the row to close.
         namespace: String,
     },
+    /// Owner's action for a single live primary turn. The ID changes with the turn.
+    DockReply { send: bool },
     /// Collapsed dock roster summary line (`"N sessions · M unread"`).
     /// Pressing expands the roster section; collapses again by the settle rule.
     DockExpandRoster,

@@ -13098,6 +13098,105 @@ mod tests {
             harness.scene().dock_roster_view().unwrap().expanded,
             "pointer inside column defers collapse"
         );
+        // A roster instruction is private to one active turn, even when two
+        // adapters share the same agent and no card has ever been published.
+        let report = |turn: u64| {
+            rpc(serde_json::json!({"jsonrpc":"2.0",
+            "method":"notifications/tze/session_state", "params":{"state":"working","reply_turn":turn}}).to_string(), Some(sid_a.clone()))
+        };
+        let poll = |sid: &str, turn: Option<u64>, ack: Vec<String>| {
+            let response = rpc(
+                serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call",
+                "params":{"name":"hud_input","_meta":{"tze-hud/turn":turn,"tze-hud/dock-only":true},
+                "arguments":{"ack":ack}}})
+                .to_string(),
+                Some(sid.to_owned()),
+            );
+            async move {
+                let raw = response.await;
+                let body: serde_json::Value =
+                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap())
+                        .unwrap();
+                parsed["items"].clone()
+            }
+        };
+        report(1).await;
+        let caption = harness
+            .scene()
+            .dock_roster_view()
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|r| r.session.as_deref() == Some("alpha"))
+            .unwrap()
+            .caption_rect
+            .unwrap();
+        let (x, y) = (caption.x + 10., caption.y + 10.);
+        harness.move_pointer(x, y);
+        harness.tick();
+        harness.click(x, y);
+        harness.tick();
+        assert!(harness.app.state.notification_reply.active.is_some());
+        harness.type_text("cancel");
+        for invalid in ["é".repeat(254), "two\nlines".to_owned()] {
+            harness
+                .app
+                .route_notification_reply_text(&tze_hud_input::keyboard::RawCharacterEvent {
+                    character: invalid,
+                    timestamp_mono_us: tze_hud_scene::MonoUs(7),
+                })
+                .unwrap();
+            assert_eq!(
+                harness.scene().overlay.dock_reply.as_ref().unwrap().text,
+                "cancel"
+            );
+        }
+        harness.press_named_key("Escape");
+        harness.tick();
+        assert!(harness.scene().overlay.dock_reply.is_none());
+        harness.click(x, y);
+        harness.tick();
+        harness.type_text("old");
+        harness.tick();
+        harness.pointer_down(x, y);
+        report(2).await;
+        harness.tick();
+        harness.pointer_up(x, y);
+        harness.tick();
+        assert!(harness.app.state.notification_reply.active.is_none());
+        assert_eq!(poll(&sid_a, Some(2), vec![]).await, serde_json::json!([]));
+        harness.click(x, y);
+        harness.tick();
+        harness.type_text("use staging");
+        harness.press_named_key("Enter");
+        harness.tick();
+        assert_eq!(
+            harness.scene().overlay.dock_reply.as_ref().unwrap().text,
+            "use staging"
+        );
+        harness.click(x, y);
+        harness.tick();
+        assert!(harness.app.state.notification_reply.active.is_none());
+        for (sid, turn) in [
+            (&sid_b, Some(2)),
+            (&sid_a, None),
+            (&sid_s, Some(2)),
+            (&sid_a, Some(1)),
+        ] {
+            assert_eq!(poll(sid, turn, vec![]).await, serde_json::json!([]));
+        }
+        let input = poll(&sid_a, Some(2), vec![]).await;
+        assert_eq!(input[0]["text"], "use staging");
+        assert_eq!(poll(&sid_a, Some(2), vec![]).await, input);
+        let id = input[0]["id"].as_str().unwrap();
+        assert_eq!(
+            poll(&sid_a, None, vec![id.into()]).await,
+            serde_json::json!([])
+        );
+        assert_eq!(poll(&sid_a, Some(2), vec![]).await, serde_json::json!([]));
+
         // Move pointer outside column -> settles 3 s later.
         harness.move_pointer(1500.0, 500.0);
         harness.tick();

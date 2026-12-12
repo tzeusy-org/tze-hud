@@ -92,7 +92,17 @@ impl NotificationReplyState {
         }
         self.abandon_ime_preedit();
         self.keyboard_visit = self.keyboard_visit.wrapping_add(1);
-        self.drafts.entry(region.publication_id).or_default();
+        if matches!(region.kind, ZoneInteractionKind::DockReply { .. }) {
+            self.drafts.insert(
+                region.publication_id,
+                ReplyDraft {
+                    draft: ComposerDraft::new(tze_hud_scene::dock::INSTRUCTION_BYTES),
+                    ..Default::default()
+                },
+            );
+        } else {
+            self.drafts.entry(region.publication_id).or_default();
+        }
         self.active = Some(region);
         self.blur_pending = false;
         self.composing = false;
@@ -205,13 +215,18 @@ impl NotificationReplyState {
 
     fn prune(&mut self, scene: &SceneGraph) {
         self.drafts.retain(|id, _| {
-            !scene.overlay.notification_choices.contains_key(id)
-                && scene
-                    .zone_registry
-                    .active_publishes
-                    .values()
-                    .flatten()
-                    .any(|record| record.publication_id == *id)
+            scene
+                .overlay
+                .dock_reply
+                .as_ref()
+                .is_some_and(|draft| draft.publication_id == *id)
+                || !scene.overlay.notification_choices.contains_key(id)
+                    && scene
+                        .zone_registry
+                        .active_publishes
+                        .values()
+                        .flatten()
+                        .any(|record| record.publication_id == *id)
         });
     }
 
@@ -404,7 +419,7 @@ impl super::WinitApp {
         if reply.active.is_none() && reply.drafts.is_empty() {
             return;
         }
-        let (restore, waits, caret) = {
+        let (restore, waits, caret, rejected) = {
             let Some(state) = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
             else {
                 self.schedule_shared_scene_availability_wake();
@@ -414,19 +429,56 @@ impl super::WinitApp {
                 self.schedule_shared_scene_availability_wake();
                 return;
             };
+            let dock = reply
+                .active
+                .as_ref()
+                .filter(|target| matches!(target.kind, ZoneInteractionKind::DockReply { .. }));
+            let dock_active = dock.is_some();
+            if let Some(target) = dock
+                && reply.refresh_view
+                && !reply.blur_pending
+            {
+                scene.set_notification_reply_view(None);
+                if let Some(draft) = reply.drafts.get(&target.publication_id) {
+                    draft.show(target, &mut scene);
+                }
+            } else if !dock_active && scene.overlay.dock_reply.take().is_some() {
+                scene.version += 1;
+            }
             if reply.blur_pending {
+                if scene.overlay.dock_reply.take().is_some() {
+                    scene.version += 1;
+                }
                 reply.blur_pending = false;
                 reply.deactivate();
                 scene.set_notification_reply_view(None);
                 scene.focus_notification(None);
             }
+            let rejected = dock_active
+                && reply.active.as_ref().is_some_and(|target| {
+                    !scene.widgets_shown()
+                        || scene.dock_reply_target(&target.publisher_namespace)
+                            != Ok(target.publication_id)
+                        || !scene.dock_roster_view().is_some_and(|roster| {
+                            roster
+                                .rows
+                                .iter()
+                                .any(|row| row.drawn && row.namespace == target.publisher_namespace)
+                        })
+                })
+                && scene.overlay.dock_reply.take().is_some();
+            if rejected {
+                scene.version += 1;
+            }
             reply.prune(&scene);
             let stale = reply.active.as_ref().is_some_and(|target| {
-                scene
-                    .overlay
-                    .notification_reply
-                    .as_ref()
-                    .is_none_or(|view| view.publication_id != target.publication_id)
+                (if dock_active {
+                    &scene.overlay.dock_reply
+                } else {
+                    &scene.overlay.notification_reply
+                })
+                .as_ref()
+                .is_none_or(|view| view.publication_id != target.publication_id)
             });
             if stale {
                 reply.deactivate();
@@ -446,6 +498,7 @@ impl super::WinitApp {
             let refresh = std::mem::take(&mut reply.refresh_view);
             if let Some((region, editor)) = reply.editor(suspended)
                 && refresh
+                && !dock_active
             {
                 scene.set_notification_reply_view(Some(editor.view(region)));
                 scene.set_notification_reply_scroll_row(None);
@@ -467,8 +520,14 @@ impl super::WinitApp {
                 stale && !reply.nested_focus,
                 scene.take_notification_wait_notifiers(),
                 caret,
+                rejected,
             )
         };
+        if rejected {
+            self.state.system_card.show_if_idle(super::toast_now(
+                "Instruction not sent. Session unavailable.".into(),
+            ));
+        }
         for wake in waits {
             wake.notify();
         }
@@ -559,15 +618,28 @@ impl super::WinitApp {
             let mut wake = None;
             let mut exit = false;
             if !suspended {
-                match editor.key(raw, snap.as_ref()) {
+                let dock = matches!(target.kind, ZoneInteractionKind::DockReply { .. });
+                let key = if dock && raw.key_code == "Escape" && !raw.repeat {
+                    ReplyKey::Collapse
+                } else {
+                    editor.key(raw, snap.as_ref())
+                };
+                match key {
                     ReplyKey::Edit => {
-                        scene.set_notification_reply_view(Some(editor.view(target)));
+                        editor.show(target, &mut scene);
                         sync_scroll_after_edit(editor, snap.as_ref(), &mut scene);
                     }
                     ReplyKey::Collapse => {
+                        if dock {
+                            scene.overlay.dock_reply = None;
+                            scene.version += 1;
+                            let id = target.publication_id;
+                            reply.drafts.remove(&id);
+                        }
                         scene.set_notification_reply_view(None);
                         exit = true;
                     }
+                    ReplyKey::Submit if dock => {} // Only a deliberate Send press commits.
                     ReplyKey::Submit => {
                         let region = scene
                             .overlay
@@ -644,8 +716,23 @@ impl super::WinitApp {
         let waits = {
             let state = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET).ok_or(())?;
             let mut scene = spin_acquire(&state.scene, INTERACTION_LOCK_BUDGET).ok_or(())?;
+            if matches!(target.kind, ZoneInteractionKind::DockReply { .. }) {
+                let selection = editor.draft.selection();
+                let kept = editor.text().len() - (selection.end - selection.start);
+                if raw.character.contains(NOTIFICATION_REPLY_LINE_BREAKS)
+                    || raw.character.chars().any(char::is_control)
+                    || raw.character.len() > editor.draft.cap() - kept
+                {
+                    drop(scene);
+                    drop(state);
+                    self.state.system_card.show_if_idle(super::toast_now(
+                        "Enter one line up to 512 UTF-8 bytes.".into(),
+                    ));
+                    return Ok(true);
+                }
+            }
             editor.insert(&raw.character);
-            scene.set_notification_reply_view(Some(editor.view(target)));
+            editor.show(target, &mut scene);
             scene.set_notification_reply_scroll_row(None);
             scene.take_notification_wait_notifiers()
         };
@@ -768,9 +855,23 @@ pub(super) fn reply_ime_area(caret: Rect, origin: (f32, f32)) -> Rect {
 }
 
 impl ReplyDraft {
+    fn show(&self, region: &ZoneHitRegion, scene: &mut SceneGraph) {
+        if matches!(region.kind, ZoneInteractionKind::DockReply { .. }) {
+            let view = self.view(region);
+            if scene.overlay.dock_reply.as_ref() != Some(&view) {
+                scene.overlay.dock_reply = Some(view);
+                scene.version += 1;
+            }
+        } else {
+            scene.set_notification_reply_view(Some(self.view(region)));
+        }
+    }
+
     fn view(&self, region: &ZoneHitRegion) -> NotificationReplyView {
-        let ZoneInteractionKind::Action { index } = region.kind else {
-            unreachable!("reply editor always has an exact action")
+        let index = match region.kind {
+            ZoneInteractionKind::Action { index } => index,
+            ZoneInteractionKind::DockReply { .. } => 0,
+            _ => unreachable!("reply editor always has an exact action"),
         };
         NotificationReplyView {
             publication_id: region.publication_id,

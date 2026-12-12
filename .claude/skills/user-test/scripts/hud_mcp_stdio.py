@@ -572,7 +572,7 @@ class Adapter:
         self.reinitializing = False
         if ok:
             self.presence.resend_state()
-            if self.replies is not None and self.replies.turn_active and self.replies.published:
+            if self.replies is not None and self.replies.turn_active and (self.replies.published or self.replies.binding):
                 self.replies.want_poll = True
         elif self.cards.pending:
             self.cards.fail_pending(CardOp("parent"))

@@ -1,6 +1,7 @@
 """Serialized primary-scope reply lane for PostToolBatch owner input delivery."""
 
 import json
+import os
 import re
 import secrets
 import unicodedata
@@ -77,6 +78,9 @@ def is_reply_publish(request):
 class ReplyLane:
     def __init__(self, adapter):
         self.adapter = adapter
+        self.opted_in = os.environ.get("TZE_HUD_ROSTER_REPLY") == "1"
+        self.hook_seen = False
+        self.binding = None
         self.turn_active = self.published = self.want_poll = False
         self.cache, self.unacked = [], []
         self.previewed, self.model_seen = set(), set()
@@ -115,6 +119,25 @@ class ReplyLane:
         if len(self.unacked) != before:
             self.adapter.sync_session_record()
 
+    def sync_turn(self, waiting):
+        if not self.opted_in:
+            return
+        presence = self.adapter.presence
+        binding = ((presence.session, presence.prompt) if self.hook_seen and self.turn_active
+                   and presence.state and presence.state[0] != "done"
+                   and presence.prompt and presence.prompt not in presence.closed else None)
+        paused = waiting or presence.state != ("working", None)
+        if self.binding != binding or (binding and presence.reply_waiting != paused):
+            if self.binding != binding:
+                presence.reply_turn = secrets.randbits(63) if binding else None
+            self.binding = binding
+            presence.reply_waiting = paused
+            self.abort_task()
+            self.cache = [i for i in self.cache if i["s"] != "dock:session"]
+            self.reservation = None
+            presence.resend_state()
+            self.want_poll = self.turn_active and not self.cache
+
     def on_event(self, event, accepted_stop):
         kind = event["event"]
         if event.get("clear") and (kind == "SessionStart"
@@ -136,7 +159,13 @@ class ReplyLane:
             if not self.cache and self.task() is None:
                 self.want_poll = True
 
+        if self.opted_in:
+            self.sync_turn(self.waiter_active())
+
     def note_publish(self):
+        if self.binding and not self.published:
+            self.abort_task()
+            self.want_poll = True
         self.published = True
         if not self.cache and self.task() is None:
             self.want_poll = True
@@ -147,13 +176,16 @@ class ReplyLane:
 
     def start(self, now):
         self.expire(now)
-        if self.waiter_active():
+        waiting = self.waiter_active()
+        self.sync_turn(waiting)
+        if waiting:
             self.cache.clear()
             self.want_poll = False
             self.abort_task()
             return
+        dock = self.binding and not self.adapter.presence.reply_waiting
         if (self.task() is not None or self.adapter.stop or self.adapter.reinitializing
-                or self.adapter.session is None or not self.turn_active or not self.published):
+                or self.adapter.session is None or not self.turn_active or not (self.published or dock)):
             return
         if not self.want_poll:
             return
@@ -162,6 +194,9 @@ class ReplyLane:
         args = {"wait_ms": REPLY_WAIT_MS, **({"ack": list(ack)} if ack else {})}
         req = {"jsonrpc": "2.0", "id": REPLY_CALL_ID, "method": "tools/call",
                "params": {"name": "hud_input", "arguments": args}}
+        if dock:
+            req["params"]["_meta"] = {"tze-hud/turn": self.adapter.presence.reply_turn,
+                                      "tze-hud/dock-only": not self.published}
         self.adapter.admit(req, now + REPLY_WAIT_MS / 1000 + REPLY_GRACE, reply=ack)
 
     def result(self, sent_ack, response):
@@ -179,10 +214,15 @@ class ReplyLane:
             self.want_poll = False
             return
         skip = set(self.unacked) | self.previewed | self.model_seen
-        self.cache = [i for i in items if classify(i) is not None and i["id"] not in skip]
+        # Older HUD builds ignore private poll metadata. A pre-publication
+        # roster read must never consume unrelated portal or card replies.
+        self.cache = [i for i in items if classify(i) is not None and i["id"] not in skip
+                      and (self.published or i["s"] == "dock:session")]
         self.want_poll = bool(self.unacked) or not items
 
     def query(self, now):
+        self.hook_seen = True
+        self.sync_turn(self.waiter_active())
         self.expire(now)
         if (self.adapter.session is None or self.adapter.reinitializing or self.adapter.stop
                 or not self.turn_active or any(t.model_input for t in self.adapter.tasks)):
@@ -211,7 +251,7 @@ class ReplyLane:
             used += size
             (preview_ids if is_preview else ack_ids).append(item_id)
         if not lines:
-            if self.published and self.task() is None:
+            if (self.published or self.binding) and self.task() is None:
                 self.want_poll = True
             return b"0", None
         context = HEADER + "\n" + "\n".join(lines)

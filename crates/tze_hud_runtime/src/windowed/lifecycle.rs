@@ -2129,6 +2129,30 @@ impl WinitApp {
                                     "jump-to-latest: pill clicked, scroll reset to tail"
                                 );
                             }
+                            ZoneInteractionKind::DockReply { send } => {
+                                if !safe_mode
+                                    && !self.state.notification_reply.composing
+                                    && let Some(region) = scene
+                                        .overlay
+                                        .zone_hit_regions
+                                        .iter()
+                                        .find(|r| r.interaction_id == *interaction_id)
+                                        .cloned()
+                                    && scene.dock_reply_target(publisher_namespace)
+                                        == Ok(region.publication_id)
+                                {
+                                    use tze_hud_scene::graph::NotificationActivation;
+                                    if !send {
+                                        pending_notification_outcomes
+                                            .push(NotificationActivation::Reply(region));
+                                    } else if let Some(wake) = scene
+                                        .send_dock_reply(publisher_namespace, region.publication_id)
+                                    {
+                                        pending_notification_outcomes
+                                            .push(NotificationActivation::Callback(wake));
+                                    }
+                                }
+                            }
                             ZoneInteractionKind::DockCloseSession { namespace } => {
                                 scene.overlay.dock_hovered_row = None;
                                 if !self.state.scope_closer.close(namespace.clone()) {

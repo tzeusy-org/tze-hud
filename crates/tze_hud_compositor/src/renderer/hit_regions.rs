@@ -305,6 +305,25 @@ pub fn populate_dock_hit_regions(scene: &mut SceneGraph) {
             .find(|r| r.drawn && r.namespace == hovered_ns)
         && let Some(bounds) = row.close_rect
     {
+        if let Ok(turn) = scene.dock_reply_target(&row.namespace)
+            && let Some(caption) = row.caption_rect
+        {
+            let send = scene
+                .overlay
+                .dock_reply
+                .as_ref()
+                .is_some_and(|view| view.publication_id == turn);
+            scene.overlay.zone_hit_regions.push(ZoneHitRegion {
+                publication_id: turn,
+                zone_name: "__chrome_dock_reply__".into(),
+                published_at_wall_us: 0,
+                publisher_namespace: row.namespace.clone(),
+                bounds: caption,
+                kind: ZoneInteractionKind::DockReply { send },
+                interaction_id: format!("dock-reply:{turn}:{send}"),
+                tab_order: u32::MAX,
+            });
+        }
         scene.overlay.zone_hit_regions.push(ZoneHitRegion {
             publication_id: tze_hud_scene::SceneId::null(),
             zone_name: "__chrome_dock_close__".to_string(),

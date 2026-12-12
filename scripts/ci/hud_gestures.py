@@ -2307,6 +2307,31 @@ def scenario_dock_roster(run: Run) -> None:
         def mid(r: dict) -> tuple[int, int]:
             return (int(r["x"] + r["w"] / 2), int(r["y"] + r["h"] / 2))
 
+        # Exercise the adapter's scoped notification and private hook poll
+        # with real pointer and keyboard input, independently of a live client.
+        state = {"jsonrpc": "2.0", "method": "notifications/tze/session_state",
+                 "params": {"state": "working", "reply_turn": 23}}
+        with b._open(urllib.request.Request(url, data=json.dumps(state).encode(),
+                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {run.psk}"}), 5):
+            pass
+        st = run.expect("roster-b reports working", lambda s: "working" in find_row(s, "roster-b")["marks"])
+        run.glide(*mid(find_row(st, "roster-b")["rect"]))
+        run.expect("roster-b hovered", lambda s: find_row(s, "roster-b").get("close_rect"))
+        run.mark()
+        run.inj.click()
+        run.settle()
+        run.type("use staging")
+        run.settle()
+        run.snapshot("dock-roster.instruction")
+        run.inj.click()
+        run.step("press Send on roster-b")
+        response = b.rpc("tools/call", {"name": "hud_input", "_meta": {"tze-hud/turn": 23},
+                                        "arguments": {"wait_ms": int(SETTLE_S * 1000)}})
+        items = json.loads(response["content"][0]["text"])["items"]
+        if len(items) != 1 or items[0].get("s") != "dock:session" or items[0].get("text") != "use staging":
+            raise ScenarioFailed("roster-b receives the typed instruction", {"count": len(items)})
+        b.ok("hud_input", {"ack": [items[0]["id"]]})
+
         ra_rect = find_row(run.status(), "roster-a")["rect"]
         run.glide(*mid(ra_rect))
         hovered = run.expect(

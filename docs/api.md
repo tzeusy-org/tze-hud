@@ -192,6 +192,13 @@ The gRPC `Hold` and `Clear` behave the same on zones. An internal scene
   (portal replies, typed card answers, presses and human dismisses on its cards;
   not displaced receipts) to its PostToolBatch hook and ACK them as that
   session; that session's `hud_input` then never returns them.
+- The [opt-in roster reply hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#roster-instructions)
+  can also receive one instruction before a session has published anything.
+  Its private `hud_input` poll echoes the active `reply_turn` from
+  `notifications/tze/session_state` in `params._meta["tze-hud/turn"]`.
+  A line arrives as `{"id":…,"s":"dock:session","text":"use staging"}`.
+  Before the first publication, `tze-hud/dock-only: true` in that metadata
+  leaves other input alone. Ordinary polls cannot read roster instructions.
 - The opt-in [AskUserQuestion hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#askuserquestion-choice-cards-opt-in)
   publishes through the paired adapter's sibling scope, where the adapter
   consumes and ACKs the presses. It uses the reported answer window plus the

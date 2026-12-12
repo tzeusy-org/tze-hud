@@ -764,12 +764,13 @@ impl McpServer {
                     if let Some((presence, transition)) =
                         self.scopes.report_presence(scope, &request.params)
                     {
+                        let control = scene.set_reply_turn(&scope.namespace, presence.reply_turn);
                         let changed = scene.set_scope_progress(&scope.namespace, presence.progress);
                         let marked = transition.is_some_and(|reported| {
                             scene.set_scope_presence(&scope.namespace, reported, presence.since_ms)
                         });
                         drop(scene);
-                        if changed || marked {
+                        if control || changed || marked {
                             self.render_wake.notify();
                         }
                     }
@@ -864,7 +865,7 @@ impl McpServer {
                     "hud_clear" => tools::hud_clear(&tool_ctx, args)
                         .await
                         .map(crate::publish_wait::PublishReply::plain),
-                    _ => tools::hud_input(&tool_ctx, args)
+                    _ => tools::hud_input_with_meta(&tool_ctx, args, request.params.get("_meta"))
                         .await
                         .map(crate::publish_wait::PublishReply::plain),
                 };

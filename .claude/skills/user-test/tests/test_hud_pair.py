@@ -2685,6 +2685,43 @@ def publish_portal(adapter, req_id="pub-1", surface="portal:main"):
     assert reply["id"] == req_id and not reply["result"].get("isError")
 
 
+def test_roster_instruction_before_first_publish(hud, monkeypatch):
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    monkeypatch.setenv("TZE_HUD_ROSTER_REPLY", "1")
+    with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            hook_event(adapter, "UserPromptSubmit")
+            assert "reply_turn" not in wait_state("working")["body"]["params"]
+            assert run_reply_hook(adapter) is None
+            state = wait_call(lambda r: r["body"]["method"] == STATE_METHOD
+                              and "reply_turn" in r["body"]["params"])
+            poll = wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
+            assert poll["session"] == state["session"] == "session-1"
+            assert poll["body"]["params"]["_meta"] == {
+                "tze-hud/turn": state["body"]["params"]["reply_turn"], "tze-hud/dock-only": True}
+            lease = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.waiter"
+            lease.write_text(f"{os.getpid()}\n")
+            lease.chmod(0o600)
+            assert run_reply_hook(adapter) is None
+            wait_call(lambda r: r["body"]["method"] == STATE_METHOD
+                      and r["body"]["params"].get("reply_waiting") is True)
+            lease.unlink()
+            push_input("session-1", {"id": "d1", "s": "dock:session", "text": "use staging"},
+                       {"id": "x", "s": "portal:other", "text": "leave alone"})
+            assert run_reply_hook(adapter, b'{"agent_id":"sub"}') is None
+            assert wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"].endswith(
+                "dock:session: use staging")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and "d1" in r["body"]["params"]["arguments"].get("ack", []))
+            assert run_reply_hook(adapter) is None
+            assert [i["id"] for i in FakeHud.inputs["session-1"]] == ["x"]
+            hook_event(adapter, "Stop")
+            assert "reply_turn" not in wait_state("done")["body"]["params"]
+
+
 def test_reply_lane_delivery_shapes_formatting_and_receipt_exclusion(hud):
     """R8.1 S1-S8: portal reply, typed card answer, press, dismiss-named press,
     human X dismiss, multi-line indent + ANSI strip, receipt exclusion, empty=0."""
