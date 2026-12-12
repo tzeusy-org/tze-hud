@@ -34,7 +34,7 @@ the integrity check.) From outside the
 install dir it installs for the current user, no admin rights:
 
 - copies itself to `%LOCALAPPDATA%\Programs\tze_hud\tze_hud.exe` (a previous
-  copy is parked as `tze_hud.old.exe` and removed on the next start);
+  copy is parked as `tze_hud.old.exe` for cleanup on the next ordinary start),
 - writes `%APPDATA%\tze_hud\config.toml` from the built-in default if absent
   (an existing config is never overwritten);
 - registers `HKCU\...\Run\tze_hud` (autostart at logon, overlay mode) and
@@ -367,9 +367,10 @@ A verified exe is staged beside the installed one, the running exe is renamed
 to `tze_hud.old.exe`, the new one takes its name, and the restart handoff below
 runs against it with `--updated-from <old sha>`. If the new build does not
 report ready within 30 s, it is killed, the failed exe is renamed aside to
-`tze_hud.failed.exe` (never deleted in place, since a locked exe cannot be
-deleted; cleaned up at the next start like `tze_hud.old.exe`), `tze_hud.exe` is
-put back, and the old HUD keeps running. If even the put-back fails,
+`tze_hud.failed.exe` (a locked exe may resist deletion), `tze_hud.exe` is
+put back, and the old HUD keeps running. An ordinary startup cleans up parked
+files only after taking the instance mutex and finding `tze_hud.exe` in place.
+A handoff child leaves the parent's rollback copy alone. If the put-back fails,
 `last_update.error` and the toast say to reinstall (the HTTP answer stays
 `UPDATE_FAILED`). Update and restart share one in-flight flag: while either
 runs, the other answers 429 `BUSY`. The new HUD toasts `Updated to dev-<sha7>`; a failure toasts

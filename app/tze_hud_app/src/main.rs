@@ -1189,11 +1189,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("error: cannot determine this executable's path: {e}");
         std::process::exit(1);
     });
-    match InstallPaths::from_env() {
-        Ok(paths) => match install::decide(request, &current_exe, &paths, cfg!(windows)) {
-            Action::Install => run_install(&current_exe, &paths),
-            Action::Uninstall { purge } => run_uninstall(&paths, purge),
-            Action::Run => install::cleanup_old_exe(&paths),
+    let install_paths = InstallPaths::from_env();
+    match &install_paths {
+        Ok(paths) => match install::decide(request, &current_exe, paths, cfg!(windows)) {
+            Action::Install => run_install(&current_exe, paths),
+            Action::Uninstall { purge } => run_uninstall(paths, purge),
+            Action::Run => {}
         },
         Err(e) if opts.install || opts.uninstall => {
             eprintln!("error: {e}");
@@ -1215,13 +1216,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match install::acquire_single_instance(wait)
             .map_err(|e| format!("could not acquire the single-instance mutex: {e}"))?
         {
-            Acquire::Acquired(guard) => Some(guard),
+            Acquire::Acquired(guard) => {
+                // Handoff children and duplicate launches must leave the parent's
+                // rollback copy alone until it has surrendered the mutex.
+                if let Ok(paths) = &install_paths {
+                    install::cleanup_old_exe(paths);
+                }
+                Some(guard)
+            }
             Acquire::AlreadyRunning => {
                 // Silent exit 0 only for a bare launch or the autostart command;
                 // a launch with explicit args (measurement, validation, CI) did not
                 // do its work and must say so.
-                let canonical = InstallPaths::from_env()
-                    .map(|p| install::is_canonical_launch(&args, &p))
+                let canonical = install_paths
+                    .as_ref()
+                    .map(|p| install::is_canonical_launch(&args, p))
                     .unwrap_or(args.is_empty());
                 if canonical {
                     tracing::info!("tze_hud is already running; exiting");
