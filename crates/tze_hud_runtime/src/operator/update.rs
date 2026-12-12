@@ -303,33 +303,21 @@ pub fn stage(
     let (exe, sig) = staged_paths(paths);
     discard_staged(paths);
     let result = (|| {
-        fetch(
-            cfg,
-            &channel.url(&cfg.base_url, "tze_hud.exe"),
-            &exe,
-            MAX_EXE_BYTES,
-        )?;
-        fetch(
-            cfg,
-            &channel.url(&cfg.base_url, "tze_hud.exe.minisig"),
-            &sig,
-            MAX_SIG_BYTES,
-        )?;
+        for (name, path, limit) in [
+            ("tze_hud.exe", &exe, MAX_EXE_BYTES),
+            ("tze_hud.exe.minisig", &sig, MAX_SIG_BYTES),
+        ] {
+            fetch(cfg, &channel.url(&cfg.base_url, name), path, limit)?;
+        }
         let sig_text = fs::read_to_string(&sig).map_err(|_| Failure::Signature)?;
         verify(public_key, &exe, &sig_text, channel)
     })();
+    let _ = fs::remove_file(sig);
     match result {
-        Ok(release) if release.sha == current_sha => {
-            discard_staged(paths);
-            Ok(Staged::UpToDate)
-        }
-        Ok(release) => {
-            let _ = fs::remove_file(sig);
-            Ok(Staged::Ready(release))
-        }
-        Err(e) => {
-            discard_staged(paths);
-            Err(e)
+        Ok(release) if release.sha != current_sha => Ok(Staged::Ready(release)),
+        other => {
+            let _ = fs::remove_file(exe);
+            other.map(|_| Staged::UpToDate)
         }
     }
 }
@@ -366,19 +354,15 @@ fn swap_in_with(
     if fs::rename(&staged, &paths.exe).is_err() {
         let restored = restore(paths, remove);
         discard_staged(paths);
-        return Err(match restored {
-            Ok(()) => Failure::Io("move staged exe into place"),
-            Err(f) => f,
-        });
+        restored?;
+        return Err(Failure::Io("move staged exe into place"));
     }
     // A panicking handoff must not leave the unproven exe in place.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(handoff))
         .unwrap_or_else(|_| Err("handoff panicked".to_owned()));
     if let Err(why) = outcome {
-        return Err(match restore(paths, remove) {
-            Ok(()) => Failure::Handoff(why),
-            Err(f) => f,
-        });
+        restore(paths, remove)?;
+        return Err(Failure::Handoff(why));
     }
     Ok(())
 }
@@ -565,14 +549,14 @@ impl UpdateHandle {
             }
         };
         let sha = release.sha.clone();
-        let worker = Arc::clone(inner);
+        let job = UpdateJob {
+            inner: Arc::clone(inner),
+            guard: Some(guard),
+        };
         std::thread::Builder::new()
             .name("update".into())
-            .spawn(move || worker.swap_and_handoff(release, guard))
-            .map_err(|_| {
-                discard_staged(&inner.paths);
-                UpdateError::Unavailable
-            })?;
+            .spawn(move || job.run(release))
+            .map_err(|_| UpdateError::Unavailable)?;
         Ok(Outcome::Started { sha })
     }
 
@@ -605,27 +589,37 @@ impl Inner {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(error));
         (self.notify)(toast);
     }
+}
 
-    fn swap_and_handoff(&self, release: Release, guard: BusyGuard) {
-        let quit = Arc::clone(&self.quit);
-        let result = swap_in(&self.paths, || {
-            handoff::handoff(|spec| (self.spawn)(spec), self.timeout, move || quit())
-                .map(|ready| {
-                    tracing::info!(
-                        pid = ready.pid,
-                        "update: new instance is ready; shutting down"
-                    )
-                })
+// A failed thread spawn drops the closure before returning to the caller.
+// Clean up the shared staging paths before releasing Busy, even in that case.
+struct UpdateJob {
+    inner: Arc<Inner>,
+    guard: Option<BusyGuard>,
+}
+
+impl Drop for UpdateJob {
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            discard_staged(&self.inner.paths);
+        }
+    }
+}
+
+impl UpdateJob {
+    fn run(mut self, release: Release) {
+        let inner = &self.inner;
+        let result = swap_in(&inner.paths, || {
+            handoff::handoff(&inner.spawn, inner.timeout, || (inner.quit)())
+                .map(|ready| tracing::info!(pid = ready.pid, "update: replacement ready"))
                 .map_err(|e| e.to_string())
         });
         match result {
             Ok(()) => {
-                *self.last.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Ok(release.sha.clone()));
-                // This instance is exiting; stay busy.
-                guard.keep();
+                self.guard.take().expect("active update").keep();
+                *inner.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(release.sha));
             }
-            Err(why) => self.record_failure(&why),
+            Err(why) => inner.record_failure(&why),
         }
     }
 }
@@ -1027,28 +1021,18 @@ mod tests {
     #[test]
     fn update_and_restart_exclude_each_other_through_one_busy_flag() {
         use super::handoff::{RestartError, RestartHandle};
-        let busy = Busy::default();
-        let server = serve(release_files("/releases/download/dev", PAYLOAD, SIG_DEV_A));
-        let paths = installed("shared_busy");
         // The update's spawner parks until released, holding the flag.
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
-        let update = UpdateHandle::with_parts(
-            cfg(&server.base),
-            TEST_KEY.to_owned(),
-            paths.clone(),
-            paths.exe.clone(),
-            "old".into(),
-            "dev-old".into(),
+        let rig = rig(
+            "shared_busy",
             Box::new(move |_| {
                 let _ = release_rx.lock().unwrap().recv();
                 Err(io::Error::other("no spawn"))
             }),
-            Arc::new(|| {}),
-            Duration::from_millis(50),
-            Box::new(|_| {}),
-            busy.clone(),
         );
+        let update = &rig.handle;
+        let busy = &update.0.busy;
         let restart = RestartHandle::with_spawner(
             Box::new(|_| Ok(Box::new(Fake(None)))),
             Arc::new(|| {}),
@@ -1120,6 +1104,34 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_unstarted_job_releases_staging_and_busy() {
+        let rig = rig("unstarted", Box::new(|_| unreachable!()));
+        let inner = &rig.handle.0;
+        let (exe, sig) = staged_paths(&rig.paths);
+        fs::write(&exe, PAYLOAD).unwrap();
+        fs::write(&sig, SIG_DEV_A).unwrap();
+        let job = UpdateJob {
+            inner: inner.clone(),
+            guard: Some(inner.busy.try_acquire().unwrap()),
+        };
+        drop(job);
+        let _retry = inner.busy.try_acquire().unwrap();
+        assert!(!exe.exists() && !sig.exists());
+        assert_eq!(fs::read(&rig.paths.exe).unwrap(), OLD_EXE);
+    }
+
+    #[test]
+    fn failure_to_clear_a_parked_exe_discards_the_download() {
+        let rig = rig("locked", Box::new(|_| unreachable!()));
+        fs::create_dir(&rig.paths.old_exe).unwrap();
+        rig.handle.request("dev").unwrap();
+        wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
+        assert_eq!(rig.handle.last_json()["ok"], false);
+        assert!(!staged_paths(&rig.paths).0.exists());
+        assert_eq!(fs::read(&rig.paths.exe).unwrap(), OLD_EXE);
+    }
+
+    #[test]
     fn a_failed_handoff_rolls_back_toasts_and_frees_the_next_attempt() {
         let rig = rig(
             "handle_rollback",
@@ -1138,6 +1150,7 @@ mod tests {
         assert_eq!(fs::read(&rig.paths.exe).unwrap(), OLD_EXE);
         assert_eq!(rig.handle.last_json()["ok"], false);
         assert_eq!(rig.handle.last_json()["error"], FAILED_HINT);
+        wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
         // Not wedged: another attempt is admitted (and fails the same way).
         assert_ne!(rig.handle.request("dev"), Err(UpdateError::Busy));
     }
@@ -1146,27 +1159,21 @@ mod tests {
     fn a_ready_handoff_keeps_the_new_exe_and_stays_busy() {
         let quits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let q = Arc::clone(&quits);
-        let server = serve(release_files("/releases/download/dev", PAYLOAD, SIG_DEV_A));
-        let paths = installed("handle_ok");
-        let handle = UpdateHandle::with_parts(
-            cfg(&server.base),
-            TEST_KEY.to_owned(),
-            paths.clone(),
-            paths.exe.clone(),
-            "old".into(),
-            "dev-oldsha1".into(),
+        let rig = rig(
+            "handle_ok",
             Box::new(|spec| {
                 let spec = spec.clone();
                 std::thread::spawn(move || handoff::report_ready(&spec).unwrap());
                 Ok(Box::new(Fake(None)))
             }),
-            Arc::new(move || {
-                q.fetch_add(1, Ordering::SeqCst);
-            }),
-            Duration::from_secs(5),
-            Box::new(|_| {}),
-            Busy::default(),
         );
+        let paths = rig.paths;
+        let mut handle = rig.handle;
+        let inner = Arc::get_mut(&mut handle.0).unwrap();
+        inner.timeout = Duration::from_secs(5);
+        inner.quit = Arc::new(move || {
+            q.fetch_add(1, Ordering::SeqCst);
+        });
         assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
         wait_until("handoff", || quits.load(Ordering::SeqCst) == 1);
         wait_until("last_update", || handle.last_json()["ok"] == true);
@@ -1189,41 +1196,22 @@ mod tests {
         assert_eq!(hits(), 0);
 
         // Not running from the install path.
-        let outside = UpdateHandle::with_parts(
-            cfg("http://127.0.0.1:1/releases"),
-            TEST_KEY.to_owned(),
-            rig.paths.clone(),
-            PathBuf::from("/elsewhere/tze_hud.exe"),
-            "old".into(),
-            "dev-old".into(),
-            Box::new(|_| unreachable!()),
-            Arc::new(|| {}),
-            Duration::from_millis(50),
-            Box::new(|_| {}),
-            Busy::default(),
-        );
+        let mut outside = rig.handle;
+        Arc::get_mut(&mut outside.0).unwrap().current_exe = "/elsewhere/tze_hud.exe".into();
         assert_eq!(outside.request("dev"), Err(UpdateError::NotInstalled));
+        assert!(rig._server.seen.lock().unwrap().is_empty());
     }
 
     #[test]
     fn a_panic_on_the_update_thread_does_not_wedge_updates() {
-        let server = serve(release_files("/releases/download/dev", PAYLOAD, SIG_DEV_A));
-        let paths = installed("handle_panic");
-        let probe = Busy::default();
-        let handle = UpdateHandle::with_parts(
-            cfg(&server.base),
-            TEST_KEY.to_owned(),
-            paths.clone(),
-            paths.exe.clone(),
-            "old".into(),
-            "dev-old".into(),
+        let rig = rig(
+            "handle_panic",
             Box::new(|_| Err(io::Error::other("no spawn"))),
-            Arc::new(|| {}),
-            Duration::from_millis(50),
-            // Runs on the update thread after the rollback.
-            Box::new(|_| panic!("toast sink panics")),
-            probe.clone(),
         );
+        let mut handle = rig.handle;
+        let paths = rig.paths;
+        Arc::get_mut(&mut handle.0).unwrap().notify = Box::new(|_| panic!("toast sink panics"));
+        let probe = handle.0.busy.clone();
         assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
         wait_until("busy cleared by unwinding", || {
             probe.try_acquire().is_some()
