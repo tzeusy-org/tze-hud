@@ -120,7 +120,7 @@ impl McpConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionReply {
     /// The JSON-RPC response body (empty for a notification), and the id of
-    /// the session an `initialize` just opened.
+    /// the session an `initialize` just opened or resumed.
     Body {
         body: String,
         opened: Option<String>,
@@ -140,6 +140,8 @@ pub enum SessionEnd {
 
 /// The `initialize` metadata key carrying the session label.
 pub const LABEL_META_KEY: &str = "tze-hud/label";
+const RESUME_META_KEY: &str = "tze-hud/resume";
+const ADAPTER_META_KEY: &str = "tze-hud/adapter";
 const PARENT_META_KEY: &str = "tze.hud/parent";
 const SESSION_STATE_METHOD: &str = "notifications/tze/session_state";
 
@@ -537,25 +539,24 @@ impl McpServer {
     ) -> bool {
         let closed = self.scopes.close(agent, id);
         for scope in &closed {
-            self.release_scope(scope, reason, reclaim_portals).await;
+            self.release_scope(self.scene.lock().await, scope, reason, reclaim_portals);
         }
         !closed.is_empty()
     }
 
     /// Clear everything a closed scope owns: zone and widget content,
     /// delayed publishes, portals and un-ACKed input; end its armed waits.
-    async fn release_scope(
+    fn release_scope(
         &self,
+        mut scene: tokio::sync::MutexGuard<'_, SceneGraph>,
         scope: &crate::scopes::Scope,
         reason: &'static str,
         reclaim_portals: bool,
     ) {
         let ns = scope.namespace.as_str();
-        let (cleared, wakes) = {
-            let mut scene = self.scene.lock().await;
-            let cleared = scene.release_scope(ns).cleared;
-            (cleared, scene.take_notification_wait_notifiers())
-        };
+        let cleared = scene.release_scope(ns).cleared;
+        let wakes = scene.take_notification_wait_notifiers();
+        drop(scene);
         for wake in wakes {
             wake.notify();
         }
@@ -600,8 +601,21 @@ impl McpServer {
         agent: &str,
         label: Option<&str>,
         parent: Option<&str>,
+        resume: Option<&str>,
+        adapter_nonce: u64,
     ) -> Result<String, JsonRpcError> {
         let mut scene = self.scene.lock().await;
+        // No await between detaching a stale hook sibling and clearing its
+        // holdings. Keep the primary's label, scene, portals and input intact.
+        if parent.is_none()
+            && let Some(id) = resume
+            && let Some((primary, sibling)) = self.scopes.resume(agent, id, adapter_nonce)
+        {
+            if let Some(sibling) = sibling {
+                self.release_scope(scene, &sibling, "adapter replaced", false);
+            }
+            return Ok(primary.id.clone());
+        }
         let mut held = scene.holding_namespaces();
         if let Some(portals) = &self.portals {
             let hub = portals.hub.lock().unwrap_or_else(|p| p.into_inner());
@@ -611,7 +625,9 @@ impl McpServer {
         }
         let (scope, evicted) = self
             .scopes
-            .open_with_parent(agent, label, parent, |s| !held.contains(&s.namespace))
+            .open_with_parent(agent, label, parent, adapter_nonce, |s| {
+                !held.contains(&s.namespace)
+            })
             .ok_or_else(|| JsonRpcError::invalid_params("Invalid MCP parent session"))?;
         // Its cards carry its label as a caption, and the dock roster tracks live scopes.
         let parent_namespace = scope
@@ -630,7 +646,7 @@ impl McpServer {
             self.render_wake.notify();
         }
         for evicted in evicted {
-            self.release_scope(&evicted, "session limit", false).await;
+            self.release_scope(self.scene.lock().await, &evicted, "session limit", false);
         }
         tracing::info!(
             agent,
@@ -747,7 +763,14 @@ impl McpServer {
                     let label = meta
                         .and_then(|m| m.get(LABEL_META_KEY))
                         .and_then(serde_json::Value::as_str);
-                    match self.open_scope(&identity.agent_id, label, parent).await {
+                    let resume = meta.and_then(|m| m.get(RESUME_META_KEY)?.as_str());
+                    let adapter_nonce = meta
+                        .and_then(|m| m.get(ADAPTER_META_KEY)?.as_u64())
+                        .unwrap_or(0);
+                    match self
+                        .open_scope(&identity.agent_id, label, parent, resume, adapter_nonce)
+                        .await
+                    {
                         Ok(session) => *opened = Some(session),
                         Err(error) => return respond(McpResponse::err(id, error)),
                     }

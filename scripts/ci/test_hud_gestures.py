@@ -65,6 +65,34 @@ class RestartSurvivalTests(unittest.TestCase):
             "safe-mode hotkey": "unmeasured", "zone assignments": "unmeasured",
         })
 
+    def test_adapter_recovery_needs_both_scope_ownership_and_one_original_caption(self):
+        status = {"sessions": [{"label": None, "holdings": 0}, {"label": "gesture-restart", "holdings": 3}]}
+        surfaces = {"surfaces": [{"s": "portal:g-adapter", "state": "active"},
+                                 {"s": "zone:notification-area", "held": True},
+                                 {"s": "widget:main-gauge", "held": True}]}
+        g.check_adapter_scope(status, surfaces, recovered=True)
+        for missing in surfaces["surfaces"]:
+            with self.subTest(missing=missing["s"]), self.assertRaises(g.ScenarioFailed):
+                g.check_adapter_scope(status, {"surfaces": [s for s in surfaces["surfaces"] if s != missing]},
+                                      recovered=True)
+        status["sessions"].append({"label": "gesture-restart (2)", "holdings": 0})
+        with self.assertRaises(g.ScenarioFailed):
+            g.check_adapter_scope(status, surfaces, recovered=True)
+        status["sessions"].pop(1)
+        status["sessions"][-1]["holdings"] = 3
+        with self.assertRaises(g.ScenarioFailed):
+            g.check_adapter_scope(status, surfaces, recovered=True)
+
+    def test_adapter_clean_exit_requires_empty_fresh_scope(self):
+        status = {"sessions": [{"label": "gesture-restart", "holdings": 0}]}
+        surfaces = {"surfaces": [{"s": "widget:main-gauge"}, {"s": "zone:notification-area"}]}
+        g.check_adapter_scope(status, surfaces, recovered=False)
+        surfaces["surfaces"][0]["held"] = True
+        with self.assertRaises(g.ScenarioFailed):
+            g.check_adapter_scope(status, surfaces, recovered=False)
+        with self.assertRaises(g.ScenarioFailed):
+            g.check_adapter_scope({"sessions": []}, {"surfaces": []}, recovered=False)
+
     def test_placement_tolerance_and_numbered_adapter_label(self):
         status = {"displays": [{"key": "example", "zones": ["subtitle"]}], "unplaced_zones": [],
                   "widgets": [{"s": "widget:dock:test", "session": "gesture-restart (2)"}],

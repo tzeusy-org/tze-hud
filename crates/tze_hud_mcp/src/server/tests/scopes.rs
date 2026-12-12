@@ -2,13 +2,19 @@
 //! content and portals; the agent keeps its budgets and human overrides.
 
 use super::*;
+use std::num::NonZeroU64;
 use std::sync::atomic::AtomicU64;
+use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
 
 /// Open a session as the test agent; returns its caller context.
 async fn session(server: &McpServer, label: &str) -> CallerContext {
+    open(server, json!({LABEL_META_KEY: label})).await
+}
+
+async fn open(server: &McpServer, meta: Value) -> CallerContext {
     let body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "_meta": {LABEL_META_KEY: label}},
+        "params": {"protocolVersion": "2025-06-18", "_meta": meta},
     });
     match server.dispatch_session(&body.to_string(), &ctx()).await {
         SessionReply::Body {
@@ -18,14 +24,15 @@ async fn session(server: &McpServer, label: &str) -> CallerContext {
     }
 }
 
+async fn session_live(server: &McpServer, who: &CallerContext) -> bool {
+    let ping = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
+    server.dispatch_session(ping, who).await != SessionReply::UnknownSession
+}
+
 fn scope_of(server: &McpServer, who: &CallerContext) -> Arc<crate::scopes::Scope> {
-    let agent = AgentDirectory::unrestricted(psk())
-        .resolve(&psk(), "")
-        .unwrap()
-        .agent_id;
     server
         .scopes
-        .touch(&agent, who.session_id.as_deref().unwrap())
+        .touch(&psk_agent(), who.session_id.as_deref().unwrap())
         .expect("live session")
 }
 
@@ -42,13 +49,12 @@ fn question(title: &str) -> Value {
     }})
 }
 
+fn cards(scene: &SceneGraph) -> &[tze_hud_scene::types::ZonePublishRecord] {
+    scene.zone_registry.active_for_zone("notification-area")
+}
+
 async fn card_of(server: &McpServer, namespace: &str) -> SceneId {
-    server
-        .scene
-        .lock()
-        .await
-        .zone_registry
-        .active_for_zone("notification-area")
+    cards(&*server.scene.lock().await)
         .iter()
         .find(|r| r.publisher_namespace == namespace)
         .expect("the session's card")
@@ -56,13 +62,7 @@ async fn card_of(server: &McpServer, namespace: &str) -> SceneId {
 }
 
 async fn card_count(server: &McpServer) -> usize {
-    server
-        .scene
-        .lock()
-        .await
-        .zone_registry
-        .active_for_zone("notification-area")
-        .len()
+    cards(&*server.scene.lock().await).len()
 }
 
 /// `initialize` hands back a session id without changing the result body;
@@ -94,6 +94,79 @@ async fn initialize_opens_a_session_and_unknown_ids_never_dispatch() {
         SessionReply::Body { .. }
     ));
     assert_eq!(card_count(&server).await, 0);
+}
+
+#[tokio::test]
+async fn resume_keeps_the_primary_and_retires_its_hook_sibling() {
+    let (s, hub) = hub_portal(server().0);
+    let a = session(&s, "original").await;
+    let primary = scope_of(&s, &a);
+    let mut link = json!({PARENT_META_KEY: primary.id});
+    let hook = open(&s, link.clone()).await;
+    let old = scope_of(&s, &hook);
+    ok(&s, &a, "hud_publish", question("keep")).await;
+    let original = card_of(&s, &primary.namespace).await;
+    ok(&s, &hook, "hud_publish", question("stale")).await;
+    p_pub(&s, &a, "portal:main").await;
+    portal_reply(&hub, &primary.namespace, "main");
+    let input = ok(&s, &a, "hud_input", json!({})).await;
+    assert_eq!(input["items"][0]["text"], "r");
+    let meta =
+        json!({RESUME_META_KEY: primary.id, LABEL_META_KEY: "different", ADAPTER_META_KEY: 29});
+    rpc(&s, &a, "initialize", json!({"_meta": meta})).await;
+    assert!(!old.is_released());
+    // Arm the sibling's poll before the resume that releases it.
+    let (pending, resumed) = tokio::join!(biased;
+        ok(&s, &hook, "hud_input", json!({"wait_ms": 30000})),
+        open(&s, meta),
+    );
+    assert_eq!(pending, json!({"items": [], "remaining": 0}));
+    assert!(!s.state.knows(&old.namespace));
+    assert!(Arc::ptr_eq(&scope_of(&s, &resumed), &primary));
+    assert_eq!(primary.label().as_deref(), Some("original"));
+    assert_eq!(hub.lock().unwrap().list(&primary.namespace).len(), 1);
+    assert_eq!(ok(&s, &resumed, "hud_input", json!({})).await, input);
+    assert!(old.is_released());
+    assert!(!session_live(&s, &hook).await);
+    assert_eq!(card_count(&s).await, 1);
+    assert_eq!(card_of(&s, &primary.namespace).await, original);
+    let stale = json!({PARENT_META_KEY: primary.id, ADAPTER_META_KEY: 28});
+    for meta in [&link, &stale] {
+        let result = rpc(&s, &ctx(), "initialize", json!({"_meta": meta})).await;
+        assert_eq!(result["error"]["code"], -32602);
+    }
+    link[ADAPTER_META_KEY] = json!(29);
+    assert_ne!(open(&s, link).await.session_id, hook.session_id);
+}
+
+#[tokio::test]
+async fn invalid_resume_opens_a_fresh_scope_without_releasing_the_target() {
+    let (s, _) = server();
+    let a = session(&s, "same").await;
+    let hook = open(&s, json!({PARENT_META_KEY: a.session_id})).await;
+    let (foreign, _) = s.scopes.open("foreign", None, |_| true);
+    let ended = session(&s, "ended").await;
+    assert_eq!(s.end_session(&ended).await, SessionEnd::Released);
+    let attempt =
+        |value| json!({RESUME_META_KEY: value, LABEL_META_KEY: "same", ADAPTER_META_KEY: 29});
+    for meta in [
+        attempt(json!(hook.session_id)),
+        attempt(json!(foreign.id)),
+        attempt(json!(ended.session_id)),
+        attempt(json!("unknown")),
+        attempt(json!(42)),
+        json!({RESUME_META_KEY: a.session_id}),
+        json!({RESUME_META_KEY: a.session_id, ADAPTER_META_KEY: 0}),
+        json!({RESUME_META_KEY: a.session_id, ADAPTER_META_KEY: "29"}),
+    ] {
+        let value = meta[RESUME_META_KEY].clone();
+        let new = open(&s, meta).await;
+        assert_ne!(json!(new.session_id), value);
+        assert_ne!(new.session_id, a.session_id);
+        assert!(scope_of(&s, &new).parent.is_none());
+    }
+    assert!(!foreign.is_released());
+    assert!(scope_of(&s, &hook).parent.is_some());
 }
 
 /// R4.1: answers, ACKs and the backlog are per session; unscoped calls are
@@ -299,15 +372,10 @@ async fn sessions_clear_and_hold_only_their_own_content() {
     )
     .await;
     let b_ns = scope_of(&server, &b).namespace.clone();
-    let left: Vec<String> = {
-        let scene = server.scene.lock().await;
-        scene
-            .zone_registry
-            .active_for_zone("notification-area")
-            .iter()
-            .map(|r| r.publisher_namespace.clone())
-            .collect()
-    };
+    let left: Vec<_> = cards(&*server.scene.lock().await)
+        .iter()
+        .map(|r| r.publisher_namespace.clone())
+        .collect();
     let agent = owner_agent_of(&b_ns);
     assert_eq!(left, [b_ns.clone(), agent.to_owned()]);
 
@@ -318,15 +386,7 @@ async fn sessions_clear_and_hold_only_their_own_content() {
         json!({"surface": "zone:subtitle", "content": "b"}),
     )
     .await;
-    let entry = |v: &Value, s: &str| {
-        v["surfaces"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["s"] == s)
-            .unwrap()
-            .clone()
-    };
+
     let seen_by_a = ok(&server, &a, "hud_surfaces", json!({})).await;
     let subtitle = entry(&seen_by_a, "zone:subtitle");
     assert_eq!(subtitle["busy"], true);
@@ -359,12 +419,7 @@ async fn sessions_clear_and_hold_only_their_own_content() {
         Some("release bot")
     );
     // Its cards carry the label as their caption from that publish on.
-    let captions: Vec<_> = server
-        .scene
-        .lock()
-        .await
-        .zone_registry
-        .active_for_zone("notification-area")
+    let captions: Vec<_> = cards(&*server.scene.lock().await)
         .iter()
         .map(|r| (r.caption.clone(), r.window_token.clone()))
         .collect();
@@ -502,11 +557,7 @@ async fn ending_a_session_releases_everything_it_owns() {
     assert!(!server.state.knows(&a_ns));
 
     // The ended id is unknown now, for calls and for a second DELETE.
-    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"});
-    assert_eq!(
-        server.dispatch_session(&ping.to_string(), &a).await,
-        SessionReply::UnknownSession
-    );
+    assert!(!session_live(&server, &a).await);
     assert_eq!(server.end_session(&a).await, SessionEnd::Unknown);
     assert_eq!(
         server.end_session(&CallerContext::guest()).await,
@@ -549,6 +600,7 @@ async fn ending_a_session_returns_its_armed_waits_at_once() {
     assert_eq!(input, json!({"items": [], "remaining": 0}));
     assert!(!is_error, "{asked}");
     assert_eq!(asked["gone"], "cleared");
+    assert!(!server.state.knows(&a_ns));
     assert_eq!(card_count(&server).await, 0);
 }
 
@@ -567,20 +619,10 @@ async fn the_session_table_is_bounded_per_agent() {
         server.scopes.list().len(),
         crate::scopes::MAX_SCOPES_PER_AGENT
     );
-    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}).to_string();
     // The oldest holds a card, so the oldest idle session went instead.
-    assert!(matches!(
-        server.dispatch_session(&ping, &first).await,
-        SessionReply::Body { .. }
-    ));
-    assert_eq!(
-        server.dispatch_session(&ping, &rest[0]).await,
-        SessionReply::UnknownSession
-    );
-    assert!(matches!(
-        server.dispatch_session(&ping, &newest).await,
-        SessionReply::Body { .. }
-    ));
+    assert!(session_live(&server, &first).await);
+    assert!(!session_live(&server, &rest[0]).await);
+    assert!(session_live(&server, &newest).await);
     assert_eq!(card_count(&server).await, 1);
 }
 
@@ -637,16 +679,9 @@ async fn the_65th_session_reclaims_the_least_recently_called_dock_row_when_all_h
     assert_eq!(card_count(&server).await, MAX_SCOPES_PER_AGENT - 2);
 
     let newest = session(&server, "newest").await;
-    let ping = json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}).to_string();
-    assert_eq!(
-        server.dispatch_session(&ping, &a).await,
-        SessionReply::UnknownSession
-    );
+    assert!(!session_live(&server, &a).await);
     for survivor in [&b, &newest] {
-        assert!(matches!(
-            server.dispatch_session(&ping, survivor).await,
-            SessionReply::Body { .. }
-        ));
+        assert!(session_live(&server, survivor).await);
     }
     assert_eq!(server.scopes.list().len(), MAX_SCOPES_PER_AGENT);
     assert_eq!(card_count(&server).await, MAX_SCOPES_PER_AGENT - 2);
@@ -719,10 +754,7 @@ async fn portal_unread_is_per_session() {
 /// relabel changes the live dock caption without renaming earlier cards.
 #[tokio::test]
 async fn a_refused_relabel_leaves_the_caption_alone() {
-    use std::num::NonZeroU64;
     use std::sync::atomic::AtomicUsize;
-    use tze_hud_scene::Rect;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
 
     let (server, _) = server();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -735,9 +767,7 @@ async fn a_refused_relabel_leaves_the_caption_alone() {
     let _first = session(&server, "tze-hud").await;
     let a = session(&server, "tze-hud").await;
     let caption_of = |scene: &tze_hud_scene::graph::SceneGraph, ns: &str| {
-        scene
-            .zone_registry
-            .active_for_zone("notification-area")
+        cards(scene)
             .iter()
             .rev()
             .find(|r| r.publisher_namespace == ns)
@@ -756,21 +786,7 @@ async fn a_refused_relabel_leaves_the_caption_alone() {
             .max_publishers = 1;
         scene.set_dock_projection(
             &["gauge".into()],
-            Some(DockProjection {
-                target: Some("main".into()),
-                layout: DockLayout::new(
-                    Rect::new(0.0, 0.0, 1920.0, 1080.0),
-                    4,
-                    DockMetrics {
-                        row_height: 52.0,
-                        caption_width: 96.0,
-                        gap: 8.0,
-                    },
-                    [2.0],
-                ),
-                pixels_per_dp: 1.0,
-                aspect_ratios: vec![("gauge".into(), 2.0)],
-            }),
+            Some(projection("main", 1080.0, 4, vec![("gauge".into(), 2.0)])),
             NonZeroU64::new(10_000).unwrap(),
         );
         scene
@@ -859,11 +875,33 @@ async fn a_refused_relabel_leaves_the_caption_alone() {
     assert_eq!(scene.geometry_epoch, geometry);
 }
 
-async fn configure_dock_fixture(server: &McpServer, height: f32, max_rows: usize) {
-    use std::num::NonZeroU64;
-    use tze_hud_scene::Rect;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
+fn projection(
+    target: &str,
+    height: f32,
+    rows: usize,
+    aspect_ratios: Vec<(String, f64)>,
+) -> DockProjection {
+    let display = tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, height);
+    let metrics = DockMetrics {
+        row_height: 52.0,
+        caption_width: 96.0,
+        gap: 8.0,
+    };
+    let layout = DockLayout::new(
+        display,
+        rows,
+        metrics,
+        aspect_ratios.iter().map(|(_, r)| *r),
+    );
+    DockProjection {
+        target: Some(target.into()),
+        layout,
+        pixels_per_dp: 1.0,
+        aspect_ratios,
+    }
+}
 
+async fn configure_dock_fixture(server: &McpServer, height: f32, max_rows: usize) {
     let mut scene = server.scene.lock().await;
     let mut definition = scene
         .widget_registry
@@ -880,40 +918,29 @@ async fn configure_dock_fixture(server: &McpServer, height: f32, max_rows: usize
             .widget_registry
             .register_definition(definition.clone());
     }
-    let layout = DockLayout::new(
-        Rect::new(0.0, 0.0, 1920.0, height),
-        max_rows,
-        DockMetrics {
-            row_height: 52.0,
-            caption_width: 96.0,
-            gap: 8.0,
-        },
-        ratios.iter().map(|(_, ratio)| *ratio),
-    );
     scene.set_dock_projection(
         &[
             "progress-bar".into(),
             "countdown".into(),
             "progress-bar".into(),
         ],
-        Some(DockProjection {
-            target: Some("DISPLAY".into()),
-            layout,
-            pixels_per_dp: 1.0,
-            aspect_ratios: ratios.into(),
-        }),
+        Some(projection("DISPLAY", height, max_rows, ratios.into())),
         NonZeroU64::new(10_000).unwrap(),
     );
 }
 
-fn dock_entry(result: &Value, kind: &str) -> Value {
+fn entry(result: &Value, name: &str) -> Value {
     result["surfaces"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["s"] == format!("dock:{kind}"))
-        .expect("accepted dock type")
+        .find(|entry| entry["s"] == name)
+        .expect("listed surface")
         .clone()
+}
+
+fn dock_entry(result: &Value, kind: &str) -> Value {
+    entry(result, &format!("dock:{kind}"))
 }
 
 async fn discovery(server: &McpServer, caller: &CallerContext) -> Value {
@@ -1378,7 +1405,6 @@ async fn dock_tools_require_the_widget_wildcard_and_keep_ordinary_names() {
 
     let long_type = "very-long-widget-".repeat(16) + "type";
     {
-        use std::num::NonZeroU64;
         let mut scene = server.scene.lock().await;
         let mut definition = scene
             .widget_registry
@@ -1427,52 +1453,21 @@ async fn dock_tools_require_the_widget_wildcard_and_keep_ordinary_names() {
 /// unanswered card marks its parent waiting.
 #[tokio::test]
 async fn dock_roster_tracks_mcp_scopes_pr_scopes_and_sibling_waiting() {
-    use std::num::NonZeroU64;
-    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection, DockRowSection};
+    use tze_hud_scene::dock::DockRowSection;
 
     let (server, _) = server();
     {
         let mut scene = server.scene.lock().await;
-        let display = tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0);
-        let layout = DockLayout::new(
-            display,
-            16,
-            DockMetrics {
-                row_height: 52.0,
-                caption_width: 96.0,
-                gap: 8.0,
-            },
-            [],
-        );
         scene.set_dock_projection(
             &[],
-            Some(DockProjection {
-                target: Some("PRIMARY".into()),
-                layout,
-                pixels_per_dp: 1.0,
-                aspect_ratios: Vec::new(),
-            }),
+            Some(projection("PRIMARY", 1080.0, 16, vec![])),
             NonZeroU64::new(60_000).unwrap(),
         );
         scene.set_dock_roster_enabled(true);
     }
 
     let primary = session(&server, "tze-hud").await;
-    let sib_req = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "_meta": {PARENT_META_KEY: primary.session_id.as_deref().unwrap()}
-        }
-    });
-    let SessionReply::Body {
-        opened: Some(sib_id),
-        ..
-    } = server.dispatch_session(&sib_req.to_string(), &ctx()).await
-    else {
-        panic!("expected linked sibling session");
-    };
-    let sibling = ctx().in_session(sib_id);
+    let sibling = open(&server, json!({PARENT_META_KEY: primary.session_id})).await;
     let pr = session(&server, "PR #42").await;
 
     {
