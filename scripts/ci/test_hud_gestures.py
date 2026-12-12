@@ -54,6 +54,34 @@ OWNED = dict(started_display=":91", target_display=":91", owned_pid=4242, status
              url="http://127.0.0.1:5555/mcp")
 
 
+class RestartSurvivalTests(unittest.TestCase):
+    def test_missing_duplicate_and_changed_content_are_distinct(self):
+        before = {"first line": "original", "keyed question": [["Choose"]], "widget drawn": True,
+                  "safe-mode hotkey": None, "zone assignments": None}
+        after = dict(before, **{"first line": "replacement", "keyed question": [["Choose"]] * 2,
+                                "widget drawn": False})
+        self.assertEqual(g.restart_comparison(before, after), {
+            "first line": "changed", "keyed question": "changed", "widget drawn": "absent",
+            "safe-mode hotkey": "unmeasured", "zone assignments": "unmeasured",
+        })
+
+    def test_placement_tolerance_and_numbered_adapter_label(self):
+        status = {"displays": [{"key": "example", "zones": ["subtitle"]}], "unplaced_zones": [],
+                  "widgets": [{"s": "widget:dock:test", "session": "gesture-restart (2)"}],
+                  "portals": [{"s": "portal:k", "rect": {"x": 5, "y": 4, "w": 320, "h": 240},
+                               "output": {"first_visible_line": "k"}}]}
+        before = g.restart_observation(status, "k", "dock:progress-bar")
+        self.assertTrue(before["widget drawn"])
+        status["displays"][0]["key"] = "other"
+        for delta, expected in [(1, "same"), (2, "changed")]:
+            status["portals"][0]["rect"] = dict(before["portal rect"], x=5 + delta)
+            after = g.restart_observation(status, "k", "dock:progress-bar")
+            result = g.restart_comparison(before, after)
+            self.assertEqual(result["portal rect"], expected)
+            self.assertEqual(result["zone assignments"], "changed")
+            self.assertNotIn("example", json.dumps(result))
+
+
 class DockTooltipWitnessTests(unittest.TestCase):
     def test_scope_and_scratch_configuration(self) -> None:
         self.assertNotIn(g.DOCK_TOOLTIP_SCENARIO, g.SCENARIOS)

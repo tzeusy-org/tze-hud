@@ -17,11 +17,14 @@ pid of the HUD this run launched, and only into the Xvfb this run started
 
     just gesture                      # build, then every scenario
     just gesture composer unread      # selected scenarios
+    just gesture restart              # Linux adapter kill and HUD restart survival table
     python3 scripts/ci/hud_gestures.py --exe target/debug/tze_hud [scenario...]
 
 Artifacts land in `test_results/gestures/<sha>/<run>/` (gitignored): status
 JSON and runtime screenshots before/after each scenario, an X screen grab and
-the log tail on failure, and `timeline.json`.
+the log tail on failure, and `timeline.json`. The Linux restart table measures
+visibility at reconnect, before republishing. It does not prove ownership,
+eventual lease expiry, widget parameter recovery or signed update behavior.
 
 Stdlib only (plus `xdotool`, `Xvfb` and optional `ffmpeg` for tier L).
 """
@@ -45,6 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -3420,11 +3424,94 @@ def restart_owned(run: Run) -> dict:
     return status
 
 
+def restart_observation(status: dict, key: str, widget: str) -> dict:
+    """Capture comparable state. Only comparison labels enter the report."""
+    portal = portal_entry(status, f"portal:{key}")
+    assignments = sorted((d["key"], zone) for d in status["displays"] for zone in d["zones"])
+    assignments += sorted((z["display"], z["zone"], "unplaced") for z in status["unplaced_zones"])
+    return {
+        "first line": portal["output"]["first_visible_line"] if portal else None,
+        "portal rect": portal["rect"] if portal else None,
+        "keyed question": keyed_cards(status, key),
+        "widget drawn": (any(w["s"].startswith("widget:dock:")
+                             and re.fullmatch(r"gesture-restart( \(\d+\))?", w.get("session") or "")
+                             for w in status["widgets"])
+                         if widget.startswith("dock:") else widget_entry(status, widget) is not None),
+        "zone assignments": assignments or None,
+        "safe-mode hotkey": (status.get("safe_mode_hotkey") or {}).get("registered"),
+    }
+
+
+def restart_comparison(before: dict, after: dict) -> dict:
+    result = {}
+    for name, value in before.items():
+        current = after[name]
+        if not value:
+            result[name] = "unmeasured"
+        elif name == "portal rect" and current:
+            result[name] = "same" if all(abs(current[k] - v) <= 1 for k, v in value.items()) else "changed"
+        else:
+            result[name] = "same" if value == current else ("changed" if current else "absent")
+    return result
+
+
+def scoped_restart(run: Run) -> None:
+    """Measure immediately after reconnect, without replaying any question."""
+    label = "gesture-restart"
+
+    def prepare(tool, key, widget, params):
+        tool("hud_publish", {"surface": f"portal:{key}", "content": key, "ttl_ms": 0})
+        tool("hud_publish", {"surface": "zone:notification-area", "key": key, "ttl_ms": 0,
+                             "content": {"body": key, "actions": [{"label": "Choose", "callback_id": key}]}})
+        tool("hud_publish", {"surface": widget, "params": params, "ttl_ms": 120_000})
+
+        def ready(status):
+            state = restart_observation(status, key, widget)
+            return (state["first line"] == key and state["portal rect"]
+                    and state["keyed question"] == [["Choose"]] and state["widget drawn"])
+
+        return restart_observation(run.expect(f"{key} fixtures drawn", ready), key, widget)
+
+    def observe(tool, key, widget, before, *, replaced):
+        surfaces = tool("hud_surfaces", {})
+        after = restart_observation(run.status(), key, widget)
+        inputs = tool("hud_input", {"wait_ms": 0})
+        if ("restarted" in surfaces) != replaced or (replaced and surfaces["restarted"] is not True):
+            raise ScenarioFailed("only a live adapter reports a replaced session", {})
+        if "restarted" in inputs:
+            raise ScenarioFailed("restart notice repeated", {})
+        if inputs["items"]:
+            raise ScenarioFailed("no answer fabricated on reconnect", {})
+        return restart_comparison(before, after)
+
+    gauge = "widget:main-gauge"
+    dock = "dock:progress-bar"
+    with stdio_adapter(run, label) as (proc, tool, _):
+        before = prepare(tool, "g-adapter", gauge, {"level": 0.72, "label": "Fixture"})
+        proc.kill()  # SIGKILL skips the normal DELETE /mcp.
+        proc.wait(timeout=5)
+    with stdio_adapter(run, label) as (_, tool, _):
+        adapter = observe(tool, "g-adapter", gauge, before, replaced=False)
+        before = prepare(tool, "g-runtime", dock, {"progress": 0.45, "label": "Fixture"})
+        restart_owned(run)
+        runtime = observe(tool, "g-runtime", dock, before, replaced=True)
+
+    rows = {k: [adapter[k], runtime[k], "unmeasured"] for k in before}
+    columns = ["adapter kill", "HUD restart", "signed update"]
+    print(f"{'Immediately after reconnect':28}" + "".join(f"{c:>16}" for c in columns))
+    for name, cells in rows.items():
+        print(f"{name:28}" + "".join(f"{cell:>16}" for cell in cells))
+    run.timeline.append({"step": "restart survival", "t": time.monotonic(), "columns": columns, "rows": rows})
+
+
 def scenario_restart(run: Run) -> None:
     """14. Across a restart the client sees unavailable, rediscovers, and nothing replays."""
     s = "portal:g-restart"
     open_portal(run, s, "x", count=5)
-    restart_owned(run)
+    if run.injector == "xtest":
+        scoped_restart(run)
+    else:
+        restart_owned(run)
     surfaces = run.smoke.ok("hud_surfaces")["surfaces"]
     if any(e["s"] == s and e.get("state") not in {None, "detached"} for e in surfaces):
         raise ScenarioFailed("the restarted HUD holds no portal until republished", {"surfaces": surfaces})
@@ -4578,19 +4665,12 @@ def reply_push_latency_payload(
     return payload, "reply-latency-push: " + " | ".join(parts)
 
 
-def scenario_reply_latency_push(run: Run) -> None:
-    """hud-ywji8.8 Tier L: real stdio adapter + reply_hook.py latency vs OS input."""
-    portal, zone = "portal:g-push", "zone:notification-area"
+@contextmanager
+def stdio_adapter(run: Run, label: str):
+    """One real Linux adapter with an isolated pairing, hook socket and session record."""
     adapter_script = REPO / ".claude/skills/user-test/scripts/hud_mcp_stdio.py"
-    portal_hook = REPO / ".claude/skills/hud-projection/scripts/portal_hook.py"
-    reply_hook = REPO / ".claude/skills/hud-projection/scripts/reply_hook.py"
-    prompt_id = "e53cb2ed-891a-4c88-9a7b-c64a41f06cf2"
-    portal_push_ms: list[float] = []
-    card_push_ms: list[float] = []
-    hook_empty_ms: list[float] = []
-    hook_pending_ms: list[float] = []
-
-    with tempfile.TemporaryDirectory(prefix="hud-push-", dir="/tmp") as tmp:
+    # Keep AF_UNIX hook paths short even with a long inherited TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="hud-stdio-", dir="/tmp") as tmp:
         root = Path(tmp)
         home = root / "h"
         xdg = root / "r"
@@ -4598,8 +4678,8 @@ def scenario_reply_latency_push(run: Run) -> None:
         cfg.mkdir(mode=0o700, parents=True)
         xdg.mkdir(mode=0o700, parents=True)
         psk_path = cfg / "127.0.0.1.psk"
-        psk_path.write_text(run.psk, encoding="utf-8")
-        psk_path.chmod(0o600)
+        with os.fdopen(os.open(psk_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            stream.write(run.psk)
         ep_path = cfg / "127.0.0.1.endpoint.json"
         ep_path.write_text(json.dumps({
             "schema": 2,
@@ -4609,7 +4689,7 @@ def scenario_reply_latency_push(run: Run) -> None:
         }), encoding="utf-8")
         ep_path.chmod(0o600)
         env = {
-            **os.environ,
+            "PATH": os.environ["PATH"], "CLAUDE_PROJECT_DIR": label,
             "HOME": str(home),
             "XDG_RUNTIME_DIR": str(xdg),
             "HUD_HOST": f"127.0.0.1:{run.port}",
@@ -4634,11 +4714,13 @@ def scenario_reply_latency_push(run: Run) -> None:
             proc.stdin.flush()
             if notify:
                 return None
+            if not select.select([proc.stdout], [], [], 15)[0]:
+                raise ScenarioFailed(f"adapter timeout during {method}", {})
             line = proc.stdout.readline()
             if not line:
                 raise ScenarioFailed(f"adapter EOF during {method}", {})
             reply = json.loads(line)
-            if "error" in reply:
+            if reply.get("id") != req_seq or "error" in reply:
                 raise ScenarioFailed(f"adapter RPC error on {method}", reply)
             return reply
 
@@ -4650,6 +4732,40 @@ def scenario_reply_latency_push(run: Run) -> None:
                 raise ScenarioFailed(f"tool {name} returned isError", res)
             return json.loads(res["content"][0]["text"])
 
+        try:
+            send_rpc("initialize", {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": label, "version": "1"},
+            })
+            send_rpc("notifications/initialized", notify=True)
+            yield proc, tool_ok, env
+        finally:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            if proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr and not proc.stderr.closed:
+                proc.stderr.close()
+
+
+def scenario_reply_latency_push(run: Run) -> None:
+    """hud-ywji8.8 Tier L: real stdio adapter + reply_hook.py latency vs OS input."""
+    portal, zone = "portal:g-push", "zone:notification-area"
+    portal_hook = REPO / ".claude/skills/hud-projection/scripts/portal_hook.py"
+    reply_hook = REPO / ".claude/skills/hud-projection/scripts/reply_hook.py"
+    prompt_id = "e53cb2ed-891a-4c88-9a7b-c64a41f06cf2"
+    portal_push_ms: list[float] = []
+    card_push_ms: list[float] = []
+    hook_empty_ms: list[float] = []
+    hook_pending_ms: list[float] = []
+
+    with stdio_adapter(run, "gesture-push") as (_, tool_ok, env):
         def send_hook(event_name: str, **extra: object) -> None:
             payload = {"hook_event_name": event_name, "session_id": "g-push", "prompt_id": prompt_id, **extra}
             res = subprocess.run(
@@ -4679,148 +4795,129 @@ def scenario_reply_latency_push(run: Run) -> None:
                 time.sleep(0.01)
             raise ScenarioFailed(f"{label} reply_hook timed out", {})
 
-        try:
-            send_rpc("initialize", {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "gesture-push", "version": "1"},
-            })
-            send_rpc("notifications/initialized", notify=True)
-            tool_ok("hud_publish", {"surface": portal, "content": "ready", "expects_reply": True, "ttl_ms": 0})
-            run.expect(f"{portal} drawn", on(portal, lambda p: p["output"]["at_tail"]))
-            run.settle()
-            send_hook("UserPromptSubmit")
-            time.sleep(0.05)
+        tool_ok("hud_publish", {"surface": portal, "content": "ready", "expects_reply": True, "ttl_ms": 0})
+        run.expect(f"{portal} drawn", on(portal, lambda p: p["output"]["at_tail"]))
+        run.settle()
+        send_hook("UserPromptSubmit")
+        time.sleep(0.05)
 
-            empty, ems = call_reply_hook()
-            if empty is not None:
-                raise ScenarioFailed("empty batch returned unexpected context", empty)
+        empty, ems = call_reply_hook()
+        if empty is not None:
+            raise ScenarioFailed("empty batch returned unexpected context", empty)
+        hook_empty_ms.append(ems)
+
+        # Path A: portal typed replies (N = 10)
+        run.click(f"{portal}/composer")
+        run.expect("push composer focused", on(portal, lambda p: p["focus"] == "composer"))
+        for i in range(10):
+            text = f"push-reply-{i:02d}"
+            run.type(text)
+            run.expect(f"push echo {i}", on(portal, lambda p, n=len(text): p["input"]["draft_chars"] == n))
+            t0 = time.monotonic()
+            run.inj.key("Return")
+            got, t1, hms = wait_push(t0 + SETTLE_S, f"portal_push {i}")
+            expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {text}"
+            if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
+                raise ScenarioFailed(f"portal_push {i} payload mismatch", {"expected": expected, "got": got})
+            hook_pending_ms.append(hms)
+            dup, ems = call_reply_hook()
+            if dup is not None:
+                raise ScenarioFailed(f"portal_push {i} delivered twice", dup)
             hook_empty_ms.append(ems)
+            ms = (t1 - t0) * 1000.0
+            if not (0.0 < ms < SETTLE_S * 1000.0):
+                raise ScenarioFailed(f"portal_push {i} latency bounds", {"ms": ms})
+            portal_push_ms.append(ms)
 
-            # Path A: portal typed replies (N = 10)
-            run.click(f"{portal}/composer")
-            run.expect("push composer focused", on(portal, lambda p: p["focus"] == "composer"))
-            for i in range(10):
-                text = f"push-reply-{i:02d}"
-                run.type(text)
-                run.expect(f"push echo {i}", on(portal, lambda p, n=len(text): p["input"]["draft_chars"] == n))
-                t0 = time.monotonic()
-                run.inj.key("Return")
-                got, t1, hms = wait_push(t0 + SETTLE_S, f"portal_push {i}")
-                expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {text}"
-                if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
-                    raise ScenarioFailed(f"portal_push {i} payload mismatch", {"expected": expected, "got": got})
-                hook_pending_ms.append(hms)
-                dup, ems = call_reply_hook()
-                if dup is not None:
-                    raise ScenarioFailed(f"portal_push {i} delivered twice", dup)
-                hook_empty_ms.append(ems)
-                ms = (t1 - t0) * 1000.0
-                if not (0.0 < ms < SETTLE_S * 1000.0):
-                    raise ScenarioFailed(f"portal_push {i} latency bounds", {"ms": ms})
-                portal_push_ms.append(ms)
-
-            # Path B: card presses (N = 5)
-            for i in range(5):
-                run.glide(1, 1)
-                key, cb = f"push-card-{i:02d}", f"push-pick-{i:02d}"
-                tool_ok("hud_publish", {
-                    "surface": zone, "key": key, "ttl_ms": 0,
-                    "content": {"body": f"Push card {i}", "actions": [{"label": "Pick", "callback_id": cb}]},
-                })
-                run.expect(
-                    f"push card {key} drawn and unguarded",
-                    lambda st, k=key: bool(
-                        (card := notification_entry(st, k))
-                        and card.get("state") != "exiting"
-                        and not card.get("guarded")
-                    ),
-                )
-                run.settle()
-                run.point(f"{zone}/{key}/0")
-                run.expect(f"hand over {key}/0", lambda st: st.get("cursor") == "hand")
-                t0 = time.monotonic()
-                run.inj.click()
-                got, t1, hms = wait_push(t0 + SETTLE_S, f"card_push {i}")
-                expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={key} action={cb}: (pressed)"
-                if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
-                    raise ScenarioFailed(f"card_push {i} payload mismatch", {"expected": expected, "got": got})
-                hook_pending_ms.append(hms)
-                dup, ems = call_reply_hook()
-                if dup is not None:
-                    raise ScenarioFailed(f"card_push {i} delivered twice", dup)
-                hook_empty_ms.append(ems)
-                run.expect(f"push card {key} exited", lambda st, k=key: notification_entry(st, k) is None)
-                ms = (t1 - t0) * 1000.0
-                if not (0.0 < ms < SETTLE_S * 1000.0):
-                    raise ScenarioFailed(f"card_push {i} latency bounds", {"ms": ms})
-                card_push_ms.append(ms)
-
-            # Option B human X dismiss check
+        # Path B: card presses (N = 5)
+        for i in range(5):
             run.glide(1, 1)
-            dkey = "push-dismiss"
+            key, cb = f"push-card-{i:02d}", f"push-pick-{i:02d}"
             tool_ok("hud_publish", {
-                "surface": zone, "key": dkey, "ttl_ms": 0,
-                "content": {"body": "Dismiss check", "actions": [{"label": "Ok", "callback_id": "ok"}]},
+                "surface": zone, "key": key, "ttl_ms": 0,
+                "content": {"body": f"Push card {i}", "actions": [{"label": "Pick", "callback_id": cb}]},
             })
             run.expect(
-                "dismiss card drawn and unguarded",
-                lambda st: bool(
-                    (card := notification_entry(st, dkey))
+                f"push card {key} drawn and unguarded",
+                lambda st, k=key: bool(
+                    (card := notification_entry(st, k))
                     and card.get("state") != "exiting"
                     and not card.get("guarded")
                 ),
             )
             run.settle()
-            run.click(f"{zone}/{dkey}/close")
-            got, _, hms = wait_push(time.monotonic() + SETTLE_S, "card_dismiss")
-            expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={dkey}: (dismissed)"
+            run.point(f"{zone}/{key}/0")
+            run.expect(f"hand over {key}/0", lambda st: st.get("cursor") == "hand")
+            t0 = time.monotonic()
+            run.inj.click()
+            got, t1, hms = wait_push(t0 + SETTLE_S, f"card_push {i}")
+            expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={key} action={cb}: (pressed)"
             if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
-                raise ScenarioFailed("card_dismiss payload mismatch", {"expected": expected, "got": got})
+                raise ScenarioFailed(f"card_push {i} payload mismatch", {"expected": expected, "got": got})
             hook_pending_ms.append(hms)
-            run.expect("dismiss card exited", lambda st: notification_entry(st, dkey) is None)
+            dup, ems = call_reply_hook()
+            if dup is not None:
+                raise ScenarioFailed(f"card_push {i} delivered twice", dup)
+            hook_empty_ms.append(ems)
+            run.expect(f"push card {key} exited", lambda st, k=key: notification_entry(st, k) is None)
+            ms = (t1 - t0) * 1000.0
+            if not (0.0 < ms < SETTLE_S * 1000.0):
+                raise ScenarioFailed(f"card_push {i} latency bounds", {"ms": ms})
+            card_push_ms.append(ms)
 
-            # Subagent refusal + main delivery check
-            run.click(f"{portal}/composer")
-            run.expect("composer refocused", on(portal, lambda p: p["focus"] == "composer"))
-            guard = "subagent-guard"
-            run.type(guard)
-            run.expect("guard echo", on(portal, lambda p: p["input"]["draft_chars"] == len(guard)))
-            run.inj.key("Return")
-            time.sleep(0.05)
-            sub_got, _ = call_reply_hook(b'{"agent_id":"sub-1","tool_calls":[]}')
-            if sub_got is not None:
-                raise ScenarioFailed("subagent PostToolBatch received owner reply", sub_got)
-            got, _, hms = wait_push(time.monotonic() + SETTLE_S, "subagent_guard_main")
-            expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {guard}"
-            if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
-                raise ScenarioFailed("subagent guard main delivery mismatch", {"expected": expected, "got": got})
-            hook_pending_ms.append(hms)
+        # Option B human X dismiss check
+        run.glide(1, 1)
+        dkey = "push-dismiss"
+        tool_ok("hud_publish", {
+            "surface": zone, "key": dkey, "ttl_ms": 0,
+            "content": {"body": "Dismiss check", "actions": [{"label": "Ok", "callback_id": "ok"}]},
+        })
+        run.expect(
+            "dismiss card drawn and unguarded",
+            lambda st: bool(
+                (card := notification_entry(st, dkey))
+                and card.get("state") != "exiting"
+                and not card.get("guarded")
+            ),
+        )
+        run.settle()
+        run.click(f"{zone}/{dkey}/close")
+        got, _, hms = wait_push(time.monotonic() + SETTLE_S, "card_dismiss")
+        expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={dkey}: (dismissed)"
+        if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
+            raise ScenarioFailed("card_dismiss payload mismatch", {"expected": expected, "got": got})
+        hook_pending_ms.append(hms)
+        run.expect("dismiss card exited", lambda st: notification_entry(st, dkey) is None)
 
-            # Confirm adapter ACK left zero unacked input in hud_input
-            leftover = tool_ok("hud_input", {"wait_ms": 0})
-            if leftover.get("items"):
-                raise ScenarioFailed("adapter left unacked input after hook delivery", leftover)
+        # Subagent refusal + main delivery check
+        run.click(f"{portal}/composer")
+        run.expect("composer refocused", on(portal, lambda p: p["focus"] == "composer"))
+        guard = "subagent-guard"
+        run.type(guard)
+        run.expect("guard echo", on(portal, lambda p: p["input"]["draft_chars"] == len(guard)))
+        run.inj.key("Return")
+        time.sleep(0.05)
+        sub_got, _ = call_reply_hook(b'{"agent_id":"sub-1","tool_calls":[]}')
+        if sub_got is not None:
+            raise ScenarioFailed("subagent PostToolBatch received owner reply", sub_got)
+        got, _, hms = wait_push(time.monotonic() + SETTLE_S, "subagent_guard_main")
+        expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {guard}"
+        if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
+            raise ScenarioFailed("subagent guard main delivery mismatch", {"expected": expected, "got": got})
+        hook_pending_ms.append(hms)
 
-            send_hook("Stop", last_assistant_message=None)
-            payload, summary = reply_push_latency_payload(
-                run.injector, portal_push_ms, card_push_ms, hook_empty_ms, hook_pending_ms,
-            )
-            print(summary, flush=True)
-            run.timeline.append({"t": round(time.monotonic(), 3), "step": "reply-latency-push", "reply_latency_push": payload})
-            (run.out / "reply-latency-push.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
-        finally:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            if proc.stdout and not proc.stdout.closed:
-                proc.stdout.close()
-            if proc.stderr and not proc.stderr.closed:
-                proc.stderr.close()
+        # Confirm adapter ACK left zero unacked input in hud_input
+        leftover = tool_ok("hud_input", {"wait_ms": 0})
+        if leftover.get("items"):
+            raise ScenarioFailed("adapter left unacked input after hook delivery", leftover)
+
+        send_hook("Stop", last_assistant_message=None)
+        payload, summary = reply_push_latency_payload(
+            run.injector, portal_push_ms, card_push_ms, hook_empty_ms, hook_pending_ms,
+        )
+        print(summary, flush=True)
+        run.timeline.append({"t": round(time.monotonic(), 3), "step": "reply-latency-push", "reply_latency_push": payload})
+        (run.out / "reply-latency-push.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
 
 
 # Windows only: they need Win32 foreground/edit-control access or global hotkeys.
