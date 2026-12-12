@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tze_hud_scene::dock::{DockBlockedReason, DockReportedState};
 use tze_hud_scene::scope::SessionLabel;
 use tze_hud_scene::{Clock, SystemClock};
 
@@ -44,6 +45,8 @@ pub struct ScopePresence {
     pub state: &'static str,
     pub reason: Option<&'static str>,
     pub since_ms: u64,
+    #[serde(skip)]
+    pub(crate) progress: Option<[u16; 2]>,
 }
 
 impl Scope {
@@ -72,14 +75,6 @@ impl Scope {
     /// Shared wall-clock timestamp (ms) of this scope's last MCP call.
     pub fn last_call_ms_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.last_call_ms)
-    }
-
-    /// Current reported session state while the scope is live.
-    pub(crate) fn current_presence(&self) -> Option<ScopePresence> {
-        if self.is_released() {
-            return None;
-        }
-        *self.presence.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -153,37 +148,55 @@ impl Scopes {
         &self,
         scope: &Scope,
         params: &serde_json::Value,
-    ) -> Option<ScopePresence> {
-        if scope.parent.is_some() {
+    ) -> Option<(ScopePresence, Option<DockReportedState>)> {
+        if scope.parent.is_some() || scope.is_released() {
             return None;
         }
-        let (state, reason) = match (
-            params.get("state").and_then(serde_json::Value::as_str),
-            params.get("reason"),
-        ) {
-            (Some("working"), None) => ("working", None),
-            (Some("done"), None) => ("done", None),
-            (Some("blocked"), Some(reason)) => match reason.as_str() {
-                Some("question") => ("blocked", Some("question")),
-                Some("permission") => ("blocked", Some("permission")),
-                Some("input") => ("blocked", Some("input")),
+        let reported = match (params.get("state")?.as_str()?, params.get("reason")) {
+            ("working", None) => DockReportedState::Working,
+            ("done", None) => DockReportedState::Done,
+            ("blocked", Some(reason)) => DockReportedState::Blocked(match reason.as_str()? {
+                "question" => DockBlockedReason::Question,
+                "permission" => DockBlockedReason::Permission,
+                "input" => DockBlockedReason::Input,
                 _ => return None,
-            },
+            }),
             _ => return None,
         };
+        let progress = match params.get("progress") {
+            None => None,
+            Some(value) => {
+                let [done, total] = <[u16; 2] as serde::Deserialize>::deserialize(value).ok()?;
+                if total == 0 || done > total {
+                    return None;
+                }
+                Some([done, total])
+            }
+        };
+        let state = reported.as_str();
+        let reason = match reported {
+            DockReportedState::Blocked(reason) => Some(reason.as_str()),
+            _ => None,
+        };
         let mut current = scope.presence.lock().unwrap_or_else(|p| p.into_inner());
-        if !scope.is_released()
-            && !current.is_some_and(|presence| presence.state == state && presence.reason == reason)
+        if let Some(previous) = current.as_mut()
+            && previous.state == state
+            && previous.reason == reason
         {
-            let next = ScopePresence {
-                state,
-                reason,
-                since_ms: self.clock.now_millis(),
-            };
-            *current = Some(next);
-            return Some(next);
+            if previous.progress == progress {
+                return None;
+            }
+            previous.progress = progress;
+            return Some((*previous, None));
         }
-        None
+        let next = ScopePresence {
+            state,
+            reason,
+            since_ms: self.clock.now_millis(),
+            progress,
+        };
+        *current = Some(next);
+        Some((next, Some(reported)))
     }
 
     /// Open an ordinary scope with a sanitized, de-duplicated label.
@@ -454,9 +467,11 @@ mod tests {
         let (sibling_client, _) = scopes
             .open_with_parent("claude", None, Some(&scope.id), |_| true)
             .unwrap();
-        let working = serde_json::json!({"state": "working"});
+        let working = serde_json::json!({"state": "working", "progress": [1,2]});
         for absent in [
             serde_json::json!({"state": "unknown"}),
+            serde_json::json!({"state": "working", "progress": [2,1]}),
+            serde_json::json!({"state": "working", "progress": [0,1,"raw"]}),
             serde_json::json!({"state": "blocked"}),
             serde_json::json!({"state": "done", "reason": "permission"}),
         ] {
@@ -471,19 +486,12 @@ mod tests {
         scopes.touch("claude", &scope.id).unwrap();
         scopes.report_presence(&scope, &working);
         let rows = scopes.list();
-        let report = rows
-            .iter()
-            .find(|row| row.namespace == scope.namespace)
-            .unwrap();
+        let report = rows.iter().find(|row| row.presence.is_some()).unwrap();
         assert_eq!(report.last_call_ms, 150);
         assert_eq!(report.presence.unwrap().since_ms, 125);
-        assert!(
-            rows.iter()
-                .find(|row| row.namespace == sibling_client.namespace)
-                .unwrap()
-                .presence
-                .is_none()
-        );
+        assert_eq!(report.namespace, scope.namespace);
+        assert_eq!(report.presence.unwrap().progress, Some([1, 2]));
+        assert!(sibling_client.presence.lock().unwrap().is_none());
         assert_eq!(scopes.close("claude", &scope.id).len(), 2);
         assert!(scopes.list().is_empty());
     }

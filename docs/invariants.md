@@ -354,6 +354,12 @@ removed, updates keep landing, and rows return with room. Caption-only roster ro
 rule: excess sessions summarize in the last fitting slot (`+N sessions · k waiting`) and
 `/admin/status` `dock.roster` lists undrawn rows without removing any scope or publication.
 
+Optional plan counts belong to one primary session. They precede the roster label
+so long names can ellipsize. Counts survive folding, overflow and status changes.
+Count-only updates preserve the mark, its age and its expiry deadline, including
+an already expired done mark. An empty snapshot, /clear or scope release removes
+the counts. Siblings never supply them.
+
 **Anchor:** [`significant_degradation_preserves_hidden_tiles_and_opaques_visible_tiles`](../crates/tze_hud_compositor/src/renderer/tile_render.rs)
 
 ## 7. Agent-facing caps bound retained work

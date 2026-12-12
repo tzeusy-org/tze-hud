@@ -132,6 +132,15 @@ def test_clear_replaces_only_the_owned_portal():
     assert (clear.method, clear.params["surface"]) == ("hud_clear", "portal:fixture")
     assert publish.params["surface"] == "portal:next-session"
     assert state.state == ("working", None)
+    update = tool(kind="PostToolUse", name="TodoWrite", prompt=NEXT, session="next-session", progress=[2, 3])
+    state.event(update)
+    assert drain(state)[0].params["progress"] == [2, 3]
+    state.event({**update, "session": "other", "progress": [1, 3]})
+    state.event({"event": "SessionEnd", "session": "other", "clear": False})
+    state.event(update)
+    assert not drain(state) and state.progress == [2, 3]
+    state.event({"event": "SessionEnd", "session": "next-session", "clear": False})
+    assert state.progress is None
 
 
 def test_overflow_keeps_stop_and_bounds_pending_deliveries():

@@ -13383,7 +13383,10 @@ mod tests {
             let body = format!(
                 r#"{{"jsonrpc":"2.0","method":"notifications/tze/session_state","params":{params}}}"#
             );
-            send_http("POST", body, Some(sid.to_owned()))
+            let response = send_http("POST", body, Some(sid.to_owned()));
+            async move {
+                assert!(response.await.starts_with("HTTP/1.1 200 "));
+            }
         };
 
         let sid_a = init("alpha").await;
@@ -13391,11 +13394,7 @@ mod tests {
         assert!(!harness.scene().dock_roster_view().unwrap().expanded);
 
         // R10.11 S1 + S5: working sets Working mark, keeps collapsed, duplicate sends schedule no frame.
-        assert!(
-            notify_state(&sid_a, r#"{"state":"working"}"#)
-                .await
-                .starts_with("HTTP/1.1 200 ")
-        );
+        notify_state(&sid_a, r#"{"state":"working"}"#).await;
         assert_eq!(
             harness.scene().dock_roster_view().unwrap().rows[0].mark,
             Some(DockRowMark::Working)
@@ -13405,23 +13404,30 @@ mod tests {
         let version_before = harness.scene().version;
         let wake = harness.app.state.wake.clone();
         let comp_before = wake.compositor().checkpoint();
-        assert!(
-            notify_state(&sid_a, r#"{"state":"working"}"#)
-                .await
-                .starts_with("HTTP/1.1 200 ")
-        );
+        notify_state(&sid_a, r#"{"state":"working"}"#).await;
         assert_eq!(harness.scene().version, version_before);
         assert_eq!(wake.compositor().checkpoint(), comp_before);
 
+        let before = harness.scene().dock_roster_view().unwrap().rows[0].reported;
+        for done in [1, 2] {
+            clock.advance(1);
+            notify_state(
+                &sid_a,
+                &format!(r#"{{"state":"working","progress":[{done},3]}}"#),
+            )
+            .await;
+            let row = &harness.scene().dock_roster_view().unwrap().rows[0];
+            assert_eq!(row.caption().unwrap(), format!("{done}/3 alpha"));
+            assert_eq!(row.reported, before);
+        }
+        assert_ne!(wake.compositor().checkpoint(), comp_before);
+
         // R10.11 S1: caption-only row turning blocked expands collapsed roster immediately.
-        assert!(
-            notify_state(&sid_a, r#"{"state":"blocked","reason":"permission"}"#)
-                .await
-                .starts_with("HTTP/1.1 200 ")
-        );
+        notify_state(&sid_a, r#"{"state":"blocked","reason":"permission"}"#).await;
         {
             let scene = harness.scene();
             let view = scene.dock_roster_view().unwrap();
+            assert_eq!(view.rows[0].progress, None);
             assert!(view.expanded, "blocked caption-only row must expand roster");
             assert_eq!(
                 view.rows[0].mark,
@@ -13452,17 +13458,11 @@ mod tests {
         );
 
         // R10.11 S2: done schedules one 10-minute wake; stays at 599,999 ms and clears at 600,000 ms.
-        assert!(
-            notify_state(&sid_a, r#"{"state":"done"}"#)
-                .await
-                .starts_with("HTTP/1.1 200 ")
-        );
+        notify_state(&sid_a, r#"{"state":"done","progress":[3,3]}"#).await;
         {
             let scene = harness.scene();
-            assert_eq!(
-                scene.dock_roster_view().unwrap().rows[0].mark,
-                Some(DockRowMark::Done)
-            );
+            let row = &scene.dock_roster_view().unwrap().rows[0];
+            assert_eq!(row.mark, Some(DockRowMark::Done));
             assert_eq!(
                 scene.next_dock_roster_done_due_us(),
                 Some(scene.now_monotonic_us() + ROSTER_DONE_EXPIRY_US)
@@ -13476,6 +13476,11 @@ mod tests {
         );
         clock.advance(1);
         harness.tick();
+        assert_eq!(
+            harness.scene().dock_roster_view().unwrap().rows[0].progress,
+            Some([3, 3])
+        );
+        notify_state(&sid_a, r#"{"state":"done"}"#).await;
         {
             let scene = harness.scene();
             assert_eq!(scene.dock_roster_view().unwrap().rows[0].mark, None);
@@ -13483,11 +13488,7 @@ mod tests {
         }
 
         // R10.11 S4: DELETE ends scope; fresh re-init starts with no reported mark.
-        assert!(
-            notify_state(&sid_a, r#"{"state":"working"}"#)
-                .await
-                .starts_with("HTTP/1.1 200 ")
-        );
+        notify_state(&sid_a, r#"{"state":"working","progress":[0,1]}"#).await;
         assert!(
             send_http("DELETE", String::new(), Some(sid_a))
                 .await
@@ -13495,9 +13496,7 @@ mod tests {
         );
         let _sid_a2 = init("alpha").await;
         harness.tick();
-        assert_eq!(
-            harness.scene().dock_roster_view().unwrap().rows[0].mark,
-            None
-        );
+        let row = &harness.scene().dock_roster_view().unwrap().rows[0];
+        assert_eq!((row.mark, row.progress), (None, None));
     }
 }

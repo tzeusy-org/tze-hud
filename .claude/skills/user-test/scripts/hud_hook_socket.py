@@ -42,29 +42,30 @@ def valid_event(event):
     fields = event.keys()
     if kind in {"SessionStart", "SessionEnd"}:
         return fields == base | {"clear"} and type(event.get("clear")) is bool
-    actor = "agent" in fields
-    if actor and not matches(DIGEST, event["agent"]):
-        return False
+    if "agent" in fields:
+        if (kind not in TOOL_EVENTS and kind != "Notification") or not matches(DIGEST, event["agent"]):
+            return False
+        base.add("agent")
+    if kind != "Notification" or "prompt" in fields:
+        if not matches(PROMPT_ID, event.get("prompt")):
+            return False
+        base.add("prompt")
     if kind == "Notification":
         notice = event.get("notice")
-        expected = base | {"notice"} | ({"agent"} if actor else set())
-        if "prompt" in fields:
-            expected.add("prompt")
-            if not matches(PROMPT_ID, event["prompt"]):
-                return False
-        return isinstance(notice, str) and notice in NOTICES and fields == expected
-    if not matches(PROMPT_ID, event.get("prompt")):
-        return False
-    base.add("prompt")
+        return isinstance(notice, str) and notice in NOTICES and fields == base | {"notice"}
     if kind == "UserPromptSubmit":
         return fields == base
     if kind in TOOL_EVENTS:
         tool = event.get("tool")
-        expected = base | {"tool", "key"} | ({"agent"} if actor else set())
-        return (
-            fields == expected and isinstance(tool, str) and tool in TOOL_LABELS
-            and matches(TOOL_KEY, event.get("key"))
-        )
+        if "progress" in fields:
+            counts = event["progress"]
+            if ("agent" in fields or kind != "PostToolUse" or tool != "TodoWrite"
+                    or not isinstance(counts, list) or len(counts) != 2
+                    or any(type(n) is not int for n in counts) or not 0 <= counts[0] <= counts[1] <= 65535):
+                return False
+            base.add("progress")
+        return (fields == base | {"tool", "key"} and isinstance(tool, str)
+                and tool in TOOL_LABELS and matches(TOOL_KEY, event.get("key")))
     if kind == "Stop" and fields == base | {"content"}:
         content = event["content"]
         return content is None or (

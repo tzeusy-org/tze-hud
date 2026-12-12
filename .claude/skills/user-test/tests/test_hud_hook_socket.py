@@ -187,6 +187,11 @@ def test_sender_drops_unavailable_packets_silently(runtime, failure):
 @pytest.mark.parametrize("packet", [
     b"{", b"\xff", b'{"event":[],"session":"fixture"}',
     json.dumps({**TOOL, "tool_input": "unexpected"}).encode(),
+    json.dumps({**TOOL, "progress": [0, 2]}).encode(),
+    json.dumps({**TOOL, "event": "PostToolUse", "tool": "TodoWrite", "progress": [True, 2]}).encode(),
+    json.dumps({**TOOL, "event": "PostToolUse", "tool": "TodoWrite", "progress": [3, 2]}).encode(),
+    json.dumps({**TOOL, "event": "PostToolUse", "tool": "TodoWrite",
+                "agent": "a" * 64, "progress": [1, 2]}).encode(),
     b" " * (hooks.MAX_PACKET + 1),
 ])
 def test_rejects_invalid_packet(packet):
