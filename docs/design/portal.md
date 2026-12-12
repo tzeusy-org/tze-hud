@@ -37,10 +37,15 @@ the conversation or activate the window.
 
 ## Size and density
 
-Drag the bottom-right grip to resize around the center of the browser preview.
+Drag the header between the conversation selector and **Aa** to move the
+portal within the preview. Tab to the handle and use the arrow keys to move
+12 px or Shift+arrow for 1 px. The header buttons keep their normal actions.
+Drag the bottom-right grip to resize. The top-left corner stays fixed, so
+growth stops at the right and bottom edges. Move the portal up or left to
+make more room. The size sliders use the same anchor.
 Open **Aa** to change width and height independently with sliders or arrow
 keys. **Fill window** temporarily expands the portal. **Restore size** returns
-to the previous dimensions. **Reset** restores all preview defaults.
+to the previous position and dimensions. **Reset** restores all preview defaults.
 
 Start with **Compact spacing** to reduce the distance between lines and turns
 while keeping 16 px text. The 13–22 px text slider also scales code and the

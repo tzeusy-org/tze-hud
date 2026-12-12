@@ -119,9 +119,44 @@
     .agent {
       color: var(--accent);
     }
-    #appearance {
-      margin-left: auto;
+    main.placed:not(.full) {
+      position: fixed;
+      left: var(--left);
+      top: var(--top);
     }
+    main:not(.full) header {
+      cursor: grab;
+      user-select: none;
+      touch-action: none;
+    }
+    main:not(.full) header:active {
+      cursor: grabbing;
+    }
+    #move {
+      flex: 1 0 30px;
+      display: grid;
+      place-items: center;
+      min-height: 32px;
+      color: var(--dim);
+      border-radius: 6px;
+    }
+    #move:focus-visible {
+      outline: 2px solid var(--accent);
+    }
+    #move:hover {
+      color: var(--accent);
+    }
+    .full #move {
+      visibility: hidden;
+    }
+    #move svg {
+      width: 28px;
+      height: 12px;
+    }
+    #count {
+      white-space: nowrap;
+    }
+
     small,
     time,
     .tools,
@@ -584,8 +619,19 @@
           title="Switch conversation (Ctrl+K)"
         ></button>
       </h1>
-      <span id="count"></span
-      ><button
+      <span id="count"></span>
+      <div
+        id="move"
+        role="group"
+        aria-label="Move portal with arrow keys"
+        tabindex="0"
+        title="Drag to move or use arrow keys"
+      >
+        <svg viewBox="0 0 28 12" aria-hidden="true">
+          <path d="M2 4h24M2 8h24" />
+        </svg>
+      </div>
+      <button
         id="appearance"
         title="Text and size"
         aria-label="Text and size"
@@ -1088,6 +1134,7 @@
       delete context.dataset.ids;
       t.unread = false;
       main.classList.remove("folded");
+      keepInView();
       header();
       $("messages").replaceChildren();
       if (!t.history.length)
@@ -1244,9 +1291,30 @@
 
     // Portal dimensions and type are viewer preferences shared across sessions.
     const axes = ["width", "height"];
+    function place(x, y) {
+      const box = main.getBoundingClientRect();
+      main.style.setProperty(
+        "--left",
+        Math.max(0, Math.min(x, innerWidth - box.width)) + "px",
+      );
+      main.style.setProperty(
+        "--top",
+        Math.max(0, Math.min(y, innerHeight - box.height)) + "px",
+      );
+      main.classList.add("placed");
+    }
+    function keepInView() {
+      if (!main.classList.contains("placed") || main.classList.contains("full"))
+        return;
+      const { left, top } = main.getBoundingClientRect();
+      place(left, top);
+    }
     function syncSettings() {
+      const { left, top } = main.getBoundingClientRect();
       for (const axis of axes) {
-        const limit = axis === "width" ? innerWidth : innerHeight;
+        const limit = Math.floor(
+          axis === "width" ? innerWidth - left : innerHeight - top,
+        );
         $(axis).max = limit;
         $(axis).min = Math.min(limit, axis === "width" ? 320 : 420);
         $(axis).value = axis === "width" ? main.offsetWidth : main.offsetHeight;
@@ -1291,40 +1359,81 @@
     $("settings").onclose = () => input.focus({ preventScroll: true });
     for (const key of [...axes, "type"]) {
       $(key).oninput = () =>
-        reflow(() => main.style.setProperty("--" + key, $(key).value + "px"));
+        reflow(() => {
+          if (key !== "type") {
+            const { left, top } = main.getBoundingClientRect();
+            place(left, top);
+          }
+          main.style.setProperty("--" + key, $(key).value + "px");
+        });
     }
     $("compact").onchange = () =>
       reflow(() => main.classList.toggle("compact", $("compact").checked));
-    $("fit").onclick = () => reflow(() => main.classList.toggle("full"));
+    $("fit").onclick = () =>
+      reflow(() => {
+        main.classList.toggle("full");
+        keepInView();
+      });
     $("reset").onclick = () =>
       reflow(() => {
-        main.classList.remove("full", "compact");
+        main.classList.remove("full", "compact", "placed");
+        main.style.removeProperty("--left");
+        main.style.removeProperty("--top");
         for (const key of [...axes, "type"])
           main.style.removeProperty("--" + key);
       });
-    const grip = $("grip");
-    grip.onpointerdown = (e) => {
-      if (e.button !== 0 || !e.isPrimary) return;
+    const bar = main.querySelector("header");
+    $("move").onkeydown = (e) => {
+      const step = e.shiftKey ? 1 : 12;
+      const delta = {
+        ArrowLeft: [-step, 0],
+        ArrowRight: [step, 0],
+        ArrowUp: [0, -step],
+        ArrowDown: [0, step],
+      }[e.key];
+      if (!delta) return;
       e.preventDefault();
-      syncSettings();
-      const x = e.clientX,
-        y = e.clientY,
-        w = main.offsetWidth,
-        h = main.offsetHeight;
-      grip.setPointerCapture(e.pointerId);
-      grip.onpointermove = (move) => {
-        if (move.pointerId !== e.pointerId) return;
-        // The prototype is centered, so both edges move symmetrically.
-        $("width").value = w + 2 * (move.clientX - x);
-        $("height").value = h + 2 * (move.clientY - y);
-        reflow(() => {
-          for (const axis of axes)
-            main.style.setProperty("--" + axis, $(axis).value + "px");
-        });
-      };
+      const { left, top } = main.getBoundingClientRect();
+      place(left + delta[0], top + delta[1]);
     };
-    grip.onlostpointercapture = () => (grip.onpointermove = null);
+    for (const handle of [bar, $("grip")]) {
+      handle.onpointerdown = (e) => {
+        if (
+          e.button !== 0 ||
+          !e.isPrimary ||
+          main.classList.contains("full") ||
+          e.target.closest("button")
+        )
+          return;
+        e.preventDefault();
+        const { left, top, width, height } = main.getBoundingClientRect();
+        const { clientX, clientY, pointerId } = e;
+        syncSettings();
+        handle.setPointerCapture(pointerId);
+        handle.onpointermove = (move) => {
+          if (move.pointerId !== pointerId) return;
+          const dx = move.clientX - clientX,
+            dy = move.clientY - clientY;
+          if (handle === bar) {
+            place(left + dx, top + dy);
+            return;
+          }
+          // Pin the initial corner before changing either dimension.
+          place(left, top);
+          $("width").value = width + dx;
+          $("height").value = height + dy;
+          reflow(() => {
+            for (const axis of axes)
+              main.style.setProperty("--" + axis, $(axis).value + "px");
+          });
+        };
+      };
+      handle.onlostpointercapture = (e) => {
+        if (e.target === handle) handle.onpointermove = null;
+      };
+    }
     window.addEventListener("resize", () => {
+      keepInView();
       if (!main.classList.contains("folded")) reflow(() => {});
     });
     openThread(current);
