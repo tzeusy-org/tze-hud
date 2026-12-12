@@ -658,14 +658,20 @@
     <footer>
       <div id="notice" role="status"></div>
       <form>
-        <textarea rows="1" id="draft" aria-label="Message"></textarea>
+        <textarea
+          rows="1"
+          id="draft"
+          aria-label="Message"
+          aria-keyshortcuts="Alt+I"
+          title="Focus reply (Alt+I)"
+        ></textarea>
         <div class="row">
-          <button id="latest" hidden>Jump to latest ↓</button
+          <button id="latest" type="button" hidden>Jump to latest ↓</button
           ><small>Shift + Enter for a new line</small
           ><button id="send" type="submit">Send</button>
         </div>
       </form>
-      <div id="meta">Prototype · Simulated replies · Ctrl + K to switch</div>
+      <div id="meta">Simulated replies · Alt+I to reply · Ctrl+K to switch</div>
     </footer>
     <dialog aria-labelledby="heading">
       <div class="row">
@@ -1225,7 +1231,29 @@
       header();
     };
     document.onkeydown = (e) => {
-      if (dialog.open || $("detail").open || $("settings").open) return;
+      if (
+        dialog.open ||
+        $("detail").open ||
+        $("settings").open ||
+        e.isComposing ||
+        e.keyCode === 229
+      )
+        return;
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "i"
+      ) {
+        // The browser preview owns the page, including the background after Esc.
+        if (e.target !== document.body && !main.contains(e.target)) return;
+        e.preventDefault();
+        if (e.repeat || document.activeElement === input) return;
+        if (main.classList.contains("folded")) openThread(current);
+        else input.focus({ preventScroll: true });
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         picker();

@@ -35,6 +35,17 @@ the conversation or activate the window.
 4. Narrow the window and repeat. The author and destination should stay
    identifiable without a second pane.
 
+## Focus the reply box
+
+With the preview active, press **Alt+I** to focus the current conversation’s
+reply box from the transcript, header or any other portal control. A minimized
+conversation resumes. The draft, caret or selection and reading position stay
+in place. Pressing the shortcut again leaves the selection alone. Close any
+open dialog first. The shortcut does nothing during IME composition.
+
+Keep this shortcut local to the focused portal in the native design. The
+existing global answer hotkey can select a different waiting session or card.
+
 ## Size and density
 
 Drag the header between the conversation selector and **Aa** to move the
