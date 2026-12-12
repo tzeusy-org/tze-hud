@@ -462,13 +462,6 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   it draws at admission. Delayed notifications use the notification zone's
   display for this estimate because their placement is decided at presentation.
 
-For example, publish a notification whose button arrives at `hud_input` as
-`{"action":"approve","s":"zone:notification-area",...}`:
-
-```json
-{"surface":"zone:notification-area","content":{"body":"Build complete","urgency":1,"actions":[{"label":"Approve","callback_id":"approve"}]},"ttl_ms":10000}
-```
-
 Notification action buttons use the runtime's shared draw/label/hit geometry
 and design tokens. Hover and press feedback is local and ephemeral (pressed
 wins over hover); it sends no `hud_input` record. Leaving the owning window,

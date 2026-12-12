@@ -102,6 +102,13 @@ and `hud_clear` have `idempotentHint:true`; publish/input make neither claim.
 **`hud_publish`** claims or updates a surface. See the
 [publishing reference](api/publish.md) for payloads, limits and replies.
 
+For example, publish a notification whose button arrives at `hud_input` as
+`{"action":"approve","s":"zone:notification-area",...}`:
+
+```json
+{"surface":"zone:notification-area","content":{"body":"Build complete","urgency":1,"actions":[{"label":"Approve","callback_id":"approve"}]},"ttl_ms":10000}
+```
+
 **`hud_hold`** `{surface*, ttl_ms*}` extends a holding, for any surface type.
 On a zone or widget, `ttl_ms` replaces the expiry with now + `ttl_ms` (not
 the original deadline), and 0 holds until `hud_clear`. A delayed publish
