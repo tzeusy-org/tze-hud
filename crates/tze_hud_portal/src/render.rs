@@ -106,7 +106,7 @@ struct ExpandedPortalGeometry {
     output_pane: Rect,
     output_content: Rect,
     divider: Rect,
-    divider_grip: Rect,
+    preview: Rect,
 }
 
 impl Renderer<'_> {
@@ -193,67 +193,37 @@ impl Renderer<'_> {
     fn geometry(&self) -> ExpandedPortalGeometry {
         let full = self.bounds();
         let header_h = self.tokens.header_height_px.max(0.0).min(full.height);
-        let divider_w = self.tokens.section_gap_px.max(1.0).min(full.width);
-        let pane_width = ((full.width - divider_w).max(0.0) * 0.5).max(0.0);
-        let body_y = header_h;
-        let body_h = (full.height - body_y).max(0.0);
-        let input_pane = Rect {
-            x: 0.0,
-            y: body_y,
-            width: pane_width,
-            height: body_h,
-        };
-        let divider = Rect {
-            x: pane_width,
-            y: body_y,
-            width: divider_w,
-            height: body_h,
-        };
-        let output_pane = Rect {
-            x: divider.x + divider.width,
-            y: body_y,
-            width: (full.width - divider.x - divider.width).max(0.0),
-            height: body_h,
-        };
-        let inset = self.tokens.content_inset_px.max(0.0);
-        let label_band_h = (self.tokens.header_font_size_px + inset).min(body_h);
-        let output_content_y = output_pane.y + label_band_h;
-        let input_content_y = input_pane.y + label_band_h;
-        let input_content = Rect {
-            x: input_pane.x + inset,
-            y: input_content_y,
-            width: (input_pane.width - inset * 2.0).max(0.0),
-            height: (input_pane.y + input_pane.height - input_content_y - inset).max(0.0),
-        };
-        let output_content = Rect {
-            x: output_pane.x + inset,
-            y: output_content_y,
-            width: (output_pane.width - inset * 2.0).max(0.0),
-            height: (output_pane.y + output_pane.height - output_content_y - inset).max(0.0),
-        };
-        let grip_w = (divider_w / 3.0).max(1.0).min(divider_w);
-        let grip_h = (header_h * 0.85).max(grip_w).min(body_h);
-        let divider_grip = Rect {
-            x: divider.x + (divider.width - grip_w) / 2.0,
-            y: divider.y + (divider.height - grip_h) / 2.0,
-            width: grip_w,
-            height: grip_h,
-        };
-
+        let body = (full.height - header_h).max(0.0);
+        let inset = self
+            .tokens
+            .content_inset_px
+            .clamp(1.0, (full.width / 4.0).max(1.0));
+        let line = self.tokens.composer_font_size_px * 1.5;
+        // Keep at least half the body available for reading. The draft wraps
+        // into the space above the hint, then the compositor scrolls it locally.
+        let input_h = (line * 4.0 + inset * 2.0).min(body / 2.0);
+        let input_pane = Rect::new(0.0, full.height - input_h, full.width, input_h);
+        let gap = self.tokens.section_gap_px.clamp(0.0, body * 0.1);
+        let divider = Rect::new(0.0, input_pane.y - gap, full.width, gap);
+        let output_pane = Rect::new(0.0, header_h, full.width, (divider.y - header_h).max(0.0));
+        let width = (full.width - inset * 2.0).max(0.0);
+        let hint_h = line.min((input_h - line - 2.0 * inset).max(0.0));
+        let input_content = Rect::new(inset, full.height - hint_h, width, hint_h);
+        let output_content = Rect::new(
+            inset,
+            header_h + inset,
+            width,
+            (output_pane.height - 2.0 * inset).max(0.0),
+        );
         ExpandedPortalGeometry {
             full,
-            header: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: full.width,
-                height: header_h,
-            },
+            header: Rect::new(0.0, 0.0, full.width, header_h),
             input_pane,
             input_content,
             output_pane,
             output_content,
             divider,
-            divider_grip,
+            preview: Rect::new(inset, header_h, width, line),
         }
     }
     fn portal_node(
@@ -280,28 +250,23 @@ impl Renderer<'_> {
 
         let mut frame_color = self.tokens.frame_background;
         frame_color.a *= self.tokens.frame_opacity.clamp(0.0, 1.0);
-        let header_background = if is_connection_degraded(state) {
+        let header_background = if state.connection_degraded {
             self.tokens.transcript_dim_background
         } else {
             frame_color
         };
-        let output_background = if is_connection_degraded(state) {
+        let output_background = if state.connection_degraded {
             self.tokens.transcript_dim_background
         } else {
             self.tokens.transcript_background
         };
-        let input_label_bounds = Rect {
-            x: geometry.input_pane.x + self.tokens.content_inset_px,
-            y: geometry.input_pane.y,
-            width: (geometry.input_pane.width - self.tokens.content_inset_px * 2.0).max(0.0),
-            height: self.tokens.header_font_size_px + self.tokens.content_inset_px,
-        };
-        let output_label_bounds = Rect {
-            x: geometry.output_pane.x + self.tokens.content_inset_px,
-            y: geometry.output_pane.y,
-            width: (geometry.output_pane.width - self.tokens.content_inset_px * 2.0).max(0.0),
-            height: self.tokens.header_font_size_px + self.tokens.content_inset_px,
-        };
+        // The preview sits on the part boundary, outside the scrolled
+        // document. It never receives link, selection or wheel hit regions.
+        let preview = context_preview(state, geometry, self.tokens.transcript_font_size_px);
+        if let (Some(_), NodeData::TextMarkdown(text)) = (&preview, &mut transcript.data) {
+            text.bounds.y += geometry.preview.height;
+            text.bounds.height -= geometry.preview.height;
+        }
         let title = state.display_name.as_deref().unwrap_or("Projected session");
         let mut header_title = match state.lifecycle_state {
             Some(lifecycle) => format!("{title} · {lifecycle:?}"),
@@ -317,7 +282,7 @@ impl Renderer<'_> {
             header_title.push_str(" · ");
             header_title.push_str(PORTAL_ACTIVITY_MARKER_LINE);
         }
-        if is_connection_degraded(state) {
+        if state.connection_degraded {
             header_title.push_str(" · ");
             header_title.push_str(PORTAL_DISCONNECT_MARKER_LINE);
         }
@@ -328,7 +293,7 @@ impl Renderer<'_> {
             geometry.full,
             EXPANDED_PORTAL_CORNER_RADIUS_PX,
         );
-        let children = vec![
+        let mut children = vec![
             Self::solid_node(
                 SceneId::new(),
                 header_background,
@@ -348,13 +313,7 @@ impl Renderer<'_> {
                 EXPANDED_PORTAL_CORNER_RADIUS_PX,
             ),
             Self::chrome_text_node(
-                "INPUT".to_string(),
-                input_label_bounds,
-                self.tokens.header_text_color,
-                self.tokens.header_font_size_px,
-            ),
-            Self::chrome_text_node(
-                portal_input_markdown(state, self.tokens.timestamp_granularity),
+                composer_line(state),
                 geometry.input_content,
                 self.tokens.composer_text_color,
                 self.tokens.composer_font_size_px,
@@ -365,26 +324,22 @@ impl Renderer<'_> {
                 geometry.output_pane,
                 EXPANDED_PORTAL_CORNER_RADIUS_PX,
             ),
-            Self::chrome_text_node(
-                "OUTPUT".to_string(),
-                output_label_bounds,
-                self.tokens.header_text_color,
-                self.tokens.header_font_size_px,
-            ),
             transcript,
             Self::solid_node(
                 SceneId::new(),
                 self.tokens.divider_color,
                 geometry.divider,
-                geometry.divider.width * 0.5,
-            ),
-            Self::solid_node(
-                SceneId::new(),
-                self.tokens.divider_grip_color,
-                geometry.divider_grip,
-                geometry.divider_grip.width * 0.5,
+                0.0,
             ),
         ];
+        if let Some(line) = preview {
+            children.push(Self::chrome_text_node(
+                line,
+                geometry.preview,
+                self.tokens.header_text_color,
+                self.tokens.composer_font_size_px,
+            ));
+        }
         root.children = children.iter().map(|node| node.id).collect();
         (root, children)
     }
@@ -412,47 +367,7 @@ impl Renderer<'_> {
             }
             ProjectedPortalPresentation::Collapsed => collapsed_markdown(state),
         };
-        let content_len = content.len();
-        let color_runs = {
-            let mut runs = stale_marker_color_runs(state, self.tokens.stale_marker_color);
-            runs.extend(lifecycle_marker_color_runs(state, self.tokens));
-            runs.extend(unread_indicator_color_runs(
-                state,
-                self.tokens.unread_indicator_color,
-            ));
-            runs.extend(unread_divider_color_runs(
-                state,
-                self.tokens.unread_divider_color,
-            ));
-            runs.extend(awaiting_reply_color_runs(
-                state,
-                self.tokens.awaiting_reply_color,
-            ));
-            runs.extend(empty_state_color_runs(state, self.tokens.empty_state_color));
-            runs.extend(connecting_color_runs(
-                state,
-                self.tokens.connecting_marker_color,
-            ));
-            runs.extend(activity_cue_color_runs(
-                state,
-                self.tokens.activity_cue_color,
-                now_wall_us,
-            ));
-            runs.extend(streaming_cursor_color_runs(
-                state,
-                self.tokens.streaming_cursor_color,
-                now_wall_us,
-                content_len,
-            ));
-            runs.extend(delivery_cue_color_runs(state, self.tokens));
-            runs.extend(timestamp_color_runs(
-                state,
-                self.tokens.timestamp_color,
-                self.tokens.timestamp_granularity,
-            ));
-            runs
-        }
-        .into_boxed_slice();
+        let color_runs = marker_runs(state, self.tokens, now_wall_us, content.len());
         Node {
             id,
             children: vec![],
@@ -483,12 +398,12 @@ fn agent_activity_active(state: &PortalView, now_wall_us: u64) -> bool {
 
 pub fn agent_activity_clear_deadline_us(state: &PortalView) -> Option<u64> {
     if state.presentation != ProjectedPortalPresentation::Expanded
-        || is_connection_degraded(state)
+        || state.connection_degraded
         || !state.has_ever_connected
     {
         return None;
     }
-    state.visible_transcript.last().and_then(|unit| {
+    latest_turn(state).and_then(|unit| {
         (unit.output_kind != OutputKind::Viewer && !unit.expects_reply).then(|| {
             unit.appended_at_wall_us
                 .saturating_add(PORTAL_ACTIVITY_QUIESCE_WINDOW_US)
@@ -496,19 +411,15 @@ pub fn agent_activity_clear_deadline_us(state: &PortalView) -> Option<u64> {
     })
 }
 
-fn is_connection_degraded(state: &PortalView) -> bool {
-    state.connection_degraded
-}
 fn output_markdown(state: &PortalView, now_us: u64, timestamps: TimestampGranularity) -> String {
-    if state.visible_transcript.is_empty() {
+    if state.visible_transcript.is_empty() && state.input_history.is_empty() {
         return empty_portal_markdown(state).into();
     }
-    let mut content = visible_transcript_markdown(
-        &state.visible_transcript,
-        unread_divider_boundary(state),
-        timestamps,
-    );
+    let mut content = visible_transcript_markdown(state, timestamps);
     if agent_activity_active(state, now_us) {
+        if content.trim_end().ends_with("```") || content.trim_end().ends_with("~~~") {
+            content.push('\n');
+        }
         content.push_str(PORTAL_STREAMING_CURSOR_GLYPH);
     }
     if content.len() > MAX_PORTAL_MARKDOWN_BYTES {
@@ -562,15 +473,25 @@ fn collapsed_markdown(state: &PortalView) -> String {
 }
 fn composer_line(state: &PortalView) -> String {
     if !state.interaction_enabled {
-        return "composer: unavailable".into();
+        return "Disconnected · Replies paused".into();
     }
-    match state.composer {
-        ComposerStatus::Ready => "composer: ready",
-        ComposerStatus::Composing => "composer: composing",
-        ComposerStatus::AtCapacity => "composer: [!] at capacity",
+    if let Some(feedback) = &state.last_input_feedback {
+        if feedback.feedback_state == PortalInputFeedbackState::Rejected {
+            return composer_feedback_line(feedback);
+        }
     }
-    .into()
+    if state.composer == ComposerStatus::AtCapacity {
+        return "Message limit reached".into();
+    }
+    if state.latest_viewer_delivery_state == Some(InputDeliveryState::Delivered) {
+        return "Delivered".into();
+    }
+    if let Some(pending) = state.pending_input_count.filter(|n| *n > 0) {
+        return format!("Queued · {pending}");
+    }
+    "Alt+I to reply · Enter to send · Shift+Enter for a new line".into()
 }
+
 fn push_input_status_lines(result: &mut String, state: &PortalView) {
     if let Some(pending) = state.pending_input_count {
         push_line(result, &format!("pending HUD input: {pending}"));
@@ -596,35 +517,68 @@ fn composer_feedback_line(feedback: &PortalInputFeedback) -> String {
         }
     }
 }
-fn stale_marker_color_runs(state: &PortalView, stale_marker_color: Rgba) -> Vec<TextColorRun> {
-    if !is_connection_degraded(state) {
-        return Vec::new();
+// Zero-width markers carry semantic theme metadata without overriding the
+// Markdown spans. The streaming cursor is anchored at the final UTF-8 boundary.
+fn marker_runs(
+    state: &PortalView,
+    tokens: &PortalVisualTokens,
+    now_us: u64,
+    content_len: usize,
+) -> Box<[TextColorRun]> {
+    let expanded = state.presentation == ProjectedPortalPresentation::Expanded;
+    let empty = state.visible_transcript.is_empty() && state.input_history.is_empty();
+    let mut runs = Vec::new();
+    let mut marker = |color, offset| {
+        runs.push(TextColorRun {
+            start_byte: offset,
+            end_byte: offset,
+            color,
+        })
+    };
+    if state.connection_degraded {
+        marker(tokens.stale_marker_color, 0);
     }
-    vec![TextColorRun {
-        start_byte: 0,
-        end_byte: 0,
-        color: stale_marker_color,
-    }]
+    if let Some(lifecycle) = state.lifecycle_state {
+        marker(lifecycle_accent_color(lifecycle, tokens), 0);
+    }
+    if state.unread_output_count.unwrap_or(0) > 0 {
+        marker(tokens.unread_indicator_color, 0);
+    }
+    if expanded && unread_divider_boundary(state).is_some() {
+        marker(tokens.unread_divider_color, 0);
+    }
+    if awaiting_reply(state) {
+        marker(tokens.awaiting_reply_color, 0);
+    }
+    if expanded && empty {
+        marker(
+            if state.has_ever_connected {
+                tokens.empty_state_color
+            } else {
+                tokens.connecting_marker_color
+            },
+            0,
+        );
+    }
+    if agent_activity_active(state, now_us) {
+        marker(tokens.activity_cue_color, 0);
+        if let Ok(end) = u32::try_from(content_len) {
+            marker(tokens.streaming_cursor_color, end);
+        }
+    }
+    if state.latest_viewer_delivery_state == Some(InputDeliveryState::Delivered) {
+        marker(tokens.delivery_delivered_color, 0);
+    }
+    if expanded && !empty && tokens.timestamp_granularity != TimestampGranularity::Off {
+        marker(tokens.timestamp_color, 0);
+    }
+    runs.into_boxed_slice()
 }
 
 fn unread_indicator_line(unread_output_count: Option<usize>) -> Option<String> {
     match unread_output_count {
         Some(count) if count > 0 => Some(format!("{count} unread")),
         _ => None,
-    }
-}
-
-fn unread_indicator_color_runs(
-    state: &PortalView,
-    unread_indicator_color: Rgba,
-) -> Vec<TextColorRun> {
-    match state.unread_output_count {
-        Some(count) if count > 0 => vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: unread_indicator_color,
-        }],
-        _ => Vec::new(),
     }
 }
 
@@ -647,50 +601,16 @@ fn unread_divider_boundary(state: &PortalView) -> Option<usize> {
     boundary
 }
 
-fn unread_divider_color_runs(state: &PortalView, unread_divider_color: Rgba) -> Vec<TextColorRun> {
-    if state.presentation == ProjectedPortalPresentation::Expanded
-        && !state.visible_transcript.is_empty()
-        && unread_divider_boundary(state).is_some()
-    {
-        vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: unread_divider_color,
-        }]
-    } else {
-        Vec::new()
-    }
-}
-
-fn awaiting_reply(state: &PortalView) -> bool {
+fn latest_turn(state: &PortalView) -> Option<&TranscriptUnit> {
     state
         .visible_transcript
         .last()
-        .is_some_and(|unit| unit.expects_reply)
+        .into_iter()
+        .chain(state.input_history.last())
+        .max_by_key(|u| u.sequence)
 }
-
-fn awaiting_reply_color_runs(state: &PortalView, awaiting_reply_color: Rgba) -> Vec<TextColorRun> {
-    if awaiting_reply(state) {
-        vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: awaiting_reply_color,
-        }]
-    } else {
-        Vec::new()
-    }
-}
-
-fn delivery_cue_color_runs(state: &PortalView, tokens: &PortalVisualTokens) -> Vec<TextColorRun> {
-    if state.latest_viewer_delivery_state == Some(InputDeliveryState::Delivered) {
-        vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: tokens.delivery_delivered_color,
-        }]
-    } else {
-        Vec::new()
-    }
+fn awaiting_reply(state: &PortalView) -> bool {
+    latest_turn(state).is_some_and(|unit| unit.expects_reply)
 }
 
 fn lifecycle_glyph(lifecycle: ProjectionLifecycleState) -> char {
@@ -720,20 +640,6 @@ fn lifecycle_accent_color(
     }
 }
 
-fn lifecycle_marker_color_runs(
-    state: &PortalView,
-    tokens: &PortalVisualTokens,
-) -> Vec<TextColorRun> {
-    let Some(lifecycle) = state.lifecycle_state else {
-        return Vec::new();
-    };
-    vec![TextColorRun {
-        start_byte: 0,
-        end_byte: 0,
-        color: lifecycle_accent_color(lifecycle, tokens),
-    }]
-}
-
 fn empty_portal_markdown(state: &PortalView) -> &'static str {
     if !state.has_ever_connected {
         return PORTAL_CONNECTING_LINE;
@@ -741,111 +647,81 @@ fn empty_portal_markdown(state: &PortalView) -> &'static str {
     PORTAL_EMPTY_READY_LINE
 }
 
-fn empty_state_color_runs(state: &PortalView, empty_state_color: Rgba) -> Vec<TextColorRun> {
-    if state.presentation == ProjectedPortalPresentation::Expanded
-        && state.visible_transcript.is_empty()
-        && state.has_ever_connected
-    {
-        vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: empty_state_color,
-        }]
-    } else {
-        Vec::new()
-    }
-}
-
-fn connecting_color_runs(state: &PortalView, connecting_marker_color: Rgba) -> Vec<TextColorRun> {
-    if state.presentation == ProjectedPortalPresentation::Expanded
-        && state.visible_transcript.is_empty()
-        && !state.has_ever_connected
-    {
-        vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: connecting_marker_color,
-        }]
-    } else {
-        Vec::new()
-    }
-}
-
-fn activity_cue_color_runs(
+/// Keep a short, fixed reminder of the previous speaker when the latest
+/// exchange alone would fill the viewport. Shaped rows are unavailable in
+/// this pure renderer, so estimate wrapping conservatively from the type size.
+fn context_preview(
     state: &PortalView,
-    activity_cue_color: Rgba,
-    now_wall_us: u64,
-) -> Vec<TextColorRun> {
-    if agent_activity_active(state, now_wall_us) {
-        vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: activity_cue_color,
-        }]
+    geometry: ExpandedPortalGeometry,
+    font: f32,
+) -> Option<String> {
+    let assistant = state.visible_transcript.last()?;
+    let viewer = state.input_history.last()?;
+    let (speaker, previous) = if viewer.sequence < assistant.sequence {
+        ("You", viewer)
     } else {
-        Vec::new()
+        ("Assistant", assistant)
+    };
+    let bounds = geometry.output_content;
+    if bounds.height < geometry.preview.height * 3.0 {
+        return None;
     }
+    let columns = (bounds.width / (font * 0.6)).max(1.0) as usize;
+    let rows = [viewer, assistant]
+        .iter()
+        .flat_map(|turn| turn.output_text.lines())
+        .map(|line| line.chars().count().max(1).div_ceil(columns))
+        .sum::<usize>();
+    if (rows + 3) as f32 * font * 1.5 <= bounds.height {
+        return None;
+    }
+    let first = previous
+        .output_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(format!("{speaker} · {}", clamp_utf8(first, columns)))
 }
 
-fn streaming_cursor_color_runs(
-    state: &PortalView,
-    streaming_cursor_color: Rgba,
-    now_wall_us: u64,
-    content_len: usize,
-) -> Vec<TextColorRun> {
-    if agent_activity_active(state, now_wall_us) {
-        let Ok(end) = u32::try_from(content_len) else {
-            return Vec::new();
+// A partial stream must not style subsequent turns as code. Match the
+// compositor's line-based backtick and tilde fences in the render copy only.
+fn unfinished_fence(text: &str) -> Option<&str> {
+    let mut open: Option<&str> = None;
+    for line in text.lines().map(str::trim) {
+        let Some(marker @ (b'`' | b'~')) = line.bytes().next() else {
+            continue;
         };
-        vec![TextColorRun {
-            start_byte: end,
-            end_byte: end,
-            color: streaming_cursor_color,
-        }]
-    } else {
-        Vec::new()
+        let len = line.bytes().take_while(|&b| b == marker).count();
+        if let Some(fence) = open {
+            if len == line.len() && line.starts_with(fence) {
+                open = None;
+            }
+        } else if len >= 3 {
+            open = Some(&line[..len]);
+        }
     }
+    open
 }
 
-fn timestamp_color_runs(
-    state: &PortalView,
-    timestamp_color: Rgba,
-    granularity: TimestampGranularity,
-) -> Vec<TextColorRun> {
-    if granularity != TimestampGranularity::Off
-        && state.presentation == ProjectedPortalPresentation::Expanded
-        && !state.visible_transcript.is_empty()
-    {
-        vec![TextColorRun {
-            start_byte: 0,
-            end_byte: 0,
-            color: timestamp_color,
-        }]
-    } else {
-        Vec::new()
-    }
-}
-
-fn visible_transcript_markdown_with(
-    units: &[TranscriptUnit],
-    unread_boundary: Option<usize>,
-    timestamps: TimestampGranularity,
-) -> String {
-    visible_transcript_markdown(units, unread_boundary, timestamps)
-}
-
-fn visible_transcript_markdown(
-    units: &[TranscriptUnit],
-    unread_boundary: Option<usize>,
-    timestamps: TimestampGranularity,
-) -> String {
+fn visible_transcript_markdown(state: &PortalView, timestamps: TimestampGranularity) -> String {
+    // Both histories share the hub's sequence. In-place revisions change
+    // the time, never the sequence or position relative to local replies.
+    let unread = unread_divider_boundary(state);
+    let mut units: Vec<_> = state
+        .visible_transcript
+        .iter()
+        .enumerate()
+        .map(|(index, unit)| (unit, unread == Some(index)))
+        .chain(state.input_history.iter().map(|unit| (unit, false)))
+        .collect();
+    units.sort_by_key(|(unit, _)| unit.sequence);
     let mut result = String::new();
-    let mut last_stamped_minute: Option<u64> = None;
-    for (index, unit) in units.iter().enumerate() {
+    let mut last_stamped_minute = None;
+    for (index, &(unit, is_unread_boundary)) in units.iter().enumerate() {
         if index > 0 {
             result.push_str("\n---\n");
         }
-        if unread_boundary == Some(index) {
+        if is_unread_boundary {
             result.push_str(PORTAL_UNREAD_DIVIDER_LINE);
             result.push('\n');
         }
@@ -855,28 +731,30 @@ fn visible_transcript_markdown(
             TimestampGranularity::PerTurn => true,
             TimestampGranularity::Grouped => last_stamped_minute != Some(minute_bucket),
         };
+        if !state.input_history.is_empty() {
+            result.push_str(match unit.output_kind {
+                OutputKind::Viewer => "**You**",
+                OutputKind::Assistant => "**Assistant**",
+            });
+            if show_stamp {
+                result.push_str(PORTAL_TIMESTAMP_SEPARATOR);
+            }
+        }
         if show_stamp {
             result.push_str(&format_wall_clock_arrival_hhmm(unit.appended_at_wall_us));
-            result.push_str(PORTAL_TIMESTAMP_SEPARATOR);
             last_stamped_minute = Some(minute_bucket);
         }
+        if !state.input_history.is_empty() || show_stamp {
+            result.push('\n');
+        }
         result.push_str(&unit.output_text);
+        if index + 1 < units.len()
+            && let Some(fence) = unfinished_fence(&unit.output_text)
+        {
+            result.push('\n');
+            result.push_str(fence);
+        }
     }
-    result
-}
-fn input_history_markdown(units: &[TranscriptUnit], timestamps: TimestampGranularity) -> String {
-    visible_transcript_markdown_with(units, None, timestamps)
-}
-
-fn portal_input_markdown(state: &PortalView, timestamps: TimestampGranularity) -> String {
-    let status = composer_line(state);
-    let mut tail = String::new();
-    push_input_status_lines(&mut tail, state);
-    push_line(&mut tail, &status);
-    let max_history_bytes = MAX_PORTAL_MARKDOWN_BYTES.saturating_sub(tail.len() + 1);
-    let history = input_history_markdown(&state.input_history, timestamps);
-    let mut result = clamp_utf8(&history, max_history_bytes).to_string();
-    push_line(&mut result, &tail);
     result
 }
 
@@ -973,12 +851,19 @@ mod tests {
             let rendered = render(&state, &tokens, DEFAULT_PORTAL_SIZE, 0);
             assert_eq!(rendered.accent.unwrap().color, color);
             assert_eq!(
-                lifecycle_marker_color_runs(&state, &tokens),
-                [TextColorRun {
-                    start_byte: 0,
-                    end_byte: 0,
-                    color
-                }]
+                marker_runs(&state, &tokens, 0, 0).as_ref(),
+                [
+                    TextColorRun {
+                        start_byte: 0,
+                        end_byte: 0,
+                        color
+                    },
+                    TextColorRun {
+                        start_byte: 0,
+                        end_byte: 0,
+                        color: tokens.empty_state_color,
+                    }
+                ]
             );
             state.presentation = ProjectedPortalPresentation::Collapsed;
             assert!(collapsed_markdown(&state).contains(&format!("status: {glyph} {lifecycle:?}")));
@@ -1007,30 +892,28 @@ mod tests {
 
     #[test]
     fn grouped_granularity_coalesces_consecutive_same_minute_turns() {
-        let units = [unit("a", 0), unit("b", 30_000_000), unit("c", 90_000_000)];
+        let mut state = view();
+        state.visible_transcript = vec![unit("a", 0), unit("b", 30_000_000), unit("c", 90_000_000)];
         assert_eq!(
-            visible_transcript_markdown(&units, None, TimestampGranularity::Grouped),
-            "00:00 · a\n---\nb\n---\n00:01 · c"
+            visible_transcript_markdown(&state, TimestampGranularity::Grouped),
+            "00:00\na\n---\nb\n---\n00:01\nc"
         );
         assert_eq!(
-            visible_transcript_markdown(&units, None, TimestampGranularity::PerTurn),
-            "00:00 · a\n---\n00:00 · b\n---\n00:01 · c"
+            visible_transcript_markdown(&state, TimestampGranularity::PerTurn),
+            "00:00\na\n---\n00:00\nb\n---\n00:01\nc"
         );
         assert_eq!(
-            visible_transcript_markdown(&units, None, TimestampGranularity::Off),
+            visible_transcript_markdown(&state, TimestampGranularity::Off),
             "a\n---\nb\n---\nc"
         );
         assert_eq!(
             format_wall_clock_arrival_hhmm((13 * 3600 + 45 * 60 + 59) * 1_000_000 + 999_999),
             "13:45"
         );
+        state.visible_transcript = vec![unit("it is really 23:59", 0)];
         assert_eq!(
-            visible_transcript_markdown(
-                &[unit("it is really 23:59", 0)],
-                None,
-                TimestampGranularity::PerTurn
-            ),
-            "00:00 · it is really 23:59"
+            visible_transcript_markdown(&state, TimestampGranularity::PerTurn),
+            "00:00\nit is really 23:59"
         );
     }
 
@@ -1098,38 +981,113 @@ mod tests {
         let content = output_markdown(&state, 1, TimestampGranularity::PerTurn);
         assert!(content.len() <= MAX_PORTAL_MARKDOWN_BYTES);
         assert!(content.ends_with("newest tail 日本語 ▍"));
-        let runs = streaming_cursor_color_runs(&state, Rgba::WHITE, 1, content.len());
-        assert_eq!(runs[0].start_byte, content.len() as u32);
-        assert_eq!(runs[0].end_byte, runs[0].start_byte);
-        assert!(content.is_char_boundary(runs[0].start_byte as usize));
+        let tokens = PortalVisualTokens {
+            streaming_cursor_color: Rgba::WHITE,
+            ..Default::default()
+        };
+        let runs = marker_runs(&state, &tokens, 1, content.len());
+        let cursor = runs.iter().find(|run| run.start_byte > 0).unwrap();
+        assert_eq!(cursor.color, Rgba::WHITE);
+        assert_eq!(cursor.start_byte, content.len() as u32);
+        assert_eq!(cursor.end_byte, cursor.start_byte);
+        assert!(content.is_char_boundary(cursor.start_byte as usize));
     }
 
     #[test]
-    fn composer_status_line_stays_last_under_large_input_history() {
+    fn echo_is_in_sequence_and_not_repeated_in_the_composer() {
         let mut state = view();
-        state.input_history = (0..8).map(|_| unit(&"reply ".repeat(1000), 0)).collect();
-        state.composer = ComposerStatus::AtCapacity;
-        let content = portal_input_markdown(&state, TimestampGranularity::Off);
-        assert!(content.len() <= MAX_PORTAL_MARKDOWN_BYTES);
-        assert!(content.ends_with("pending HUD input: 0\ncomposer: [!] at capacity"));
-        state.interaction_enabled = false;
-        assert!(
-            portal_input_markdown(&state, TimestampGranularity::Off)
-                .ends_with("composer: unavailable")
+        let mut reply = unit("Hello", 30);
+        reply.sequence = 2;
+        reply.output_kind = OutputKind::Viewer;
+        state.input_history.push(reply);
+        let mut answer = unit("Welcome", 40);
+        answer.sequence = 3;
+        state.visible_transcript = vec![unit("Revised", 50), answer];
+        state.visible_unread_output_count = Some(1);
+        assert_eq!(
+            visible_transcript_markdown(&state, TimestampGranularity::Off),
+            "**Assistant**\nRevised\n---\n**You**\nHello\n---\n─── unread ───\n**Assistant**\nWelcome"
         );
+        assert!(!composer_line(&state).contains("Hello"));
+        state.visible_transcript.pop();
+        assert_eq!(agent_activity_clear_deadline_us(&state), None);
+        state.composer = ComposerStatus::AtCapacity;
+        assert_eq!(composer_line(&state), "Message limit reached");
+    }
+
+    #[test]
+    fn partial_code_cannot_capture_the_next_reply() {
+        let mut state = view();
+        state.input_history.push(TranscriptUnit {
+            sequence: 2,
+            output_kind: OutputKind::Viewer,
+            ..unit("**Next**", 30)
+        });
+        for marker in ["```", "~~~~"] {
+            let partial = format!("{marker}python\npass");
+            state.visible_transcript = vec![unit(&partial, 20)];
+            let text = visible_transcript_markdown(&state, TimestampGranularity::Off);
+            assert!(text.ends_with(&format!("{partial}\n{marker}\n---\n**You**\n**Next**")));
+            assert_eq!(state.visible_transcript[0].output_text, partial);
+            assert_eq!(unfinished_fence(&format!("{partial}\n{marker} ")), None);
+        }
+    }
+
+    #[test]
+    fn context_stays_above_the_document_when_either_side_fills_the_view() {
+        let tokens = PortalVisualTokens::default();
+        let renderer = Renderer {
+            tokens: &tokens,
+            viewport: DEFAULT_PORTAL_SIZE,
+        };
+        let geometry = renderer.geometry();
+        let mut state = view();
+        state.visible_transcript.push(unit("Question", 10));
+        state.input_history.push(TranscriptUnit {
+            sequence: 2,
+            output_kind: OutputKind::Viewer,
+            ..unit("Answer", 20)
+        });
+        assert_eq!(
+            context_preview(&state, geometry, tokens.transcript_font_size_px),
+            None
+        );
+        for expected in ["Assistant · Question", "You · Answer"] {
+            if expected.starts_with("Assistant") {
+                state.input_history[0]
+                    .output_text
+                    .push_str(&"\nreply".repeat(100));
+            } else {
+                state.input_history[0].output_text = "Answer".into();
+                state.visible_transcript.push(TranscriptUnit {
+                    sequence: 3,
+                    ..unit(&"row\n".repeat(100), 30)
+                });
+            }
+            let tree = render(&state, &tokens, DEFAULT_PORTAL_SIZE, 40);
+            assert!(tree.children.iter().any(|node| matches!(&node.data,
+                NodeData::TextMarkdown(text) if text.content == expected && text.bounds.y == geometry.output_pane.y)));
+            assert!(tree.children.iter().any(|node| matches!(&node.data,
+                NodeData::TextMarkdown(text) if text.content.contains("**You**") && text.bounds.y >= geometry.preview.y + geometry.preview.height && text.bounds.is_within(&geometry.output_pane))));
+        }
     }
 
     #[test]
     fn delivered_cue_is_absent_until_input_is_delivered() {
         let mut state = view();
         let tokens = PortalVisualTokens::default();
-        assert!(delivery_cue_color_runs(&state, &tokens).is_empty());
+        state.lifecycle_state = None;
+        state.presentation = ProjectedPortalPresentation::Collapsed;
+        assert!(marker_runs(&state, &tokens, 0, 0).is_empty());
         state.latest_viewer_delivery_state = Some(InputDeliveryState::Delivered);
         assert_eq!(
-            delivery_cue_color_runs(&state, &tokens)[0].color,
-            tokens.delivery_delivered_color
+            marker_runs(&state, &tokens, 0, 0).as_ref(),
+            [TextColorRun {
+                start_byte: 0,
+                end_byte: 0,
+                color: tokens.delivery_delivered_color
+            }]
         );
-        state.presentation = ProjectedPortalPresentation::Collapsed;
         assert!(collapsed_markdown(&state).contains("✓✓ delivered"));
     }
 }

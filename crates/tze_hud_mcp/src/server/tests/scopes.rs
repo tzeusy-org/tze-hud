@@ -3,12 +3,17 @@
 
 use super::*;
 use std::sync::atomic::AtomicU64;
+use tze_hud_scene::scope::owner_agent as owner_agent_of;
 
 /// Open a session as the test agent; returns its caller context.
 async fn session(server: &McpServer, label: &str) -> CallerContext {
+    session_with_meta(server, json!({LABEL_META_KEY: label})).await
+}
+
+async fn session_with_meta(server: &McpServer, meta: Value) -> CallerContext {
     let body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "_meta": {LABEL_META_KEY: label}},
+        "params": {"protocolVersion": "2025-06-18", "_meta": meta},
     });
     match server.dispatch_session(&body.to_string(), &ctx()).await {
         SessionReply::Body {
@@ -19,13 +24,9 @@ async fn session(server: &McpServer, label: &str) -> CallerContext {
 }
 
 fn scope_of(server: &McpServer, who: &CallerContext) -> Arc<crate::scopes::Scope> {
-    let agent = AgentDirectory::unrestricted(psk())
-        .resolve(&psk(), "")
-        .unwrap()
-        .agent_id;
     server
         .scopes
-        .touch(&agent, who.session_id.as_deref().unwrap())
+        .touch(&psk_agent(), who.session_id.as_deref().unwrap())
         .expect("live session")
 }
 
@@ -382,16 +383,48 @@ async fn sessions_clear_and_hold_only_their_own_content() {
     assert_eq!(card_count(&server).await, 0);
 }
 
-fn owner_agent_of(namespace: &str) -> &str {
-    tze_hud_scene::scope::owner_agent(namespace)
+#[tokio::test]
+async fn portal_project_is_attachment_metadata_independent_of_topic_and_session_label() {
+    let (s, hub) = hub_portal(server().0);
+    for bad in [json!(" "), json!(3), json!("a\nb"), json!("x".repeat(129))] {
+        let params = json!({"_meta":{PROJECT_META_KEY:bad}});
+        let error = rpc(&s, &ctx(), "initialize", params).await;
+        assert_eq!(error["error"]["code"], -32602);
+    }
+    assert!(s.scopes.list().is_empty());
+    let meta = json!({LABEL_META_KEY:"editor", PROJECT_META_KEY:" tze-hud "});
+    let who = session_with_meta(&s, meta).await;
+    let scope = scope_of(&s, &who);
+    let sibling = session_with_meta(&s, json!({PARENT_META_KEY:scope.id})).await;
+    assert_eq!(scope_of(&s, &sibling).project, scope.project);
+    let key = PortalKey::new(&scope.namespace, "layout");
+    let mut args = json!({"surface":"portal:layout"});
+    for title in ["layout", "Focus"] {
+        ok(&s, &who, "hud_publish", args.clone()).await;
+        let guard = hub.lock().unwrap();
+        let portal = guard.get(&key).unwrap();
+        assert_eq!(portal.project, "tze-hud");
+        assert_eq!(portal.display_name, title);
+        args["display_name"] = json!("Focus");
+    }
+
+    // A standalone CLI uses tools/call metadata only on the wire.
+    let key = PortalKey::new(psk_agent(), "tests");
+    for project in ["butlers", "syzygy"] {
+        let params = json!({"name":"hud_publish", "_meta":{PROJECT_META_KEY:project},
+            "arguments":{"surface":"portal:tests","content":"update"}});
+        let response = rpc(&s, &ctx(), "tools/call", params).await;
+        assert!(response["result"]["content"].is_array());
+        assert_ne!(response["result"]["isError"], true);
+        assert_eq!(hub.lock().unwrap().get(&key).unwrap().project, "butlers");
+    }
 }
 
 /// R4.2 S3, R4.1 S3: a portal id belongs to the session that attached it;
 /// replies reach only it; its header defaults to the session label.
 #[tokio::test]
 async fn a_portal_belongs_to_the_session_that_attached_it() {
-    let (server, _) = server();
-    let (server, hub) = hub_portal(server);
+    let (server, hub) = hub_portal(server().0);
     let (a, b) = (
         session(&server, "tze-hud").await,
         session(&server, "docs").await,
@@ -451,8 +484,7 @@ async fn a_portal_belongs_to_the_session_that_attached_it() {
 /// portal and un-ACKed input, and leaves siblings alone.
 #[tokio::test]
 async fn ending_a_session_releases_everything_it_owns() {
-    let (server, _) = server();
-    let (server, hub) = hub_portal(server);
+    let (server, hub) = hub_portal(server().0);
     let (a, b) = (session(&server, "a").await, session(&server, "b").await);
     let (a_ns, b_ns) = (
         scope_of(&server, &a).namespace.clone(),
@@ -460,24 +492,15 @@ async fn ending_a_session_releases_everything_it_owns() {
     );
     for (who, portal) in [(&a, "portal:a"), (&b, "portal:b")] {
         ok(&server, who, "hud_publish", question("q")).await;
-        ok(
-            &server,
-            who,
-            "hud_publish",
-            json!({"surface": portal, "content": "x"}),
-        )
-        .await;
+        let args = json!({"surface": portal, "content": "x"});
+        ok(&server, who, "hud_publish", args).await;
     }
     let gauge = json!({"surface": "widget:gauge", "params": {"level": 0.5}});
     ok(&server, &a, "hud_publish", gauge).await;
     let later = json!({"surface": "zone:subtitle", "content": "later", "delay_ms": 60000});
     ok(&server, &a, "hud_publish", later).await;
     activate(&server, card_of(&server, &a_ns).await, Some(0)).await;
-    let a_key = PortalKey::new(a_ns.as_str(), "a");
-    hub.lock()
-        .unwrap()
-        .submit_reply(&a_key, "unread".into(), 1)
-        .unwrap();
+    portal_reply(&hub, &a_ns, "a");
     let delivered = ok(&server, &a, "hud_input", json!({"max_items": 1})).await;
     assert_eq!(
         delivered["remaining"], 1,
@@ -667,28 +690,16 @@ async fn the_65th_session_reclaims_the_least_recently_called_dock_row_when_all_h
 /// own portal's unread; another session's output never adds to them.
 #[tokio::test]
 async fn portal_unread_is_per_session() {
-    let (server, _) = server();
-    let (server, _hub) = hub_portal(server);
+    let (server, _hub) = hub_portal(server().0);
     let (a, b) = (
         session(&server, "tze-hud").await,
         session(&server, "docs").await,
     );
+    let append = |id: &str, text: &str| json!({"surface":format!("portal:{id}"), "content":text});
     for text in ["one", "two", "three"] {
-        ok(
-            &server,
-            &a,
-            "hud_publish",
-            json!({"surface": "portal:main", "content": text}),
-        )
-        .await;
+        ok(&server, &a, "hud_publish", append("main", text)).await;
     }
-    ok(
-        &server,
-        &b,
-        "hud_publish",
-        json!({"surface": "portal:side", "content": "one"}),
-    )
-    .await;
+    ok(&server, &b, "hud_publish", append("side", "one")).await;
     let portals = |listed: &Value| -> Vec<(String, Value)> {
         listed["surfaces"]
             .as_array()
@@ -705,13 +716,7 @@ async fn portal_unread_is_per_session() {
     let unscoped = ok(&server, &ctx(), "hud_surfaces", json!({})).await;
     assert!(portals(&unscoped).is_empty());
     // B's publish reports only its own portal's unread.
-    let next = ok(
-        &server,
-        &b,
-        "hud_publish",
-        json!({"surface": "portal:side", "content": "two"}),
-    )
-    .await;
+    let next = ok(&server, &b, "hud_publish", append("side", "two")).await;
     assert_eq!(next["unread"], 1, "{next}");
 }
 
@@ -1458,21 +1463,7 @@ async fn dock_roster_tracks_mcp_scopes_pr_scopes_and_sibling_waiting() {
     }
 
     let primary = session(&server, "tze-hud").await;
-    let sib_req = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "_meta": {PARENT_META_KEY: primary.session_id.as_deref().unwrap()}
-        }
-    });
-    let SessionReply::Body {
-        opened: Some(sib_id),
-        ..
-    } = server.dispatch_session(&sib_req.to_string(), &ctx()).await
-    else {
-        panic!("expected linked sibling session");
-    };
-    let sibling = ctx().in_session(sib_id);
+    let sibling = session_with_meta(&server, json!({PARENT_META_KEY: primary.session_id})).await;
     let pr = session(&server, "PR #42").await;
 
     {

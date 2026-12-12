@@ -140,6 +140,7 @@ pub enum SessionEnd {
 
 /// The `initialize` metadata key carrying the session label.
 pub const LABEL_META_KEY: &str = "tze-hud/label";
+const PROJECT_META_KEY: &str = "tze-hud/project";
 const PARENT_META_KEY: &str = "tze.hud/parent";
 const SESSION_STATE_METHOD: &str = "notifications/tze/session_state";
 
@@ -599,6 +600,7 @@ impl McpServer {
         &self,
         agent: &str,
         label: Option<&str>,
+        project: Option<&str>,
         parent: Option<&str>,
     ) -> Result<String, JsonRpcError> {
         let mut scene = self.scene.lock().await;
@@ -611,7 +613,9 @@ impl McpServer {
         }
         let (scope, evicted) = self
             .scopes
-            .open_with_parent(agent, label, parent, |s| !held.contains(&s.namespace))
+            .open_with_parent(agent, label, project, parent, |s| {
+                !held.contains(&s.namespace)
+            })
             .ok_or_else(|| JsonRpcError::invalid_params("Invalid MCP parent session"))?;
         // Its cards carry its label as a caption, and the dock roster tracks live scopes.
         let parent_namespace = scope
@@ -747,7 +751,23 @@ impl McpServer {
                     let label = meta
                         .and_then(|m| m.get(LABEL_META_KEY))
                         .and_then(serde_json::Value::as_str);
-                    match self.open_scope(&identity.agent_id, label, parent).await {
+                    let project = match meta
+                        .and_then(|m| m.get(PROJECT_META_KEY))
+                        .map(tools::project_name)
+                        .transpose()
+                    {
+                        Ok(project) => project,
+                        Err(hint) => {
+                            return respond(McpResponse::err(
+                                id,
+                                JsonRpcError::invalid_params(hint),
+                            ));
+                        }
+                    };
+                    match self
+                        .open_scope(&identity.agent_id, label, project, parent)
+                        .await
+                    {
                         Ok(session) => *opened = Some(session),
                         Err(error) => return respond(McpResponse::err(id, error)),
                     }
@@ -858,7 +878,13 @@ impl McpServer {
                     "hud_surfaces" => tools::hud_surfaces(&tool_ctx)
                         .await
                         .map(crate::publish_wait::PublishReply::plain),
-                    "hud_publish" => tools::hud_publish(&tool_ctx, args).await,
+                    "hud_publish" => {
+                        let project = request
+                            .params
+                            .get("_meta")
+                            .and_then(|meta| meta.get(PROJECT_META_KEY));
+                        tools::hud_publish(&tool_ctx, args, project).await
+                    }
                     "hud_hold" => tools::hud_hold(&tool_ctx, args)
                         .await
                         .map(crate::publish_wait::PublishReply::plain),

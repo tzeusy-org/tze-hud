@@ -32,6 +32,8 @@ pub struct Scope {
     pub namespace: String,
     /// The primary session id, for a linked sibling.
     pub parent: Option<String>,
+    /// Explicit project supplied by the adapter, independent of card labels.
+    pub(crate) project: Option<String>,
     label: Mutex<Option<SessionLabel>>,
     last_call: AtomicU64,
     last_call_ms: Arc<AtomicU64>,
@@ -215,7 +217,7 @@ impl Scopes {
         label: Option<&str>,
         idle: impl Fn(&Scope) -> bool,
     ) -> (Arc<Scope>, Vec<Arc<Scope>>) {
-        self.open_with_parent(agent, label, None, idle)
+        self.open_with_parent(agent, label, None, None, idle)
             .expect("opening an ordinary scope cannot reject a parent")
     }
 
@@ -226,6 +228,7 @@ impl Scopes {
         &self,
         agent: &str,
         label: Option<&str>,
+        project: Option<&str>,
         parent: Option<&str>,
         idle: impl Fn(&Scope) -> bool,
     ) -> Option<(Arc<Scope>, Vec<Arc<Scope>>)> {
@@ -272,6 +275,10 @@ impl Scopes {
             namespace: tze_hud_scene::scope::scoped_namespace(agent, &id),
             id: id.clone(),
             agent: agent.to_owned(),
+            project: match &parent {
+                Some(primary) => primary.project.clone(),
+                None => project.map(str::to_owned),
+            },
             parent: parent.map(|p| p.id.clone()),
             label: Mutex::new(label),
             last_call: AtomicU64::new(self.tick()),
@@ -474,7 +481,7 @@ mod tests {
         let scopes = Scopes::with_clock(Arc::new(clock.clone()));
         let (scope, _) = scopes.open("claude", None, |_| true);
         let (sibling_client, _) = scopes
-            .open_with_parent("claude", None, Some(&scope.id), |_| true)
+            .open_with_parent("claude", None, None, Some(&scope.id), |_| true)
             .unwrap();
         let working = serde_json::json!({"state": "working", "progress": [1,2]});
         for absent in [

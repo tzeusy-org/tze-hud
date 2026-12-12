@@ -357,7 +357,7 @@ mod tests {
         );
         processor.process_wheel_event(
             &tze_hud_input::ScrollEvent {
-                x: 1600.0,
+                x: 1750.0,
                 y: 700.0,
                 delta_x: 0.0,
                 delta_y: dy,

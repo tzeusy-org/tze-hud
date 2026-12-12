@@ -173,6 +173,7 @@ impl SceneGraph {
         // subtree above; prune the tile's composer-interaction overlay + node map.
         self.overlay.tile_composer_interactions.remove(&tile_id);
         self.overlay.tile_composer_nodes.remove(&tile_id);
+        self.overlay.parked_portals.remove(&tile_id);
         self.overlay.portal_surfaces.remove(&tile_id);
         self.overlay.tile_portal_owners.remove(&tile_id);
         self.overlay.drag_active_elements.remove(&tile_id);

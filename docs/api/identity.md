@@ -115,9 +115,15 @@ agents until one is paired.
   secondary text colour; the card grows by that line and the text column,
   `clipped` counts and actions below are unchanged. A card keeps the label it
   was published under; unscoped and unlabeled cards, and alert banners, draw
-  no caption. A
-  session's portal header shows its label until a `display_name` names it,
-  and `display_name` on a session's zone publish replaces its label for that
+  no caption. The portal tab keeps a separate project set at attachment.
+  Scoped adapters send `params._meta["tze-hud/project"]` on `initialize`.
+  The paired stdio adapter defaults to the project folder name, using the
+  repository name for a checkout under `.worktrees/`. Linked siblings inherit
+  their primary’s project. A standalone unscoped client can send the same
+  metadata on `tools/call` when attaching a portal. Without project metadata,
+  older scoped clients use their session label for the topic and project,
+  and unlabeled clients default to the portal id. A portal `display_name`
+  sets the topic only. A session's zone `display_name` replaces its label for that
   card and later ones (unscoped zone and all widget publishes still refuse
   `display_name`). `DELETE /mcp` with the header ends the session as an
   explicit release (`202`): its zone and widget content, delayed publishes

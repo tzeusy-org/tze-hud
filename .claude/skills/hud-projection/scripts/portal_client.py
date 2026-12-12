@@ -114,6 +114,11 @@ def rpc(method, params, request_id=1, *, timeout=60):
     """POST one JSON-RPC request and return the parsed response."""
     url, token = endpoint()
     record = session()
+    # Joined clients inherit the adapter's project. Standalone calls have no
+    # initialize, so supply the folder outside the model's tool arguments.
+    if (not record and method == "tools/call" and params.get("name") == "hud_publish"
+            and params.get("arguments", {}).get("surface", "").startswith("portal:")):
+        params = {**params, "_meta": hud_env.project_meta()}
     request = mcp_request(url, token, record["session"] if record else None, method, params, request_id)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -422,33 +427,20 @@ def cmd_surfaces(_args):
     emit(call_tool("hud_surfaces", {}))
 
 
-def read_text(args):
-    if args.text_file:
-        with open(args.text_file, encoding="utf-8") as f:
-            return f.read()
-    return args.text
-
-
 def cmd_publish(args):
     arguments = {"surface": f"portal:{args.id}"}
-    text = read_text(args)
-    if text:
-        arguments["content"] = text
-    if args.key:
-        arguments["key"] = args.key
-    if args.expects_reply:
-        arguments["expects_reply"] = True
-    if args.display_name:
-        arguments["display_name"] = args.display_name
     if args.state:
         arguments["status"] = args.state
-    if args.ttl_ms is not None:
-        arguments["ttl_ms"] = args.ttl_ms
+    if args.command == "publish":
+        text = Path(args.text_file).read_text(encoding="utf-8") if args.text_file else args.text
+        if text:
+            arguments["content"] = text
+        for field in ("key", "expects_reply", "display_name"):
+            if value := getattr(args, field):
+                arguments[field] = value
+        if args.ttl_ms is not None:
+            arguments["ttl_ms"] = args.ttl_ms
     emit(call_tool("hud_publish", arguments))
-
-
-def cmd_status(args):
-    emit(call_tool("hud_publish", {"surface": f"portal:{args.id}", "status": args.state}))
 
 
 @contextmanager
@@ -572,12 +564,8 @@ def build_parser(parser_class=argparse.ArgumentParser):
 
     sp = sub.add_parser("status")
     sp.add_argument("--id", required=True)
-    sp.add_argument(
-        "--state",
-        required=True,
-        choices=["active", "degraded"],
-    )
-    sp.set_defaults(func=cmd_status)
+    sp.add_argument("--state", required=True, choices=["active", "degraded"])
+    sp.set_defaults(func=cmd_publish)
 
     sp = sub.add_parser("poll")
     sp.add_argument("--wait-ms", type=int, default=30000)

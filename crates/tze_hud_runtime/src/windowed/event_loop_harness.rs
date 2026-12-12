@@ -2677,12 +2677,23 @@ mod tests {
         // S8 (Q4 = A): a second portal's draft never displaces the first.
         publish(&b, 3);
         runtime.settle(&clock);
+        let switch = |runtime: &mut CaptureRenderHarness| {
+            assert_eq!(probe.read().portals.as_array().unwrap().len(), 1);
+            let h = &portal("portal:a")["panes"]["header"];
+            let (x, y) = centre(h);
+            runtime.events.click(
+                x + h["w"].as_f64().unwrap() as f32 * 0.08,
+                y + h["h"].as_f64().unwrap() as f32 * 1.6,
+            );
+            runtime.settle(&clock);
+        };
+        switch(&mut runtime);
         let (bx, by) = centre(&portal("portal:b")["panes"]["composer"]);
         runtime.events.click(bx, by);
         runtime.events.type_text("bb");
         runtime.events.press_named_key("Escape");
         runtime.settle(&clock);
-        assert_eq!(portal("portal:a")["input"]["draft_chars"], 4);
+        assert_eq!(draft_a(&runtime).as_deref(), Some("half"));
         assert_eq!(portal("portal:b")["input"]["draft_chars"], 2);
         assert_eq!(runtime.events.app.state.kept_drafts_drawn.len(), 2);
 
@@ -2701,6 +2712,7 @@ mod tests {
         assert_eq!(runtime.events.app.state.kept_drafts_drawn.len(), 1);
         publish(&b, 3);
         runtime.settle(&clock);
+        switch(&mut runtime);
         assert_eq!(portal("portal:b")["input"]["draft_chars"], 0);
         portals.hub.lock().unwrap().clear(&b).unwrap();
         runtime.settle(&clock);
@@ -2756,7 +2768,8 @@ mod tests {
             top["output"]["first_visible_line"]
                 .as_str()
                 .unwrap()
-                .starts_with("Line00")
+                .starts_with("Assistant"),
+            "{top}"
         );
         assert_eq!(top["output"]["at_tail"], false);
         // S5: an unmoved key changes nothing, so nothing is drawn.
@@ -2793,7 +2806,8 @@ mod tests {
             tail["output"]["last_visible_line"]
                 .as_str()
                 .unwrap()
-                .starts_with("Line39")
+                .starts_with("half"),
+            "{tail}"
         );
         assert_eq!(tail["output"]["at_tail"], true, "End is jump-to-latest");
         assert_eq!(
@@ -2824,7 +2838,7 @@ mod tests {
         runtime.events.press_named_key("Home");
         runtime.settle(&clock);
         let first = portal("portal:a")["output"]["first_visible_line"].clone();
-        assert!(first.as_str().unwrap().starts_with("Line00"), "{first}");
+        assert_eq!(first, "Assistant");
         assert_eq!(inputs(), Vec::<String>::new());
     }
 
@@ -9597,6 +9611,10 @@ mod tests {
         // Exercise the same real pointer path on a driver-bound portal, with
         // its overlapping header band and a separate live portal left alone.
         use tze_hud_portal::hub::{PortalKey, Publish};
+        let clock = tze_hud_scene::TestClock::from_us(200);
+        harness.app.state.portal_projection_driver = crate::portal::PortalDriver::new(
+            tze_hud_mcp::PortalHandle::new(Default::default(), Arc::new(clock.clone())),
+        );
         let portals = harness.app.state.portal_projection_driver.portal_handle();
         let key = PortalKey {
             agent: "close-agent".into(),
@@ -9699,16 +9717,13 @@ mod tests {
         assert!(harness.scene().tiles.contains_key(&closing_tile));
         harness.click(close.x + 10.0, close.y + 10.0);
         harness.drain();
-        assert!(!harness.scene().tiles.contains_key(&closing_tile));
-        assert!(harness.scene().tiles.contains_key(&remaining_tile));
-        assert_eq!(
+        assert!(!harness.scene().tile_id_shown(closing_tile));
+        assert!(!harness.scene().tile_id_shown(remaining_tile));
+        assert_ne!(
             harness.scene().leases[&closing_lease].state,
             tze_hud_scene::types::LeaseState::Revoked
         );
-        assert!(
-            portals.hub.lock().unwrap().get(&key).is_none(),
-            "actual click reclaims Hub attachment"
-        );
+        assert!(portals.hub.lock().unwrap().get(&key).is_some());
         assert_eq!(
             portals
                 .hub
@@ -9733,13 +9748,14 @@ mod tests {
                 portals.clock.now_us(),
             )
             .unwrap();
+        clock.advance_us(100_000);
         harness.app.drain_portal_projection();
         assert_eq!(
             harness.tile_count(),
             2,
-            "publish reattaches alongside unaffected portal"
+            "publish reopens alongside unaffected portal"
         );
-        assert!(!harness.scene().tiles.contains_key(&closing_tile));
+        assert!(harness.scene().tile_id_shown(closing_tile));
     }
 
     /// Install one ordinary focused button (not a portal composer/control) and

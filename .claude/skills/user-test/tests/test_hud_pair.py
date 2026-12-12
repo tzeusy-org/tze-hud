@@ -2080,7 +2080,11 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
     assert FakeHud.last_psk not in adapter.stderr
 
 
-PROJECT_LABEL = SCRIPTS.parents[3].name
+PROJECT_ROOT = SCRIPTS.parents[3]
+PROJECT_META = {
+    "tze-hud/label": PROJECT_ROOT.name,
+    "tze-hud/project": PROJECT_ROOT.parent.parent.name if PROJECT_ROOT.parent.name == ".worktrees" else PROJECT_ROOT.name,
+}
 
 
 @pytest.mark.parametrize("stop", [None, signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
@@ -2094,7 +2098,7 @@ def test_adapter_is_one_labeled_session_released_on_a_clean_stop(hud, stop):
     with AdapterProcess(home) as adapter:
         adapter.ready()
         init = next(r for r in FakeHud.requests if r["body"]["method"] == "initialize")
-        assert init["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert init["body"]["params"]["_meta"] == PROJECT_META
         assert init["body"]["params"]["clientInfo"] == {"name": "fixture", "version": "1"}
         assert init["session"] is None
         assert FakeHud.requests[-1]["session"] == "session-1"  # the readiness ping
@@ -2122,7 +2126,7 @@ def test_adapter_reinitializes_once_after_404_and_retries_each_call(hud):
         inits = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"]
         assert len(inits) == 2, "one re-initialize for four refusals"
         assert inits[1]["body"]["params"]["clientInfo"] == {"name": "fixture", "version": "1"}
-        assert inits[1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert inits[1]["body"]["params"]["_meta"] == PROJECT_META
         for n in range(4):
             sent = [r["session"] for r in FakeHud.requests if r["body"].get("id") == f"lost-{n}"]
             assert sent[-1] == "session-2" and len(sent) <= 2, sent
@@ -2165,7 +2169,15 @@ def test_session_label_is_the_project_folder_else_the_cwd(tmp_path, monkeypatch)
     assert module["session_label"]() == tmp_path.name
     sent = module["with_label"]({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                  "params": {"_meta": {"other": 1}}})
-    assert sent["params"]["_meta"] == {"other": 1, "tze-hud/label": tmp_path.name}
+    assert sent["params"]["_meta"] == {
+        "other": 1, "tze-hud/label": tmp_path.name, "tze-hud/project": tmp_path.name,
+    }
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", "/work/tze-hud/.worktrees/portal")
+    assert module["with_label"]({})["params"]["_meta"] == {
+        "tze-hud/label": "portal", "tze-hud/project": "tze-hud",
+    }
+    custom = {"params": {"_meta": {"tze-hud/project": "syzygy"}}}
+    assert module["with_label"](custom)["params"]["_meta"]["tze-hud/project"] == "syzygy"
 
 
 PORTAL_CLIENT = SCRIPTS.parents[1] / "hud-projection" / "scripts" / "portal_client.py"
@@ -2463,7 +2475,7 @@ def test_unscoped_adapter_scopes_on_next_tool_call_and_helper_joins(hud):
         assert not adapter.buffer, "internal initialize never forwarded to client"
         inits = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"]
         assert len(inits) == inits_before + 1
-        assert inits[-1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert inits[-1]["body"]["params"]["_meta"] == PROJECT_META
         assert json.loads(record.read_text())["session"] == "session-1"
 
         # Scoped HUD sees no extra initialize on later calls.

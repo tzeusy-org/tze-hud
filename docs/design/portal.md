@@ -2,7 +2,11 @@
 
 [Open the interactive prototype](portal.html) from a local checkout in a browser.
 It uses scripted replies and keeps drafts in page memory until reload.
-There is no connection to the HUD or a model. The native portal is unchanged.
+The browser demo has no connection to the HUD or a model. The native HUD
+now implements the [conversation drawer](../api/controls.md).
+The walkthrough below describes the prototype. Native Ctrl+K cycles tabs,
+Enter sends replies and the context preview is a single line. The searchable
+picker, quote action and expanded preview remain prototype features.
 
 ## One exchange, one place
 
@@ -151,9 +155,7 @@ The prototype does not change the MCP schema.
 
 Keep the [focus and IME guarantees](../api/controls.md). Ctrl+K is local to
 the focused portal. Preserve the answer hotkey, Esc focus return, selection,
-code copy, links and owner dismissal. The proposed × is a local visibility
-change. The [current viewer dismiss](../api.md) detaches a portal.
-Keep actual termination and expiry distinct from hiding. Respect safe mode
+code copy, links and owner dismissal. The native × [hides the drawer](../api.md). Keep actual termination and expiry distinct from hiding. Respect safe mode
 and explicit owner visibility settings over auto-reopen. Full history beyond
 the native retention window requires a session-authorized history source.
 No draft should cross a session boundary

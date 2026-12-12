@@ -225,15 +225,13 @@ and per-agent input Notify registry between MCP and
 The production composition root creates one injected clock for the scene and
 complete handle before MCP, driver, agent control and pause control clone it.
 The driver owns one `(agent, portal id)` binding map for incarnation, tile/lease,
-native surface descriptor and local feedback. Scene tile bounds are the retained
-viewport geometry: the driver passes their positive fractional dimensions to
-the renderer, without a second adapter geometry cache. The compositor shapes each
-retained INPUT/OUTPUT document behind a fixed pane scissor and publishes its
-actual wrapped row positions through ephemeral scene state. The existing
-FrameReady drain reconciles independent scroll engines; metrics are rejected
-when their node/source, tile size or font scale is stale. INPUT wheel feedback
-stays local; the established tile-scroll event and PageUp/PageDown target OUTPUT.
-Typing resets INPUT history alone; header, labels and editor remain fixed.
+native surface descriptor and local feedback. The [drawer](../crates/tze_hud_runtime/src/portal/drawer.rs)
+shares screen bounds across live conversations. Parked tiles keep their leases
+and drafts but are excluded from rendering, picking and the visible portal
+diagnostics. Labels never route input. Each live tile has a chronological
+document ordered by hub sequence, including local replies. The compositor
+returns measured wrapped rows to the FrameReady drain. Wheel and paging
+operate on the transcript while the composer stays below it.
 A uniquely identifiable visible plain-text row anchors append, reflow and rolling
 head trim. Repeated identical lines without a unique visible anchor keep their
 pixel offset, clamped to the retained range; this does not guarantee original

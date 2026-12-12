@@ -59,7 +59,7 @@ zones and widgets (`docs/api.md`):
 - `hud_input` returns input from every surface this session holds, oldest
   first, including notification action presses. Each MCP session is its own
   owner: other sessions on the same pairing never see your replies, and your
-  portal header shows your folder name until you set `display_name`.
+  tab keeps its project name when you set the topic with `display_name`.
   Unacked items are redelivered, so ack each one once handled; the ack rides
   on your next poll.
 - `hud_surfaces` lists your attached portals with `state` and per-portal

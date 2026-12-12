@@ -88,108 +88,19 @@ fn next_portal_z_order(scene: &SceneGraph, tab_id: SceneId) -> u32 {
     }
 }
 
-/// Place a fresh portal inside `scene.display_area`, cascading away from live
-/// portals on `tab_id` while leaving moved or overridden portals untouched.
-fn fresh_portal_bounds(
-    scene: &SceneGraph,
-    tab_id: SceneId,
-    tokens: &tze_hud_config::PortalPartTokens,
-) -> Rect {
+mod drawer;
+pub(crate) use drawer::DrawerAction;
+
+fn fresh_portal_bounds(scene: &SceneGraph) -> Rect {
     let area = scene.display_area;
-    let base_w = DEFAULT_PORTAL_SIZE
-        .width
-        .min(area.width)
-        .max(tokens.window_min_width_px);
-    let base_h = DEFAULT_PORTAL_SIZE
-        .height
-        .min(area.height)
-        .max(tokens.window_min_height_px);
-    let base = Rect::new(area.x, area.y, base_w, base_h);
-    if base_w > area.width || base_h > area.height {
-        return base;
-    }
-
-    let existing: Vec<Rect> = scene
-        .tiles
-        .values()
-        .filter(|t| {
-            t.tab_id == tab_id
-                && (t.namespace == PORTAL_DRIVER_NAMESPACE
-                    || scene.overlay.portal_surfaces.contains_key(&t.id))
-        })
-        .map(|t| t.bounds)
-        .collect();
-    if existing.is_empty() {
-        return base;
-    }
-
-    let step = tokens.header_height_px.max(32.0);
-    let avail_x = (area.width - base_w).max(0.0);
-    let avail_y = (area.height - base_h).max(0.0);
-    let tol = (step * 0.5).min(8.0).min(avail_x.max(avail_y).max(1.0));
-    let occupied = |cand: Rect, eps: f32| {
-        existing
-            .iter()
-            .any(|r| (r.x - cand.x).abs() < eps && (r.y - cand.y).abs() < eps)
-    };
-    let wrap_axis = |raw: f32, avail: f32, axis_step: f32| -> f32 {
-        if raw <= avail {
-            raw
-        } else {
-            let wraps = (raw / avail).floor();
-            ((raw % avail) + wraps * (axis_step * 0.5)) % avail
-        }
-    };
-
-    if avail_x >= 1.0 || avail_y >= 1.0 {
-        let step_x = step.min(avail_x.max(1.0));
-        let step_y = step.min(avail_y.max(1.0));
-        let rows = if avail_y >= 1.0 {
-            (avail_y / step_y).floor() as usize + 1
-        } else {
-            1
-        };
-        for idx in 0..=64usize {
-            let (dx, dy) = if avail_x >= 1.0 && avail_y >= 1.0 {
-                let col = idx / rows;
-                let row = idx % rows;
-                let dy = (row as f32 * step_y).min(avail_y);
-                let dx = wrap_axis(
-                    row as f32 * step_x + col as f32 * step_x * 2.0,
-                    avail_x,
-                    step_x,
-                );
-                (dx, dy)
-            } else if avail_x >= 1.0 {
-                (wrap_axis(idx as f32 * step_x, avail_x, step_x), 0.0)
-            } else {
-                (0.0, wrap_axis(idx as f32 * step_y, avail_y, step_y))
-            };
-            let cand = Rect::new(
-                area.x + dx.clamp(0.0, avail_x),
-                area.y + dy.clamp(0.0, avail_y),
-                base_w,
-                base_h,
-            );
-            if cand.is_within(&area) && !occupied(cand, tol) {
-                return cand;
-            }
-        }
-    } else if !occupied(base, 1.0) {
-        return base;
-    } else {
-        let max_inset_x = (base_w - tokens.window_min_width_px).max(0.0);
-        let max_inset_y = (base_h - tokens.window_min_height_px).max(0.0);
-        for idx in 1..=16usize {
-            let dx = (idx as f32 * step).min(max_inset_x);
-            let dy = (idx as f32 * step).min(max_inset_y);
-            let cand = Rect::new(area.x + dx, area.y + dy, base_w - dx, base_h - dy);
-            if cand.is_within(&area) && !occupied(cand, 1.0) {
-                return cand;
-            }
-        }
-    }
-    base
+    let width = DEFAULT_PORTAL_SIZE.width.min(area.width);
+    let height = DEFAULT_PORTAL_SIZE.height.min(area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2.,
+        area.y + (area.height - height) / 2.,
+        width,
+        height,
+    )
 }
 
 /// Runtime binding and local presentation data for one Hub attachment.
@@ -354,6 +265,7 @@ pub struct PortalDriver {
     /// Authoritative hub, clock and input-readiness identity shared with MCP.
     portals: PortalHandle,
     entries: HashMap<PortalKey, Binding>,
+    drawer: drawer::Drawer,
     token_overrides: DesignTokenMap,
 }
 
@@ -362,6 +274,7 @@ impl PortalDriver {
         Self {
             portals,
             entries: HashMap::new(),
+            drawer: drawer::Drawer::default(),
             token_overrides: DesignTokenMap::new(),
         }
     }
@@ -633,6 +546,7 @@ impl PortalDriver {
         tab_id: Option<SceneId>,
         now_us: u64,
     ) {
+        self.drawer.remember(scene);
         let (stale, transitions, due) = {
             let Some(mut hub) = self.lock_hub() else {
                 return;
@@ -687,6 +601,7 @@ impl PortalDriver {
             self.apply_due(due, scene, tab_id, now_us);
         }
 
+        self.sync_drawer(scene, now_us);
         input_processor.reconcile_portal_document_layouts(scene);
 
         // Orphan after rendering, so the degraded repaint lands first.
@@ -714,17 +629,18 @@ impl PortalDriver {
         }
         let entry = self.entry(&due.key);
         entry.incarnation = Some(incarnation);
-        self.render(&due.key, scene, tab_id, now_us);
+        if entry.tile_scene_id.is_none() && !self.create_tile(&due.key, scene, tab_id) {
+            return;
+        }
+        self.observe_conversation(&due.key, incarnation);
+        // sync_drawer paints the selected conversation once after the batch.
+        if self.active_conversation() != self.entries[&due.key].tile_scene_id {
+            self.render(&due.key, scene, now_us);
+        }
     }
 
     /// Paint a current snapshot, creating its tile on first render.
-    fn render(
-        &mut self,
-        key: &PortalKey,
-        scene: &mut SceneGraph,
-        tab_id: Option<SceneId>,
-        now_us: u64,
-    ) {
+    fn render(&mut self, key: &PortalKey, scene: &mut SceneGraph, now_us: u64) {
         let incarnation = {
             let Some(hub) = self.lock_hub() else {
                 return;
@@ -743,10 +659,6 @@ impl PortalDriver {
             return;
         }
         self.entry(key).incarnation = Some(incarnation);
-        let created = self.entry(key).tile_scene_id.is_none();
-        if created && !self.create_tile(key, scene, tab_id) {
-            return;
-        }
         let Some(tile_id) = self.entries[key].tile_scene_id else {
             return;
         };
@@ -784,7 +696,10 @@ impl PortalDriver {
         } else {
             DEFAULT_PORTAL_SIZE
         };
-        let rendered = render(&state, &entry.tokens, viewport, now_us);
+        let mut tokens = entry.tokens.clone();
+        self.drawer.style(&mut tokens);
+        let mut rendered = render(&state, &tokens, viewport, now_us);
+        self.drawer.decorate(key, &tokens, viewport, &mut rendered);
         if let Err(error) = apply_render(scene, entry, tile_id, rendered) {
             tracing::warn!(portal = %key.id, ?error, "portal scene render failed");
             return;
@@ -828,8 +743,16 @@ impl PortalDriver {
             tracing::warn!(portal = %key.id, "portal: no lease for a new portal tile");
             return false;
         };
-        let tokens = resolve_portal_tokens(&self.token_overrides);
-        let bounds = fresh_portal_bounds(scene, host_tab, &tokens);
+        let min = resolve_portal_tokens(&self.token_overrides);
+        if scene.display_area.width < min.window_min_width_px
+            || scene.display_area.height < min.window_min_height_px
+        {
+            return false;
+        }
+        let bounds = self
+            .drawer
+            .bounds(scene)
+            .unwrap_or_else(|| fresh_portal_bounds(scene));
         let z_order = next_portal_z_order(scene, host_tab);
         let entry = self.entry(key);
         match scene.create_tile(host_tab, PORTAL_DRIVER_NAMESPACE, lease_id, bounds, z_order) {
@@ -1155,7 +1078,7 @@ pub(crate) mod tests {
 
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200 + FRAME_US);
         let content = tile_markdown(&scene, tile_id);
-        assert!(content.contains("pending HUD input: 0"), "{content}");
+        assert!(content.contains("Alt+I to reply"), "{content}");
         assert!(
             content.contains("please summarize"),
             "the reply is echoed: {content}"
@@ -1735,8 +1658,7 @@ pub(crate) mod tests {
                     _ => None,
                 })
                 .collect();
-            assert!(child_text.contains(&"INPUT"));
-            assert!(child_text.contains(&"OUTPUT"));
+            assert!(!child_text.contains(&"INPUT") && !child_text.contains(&"OUTPUT"));
             assert!(child_text.iter().any(|text| text.contains("hello surface")));
             let composer = root
                 .children
@@ -1755,7 +1677,7 @@ pub(crate) mod tests {
             );
             let bounds = composer.1.bounds;
             assert!(
-                matches!(scene.hit_test(bounds.x + 1.0, bounds.y + 1.0), tze_hud_scene::HitResult::NodeHit { node_id, .. } if node_id == composer.0)
+                matches!(scene.hit_test(scene.tiles[&tile_id].bounds.x+bounds.x + 1.0, scene.tiles[&tile_id].bounds.y+bounds.y + 1.0), tze_hud_scene::HitResult::NodeHit { node_id, .. } if node_id == composer.0)
             );
         }
 
@@ -1883,7 +1805,7 @@ pub(crate) mod tests {
             assert_eq!(lease(&driver, "p"), original_lease);
             assert_eq!(
                 scene.tiles[&tile(&driver, "p")].bounds,
-                Rect::new(10.0, 20.0, 1440.0, 1080.0)
+                Rect::new(250.0, 20.0, 1440.0, 1080.0)
             );
         }
     }
@@ -2141,7 +2063,7 @@ pub(crate) mod tests {
         let tile_id = tile(&driver, "p");
         submit(&mut driver, tile_id, "will expire", 1);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), FRAME_US);
-        assert!(tile_markdown(&scene, tile_id).contains("pending HUD input: 1"));
+        assert!(tile_markdown(&scene, tile_id).contains("Queued · 1"));
 
         // Past the activity cue, only the input expiry is left to wake for.
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 3_000_000);
@@ -2154,7 +2076,7 @@ pub(crate) mod tests {
             })
         );
         driver.drain_inner(&mut scene, &mut processor, Some(tab), expires_us);
-        assert!(tile_markdown(&scene, tile_id).contains("pending HUD input: 0"));
+        assert!(tile_markdown(&scene, tile_id).contains("Alt+I to reply"));
         assert_ne!(
             driver.next_wake_deadline(&scene).map(|d| d.authority),
             Some(Some(PortalTimedAuthority::Hub(DeadlineKind::InputExpiry))),
@@ -2555,122 +2477,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fresh_portals_cascade_without_exact_overlap_across_sessions_and_display_sizes() {
-        for (w, h) in [(3840.0, 2160.0), (1920.0, 1080.0), (1280.0, 720.0)] {
-            let mut driver = PortalDriver::new(PortalHandle::default());
-            let mut scene = SceneGraph::new(w, h);
-            let tab = scene.create_tab("Main", 0).unwrap();
-            let mut processor = InputProcessor::new();
-
-            let keys = [
-                PortalKey::new("session-a", "stream"),
-                PortalKey::new("session-a", "reply"),
-                PortalKey::new("session-b", "hold"),
-            ];
-            for (i, k) in keys.iter().enumerate() {
-                publish_for(&driver, k, &format!("portal-{i}"), 100 + i as u64 * 10);
-                driver.drain_inner(&mut scene, &mut processor, Some(tab), 200 + i as u64 * 10);
-            }
-
-            let rects: Vec<Rect> = keys
-                .iter()
-                .map(|k| scene.tiles[&driver.entries[k].tile_scene_id.unwrap()].bounds)
-                .collect();
-            let zs: Vec<u32> = keys
-                .iter()
-                .map(|k| scene.tiles[&driver.entries[k].tile_scene_id.unwrap()].z_order)
-                .collect();
-
-            for r in &rects {
-                assert!(r.is_within(&scene.display_area), "{r:?} outside {w}x{h}");
-            }
-            assert_ne!(
-                rects[0], rects[1],
-                "2nd portal must not land on 1st ({w}x{h})"
-            );
-            assert_ne!(
-                rects[0], rects[2],
-                "3rd portal must not land on 1st ({w}x{h})"
-            );
-            assert_ne!(
-                rects[1], rects[2],
-                "3rd portal must not land on 2nd ({w}x{h})"
-            );
-            assert!(
-                zs[0] < zs[1] && zs[1] < zs[2],
-                "z-order must strictly rise: {zs:?}"
-            );
+    fn drawer_keeps_independent_sessions_and_reopens_only_for_new_output() {
+        let (mut driver, mut scene, tab, mut processor, _clock) = clocked();
+        let a = PortalKey::new("session-a", "same");
+        let b = PortalKey::new("session-b", "same");
+        let drain =
+            |driver: &mut PortalDriver,
+             scene: &mut SceneGraph,
+             processor: &mut InputProcessor,
+             time| driver.drain_inner(scene, processor, Some(tab), time);
+        publish_for(&driver, &a, "first", 100);
+        drain(&mut driver, &mut scene, &mut processor, 100);
+        let first = driver.active_conversation().unwrap();
+        let moved = Rect::new(80., 40., 700., 600.);
+        scene.tiles.get_mut(&first).unwrap().bounds = moved;
+        publish_for(&driver, &b, "second", 200);
+        drain(&mut driver, &mut scene, &mut processor, 200);
+        let second = driver.entries[&b].tile_scene_id.unwrap();
+        assert!(scene.tile_id_shown(first) && !scene.tile_id_shown(second));
+        assert_eq!(
+            driver.drawer_action(&mut scene, DrawerAction::Next),
+            Some(second)
+        );
+        assert_eq!(scene.tiles[&second].bounds, moved);
+        assert!(!scene.tile_id_shown(first) && scene.tile_id_shown(second));
+        assert!(tile_markdown(&scene, second).contains("second"));
+        submit(&mut driver, second, "only B", 300);
+        assert!(driver.hub_mut().get(&a).unwrap().inputs.is_empty());
+        let node = scene.overlay.tile_composer_nodes[&second];
+        driver.drawer_action(&mut scene, DrawerAction::Minimize);
+        assert!(scene.tiles[&second].bounds.height < moved.height);
+        driver.drawer_action(&mut scene, DrawerAction::Close);
+        driver.hub_mut().restyle_all();
+        drain(&mut driver, &mut scene, &mut processor, FRAME_US + 500);
+        assert!(!scene.tile_id_shown(first) && !scene.tile_id_shown(second));
+        publish_for(&driver, &b, "more", FRAME_US * 2 + 600);
+        drain(&mut driver, &mut scene, &mut processor, FRAME_US * 2 + 600);
+        assert_eq!(driver.active_conversation(), Some(second));
+        assert_eq!(scene.overlay.tile_composer_nodes[&second], node);
+        assert_eq!(scene.tiles[&second].bounds, moved);
+        let content = tile_markdown(&scene, second);
+        for text in ["only B", "second", "more"] {
+            assert!(content.contains(text), "{content}")
         }
-    }
-
-    #[test]
-    fn fresh_portal_placement_preserves_moved_and_overridden_portals() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let mut scene = SceneGraph::new(3840.0, 2160.0);
-        let tab = scene.create_tab("Main", 0).unwrap();
-        let mut processor = InputProcessor::new();
-
-        // Attach portal 1, then move + viewer-lock it (as a drag / saved geometry override does).
-        let k1 = PortalKey::new("session-a", "check");
-        publish_for(&driver, &k1, "first", 100);
-        driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
-        let t1 = driver.entries[&k1].tile_scene_id.unwrap();
-        let moved_rect = Rect::new(2227.0, 346.0, 1440.0, 1080.0);
-        scene.tiles.get_mut(&t1).unwrap().bounds = moved_rect;
-        scene.lock_viewer_geometry(t1);
-
-        // Attach portal 2 and move/lock it onto cascade slot 1 with a saved override.
-        let step = resolve_portal_tokens(&DesignTokenMap::new())
-            .header_height_px
-            .max(32.0);
-        let k2 = PortalKey::new("session-a", "moved-slot");
-        publish_for(&driver, &k2, "second", 300);
-        driver.drain_inner(&mut scene, &mut processor, Some(tab), 400);
-        let t2 = driver.entries[&k2].tile_scene_id.unwrap();
-        let slot1_rect = Rect::new(step, step, 1440.0, 1080.0);
-        scene.tiles.get_mut(&t2).unwrap().bounds = slot1_rect;
-        scene.lock_viewer_geometry(t2);
-        let mut store = tze_hud_scene::element_store::ElementStore::default();
-        store.entries.insert(
-            t2,
-            tze_hud_scene::element_store::ElementStoreEntry {
-                element_type: tze_hud_scene::element_store::ElementType::Tile,
-                namespace: PORTAL_DRIVER_NAMESPACE.to_string(),
-                created_at: 1,
-                last_published_at: 1,
-                z_order: scene.tiles[&t2].z_order,
-                unseen_restarts: 0,
-                geometry_override: Some(tze_hud_scene::types::rect_to_relative_geometry_policy(
-                    slot1_rect, 3840.0, 2160.0,
-                )),
-            },
-        );
-
-        // Attach portal 3 + republish moved portal 1, then attach portal 4.
-        let k3 = PortalKey::new("session-b", "stream");
-        let k4 = PortalKey::new("session-b", "reply");
-        publish_for(&driver, &k1, "first-updated", 500);
-        publish_for(&driver, &k3, "third", 500);
-        driver.drain_inner(&mut scene, &mut processor, Some(tab), 600);
-        publish_for(&driver, &k4, "fourth", 650);
-        driver.drain_inner(&mut scene, &mut processor, Some(tab), 750);
-
-        let r1 = scene.tiles[&t1].bounds;
-        let r2 = scene.tiles[&t2].bounds;
-        let r3 = scene.tiles[&driver.entries[&k3].tile_scene_id.unwrap()].bounds;
-        let r4 = scene.tiles[&driver.entries[&k4].tile_scene_id.unwrap()].bounds;
-        assert_eq!(
-            r1, moved_rect,
-            "moved portal 1 must keep its position across updates"
-        );
-        assert_eq!(r2, slot1_rect, "overridden portal 2 must keep its position");
-        assert!(store.entries[&t2].geometry_override.is_some());
-        assert_eq!((r3.x, r3.y), (0.0, 0.0), "fresh portal 3 takes free origin");
-        assert_eq!(
-            (r4.x, r4.y),
-            (step * 2.0, step * 2.0),
-            "fresh portal 4 skips occupied cascade slot 1"
-        );
-        assert!(r4.is_within(&scene.display_area));
+        assert!(!content.contains("first"));
+        driver.hub_mut().clear(&b).unwrap();
+        drain(&mut driver, &mut scene, &mut processor, FRAME_US * 3);
+        assert!(scene.tile_id_shown(first) && !scene.tiles.contains_key(&second));
     }
 }

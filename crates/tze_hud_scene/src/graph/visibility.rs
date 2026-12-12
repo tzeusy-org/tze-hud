@@ -85,15 +85,13 @@ impl SceneGraph {
     /// Whether `tile` is drawn and interactive under the owner's visibility.
     pub fn tile_shown(&self, tile: &Tile) -> bool {
         let hidden = self.overlay.owner_hidden;
-        // Portals and plain tiles share a state: no need to tell them apart.
-        if hidden.portals == hidden.tiles {
-            return !hidden.tiles;
-        }
-        if self.tile_is_portal(tile) {
-            !hidden.portals
+        // Only classify the lease when the owner treats these classes differently.
+        let hidden_class = if hidden.portals != hidden.tiles && self.tile_is_portal(tile) {
+            hidden.portals
         } else {
-            !hidden.tiles
-        }
+            hidden.tiles
+        };
+        !hidden_class && !self.overlay.parked_portals.contains(&tile.id)
     }
 
     /// [`Self::tile_shown`] by id (`false` for an unknown tile).
@@ -101,8 +99,7 @@ impl SceneGraph {
         self.tiles.get(&tile_id).is_some_and(|t| self.tile_shown(t))
     }
 
-    /// Whether `tile_id` is a tile the owner hid (`false` for an unknown tile,
-    /// unlike `!tile_id_shown`).
+    /// Hidden by the owner or parked. Unknown tiles return false.
     pub fn tile_id_hidden(&self, tile_id: SceneId) -> bool {
         self.tiles
             .get(&tile_id)
@@ -171,15 +168,7 @@ mod tests {
             )
             .unwrap();
         scene
-            .register_tile_scroll_config(
-                portal,
-                TileScrollConfig {
-                    scrollable_x: false,
-                    scrollable_y: true,
-                    content_width: None,
-                    content_height: None,
-                },
-            )
+            .register_tile_scroll_config(portal, TileScrollConfig::vertical())
             .unwrap();
         let tile_lease = scene.grant_lease("tile-agent", 60_000);
         let tile = scene

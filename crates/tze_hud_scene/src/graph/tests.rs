@@ -3991,6 +3991,11 @@ fn header_band_drags_empty_header_but_yields_to_minimize_control() {
         matches!(scene.hit_test(660.0, 115.0), HitResult::ZoneInteraction {
         kind: ZoneInteractionKind::DismissTile { tile_id }, .. } if tile_id == frame_id)
     );
+    // The old frame still has a drag band and close button until the next paint.
+    scene.overlay.parked_portals.insert(frame_id);
+    for x in [120.0, 400.0, 660.0] {
+        assert_eq!(scene.hit_test(x, 120.0), HitResult::Passthrough);
+    }
 }
 
 #[test]

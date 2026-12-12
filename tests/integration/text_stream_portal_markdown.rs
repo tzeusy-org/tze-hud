@@ -31,142 +31,126 @@ fn parse(s: &str) -> ParsedMarkdown {
 
 // ── Task 2.4: subset constructs ───────────────────────────────────────────────
 
-/// ATX headings H1–H6 must produce bold-weight styled spans covering the
-/// heading text (spec: ATX headings are Phase-1 supported).
 #[test]
-fn heading_h1_has_styled_span() {
-    let md = parse("# Hello World");
-    assert!(!md.plain_text.is_empty(), "plain text must not be empty");
-    assert!(
-        md.plain_text.contains("Hello World"),
-        "plain text must contain heading text: {:?}",
-        md.plain_text
-    );
-    assert!(
-        !md.spans.is_empty(),
-        "H1 must have at least one styled span"
-    );
-    let h1_span = &md.spans[0];
-    let weight = h1_span.attr.weight.unwrap_or(400);
-    assert!(
-        weight >= 600,
-        "H1 must have bold weight (>=600), got {weight}"
-    );
+fn all_heading_levels_have_styled_text() {
+    for level in 1..=6 {
+        let md = parse(&format!("{} Hello World", "#".repeat(level)));
+        assert_eq!(&*md.plain_text, "Hello World");
+        assert!(md.spans[0].attr.weight.is_some_and(|weight| weight >= 600));
+    }
 }
 
 #[test]
-fn heading_h6_has_styled_span() {
-    let md = parse("###### Small Heading");
-    assert!(
-        md.plain_text.contains("Small Heading"),
-        "plain text must contain H6 text"
-    );
-    assert!(
-        !md.spans.is_empty(),
-        "H6 must have at least one styled span"
-    );
+fn emphasis_styles_only_the_matching_text_in_prose_and_quotes() {
+    for (marked, expected, bold, italic) in [
+        ("**bold**", "bold", true, false),
+        ("*italic*", "italic", false, true),
+        ("***bold-italic***", "bold-italic", true, true),
+    ] {
+        for prefix in ["This is ", "> 例 "] {
+            let md = parse(&format!("{prefix}{marked} text"));
+            let span = md
+                .spans
+                .iter()
+                .find(|s| &md.plain_text[s.start_byte..s.end_byte] == expected)
+                .unwrap();
+            assert_eq!(span.attr.weight.is_some_and(|w| w >= 600), bold);
+            assert_eq!(span.attr.italic, italic);
+        }
+    }
 }
 
-/// Bold (**text**) must produce a span with weight >= 600.
 #[test]
-fn bold_text_has_weight_span() {
-    let md = parse("This is **bold** text");
-    assert!(
-        md.plain_text.contains("bold"),
-        "plain text must contain bold content"
+fn code_uses_monospace_in_all_three_forms() {
+    for (source, expected) in [
+        ("Use `Option<T>` here", "Option<T>"),
+        ("```rust\nlet x = 42;\n```", "let x = 42;"),
+        ("    fn hello() {}", "fn hello() {}"),
+    ] {
+        let md = parse(source);
+        assert!(
+            md.spans
+                .iter()
+                .any(|s| s.attr.monospace && &md.plain_text[s.start_byte..s.end_byte] == expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn quoted_python_preserves_utf8_copy_and_colored_boundaries() {
+    let mut palette = HashMap::new();
+    for (name, value) in [
+        ("primary", "#08f"),
+        ("success", "#0f0"),
+        ("caution", "#ff0"),
+        ("on_surface.variant", "#888"),
+        ("on_primary.container", "#fff"),
+    ] {
+        palette.insert(format!("color.{name}"), value.to_owned());
+    }
+    let tokens = MarkdownTokens::from_token_map(&palette);
+    let code = "def test_fn() -> None:\n    if False:\n        return \"hello #世界\"  # 注";
+    let source = format!(
+        "> 例\n> ```Python\n> {}\n> ```\n**Done**",
+        code.replace('\n', "\n> ")
     );
-    let bold_span = md
-        .spans
+    let mut cache = MarkdownCache::new();
+    let md = cache.prime(&source, &tokens);
+    assert!(md.plain_text.starts_with("  │ 例\n"));
+    assert!(md.plain_text.ends_with("Done"));
+    let &[(start, end)] = md.code_blocks.as_slice() else {
+        panic!("expected one copy range")
+    };
+    assert_eq!(&md.plain_text[start..end], code);
+    for (i, expected) in ["def", "\"hello #世界\"", "False", "# 注", "test_fn"]
         .iter()
-        .find(|s| s.attr.weight.is_some_and(|w| w >= 600));
+        .enumerate()
+    {
+        let span = md
+            .spans
+            .iter()
+            .find(|s| &md.plain_text[s.start_byte..s.end_byte] == *expected)
+            .unwrap();
+        assert!(span.attr.monospace && span.attr.color.is_some());
+        assert_eq!(span.attr.color, tokens.syntax_colors[i]);
+    }
     assert!(
-        bold_span.is_some(),
-        "bold must produce a high-weight span; spans={:?}",
         md.spans
+            .windows(2)
+            .all(|pair| pair[0].end_byte <= pair[1].start_byte)
     );
+    assert!(cache.get(&source, &default_tokens()).is_none());
 }
 
-/// Italic (*text*) must produce a span with `italic = true`.
 #[test]
-fn italic_text_has_italic_span() {
-    let md = parse("This is *italic* text");
-    assert!(
-        md.plain_text.contains("italic"),
-        "plain text must contain italic content"
-    );
-    let italic_span = md.spans.iter().find(|s| s.attr.italic);
-    assert!(
-        italic_span.is_some(),
-        "italic must produce an italic span; spans={:?}",
-        md.spans
-    );
-}
-
-/// Bold-italic (***text***) must produce a span with both weight >= 600 and italic=true.
-#[test]
-fn bold_italic_has_both_attributes() {
-    let md = parse("This is ***bold-italic*** text");
-    assert!(
-        md.plain_text.contains("bold-italic"),
-        "plain text must contain bold-italic content"
-    );
-    let bi_span = md
-        .spans
-        .iter()
-        .find(|s| s.attr.weight.is_some_and(|w| w >= 600) && s.attr.italic);
-    assert!(
-        bi_span.is_some(),
-        "bold-italic must produce a span with both weight and italic; spans={:?}",
-        md.spans
-    );
-}
-
-/// Inline code (`code`) must produce a span with `monospace = true`.
-#[test]
-fn inline_code_has_monospace_span() {
-    let md = parse("Use `Option<T>` here");
-    assert!(
-        md.plain_text.contains("Option<T>"),
-        "plain text must contain code content"
-    );
-    let code_span = md.spans.iter().find(|s| s.attr.monospace);
-    assert!(
-        code_span.is_some(),
-        "inline code must produce a monospace span; spans={:?}",
-        md.spans
-    );
-}
-
-/// Fenced code block body must have `monospace = true`.
-#[test]
-fn fenced_code_block_has_monospace_span() {
-    let md = parse("```rust\nlet x = 42;\n```");
-    assert!(
-        md.plain_text.contains("let x = 42"),
-        "plain text must contain code body"
-    );
-    let code_span = md.spans.iter().find(|s| s.attr.monospace);
-    assert!(
-        code_span.is_some(),
-        "fenced code block must produce monospace spans; spans={:?}",
-        md.spans
-    );
-}
-
-/// Indented code block (4-space) must have `monospace = true`.
-#[test]
-fn indented_code_block_has_monospace_span() {
-    let md = parse("    fn hello() {}");
-    assert!(
-        md.plain_text.contains("fn hello()"),
-        "plain text must contain code content"
-    );
-    let code_span = md.spans.iter().find(|s| s.attr.monospace);
-    assert!(
-        code_span.is_some(),
-        "indented code block must produce monospace span; spans={:?}",
-        md.spans
-    );
+fn fence_tags_select_lexers_without_guessing() {
+    let tokens = MarkdownTokens::from_token_map(&HashMap::from([
+        ("color.primary".into(), "#08f".into()),
+        ("color.caution".into(), "#ff0".into()),
+    ]));
+    for (tag, word) in [
+        ("rs", "fn"),
+        ("py", "def"),
+        ("js", "function"),
+        ("ts", "interface"),
+        ("go", "func"),
+        ("SQL", "select"),
+        ("sh", "fi"),
+        ("json", "null"),
+        ("yaml", "true"),
+        ("toml", "false"),
+        ("unknown", "fn"),
+        ("", "def"),
+    ] {
+        let mut cache = MarkdownCache::new();
+        let md = cache.prime(&format!("~~~{tag}\n{word}\n~~~"), &tokens);
+        assert_eq!(
+            md.spans[0].attr.color.is_some(),
+            !matches!(tag, "unknown" | ""),
+            "{tag}"
+        );
+    }
 }
 
 /// Unordered list items (- item, * item, + item) must appear in plain text.
@@ -250,19 +234,27 @@ fn excluded_raw_html_renders_literally_not_dropped() {
     );
 }
 
-/// Blockquotes (excluded) must render as literal text, never dropped.
 #[test]
-fn excluded_blockquote_renders_literally_not_dropped() {
-    let md = parse("> This is a quote");
-    assert!(
-        !md.plain_text.is_empty(),
-        "excluded blockquote must produce some output"
-    );
-    assert!(
-        md.plain_text.contains("This is a quote") || md.plain_text.contains('>'),
-        "blockquote content must appear in output; got {:?}",
-        md.plain_text
-    );
+fn long_fence_bounds_color_work_without_truncating_copy() {
+    let source = "42 ".repeat(5000);
+    let tokens =
+        MarkdownTokens::from_token_map(&HashMap::from([("color.caution".into(), "#ff0".into())]));
+    let mut cache = MarkdownCache::new();
+    let md = cache.prime(&format!("~~~rust\n{source}"), &tokens);
+    assert!(md.spans[0].attr.color.is_some());
+    assert!(md.spans.len() <= 1026);
+    let (start, end) = md.code_blocks[0];
+    assert_eq!(&md.plain_text[start..end], source);
+    assert_eq!(md.spans.last().unwrap().end_byte, end);
+}
+
+#[test]
+fn incomplete_quoted_fence_stops_at_the_next_unquoted_line() {
+    let md = parse("> This is a quote\n> ```python\n> x = 3\nNext *reply*");
+    assert!(md.plain_text.starts_with("  │ This is a quote"));
+    let (start, end) = md.code_blocks[0];
+    assert_eq!(&md.plain_text[start..end], "x = 3");
+    assert!(md.spans.last().unwrap().attr.italic);
 }
 
 /// Strikethrough (excluded) must render as literal text, never dropped.

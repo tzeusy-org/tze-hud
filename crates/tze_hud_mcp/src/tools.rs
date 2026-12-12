@@ -628,7 +628,11 @@ pub fn parse_args<T: for<'de> Deserialize<'de>>(args: Value) -> McpResult<T> {
 }
 
 /// Publish to a surface: zone content, widget params, or portal output.
-pub(crate) async fn hud_publish<'a>(ctx: &ToolCtx<'a>, args: Value) -> McpResult<PublishReply<'a>> {
+pub(crate) async fn hud_publish<'a>(
+    ctx: &ToolCtx<'a>,
+    args: Value,
+    project: Option<&Value>,
+) -> McpResult<PublishReply<'a>> {
     let started = tokio::time::Instant::now();
     let has_key = args.get("key").is_some();
     let has_display_name = args.get("display_name").is_some();
@@ -651,7 +655,9 @@ pub(crate) async fn hud_publish<'a>(ctx: &ToolCtx<'a>, args: Value) -> McpResult
             .await
             .map(PublishReply::plain),
         Surface::Dock(kind) => publish_dock(ctx, &kind, p).await.map(PublishReply::plain),
-        Surface::Portal(pid) => publish_portal(ctx, &pid, p).await.map(PublishReply::plain),
+        Surface::Portal(pid) => publish_portal(ctx, &pid, p, project)
+            .await
+            .map(PublishReply::plain),
     }
 }
 
@@ -1439,7 +1445,25 @@ fn portal_err(e: PortalError, surface: &str) -> McpError {
     }
 }
 
-async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpResult<Value> {
+pub(crate) fn project_name(value: &Value) -> Result<&str, &'static str> {
+    value
+        .as_str()
+        .filter(|s| s.len() <= MAX_NAME_BYTES && !s.chars().any(char::is_control))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("tze-hud/project needs a nonblank name of at most 128 bytes without controls")
+}
+
+async fn publish_portal(
+    ctx: &ToolCtx<'_>,
+    pid: &str,
+    p: PublishParams,
+    project: Option<&Value>,
+) -> McpResult<Value> {
+    let project = match ctx.scope {
+        Some(scope) => scope.project.as_deref(),
+        None => project.map(project_name).transpose().map_err(invalid)?,
+    };
     // The hub refuses these without saying which field; name it here.
     let name_ok = |s: &str| !s.is_empty() && s.len() <= MAX_NAME_BYTES;
     if !name_ok(pid) {
@@ -1476,17 +1500,28 @@ async fn publish_portal(ctx: &ToolCtx<'_>, pid: &str, p: PublishParams) -> McpRe
         }
         let key = PortalKey::new(ctx.owner, pid);
         let was_live = hub.get(&key).is_some();
-        // A session's portal is titled with its label until it names one.
-        let display_name = p.display_name.or_else(|| {
-            (!was_live)
-                .then(|| ctx.scope.and_then(crate::scopes::Scope::label))
-                .flatten()
-        });
+        // Older adapters only supply a session label. Use its original
+        // caption for the project, before duplicate roster suffixes.
+        let legacy = if project.is_none() && !was_live {
+            ctx.scope.and_then(crate::scopes::Scope::session_label)
+        } else {
+            None
+        };
+        let project = project
+            .or_else(|| {
+                legacy
+                    .as_ref()
+                    .map(|l| l.window_token.as_deref().unwrap_or(&l.caption))
+            })
+            .unwrap_or(pid);
         (
-            hub.publish_with_hold(
+            hub.publish_in_project(
                 &key,
+                project,
                 Publish {
-                    display_name,
+                    display_name: p
+                        .display_name
+                        .or_else(|| legacy.as_ref().map(|l| l.caption.clone())),
                     text,
                     key: p.key,
                     expects_reply: p.expects_reply.unwrap_or(false),

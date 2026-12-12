@@ -10,7 +10,7 @@ The adapter consumes the model's `notifications/initialized` locally.
 A session is ready once that notice follows a successful initialize.
 
 Each adapter opens a primary HUD session. Initialize sends the working folder's name
-as the session label (`_meta`, outside model context) and keeps the returned
+as the label and project (`_meta`, outside model context) and keeps the returned
 `Mcp-Session-Id` for later calls, so this client owns only its own content and
 input. Hook cards lazily open a sibling with its own input and holdings.
 A clean stop (stdin EOF, SIGTERM, SIGINT or SIGHUP) sends `DELETE /mcp`
@@ -953,6 +953,7 @@ def with_label(request):
     label = session_label()
     if label:
         meta[LABEL_META_KEY] = label
+        meta = {**hud_env.project_meta(), **meta}
         params["_meta"] = meta
     return {**request, "params": params}
 

@@ -182,7 +182,8 @@ fn newest_waiting_portal(
         .filter(|(_, tile)| {
             tile.tab_id == tab_id
                 && tile.namespace == crate::portal::PORTAL_DRIVER_NAMESPACE
-                && scene.tile_shown(tile)
+                && !scene.owner_hidden().portals
+                && driver.active_conversation().is_some()
         })
         .filter_map(|(tile_id, _)| {
             let portal = hub.get(&driver.key_for_tile(*tile_id)?)?;
@@ -303,6 +304,9 @@ impl WinitApp {
             else {
                 return Ok(false);
             };
+            self.state
+                .portal_projection_driver
+                .drawer_action(&mut scene, crate::portal::DrawerAction::Select(tile_id));
             let tile = &scene.tiles[&tile_id];
             let bounds = tile.bounds;
             let Some(composer) = tze_hud_input::find_composer_node(tile.root_node, &scene.nodes)

@@ -72,7 +72,7 @@ impl SceneGraph {
     }
 
     pub fn portal_document_at(&self, tile_id: SceneId, x: f32, y: f32) -> Option<PortalPartKind> {
-        let tile = self.tiles.get(&tile_id)?;
+        let tile = self.tiles.get(&tile_id).filter(|t| self.tile_shown(t))?;
         let surface = self.portal_surface(tile_id)?;
         if surface.parts.iter().any(|part| part.node.is_some()) {
             return None;
@@ -225,76 +225,40 @@ impl SceneGraph {
         anchor.or_else(|| self.portal_anchor_tile(tile_id))
     }
 
-    /// `(anchor_tile_id, header_band_rect)` for every text-stream portal frame on
-    /// the scene.
-    ///
-    /// The band is resolved off the **first-class portal surface** whenever one is
-    /// declared for a tile: the declared `Header` part carries real surface-local
-    /// bounds (even when its backing `node` is empty), so hit-testing keys off the
-    /// surface descriptor rather than inferring a top strip from raw sibling tiles
-    /// (F5 — finishing the promotion's renderer/interaction residual).
-    ///
-    /// For portals that have NOT declared a surface (the retained raw-tile escape
-    /// hatch), it falls back to the legacy heuristic: a "portal" is any lease group
-    /// with at least one scrollable member (the same gate
-    /// `translate_portal_group_on_drag` uses), a single scrollable tile qualifies
-    /// as a degenerate one-member portal, and the band is the top `band_h` strip of
-    /// the frame/anchor tile — the visible frame, never an equal-bounds passthrough
-    /// capture-backstop. Anchors already covered by a declared surface
-    /// are not double-emitted.
-    ///
-    /// Used by the compositor to emit the header-band drag handle.
-    /// Returned sorted by anchor id so handle ordering is deterministic.
+    /// Visible header drag bands in deterministic anchor order. A declared
+    /// Header part supplies exact bounds even without a backing node. For raw
+    /// scrollable lease groups use the top `band_h` of the visible frame,
+    /// excluding equal-bounds passthrough backstops.
     pub fn portal_header_band_anchors(&self, band_h: f32) -> Vec<(SceneId, Rect)> {
-        let mut out: Vec<(SceneId, Rect)> = Vec::new();
-        let mut covered: std::collections::HashSet<SceneId> = std::collections::HashSet::new();
-
-        // Preferred source: the declared surface's `Header` part. Its bounds are
-        // surface-local, so convert to absolute via the host tile origin and clamp
-        // to the tile so a malformed part can never over-extend the band.
-        for (tile_id, surface) in self.overlay.portal_surfaces.iter() {
-            let Some(tile) = self.tiles.get(tile_id) else {
+        let mut out = Vec::new();
+        let mut covered = std::collections::HashSet::new();
+        // Declared bands are surface-local. Clamp malformed parts to the host.
+        for (id, surface) in &self.overlay.portal_surfaces {
+            let Some(tile) = self.tiles.get(id).filter(|t| self.tile_shown(t)) else {
                 continue;
             };
-            let Some(header) = surface
+            if let Some(band) = surface
                 .parts
                 .iter()
                 .find(|p| p.kind == PortalPartKind::Header)
-            else {
+                .and_then(|p| header_band_rect(tile.bounds, p.bounds))
+            {
+                out.push((*id, band));
+                covered.insert(*id);
+            }
+        }
+        // Multiple scrollable panes may resolve to the same raw frame.
+        for &id in self.overlay.tile_scroll_configs.keys() {
+            let Some(anchor) = self.portal_band_anchor_tile(id) else {
                 continue;
             };
-            if let Some(band) = header_band_rect(tile.bounds, header.bounds) {
-                out.push((*tile_id, band));
-                covered.insert(*tile_id);
-            }
-        }
-
-        // Fallback: raw-tile heuristic for portals without a declared surface.
-        let mut anchors: std::collections::HashSet<SceneId> = std::collections::HashSet::new();
-        for (id, _tile) in self.tiles.iter() {
-            // Only scrollable surfaces seed a portal group.
-            if self.tile_scroll_config(*id).is_none() {
+            if !covered.insert(anchor) || !self.tile_id_shown(anchor) {
                 continue;
             }
-            // Anchor on the VISIBLE frame, not an equal-bounds passthrough
-            // capture-backstop.
-            if let Some(anchor) = self.portal_band_anchor_tile(*id) {
-                if !covered.contains(&anchor) {
-                    anchors.insert(anchor);
-                }
-            }
+            let mut rect = self.tiles[&anchor].bounds;
+            rect.height = band_h.min(rect.height).max(1.0);
+            out.push((anchor, rect));
         }
-        for anchor in anchors {
-            if let Some(tile) = self.tiles.get(&anchor) {
-                // Clamp the band to the tile so a tiny frame never overshoots.
-                let h = band_h.min(tile.bounds.height).max(1.0);
-                out.push((
-                    anchor,
-                    Rect::new(tile.bounds.x, tile.bounds.y, tile.bounds.width, h),
-                ));
-            }
-        }
-
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
@@ -329,11 +293,19 @@ impl SceneGraph {
                 is_header_band: r.is_header_band,
             },
         };
+        // A tab switch or close can park the tile before the next frame
+        // replaces its chrome. Check live visibility for retained regions.
+        let active_tile = |id| {
+            self.tiles
+                .get(&id)
+                .is_some_and(|t| Some(t.tab_id) == self.active_tab && self.tile_shown(t))
+        };
         let drags = &self.overlay.drag_handle_hit_regions;
         let hits_drag = |r: &&DragHandleHitRegion, widget: bool| {
             (r.element_kind == DragHandleElementKind::Widget) == widget
                 && r.hit_region.accepts_pointer
                 && r.bounds.contains_point(x, y)
+                && (r.element_kind != DragHandleElementKind::Tile || active_tile(r.element_id))
         };
         // ── Chrome drag-handle hit regions (global, chrome-priority) ────────
         if let Some(region) = drags.iter().find(|r| hits_drag(r, false)) {
@@ -356,13 +328,19 @@ impl SceneGraph {
             }
         }
 
-        // ── Zone hit regions check (global, not tab-specific) ────────────────
-        // These are runtime-managed zone hit regions (dismiss/action buttons on
-        // notification slots). They are populated by the compositor each frame and
-        // do not require agent-owned tiles or an active tab. Check them first so
-        // they are always available regardless of active_tab state.
+        // Notification controls work without an active tab. Tile controls
+        // in the same list still belong to a specific live tile.
         for r in &self.overlay.zone_hit_regions {
             if r.bounds.contains_point(x, y) {
+                if matches!(r.kind,
+                    ZoneInteractionKind::DismissTile { tile_id }
+                    | ZoneInteractionKind::JumpToLatest { tile_id }
+                    | ZoneInteractionKind::DragHandle {
+                        element_kind: DragHandleElementKind::Tile, element_id: tile_id, ..
+                    } if !active_tile(tile_id)
+                ) {
+                    continue;
+                }
                 return HitResult::ZoneInteraction {
                     zone_name: r.zone_name.clone(),
                     published_at_wall_us: r.published_at_wall_us,
