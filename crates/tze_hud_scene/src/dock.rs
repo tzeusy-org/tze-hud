@@ -264,7 +264,7 @@ impl DockLayout {
     }
 
     pub fn close_button_size(&self, pixels_per_dp: f32) -> f32 {
-        (CLOSE_BUTTON_DP * pixels_per_dp * self.scale).min(self.roster_row_height)
+        CLOSE_BUTTON_DP * pixels_per_dp * self.scale
     }
 
     pub fn roster_passive_column(&self, pixels_per_dp: f32) -> Rect {
@@ -1391,12 +1391,12 @@ impl SceneGraph {
         caption_rect: Rect,
         content_right: f32,
     ) -> (Rect, Rect) {
-        let close_size = projection
-            .layout
-            .close_button_size(projection.pixels_per_dp);
-        let gap = projection.layout.gap();
-        let display_right = projection.layout.display.x + projection.layout.display.width;
-        let close_x = (content_right + gap)
+        let layout = &projection.layout;
+        let close_size = layout
+            .close_button_size(projection.pixels_per_dp)
+            .min(caption_rect.height);
+        let display_right = layout.display.x + layout.display.width;
+        let close_x = (content_right + layout.gap())
             .min(display_right - close_size)
             .max(caption_rect.x + caption_rect.width);
         let close_y = caption_rect.y + (caption_rect.height - close_size) * 0.5;
