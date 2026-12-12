@@ -39,8 +39,10 @@
     }
     main {
       background: var(--base);
-      width: min(820px, 100%);
-      height: min(860px, 100dvh - 32px);
+      container-type: inline-size;
+      width: min(var(--width, 820px), 100vw);
+      height: min(var(--height, min(860px, 100dvh - 32px)), 100dvh);
+      font-size: var(--type, 16px);
       border: 1px solid var(--line);
       border-radius: 16px;
       display: flex;
@@ -117,7 +119,7 @@
     .agent {
       color: var(--accent);
     }
-    #fold {
+    #appearance {
       margin-left: auto;
     }
     small,
@@ -212,7 +214,7 @@
       display: block;
       outline: none;
       padding: 0;
-      max-height: min(21dvh, 160px);
+      max-height: min(21dvh, 160px, var(--draft-limit, 160px));
       min-height: 32px;
     }
     textarea::placeholder {
@@ -409,6 +411,169 @@
         max-height: 15dvh;
       }
     }
+
+    main.full:not(.folded) {
+      width: 100vw;
+      height: 100dvh;
+      border-radius: 0;
+    }
+
+    #grip {
+      position: absolute;
+      bottom: 0;
+      right: 0;
+      width: 26px;
+      height: 26px;
+      cursor: nwse-resize;
+      touch-action: none;
+      color: var(--dim);
+    }
+    #grip:hover {
+      color: var(--accent);
+    }
+    .folded :is(#grip, #appearance),
+    .full #grip {
+      display: none;
+    }
+    #appearance {
+      font-size: 16px;
+      flex: none;
+    }
+    #settings {
+      width: min(350px, 94vw);
+      font-size: 16px;
+      padding: 16px;
+    }
+    #settings::backdrop {
+      background: #0f121624;
+    }
+    @media (min-width: 740px) {
+      #settings {
+        margin: min(10dvh, 96px) 16px auto auto;
+        max-height: 85dvh;
+      }
+    }
+    #settings .row {
+      padding: 0;
+    }
+    #settings label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    #settings input {
+      accent-color: var(--accent);
+    }
+    #settings input[type="range"] {
+      width: 100%;
+      margin: 4px 0;
+    }
+    #settings input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+    }
+    #settings .actions {
+      margin-top: 16px;
+      display: flex;
+      justify-content: space-between;
+    }
+    #settings output {
+      color: var(--accent);
+    }
+    #done {
+      color: var(--accent);
+    }
+    .compact :is(.body, textarea, code) {
+      line-height: 1.32;
+    }
+    .compact article + article {
+      margin-top: 8px;
+    }
+    .compact .body > * + * {
+      margin-top: 6px;
+    }
+    .compact .mine .body,
+    .compact pre {
+      padding: 6px 12px;
+    }
+    .compact .tools {
+      margin-top: 0;
+    }
+    .compact header {
+      padding-block: 5px;
+    }
+    .compact #messages,
+    .compact footer {
+      padding-block: 8px;
+    }
+    .compact form {
+      padding-block: 6px;
+    }
+    .compact .tools button {
+      min-height: 28px;
+    }
+    @container (max-width:560px) {
+      header {
+        padding: 6px;
+        gap: 2px;
+      }
+      #switch {
+        gap: 6px;
+        padding-inline: 4px;
+      }
+      #messages,
+      footer {
+        padding: 10px;
+      }
+      #count {
+        white-space: nowrap;
+        font-size: 12px;
+      }
+      #meta {
+        margin-inline: 14px;
+      }
+    }
+    @container (max-width:400px) {
+      #switch svg:first-child {
+        display: none;
+      }
+      #appearance,
+      #fold {
+        padding-inline: 7px;
+      }
+    }
+    @media (max-width: 650px), (max-height: 560px) {
+      main:not(.folded) {
+        height: min(var(--height, 100dvh), 100dvh);
+      }
+      main.full:not(.folded) {
+        height: 100dvh;
+      }
+    }
+    .keyword {
+      color: var(--accent);
+    }
+    .literal {
+      color: #f2c14e;
+    }
+    .string {
+      color: #7bd88f;
+    }
+    .comment {
+      color: var(--dim);
+      font-style: italic;
+    }
+    .function {
+      color: #8bd4eb;
+    }
+    figcaption {
+      overflow-wrap: anywhere;
+    }
+    figcaption button {
+      flex: none;
+    }
   </style>
   <main>
     <header>
@@ -419,7 +584,16 @@
           title="Switch conversation (Ctrl+K)"
         ></button>
       </h1>
-      <span id="count"></span><button id="fold"></button>
+      <span id="count"></span
+      ><button
+        id="appearance"
+        title="Text and size"
+        aria-label="Text and size"
+        aria-haspopup="dialog"
+      >
+        Aa
+      </button>
+      <button id="fold"></button>
     </header>
     <aside id="context" aria-label="Latest messages" hidden></aside>
     <div id="log" tabindex="0" aria-label="Conversation history" role="region">
@@ -450,6 +624,32 @@
         ><button id="dismiss" aria-label="Close message"></button>
       </div>
       <div class="body"></div>
+    </dialog>
+    <svg id="grip" aria-hidden="true" viewBox="0 0 26 26">
+      <title>Drag to resize</title>
+      <path d="M6 20 20 6M12 20 20 12M18 20 20 18" />
+    </svg>
+    <dialog id="settings" aria-labelledby="settingsTitle">
+      <div class="row">
+        <strong id="settingsTitle">Text and size</strong
+        ><button id="done">Done</button>
+      </div>
+      <label for="type"
+        >Text size <output id="typeValue" for="type"></output
+      ></label>
+      <input type="range" min="13" max="22" id="type" />
+      <label>Compact spacing <input type="checkbox" id="compact" /></label>
+      <label for="width"
+        >Width <output id="widthValue" for="width"></output
+      ></label>
+      <input type="range" id="width" />
+      <label for="height"
+        >Height <output id="heightValue" for="height"></output
+      ></label>
+      <input type="range" id="height" />
+      <div class="actions">
+        <button id="reset">Reset</button><button id="fit">Fill window</button>
+      </div>
     </dialog>
   </main>
   <script>
@@ -572,6 +772,95 @@
       }
       parent.append(text.slice(from));
     }
+
+    // Lightweight, local lexical highlighting for the prototype. Preserve the
+    // source exactly, including whitespace. No HTML or automatic language guesses.
+    const languages = new Map();
+    function grammar(names, words, comment, literals = "true false null") {
+      const spec = {
+        keywords: new Set(words.split(" ")),
+        comment,
+        literals: new Set(literals.split(" ")),
+      };
+      for (const name of names.split(" ")) languages.set(name, spec);
+    }
+    grammar(
+      "python py",
+      "and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield",
+      "#",
+      "True False None",
+    );
+    grammar(
+      "rust rs",
+      "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while",
+      "//",
+      "true false None Some Ok Err",
+    );
+    const js =
+      "async await break case catch class const continue default delete do else export extends finally for from function if import in instanceof let new of return static switch this throw try typeof var void while yield";
+    grammar("javascript js jsx", js, "//", "true false null undefined");
+    grammar(
+      "typescript ts tsx",
+      js +
+        " as declare enum implements interface keyof namespace private public readonly type unknown number string boolean",
+      "//",
+      "true false null undefined",
+    );
+    grammar(
+      "go golang",
+      "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
+      "//",
+      "true false nil",
+    );
+    grammar(
+      "sql",
+      "SELECT DISTINCT FROM WHERE GROUP BY HAVING ORDER ASC DESC LIMIT OFFSET JOIN INNER LEFT OUTER RIGHT ON AS AND OR NOT IN IS LIKE WITH UNION ALL INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE DROP ALTER CASE WHEN THEN ELSE END RETURNING",
+      "--",
+      "TRUE FALSE NULL",
+    );
+    grammar(
+      "bash sh shell zsh",
+      "if then else elif fi case esac do done while for in until function return exit export local readonly",
+      "#",
+    );
+    grammar("json", "", "");
+    grammar("yaml yml toml", "", "#");
+    function highlight(source, info) {
+      const lang = info.trim().toLowerCase().split(/\s+/)[0],
+        spec = languages.get(lang);
+      if (!spec) return node("code", source);
+      const output = node("code", "");
+      const tokens =
+        /\/\/|--|#|\/\*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`|[a-zA-Z_$][\w$]*|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?)\b/g;
+      let start = 0,
+        match;
+      while ((match = tokens.exec(source))) {
+        const raw = match[0],
+          word = lang === "sql" ? raw.toUpperCase() : raw;
+        let kind;
+        if (raw === spec.comment) {
+          const end = source.indexOf("\n", tokens.lastIndex);
+          tokens.lastIndex = end < 0 ? source.length : end;
+          kind = "comment";
+        } else if (raw === "/*" && (spec.comment === "//" || lang === "sql")) {
+          const end = source.indexOf("*/", tokens.lastIndex);
+          tokens.lastIndex = end < 0 ? source.length : end + 2;
+          kind = "comment";
+        } else if (/^['"`]/.test(raw)) kind = "string";
+        else if (spec.keywords.has(word)) kind = "keyword";
+        else if (spec.literals.has(word) || /^\d/.test(raw)) kind = "literal";
+        else if (source[tokens.lastIndex] === "(" && /^\w/.test(raw))
+          kind = "function";
+        if (!kind) continue;
+        output.append(
+          source.slice(start, match.index),
+          node("span", source.slice(match.index, tokens.lastIndex), kind),
+        );
+        start = tokens.lastIndex;
+      }
+      output.append(source.slice(start));
+      return output;
+    }
     function format(body, text, quoted = false) {
       body.replaceChildren();
       const lines = text.split(/\r?\n/);
@@ -600,7 +889,7 @@
           };
           caption.append(copy);
           const pre = node("pre", "");
-          pre.append(node("code", code));
+          pre.append(highlight(code, start[1]));
           figure.append(caption, pre);
           body.append(figure);
         } else if (!quoted && quote.test(line)) {
@@ -879,7 +1168,7 @@
       header();
     };
     document.onkeydown = (e) => {
-      if (dialog.open || $("detail").open) return;
+      if (dialog.open || $("detail").open || $("settings").open) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         picker();
@@ -952,6 +1241,92 @@
         if (dialog.open) picker();
       }, 115);
     };
+
+    // Portal dimensions and type are viewer preferences shared across sessions.
+    const axes = ["width", "height"];
+    function syncSettings() {
+      for (const axis of axes) {
+        const limit = axis === "width" ? innerWidth : innerHeight;
+        $(axis).max = limit;
+        $(axis).min = Math.min(limit, axis === "width" ? 320 : 420);
+        $(axis).value = axis === "width" ? main.offsetWidth : main.offsetHeight;
+        $(axis).disabled =
+          main.classList.contains("full") || $(axis).min === $(axis).max;
+      }
+      $("type").value = parseFloat(getComputedStyle(main).fontSize);
+      $("compact").checked = main.classList.contains("compact");
+      for (const key of [...axes, "type"])
+        $(key + "Value").value = $(key).value + " px";
+      $("fit").textContent = main.classList.contains("full")
+        ? "Restore size"
+        : "Fill window";
+    }
+    function reflow(change) {
+      const top = log.getBoundingClientRect().top;
+      const anchor = current.follow
+        ? null
+        : Array.from($("messages").children).find(
+            (a) => a.getBoundingClientRect().bottom > top,
+          );
+      const offset = anchor?.getBoundingClientRect().top - top;
+      change();
+      main.style.setProperty(
+        "--draft-limit",
+        Math.max(48, main.offsetHeight - 360) + "px",
+      );
+      resize();
+      if (anchor)
+        log.scrollTop +=
+          anchor.getBoundingClientRect().top -
+          log.getBoundingClientRect().top -
+          offset;
+      updateContext();
+      syncSettings();
+    }
+    $("appearance").onclick = () => {
+      syncSettings();
+      $("settings").showModal();
+    };
+    $("done").onclick = () => $("settings").close();
+    $("settings").onclose = () => input.focus({ preventScroll: true });
+    for (const key of [...axes, "type"]) {
+      $(key).oninput = () =>
+        reflow(() => main.style.setProperty("--" + key, $(key).value + "px"));
+    }
+    $("compact").onchange = () =>
+      reflow(() => main.classList.toggle("compact", $("compact").checked));
+    $("fit").onclick = () => reflow(() => main.classList.toggle("full"));
+    $("reset").onclick = () =>
+      reflow(() => {
+        main.classList.remove("full", "compact");
+        for (const key of [...axes, "type"])
+          main.style.removeProperty("--" + key);
+      });
+    const grip = $("grip");
+    grip.onpointerdown = (e) => {
+      if (e.button !== 0 || !e.isPrimary) return;
+      e.preventDefault();
+      syncSettings();
+      const x = e.clientX,
+        y = e.clientY,
+        w = main.offsetWidth,
+        h = main.offsetHeight;
+      grip.setPointerCapture(e.pointerId);
+      grip.onpointermove = (move) => {
+        if (move.pointerId !== e.pointerId) return;
+        // The prototype is centered, so both edges move symmetrically.
+        $("width").value = w + 2 * (move.clientX - x);
+        $("height").value = h + 2 * (move.clientY - y);
+        reflow(() => {
+          for (const axis of axes)
+            main.style.setProperty("--" + axis, $(axis).value + "px");
+        });
+      };
+    };
+    grip.onlostpointercapture = () => (grip.onpointermove = null);
+    window.addEventListener("resize", () => {
+      if (!main.classList.contains("folded")) reflow(() => {});
+    });
     openThread(current);
   </script>
 </html>

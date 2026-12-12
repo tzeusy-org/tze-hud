@@ -35,13 +35,33 @@ the conversation or activate the window.
 4. Narrow the window and repeat. The author and destination should stay
    identifiable without a second pane.
 
+## Size and density
+
+Drag the bottom-right grip to resize around the center of the browser preview.
+Open **Aa** to change width and height independently with sliders or arrow
+keys. **Fill window** temporarily expands the portal. **Restore size** returns
+to the previous dimensions. **Reset** restores all preview defaults.
+
+Start with **Compact spacing** to reduce the distance between lines and turns
+while keeping 16 px text. The 13–22 px text slider also scales code and the
+composer. The controls apply to every conversation until the page reloads.
+The native implementation should keep the opposite corner anchored on drag
+and apply display scaling to logical sizes. Preserve the native focused portal
+resize shortcuts and leave global HUD Zoom independent.
+
 ## Formatting and context
 
 Both sides compose plain Markdown. The preview renders fenced code with a
 language label, inline code, bold, italics and indented quotes. HTML stays
 literal. Copy code takes only the code. Copy and Quote use the original
-Markdown. This is a subset without syntax highlighting or full CommonMark
-parsing. A draft remains editable source until sent.
+Markdown. A draft remains editable source until sent.
+
+The first word after the opening fence selects local syntax colors for Python,
+Rust, JavaScript, TypeScript, Go, SQL, shell, JSON, YAML and TOML. Unknown or
+unlabelled fences stay plain. The prototype recognizes common tokens with a
+small lexer. Complex constructs such as nested comments, multiline strings
+and embedded languages may be colored incorrectly. Copy code always reads the
+original source. Neither highlighting nor resizing sends an MCP message.
 
 When the latest turn from either side no longer fits in view, show its
 single-line preview below the header. Both can appear. Open a preview for the
