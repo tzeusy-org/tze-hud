@@ -522,10 +522,17 @@ impl UpdateHandle {
         }))
     }
 
-    /// Download and verify the channel's release (blocking: call from a
-    /// blocking context). `UpToDate` or `Started` once verified; the swap and
-    /// handoff then run on their own thread, and their outcome is in
-    /// [`Self::last_json`] and a toast.
+    /// The marker names the previous build. Report only our own build identity.
+    pub(crate) fn record_launch(&self, handoff: bool, updated_from: Option<&str>) {
+        let inner = &self.0;
+        if handoff && updated_from.is_some() && same_path(&inner.current_exe, &inner.paths.exe) {
+            *inner.last.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Ok(inner.current_sha.clone()));
+        }
+    }
+
+    /// Download and verify synchronously. After `Started`, the worker swaps and
+    /// hands off the exe, reporting the outcome in [`Self::last_json`] and a toast.
     pub fn request(&self, channel: &str) -> Result<Outcome, UpdateError> {
         let inner = &self.0;
         let channel = Channel::parse(channel).ok_or(UpdateError::BadChannel)?;
@@ -533,14 +540,13 @@ impl UpdateHandle {
             return Err(UpdateError::NotInstalled);
         }
         let guard = inner.busy.try_acquire().ok_or(UpdateError::Busy)?;
-        let staged = stage(
+        let release = match stage(
             &inner.cfg,
             &inner.public_key,
             &inner.paths,
             &channel,
             &inner.current_sha,
-        );
-        let release = match staged {
+        ) {
             Ok(Staged::UpToDate) => return Ok(Outcome::UpToDate),
             Ok(Staged::Ready(release)) => release,
             Err(why) => {
@@ -560,8 +566,7 @@ impl UpdateHandle {
         Ok(Outcome::Started { sha })
     }
 
-    /// `last_update` for `/admin/status`: `null` until an update was
-    /// attempted, else `{ok, sha, error}`.
+    /// Latest update outcome, including a successful replacement launch.
     pub fn last_json(&self) -> Value {
         match &*self.0.last.lock().unwrap_or_else(|e| e.into_inner()) {
             None => Value::Null,
@@ -574,20 +579,13 @@ impl UpdateHandle {
 impl Inner {
     fn record_failure(&self, why: &Failure) {
         tracing::error!(cause = ?why, "update failed");
-        let (error, toast) = if *why == Failure::RestoreFailed {
-            // The one case where "still on <version>" would be false.
-            (
-                ROLLBACK_FAILED_HINT,
-                "Update failed; reinstall tze_hud".to_owned(),
-            )
+        let (error, action) = if *why == Failure::RestoreFailed {
+            (ROLLBACK_FAILED_HINT, "reinstall tze_hud".to_owned())
         } else {
-            (
-                FAILED_HINT,
-                format!("Update failed; still on {}", self.current_label),
-            )
+            (FAILED_HINT, format!("still on {}", self.current_label))
         };
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(error));
-        (self.notify)(toast);
+        (self.notify)(format!("Update failed; {action}"));
     }
 }
 
@@ -987,28 +985,14 @@ mod tests {
         });
         assert_eq!(r, Err(Failure::RestoreFailed));
 
-        let server = serve(release_files("/releases/download/dev", PAYLOAD, SIG_DEV_A));
-        let paths = installed("handle_unrestorable");
-        let toasts = Arc::new(Mutex::new(Vec::new()));
-        let t = Arc::clone(&toasts);
-        let old = paths.old_exe.clone();
-        let handle = UpdateHandle::with_parts(
-            cfg(&server.base),
-            TEST_KEY.to_owned(),
-            paths.clone(),
-            paths.exe.clone(),
-            "old".into(),
-            "dev-oldsha1".into(),
-            Box::new(move |_| {
-                // The same loss, mid-handoff, through the handle.
-                let _ = fs::remove_file(&old);
-                Ok(Box::new(Fake(Some("exit 3".into()))))
-            }),
-            Arc::new(|| {}),
-            Duration::from_millis(300),
-            Box::new(move |s| t.lock().unwrap().push(s)),
-            Busy::default(),
-        );
+        let mut rig = rig("handle_unrestorable", Box::new(|_| unreachable!()));
+        let old = rig.paths.old_exe.clone();
+        let handle = &mut rig.handle;
+        Arc::get_mut(&mut handle.0).unwrap().spawn = Box::new(move |_| {
+            let _ = fs::remove_file(&old);
+            Ok(Box::new(Fake(Some("exit 3".into()))))
+        });
+        let toasts = &rig.toasts;
         assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
         wait_until("rollback failure", || !toasts.lock().unwrap().is_empty());
         assert_eq!(
@@ -1185,6 +1169,20 @@ mod tests {
     }
 
     #[test]
+    fn only_an_installed_update_handoff_reports_the_running_build() {
+        let handle = rig("launch", Box::new(|_| unreachable!())).handle;
+        for (handoff, marker) in [(false, None), (false, Some(SHA_A)), (true, None)] {
+            handle.record_launch(handoff, marker);
+            assert_eq!(handle.last_json(), Value::Null);
+        }
+        handle.record_launch(true, Some(SHA_A));
+        assert_eq!(
+            handle.last_json(),
+            json!({"ok":true,"sha":"old","error":null})
+        );
+    }
+
+    #[test]
     fn requests_are_checked_before_any_download_and_busy_is_panic_safe() {
         let rig = rig(
             "handle_checks",
@@ -1198,6 +1196,8 @@ mod tests {
         // Not running from the install path.
         let mut outside = rig.handle;
         Arc::get_mut(&mut outside.0).unwrap().current_exe = "/elsewhere/tze_hud.exe".into();
+        outside.record_launch(true, Some(SHA_A));
+        assert_eq!(outside.last_json(), Value::Null);
         assert_eq!(outside.request("dev"), Err(UpdateError::NotInstalled));
         assert!(rig._server.seen.lock().unwrap().is_empty());
     }
