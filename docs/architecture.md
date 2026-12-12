@@ -70,7 +70,7 @@ card, a wrong recipient or a stale row.
 | Who asked? | The [MCP server](../crates/tze_hud_mcp/src/server.rs) resolves the paired agent. The [session registry](../crates/tze_hud_mcp/src/scopes.rs) separates its callers by session ID. A label is for display and can change. |
 | Why is a row waiting? | The [scene's dock view](../crates/tze_hud_scene/src/dock.rs) derives waiting from unanswered cards. A linked sibling contributes to its primary row while retaining its own input. The [compositor](../crates/tze_hud_compositor/src/renderer/widgets.rs) draws the row. |
 | Where did the answer go? | [Windowed input](../crates/tze_hud_runtime/src/windowed/input_dispatch.rs) handles the press locally. An [armed publish](../crates/tze_hud_mcp/src/publish_wait.rs) can return the answer directly. Otherwise the publishing session reads and acknowledges queued input with `hud_input`. |
-| What ends the interaction? | [Session release](../crates/tze_hud_runtime/src/mcp.rs) clears scoped work. If the client crashes, the runtime applies content lifetimes. An expired card does not prove that a session ended. |
+| What ends the interaction? | [Session release](../crates/tze_hud_runtime/src/mcp.rs) clears scoped work. After adapter death, a [local watcher](api/identity.md) requests release after 30 seconds unless a successor has reclaimed the session. Existing content lifetimes still apply. An expired card does not prove that a session ended. |
 
 For the wire rules see [session ownership](api/identity.md) and
 [answer delivery](api/publish.md). The [HTTP session tests](../crates/tze_hud_runtime/src/mcp.rs)

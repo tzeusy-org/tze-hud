@@ -97,6 +97,10 @@ async fn initialize_opens_a_session_and_unknown_ids_never_dispatch() {
     assert_eq!(card_count(&server).await, 0);
 }
 
+fn adapter_dead(nonce: u64) -> String {
+    json!({"jsonrpc":"2.0", "method":ADAPTER_DEAD, "params":{"adapter":nonce}}).to_string()
+}
+
 #[tokio::test]
 async fn resume_keeps_the_primary_and_retires_its_hook_sibling() {
     let (s, hub) = hub_portal(server().0);
@@ -122,6 +126,7 @@ async fn resume_keeps_the_primary_and_retires_its_hook_sibling() {
         open(&s, meta),
     );
     assert_eq!(pending, json!({"items": [], "remaining": 0}));
+    s.dispatch(&adapter_dead(0), &a).await; // old watcher after recovery
     assert!(!s.state.knows(&old.namespace));
     assert!(Arc::ptr_eq(&scope_of(&s, &resumed), &primary));
     assert_eq!(primary.label().as_deref(), Some("original"));
@@ -138,7 +143,15 @@ async fn resume_keeps_the_primary_and_retires_its_hook_sibling() {
         assert_eq!(result["error"]["code"], -32602);
     }
     link[ADAPTER_META_KEY] = json!(29);
-    assert_ne!(open(&s, link).await.session_id, hook.session_id);
+    let fresh = open(&s, link).await;
+    assert_ne!(fresh.session_id, hook.session_id);
+    s.dispatch(&adapter_dead(0), &fresh).await;
+    s.dispatch(&adapter_dead(28), &a).await;
+    assert!(session_live(&s, &fresh).await);
+    s.dispatch(&adapter_dead(29), &a).await;
+    assert!(!session_live(&s, &fresh).await);
+    assert!(primary.is_released());
+    assert_eq!(card_count(&s).await, 0);
 }
 
 #[tokio::test]
@@ -533,53 +546,56 @@ async fn a_portal_belongs_to_the_session_that_attached_it() {
 /// portal and un-ACKed input, and leaves siblings alone.
 #[tokio::test]
 async fn ending_a_session_releases_everything_it_owns() {
-    let (server, hub) = hub_portal(server().0);
-    let (a, b) = (session(&server, "a").await, session(&server, "b").await);
-    let (a_ns, b_ns) = (
-        scope_of(&server, &a).namespace.clone(),
-        scope_of(&server, &b).namespace.clone(),
-    );
-    for (who, portal) in [(&a, "portal:a"), (&b, "portal:b")] {
-        ok(&server, who, "hud_publish", question("q")).await;
-        let args = json!({"surface": portal, "content": "x"});
-        ok(&server, who, "hud_publish", args).await;
-    }
-    let gauge = json!({"surface": "widget:gauge", "params": {"level": 0.5}});
-    ok(&server, &a, "hud_publish", gauge).await;
-    let later = json!({"surface": "zone:subtitle", "content": "later", "delay_ms": 60000});
-    ok(&server, &a, "hud_publish", later).await;
-    activate(&server, card_of(&server, &a_ns).await, Some(0)).await;
-    portal_reply(&hub, &a_ns, "a");
-    let delivered = ok(&server, &a, "hud_input", json!({"max_items": 1})).await;
-    assert_eq!(
-        delivered["remaining"], 1,
-        "one delivered, one queued: {delivered}"
-    );
-
-    assert_eq!(server.end_session(&a).await, SessionEnd::Released);
-    {
-        let scene = server.scene.lock().await;
-        assert!(
-            scene.scope_holdings(&a_ns).is_empty(),
-            "cards, widget, delayed"
+    for crashed in [false, true] {
+        let (server, hub) = hub_portal(server().0);
+        let (a, b) = (session(&server, "a").await, session(&server, "b").await);
+        let a_ns = scope_of(&server, &a).namespace.clone();
+        let b_ns = scope_of(&server, &b).namespace.clone();
+        for (who, portal) in [(&a, "portal:a"), (&b, "portal:b")] {
+            ok(&server, who, "hud_publish", question("q")).await;
+            let args = json!({"surface": portal, "content": "x"});
+            ok(&server, who, "hud_publish", args).await;
+        }
+        let gauge = json!({"surface": "widget:gauge", "params": {"level": 0.5}});
+        ok(&server, &a, "hud_publish", gauge).await;
+        let later = json!({"surface": "zone:subtitle", "content": "later", "delay_ms": 60000});
+        ok(&server, &a, "hud_publish", later).await;
+        activate(&server, card_of(&server, &a_ns).await, Some(0)).await;
+        portal_reply(&hub, &a_ns, "a");
+        let delivered = ok(&server, &a, "hud_input", json!({"max_items": 1})).await;
+        assert_eq!(
+            delivered["remaining"], 1,
+            "one delivered, one queued: {delivered}"
         );
-        assert!(
-            !scene.pending_actions.contains_key(&a_ns),
-            "un-ACKed input is gone"
-        );
-        assert_eq!(scene.scope_holdings(&b_ns).zones, 1, "B is untouched");
-    }
-    assert!(hub.lock().unwrap().list(&a_ns).is_empty());
-    assert_eq!(hub.lock().unwrap().list(&b_ns).len(), 1);
-    assert!(!server.state.knows(&a_ns));
 
-    // The ended id is unknown now, for calls and for a second DELETE.
-    assert!(!session_live(&server, &a).await);
-    assert_eq!(server.end_session(&a).await, SessionEnd::Unknown);
-    assert_eq!(
-        server.end_session(&CallerContext::guest()).await,
-        SessionEnd::Unauthenticated
-    );
+        if crashed {
+            let mut request: Value = serde_json::from_str(&adapter_dead(0)).unwrap();
+            request["id"] = Value::Null;
+            server.dispatch(&request.to_string(), &a).await;
+            server.dispatch(&adapter_dead(0), &ctx()).await;
+            assert!(session_live(&server, &a).await);
+            assert!(server.dispatch(&adapter_dead(0), &a).await.is_empty());
+        } else {
+            assert_eq!(server.end_session(&a).await, SessionEnd::Released);
+        }
+        {
+            let scene = server.scene.lock().await;
+            assert!(scene.scope_holdings(&a_ns).is_empty());
+            assert!(!scene.pending_actions.contains_key(&a_ns));
+            assert_eq!(scene.scope_holdings(&b_ns).zones, 1, "B is untouched");
+        }
+        assert!(hub.lock().unwrap().list(&a_ns).is_empty());
+        assert_eq!(hub.lock().unwrap().list(&b_ns).len(), 1);
+        assert!(!server.state.knows(&a_ns));
+
+        // The ended id is unknown now, for calls and for a second DELETE.
+        assert!(!session_live(&server, &a).await);
+        assert_eq!(server.end_session(&a).await, SessionEnd::Unknown);
+        assert_eq!(
+            server.end_session(&CallerContext::guest()).await,
+            SessionEnd::Unauthenticated
+        );
+    }
 }
 
 /// R4.3 S5: a released session's armed waits return at once: `hud_input`
@@ -1338,15 +1354,14 @@ async fn dock_tools_require_the_widget_wildcard_and_keep_ordinary_names() {
     ordinary.instance_name = "dock:ordinary".into();
     scene.widget_registry.register_instance(ordinary);
     let mut agents = AgentDirectory::default();
+    let grants = [
+        "publish_widget:progress-bar",
+        "publish_widget:dock:ordinary",
+    ];
     agents.insert(
         "single",
         hash_psk("single-widget"),
-        [
-            "publish_widget:progress-bar",
-            "publish_widget:dock:ordinary",
-        ]
-        .map(str::to_owned)
-        .into(),
+        grants.map(str::to_owned).into(),
     );
     agents.insert(
         "wildcard",
@@ -1357,16 +1372,12 @@ async fn dock_tools_require_the_widget_wildcard_and_keep_ordinary_names() {
     configure_dock_fixture(&server, 600.0, 2).await;
     let single = CallerContext::with_bearer("single-widget");
     let wildcard = CallerContext::with_bearer("wildcard-widget");
+    let dock = "dock:progress-bar";
+    let publish = json!({"surface":dock,"params":{}});
     for (tool, args) in [
-        (
-            "hud_publish",
-            json!({"surface":"dock:progress-bar","params":{}}),
-        ),
-        (
-            "hud_hold",
-            json!({"surface":"dock:progress-bar","ttl_ms":0}),
-        ),
-        ("hud_clear", json!({"surface":"dock:progress-bar"})),
+        ("hud_publish", publish.clone()),
+        ("hud_hold", json!({"surface":dock,"ttl_ms":0})),
+        ("hud_clear", json!({"surface":dock})),
     ] {
         let reply = dock_tool_error(&server, &single, tool, args, "NOT_ALLOWED").await;
         assert!(reply["hint"].as_str().unwrap().contains("widget:*"));
@@ -1376,29 +1387,13 @@ async fn dock_tools_require_the_widget_wildcard_and_keep_ordinary_names() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["s"], "widget:dock:ordinary");
     assert!(!server.state.knows("single"));
-    ok(
-        &server,
-        &single,
-        "hud_publish",
-        json!({"surface":"widget:dock:ordinary","params":{"level":0.5}}),
-    )
-    .await;
-    ok(
-        &server,
-        &wildcard,
-        "hud_publish",
-        json!({"surface":"dock:progress-bar","params":{}}),
-    )
-    .await;
+    let gauge = json!({"surface":"widget:dock:ordinary","params":{"level":0.5}});
+    ok(&server, &single, "hud_publish", gauge).await;
+    ok(&server, &wildcard, "hud_publish", publish).await;
     let own = discovery(&server, &wildcard).await;
     assert_eq!(dock_entry(&own, "progress-bar")["held"], true);
-    assert_eq!(
-        discovery(&server, &single).await["surfaces"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let visible = discovery(&server, &single).await;
+    assert_eq!(visible["surfaces"].as_array().unwrap().len(), 1);
 
     let long_type = "very-long-widget-".repeat(16) + "type";
     {

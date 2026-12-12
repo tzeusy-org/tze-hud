@@ -67,10 +67,18 @@ adapter is gone. Only one replacement can claim the record. The server must
 confirm the same live primary session for that agent. A matching label alone
 does not grant access.
 
+With a compatible HUD and Linux/WSL adapter, a local watcher waits for the
+adapter process to die. After 30 seconds it makes one attempt to release the
+abandoned session, including indefinite holds, pending hook approvals and
+unacknowledged input. A successful rejoin before release protects the new
+owner from the old watcher's request. Silence and network loss alone never
+start the timer. Existing content lifetimes still apply during grace and if
+the watcher or HUD is unavailable. Clean shutdown releases immediately.
+
 On recovery the original portal, keyed questions, widgets and queued input
 keep their existing lifetimes and ownership. Nothing is republished. Pending
 hook approvals belong to the previous adapter's separate session and are
-discarded. A clean exit releases the session. A missing or unverifiable record,
+discarded. A missing or unverifiable record,
 a live previous adapter, or an unavailable old scope leads to a fresh session.
 Recovery does not persist the scene across a HUD restart.
 

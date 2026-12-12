@@ -138,6 +138,8 @@ class FakeHud(BaseHTTPRequestHandler):
             if method == "initialize":
                 result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "fake-upstream", "version": "fixture"},
                           "capabilities": {"tools": {"listChanged": False}}, "instructions": "upstream sentinel"}
+                if mode == "grace":
+                    result["_meta"] = {"tze-hud/adapter-grace": True}
                 if mode == "rpc-error":
                     return self.reply(200, {"jsonrpc": "2.0", "id": request_id,
                                             "error": {"code": -32001, "message": "sessions unavailable"}})
@@ -350,7 +352,7 @@ def child_live(pid, identity):
 class AdapterProcess:
     """One real shipped entry or private same-loop injection, isolated fake HOME."""
     def __init__(self, home, *, host=None, config=".mcp.json", short=None, stall=None,
-                 runtime=None, mirror=False, hook_rescope=None):
+                 runtime=None, mirror=False, hook_rescope=None, grace=None):
         project = SCRIPTS.parents[3]
         self.home = home
         self.short = short
@@ -369,8 +371,8 @@ class AdapterProcess:
             self.env["HUD_HOST"] = host
         entry = json.loads((project / config).read_text())["mcpServers"]["tze-hud"]
         command = [entry["command"], *entry["args"]]
-        if short is not None or stall is not None or hook_rescope is not None:
-            inject = {}
+        if short is not None or stall is not None or hook_rescope is not None or grace is not None:
+            inject = {} if grace is None else {"GRACE_SECONDS": grace}
             if stall is not None:
                 inject["OUTPUT_STALL_SECONDS"] = stall
             if hook_rescope is not None:
@@ -2294,6 +2296,39 @@ def crash_adapter(home):
         adapter.ready()
         assert adapter.stop(signal.SIGKILL) == -signal.SIGKILL
     return home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
+
+
+def test_death_watcher_only_fires_after_exit_and_pins_each_incarnation(hud):
+    host, home = hud
+    pair(host, home)
+    FakeHud.modes[1] = "grace"
+    method = "notifications/tze-hud/adapter-dead"
+    grace = 0.4
+
+    def notices():
+        return [r for r in FakeHud.requests if r["body"]["method"] == method]
+
+    for generation in range(2):
+        with AdapterProcess(home, grace=grace) as adapter:
+            adapter.ready()
+            adapter.send(method, params={"adapter": 0})  # A client cannot impersonate the watcher.
+            time.sleep(grace + 0.1)
+            assert len(notices()) == generation
+            started = time.monotonic()
+            assert adapter.stop(signal.SIGKILL) == -signal.SIGKILL
+            assert time.monotonic() - started >= grace
+            assert not FakeHud.deletes
+            assert len(notices()) == generation + 1
+            sent = notices()[-1]
+            assert sent["authorized"] and sent["session"] == "session-1"
+            init = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"][-1]
+            epoch = init["body"]["params"]["_meta"].get("tze-hud/adapter", 0)
+            assert bool(epoch) == bool(generation)
+            assert sent["body"] == {"jsonrpc": "2.0", "method": method, "params": {"adapter": epoch}}
+    with AdapterProcess(home, grace=grace) as adapter:
+        adapter.ready()
+    assert len(notices()) == 2
+    assert [scope for scope, _ in FakeHud.deletes] == ["session-1"]
 
 
 def test_recover_same_client_then_release_on_clean_exit(hud):

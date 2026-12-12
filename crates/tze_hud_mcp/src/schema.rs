@@ -14,6 +14,7 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
+        "_meta": { "tze-hud/adapter-grace": true },
         "serverInfo": {
             "name": "tze_hud",
             "version": env!("CARGO_PKG_VERSION"),

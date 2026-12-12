@@ -14,7 +14,15 @@ pub struct McpRequest {
     #[serde(default)]
     pub params: serde_json::Value,
     /// Request ID (string, number, or null).
+    #[serde(default, deserialize_with = "present_id")]
     pub id: Option<serde_json::Value>,
+}
+
+// Only an omitted ID is a notification. Explicit null is still a request.
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// JSON-RPC 2.0 response object.
