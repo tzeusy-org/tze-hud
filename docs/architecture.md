@@ -27,7 +27,9 @@ flowchart TD
     INPUT -->|"composer submissions"| HUB
     SCENE --> COMP["Compositor: text, SVG, images, chrome"]
     COMP --> WINDOWS["Primary and secondary overlay surfaces"]
-    HUB -->|"hud_input replies"| MCP
+    HUB -->|"portal replies"| MCP
+    SCENE -->|"notification actions"| MCP
+    MCP -->|"answer or queued input"| Agent
 ```
 
 The production frame turn is [`FrameTurnState::run_frame_turn`](../crates/tze_hud_runtime/src/pipeline.rs):
@@ -56,6 +58,24 @@ network wiring live in the [app](../app/tze_hud_app/src/main.rs),
 The API handlers are
 [`McpServer`](../crates/tze_hud_mcp/src/server.rs) and
 [`HudSessionImpl`](../crates/tze_hud_protocol/src/session_server/mod.rs).
+
+### Follow one question through the HUD
+
+Suppose two sessions share one pairing. One asks a question while the
+other continues working. Follow these boundaries to diagnose a missing
+card, a wrong recipient or a stale row.
+
+| What to check | Where the decision happens |
+|---|---|
+| Who asked? | The [MCP server](../crates/tze_hud_mcp/src/server.rs) resolves the paired agent. The [session registry](../crates/tze_hud_mcp/src/scopes.rs) separates its callers by session ID. A label is for display and can change. |
+| Why is a row waiting? | The [scene's dock view](../crates/tze_hud_scene/src/dock.rs) derives waiting from unanswered cards. A linked sibling contributes to its primary row while retaining its own input. The [compositor](../crates/tze_hud_compositor/src/renderer/widgets.rs) draws the row. |
+| Where did the answer go? | [Windowed input](../crates/tze_hud_runtime/src/windowed/input_dispatch.rs) handles the press locally. An [armed publish](../crates/tze_hud_mcp/src/publish_wait.rs) can return the answer directly. Otherwise the publishing session reads and acknowledges queued input with `hud_input`. |
+| What ends the interaction? | [Session release](../crates/tze_hud_runtime/src/mcp.rs) clears scoped work. If the client crashes, the runtime applies content lifetimes. An expired card does not prove that a session ended. |
+
+For the wire rules see [session ownership](api/identity.md) and
+[answer delivery](api/publish.md). The [HTTP session tests](../crates/tze_hud_runtime/src/mcp.rs)
+exercise scope release. The [event-loop harness](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs)
+covers row close, collapse and activity marks.
 
 ## Where changes belong
 
@@ -191,8 +211,12 @@ without waking the renderer. The observer posts only changed tray state to its
 window. There is no tray polling timer or additional
 message thread. Native commands feed the existing panel task; Quit triggers
 the normal shutdown callback. Shutdown removes the icon and unregisters WTS
-before releasing window-owned resources. `/admin/status` observes this state;
-actual lock-aware publication lifetimes belong to the later desktop delivery.
+before releasing window-owned resources. `/admin/status` exposes `owner_away`.
+The [window lifecycle](../crates/tze_hud_runtime/src/windowed/lifecycle.rs)
+applies transitions to the scene. While the owner is away, the scene holds
+new answer-window cards and freezes the remaining window on visible ones.
+Explicit TTLs and the caller's `wait_ms` deadline keep running. See
+[publication timing](api/publish.md) and [invariant 1](invariants.md#1-arrival-time-is-not-presentation-time).
 
 **Portal state [Observed].**
 [`PortalHandle`](../crates/tze_hud_mcp/src/server.rs) shares one hub, clock

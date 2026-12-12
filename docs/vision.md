@@ -1,130 +1,127 @@
 # Vision
 
-tze_hud is a well-designed, extremely performant MCP/gRPC layer that lets
-models generate and manage the **real-estate lifecycle** of a HUD over the
-user's screens. The renderer is a means; the product is the API through which
-a model claims space, fills it, keeps it current, hears from the human, and
-gives it back.
+**One owner should be able to notice which session needs attention, answer
+it, and carry on working.** Imagine writing code while several agents run.
+One needs a choice. You can see who asked, pick an answer without hunting
+through terminals, and keep typing. If the answer needs a diff, open the
+review in the tool that owns it. When the work ends, you get the space back.
 
-This document replaced the 15-document doctrine, 14 RFCs, and ~37 OpenSpec
-capability specs on 2026-10-02. Those are preserved at git tag
-`pre-reset-2026-10-02` as history, not requirements. The lessons they taught
-are kept below.
+tze_hud gives models a small, fast MCP/gRPC API for that **real-estate
+lifecycle** on a Windows desktop. Models describe what they want to show.
+The runtime decides how to share the screens, responds to the owner locally
+and enforces content lifetimes even when a client stops responding.
+
+## What success looks like
+
+- **One session can complete an exchange.** The reference case is a session
+  portal. A cooperating client attaches, streams useful output, receives a
+  short reply and detaches. The owner sees typing immediately and can dismiss
+  the portal even if the client stalls.
+- **Several sessions can coexist.** The daily-use target is 4–12 main coding
+  sessions, excluding subagents. Routine activity stays glanceable. A question
+  identifies its source, and the answer goes back to that session alone.
+  Closing one session leaves the others working.
+- **Leaving the HUD on is cheap.** A static scene needs no continuous redraw.
+  A small change should cost little to send and little to draw. A model
+  never has to spend tokens to keep an animation moving.
+
+The [Windows proof of concept](scope.md#poc-acceptance) tests the lifecycle.
+[Daily use](scope.md#open-owner-checks) asks whether the owner actually wants
+to leave the HUD enabled through a workday. A scripted demonstration can
+exercise the mechanics. Only the owner can judge daily use.
 
 ## The real-estate lifecycle
 
-Every surface a model touches goes through the same lifecycle, and the API
-is organized around it:
-
-| Stage | What the model does | What the runtime guarantees |
+| Stage | Client intent | Runtime responsibility |
 |---|---|---|
-| Discover | List zones, widgets, and its own holdings | Cheap, deterministic answers sized for model context |
-| Claim | Publish to a named zone or widget, or attach a portal | Admission is immediate and explicit; conflicts resolve by policy, not by the model |
-| Fill / update | Send content or typed parameters | Latest-wins coalescing; work proportional to change; nothing re-rendered needlessly |
-| Interact | Receive input; acknowledge it | Local feedback is instant; the model hears about it afterwards |
-| Hold | Renew, or let TTL run | Leases expire on their own; nothing is held forever by accident |
-| Release | Clear, release, or detach | Space is reclaimed immediately and cleanly |
-| Reclaim | (runtime-initiated) | Disconnect, expiry, or human override revokes and cleans up without model help |
+| Discover | Find usable surfaces and current holdings | Return a small, deterministic answer scoped to the caller |
+| Claim | Publish to a named surface or attach a portal | Admit or refuse explicitly and resolve contention |
+| Fill / update | Send content or typed values | Coalesce replaceable state and reuse unchanged work |
+| Interact | Receive an answer or acknowledge queued input over MCP | Give immediate local feedback and route the answer to its publisher |
+| Hold | Renew content that still matters | Apply the surface's lifetime rules |
+| Release | Clear content or end a session | Release the caller's holdings without disturbing peers |
+| Reclaim | No client action required | Enforce expiry, disconnect rules and owner override |
 
-Surfaces on that lifecycle, in priority order:
+## Choosing a surface
 
-1. **Session portal.** An LLM session projects itself: live output, status,
-   and a reply composer. The agent polls and acknowledges input; nothing
-   scrapes a terminal.
-2. **Ambient zones.** Named slots (subtitle, notification, status bar,
-   ambient background). One MCP call, no layout knowledge.
-3. **Considered for later.** Agent-owned tiles: leased regions a resident
-   program composes and updates over gRPC. Removed 2026-10-14 for lack of a
-   user; spec and entry criterion in hud-x1wuq.
-4. **SVG widgets.** User-authored templates with typed parameters (`f32`,
-   `color`, `enum`, `string`, `deadline`) the model sets, placed by the owner,
-   or one per session in the dock; the runtime rasterizes and animates.
+The session portal remains the first priority, followed by ambient zones
+and widgets. For any given message, use the smallest surface that lets the
+owner act.
+
+| Need | Surface |
+|---|---|
+| Follow a live exchange and type a short reply | **Session portal** with cooperative output and a local composer |
+| Notice an outcome | **Named zone**, such as a subtitle, status bar or notification |
+| Choose an option or send a short answer | **Notification card** with callback or reply actions in a notification zone |
+| Track a changing value | **SVG widget** with typed parameters, placed by the owner or held in a session's dock row |
+
+The **session roster** is the runtime's view of scoped sessions in the dock.
+It can show who is waiting without a model publishing a status message.
+Client hooks can add activity signals. A model does not draw its own row.
+See the [dock contract](api/configuration.md#widget-dock) for grouping,
+overflow and marks.
 
 ## Design principles
 
-- **The model is never in the frame loop.** Models state intent; the runtime
-  lays out, renders, and animates.
-- **The runtime owns the pixels.** Geometry, z-order, and visibility are
-  runtime decisions. Models never send coordinates or styling.
-- **Token cost is an API metric.** Each lifecycle stage should be one or two
-  small, deterministic calls. Responses carry what the model needs next and
-  nothing else.
-- **Two planes, chosen by traffic shape.** MCP for discoverable one-shot calls
-  (zones, widgets, portal); the resident gRPC stream handles zone and widget
-  publication, resource upload (including validated rasters for configured image
-  zones), and session lifecycle. Native input and input-to-present measurements
-  stay runtime-owned. Future high-rate content
-  may use a dedicated stream brokered through MCP; a concrete v2 consumer will
-  define that discovery and stream contract. Message classes stay distinct: transactional (acked),
-  state-stream (coalesced), ephemeral (droppable).
-- **Cheap when idle.** An idle HUD costs ~nothing; a busy one costs in
-  proportion to what changed.
-- **Local feedback first.** Hover, press, focus, and composer typing never
-  wait on a round trip.
-- **Catch attention; link out for depth.** The HUD is for noticing and quick
-  decisions: seeing state at a glance, and acting with a press or a short
-  reply. Reading, reviewing and editing belong in tools built for them (a
-  claude.ai artifact, a Codex page, GitHub), reached by a link from the HUD.
-  Don't rebuild document or app UI in the overlay. A link may also target the
-  owner's own window for the originating session: on an explicit owner press,
-  the runtime may activate one matching top-level window. It never moves,
-  sizes, or tracks windows, and publication alone never activates anything.
-- **No hardcoded styling.** Visuals come from flat design tokens, resolved in
-  layers: canonical defaults, then the selected theme, then `[design_tokens]`
-  overrides. Themes (token values only, Tonal Glass by default) and fonts are
-  the owner's choice, set in the config or an in-HUD settings card, and switch
-  without a restart. Models never choose them.
-- **Every screen, natively.** The HUD puts one overlay on each monitor, at
-  that monitor's resolution and scale, times the Windows text size and one
-  owner-set UI scale. The
-  primary monitor keeps the default layout; new questions appear on the
-  monitor of the window you are working in (an owner setting). Agents need no notion of displays
-  unless they opt into one.
+1. **Keep models out of the frame loop.** The runtime owns layout, z-order,
+   visibility, rendering and animation. Clients supply intent without screen
+   coordinates or styling. Measure work on changes and while idle.
+2. **Make token cost an API metric.** Aim for one or two small, deterministic
+   calls per stage. Return what the caller needs next. Use the
+   [token budgets](api.md#token-budgets) to check the cost.
+3. **Choose the protocol by traffic.** MCP supports discovery, one-shot
+   publishing, portals and input. Resident gRPC sessions publish to zones
+   and widgets, upload resources and receive lifecycle notices. A new
+   high-rate stream needs a concrete consumer. Keep acknowledged transactions,
+   coalesced state and droppable events [distinct](invariants.md#2-three-message-classes-kept-distinct).
+4. **Respond locally.** Hover, press, focus and typing never wait for the
+   model. Publication alone never activates a window. An explicit owner
+   press can bring a matching session window forward. The HUD never moves,
+   resizes or tracks other windows.
+5. **Catch attention and link out for depth.** Keep decisions short. Send
+   sustained reading, review and editing to the originating tool. A session
+   projects its own output cooperatively, without terminal scraping.
+6. **Respect the owner's screens.** Render natively per monitor. Preserve the
+   primary layout and let the owner direct questions to the active display.
+   Respect display scale, Windows text size and the owner's UI scale. Resolve
+   visuals from canonical tokens, theme and owner overrides. The owner can
+   change themes and fonts without restarting.
 
 ## Trust model
 
-A few agents, all the owner's. A pre-shared key authenticates them. Each
-agent may publish to an allowlist of zones and widgets and holds leases with
-TTLs. Disconnect, expiry, and human override reclaim everything. No defense
-against hostile agents beyond that.
+One owner pairs their own agents. A pre-shared key identifies an agent and
+its allowlist. Several sessions can share that pairing. A session label
+helps the owner recognize a question. The [session ID](api/identity.md)
+routes calls, holdings and input. Clients that omit it share the agent's
+unscoped context.
 
-## Lessons from the first build
+The owner can hide content, dismiss it, pause agent activity on the HUD or
+revoke access. Hiding preserves state. Explicit release frees space.
 
-- **Scaffolding outran the product.** Doctrine, RFCs, specs, reconciliation
-  reports, and evidence docs grew to ~640k lines around ~260k lines of Rust
-  whose real use was mostly one portal. Write specs after the code works,
-  keep them short, and put investigation notes in PRs.
-- **The portal is where real use went.** Most commits after mid-2026 were
-  portal and projection work. That one agent-surface lifecycle (attach,
-  publish, take input, detach) is the product's centre of gravity.
-- **"Deferred" must mean deleted.** Media was declared deferred, yet ~10k
-  lines of ingress, admission, decode, and video-surface code stayed compiled
-  behind default-off config and feature flags, taxing every change. Git
-  history is the archive.
-- **Governance was sized for the wrong threat.** Privacy classes, attention
-  budgets, quiet hours, and policy arbitration targeted a shared household
-  wall display with untrusted agents. The real user is one owner with their
-  own agents.
-- **APIs accreted instead of being designed.** Signs: a session-server
-  constructor named
-  `from_shared_state_with_config_media_ingress_and_degradation_notices`, and
-  one module per feature threading parameters through every handler. The
-  API layer deserves a deliberate design pass once the dead weight is gone.
-- **Test volume is not confidence.** Single test files reached 17k lines, and
-  GPU tests that can't run on the dev box gave no local signal. Test what a
-  model or user would notice.
-- **What worked, and stays:** one-call zone publishing, typed widget
-  parameters, runtime-owned layout, local-first input, idle efficiency, and
-  cooperative (not scraped) session projection.
+A client crash leaves the usual lifetime rules in force. Use finite lifetimes
+for unattended cleanup. An indefinite hold on a zone or portal can survive
+a crash until cleared. The trust model assumes cooperative agents under one
+owner. It provides no isolation against a hostile client sharing a pairing.
 
 ## Non-goals
 
-- Live media (video, audio, WebRTC, GStreamer) and clocked media sync.
-- Mobile, glasses, VR, macOS/Linux deployment, accessibility bridges.
-- Multi-tenant governance: policy engines, quiet hours, privacy redaction.
-- A window manager, browser shell, notification engine, or UI framework.
+- Live video, audio, WebRTC, GStreamer or clocked media synchronization.
+- Mobile, glasses, VR, macOS or Linux deployment, and accessibility bridges.
+- Multi-tenant governance, privacy redaction, quiet hours or a policy engine.
+- A window manager, browser shell, general notification engine or UI framework.
+
+Public agent-owned tiles stay outside the API until the entry criterion in
+`hud-x1wuq` is met. Internal scene tiles still support the renderer.
+
+## Keeping the project small
+
+Require a current user before adding an abstraction. Keep contracts short,
+test what an owner or client would notice, and leave investigation notes in
+PRs. Remove unused paths when deferring a feature. Git preserves the old
+implementation without making every build carry it.
 
 ## Technology
 
-Rust, Tokio, tonic (gRPC), wgpu + winit, resvg. Windows (D3D12/Vulkan via
-wgpu) is the only deployment target; Linux builds exist for headless CI.
+Rust, Tokio, tonic, winit, wgpu (D3D12/Vulkan) and resvg.
+[Architecture](architecture.md) maps the Windows runtime and the clients
+that drive it. Linux and WSL support development, agents and isolated tests.
