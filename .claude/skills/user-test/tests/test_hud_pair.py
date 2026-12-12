@@ -2743,14 +2743,16 @@ def test_roster_instruction_before_first_publish(hud, monkeypatch):
             assert [i["id"] for i in FakeHud.inputs["session-1"]] == ["x"]
             publish_portal(adapter)
             wait_call(lambda r: r["body"].get("params", {}).get("_meta", {}).get("tze-hud/dock-only") is False)
-            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies" and
-                      sum(e["body"].get("params", {}).get("_meta", {}).get("tze-hud/dock-only", False)
-                          for e in FakeHud.requests) >= 4)
+            # The first unrestricted poll can already have returned the held
+            # portal item before the next dock instruction is even enqueued.
+            payload = json.dumps(current).encode()
+            portal = wait_reply_hook(adapter, payload)
+            assert portal["hookSpecificOutput"]["additionalContext"].endswith("portal:other: leave alone")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and "x" in r["body"]["params"]["arguments"].get("ack", []))
             push_input("session-1", {"id": "d2", "s": "dock:session", "text": "second"})
-            time.sleep(0.1)
-            got = run_reply_hook(adapter, json.dumps(current).encode())
-            context = got["hookSpecificOutput"]["additionalContext"]
-            assert "dock:session: second" in context and "portal:other: leave alone" in context
+            dock = wait_reply_hook(adapter, payload)
+            assert dock["hookSpecificOutput"]["additionalContext"].endswith("dock:session: second")
             hook_event(adapter, "Stop")
             assert "reply_turn" not in wait_state("done")["body"]["params"]
 
@@ -2990,8 +2992,11 @@ def test_reply_lane_waiter_lease_coordination(hud):
             try:
                 end = time.monotonic() + 2
                 while time.monotonic() < end:
-                    if lease.exists() and lease.read_text().strip() == str(proc.pid):
-                        break
+                    try:
+                        if lease.read_text().strip() == str(proc.pid):
+                            break
+                    except FileNotFoundError:
+                        pass  # The dead lease has been removed before replacement.
                     time.sleep(0.01)
                 assert lease.read_text().strip() == str(proc.pid)
                 push_input("session-1", {"id": "w-live", "s": "portal:main", "text": "only waiter"})
