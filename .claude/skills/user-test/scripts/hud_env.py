@@ -294,11 +294,8 @@ def waiter_path(owner: int) -> Path:
 
 def waiter_live(owner: int) -> bool:
     """True when `owner`'s waiter lease names a live process."""
-    path = waiter_path(owner)
-    if not os.path.lexists(path):
-        return False
     try:
-        pid = int(_private_bytes(path, 64).decode("ascii").strip())
+        pid = int(_private_bytes(waiter_path(owner), 64).decode("ascii").strip())
         if pid <= 0:
             return False
         os.kill(pid, 0)
@@ -321,7 +318,7 @@ def read_session_unacked(joined: dict) -> list[str]:
         return []
 
 
-def write_session(owner: int, endpoint: dict, session: str, unacked: list[str] | None = None) -> None:
+def write_session(owner: int, endpoint: dict, session: str, unacked: list[str] | None = None, proof=None) -> None:
     """Record `session` for processes started under `owner` (mode 0600,
     replaced atomically). Never model-visible: only the session id and the
     nonsecret endpoint, never a key."""
@@ -333,7 +330,7 @@ def write_session(owner: int, endpoint: dict, session: str, unacked: list[str] |
     if directory.st_mode & 0o077:
         path.parent.chmod(0o700)  # Readers reject a loose directory.
     record = {"schema": 1, "host": endpoint["host"], "url": endpoint["url"],
-              "session": session, "adapter": os.getpid()}
+              "session": session, "adapter": os.getpid(), "proof": proof}
     if unacked:
         record["unacked"] = list(unacked)
     temp = path.with_name(f".{owner}.{os.getpid()}.tmp")

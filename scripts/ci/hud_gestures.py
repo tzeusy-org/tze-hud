@@ -3488,6 +3488,26 @@ def restart_comparison(before: dict, after: dict) -> dict:
     return result
 
 
+def adapter_scopes(status: dict) -> list[tuple[str, int]]:
+    """Include numbered duplicates, excluding unrelated sessions on the same HUD."""
+    return [(row["label"], row["holdings"]) for row in status["sessions"]
+            if re.fullmatch(r"gesture-restart( \(\d+\))?", row.get("label") or "")]
+
+
+def check_adapter_scope(status: dict, surfaces: dict, *, recovered: bool) -> None:
+    # A fresh scope can see the original adapter's drawings in /admin/status.
+    # Only its owner sees these holdings through scoped hud_surfaces.
+    scopes = adapter_scopes(status)
+    portal = [e.get("state") for e in surfaces["surfaces"] if e["s"] == "portal:g-adapter"]
+    zone = entry_held(surfaces, "zone:notification-area")
+    gauge = entry_held(surfaces, "widget:main-gauge")
+    if (scopes != [("gesture-restart", 3 if recovered else 0)]
+            or portal != (["active"] if recovered else [])
+            or zone != recovered or gauge != recovered):
+        raise ScenarioFailed("one adapter owns the expected holdings",
+                             {"scopes": scopes, "portal": portal, "zone": zone, "gauge": gauge})
+
+
 def scoped_restart(run: Run) -> None:
     """Measure immediately after reconnect, without replaying any question."""
     label = "gesture-restart"
@@ -3507,7 +3527,10 @@ def scoped_restart(run: Run) -> None:
 
     def observe(tool, key, widget, before, *, replaced):
         surfaces = tool("hud_surfaces", {})
-        after = restart_observation(run.status(), key, widget)
+        status = run.status()
+        if not replaced:
+            check_adapter_scope(status, surfaces, recovered=True)
+        after = restart_observation(status, key, widget)
         inputs = tool("hud_input", {"wait_ms": 0})
         if ("restarted" in surfaces) != replaced or (replaced and surfaces["restarted"] is not True):
             raise ScenarioFailed("only a live adapter reports a replaced session", {})
@@ -3519,15 +3542,27 @@ def scoped_restart(run: Run) -> None:
 
     gauge = "widget:main-gauge"
     dock = "dock:progress-bar"
-    with stdio_adapter(run, label) as (proc, tool, _):
-        before = prepare(tool, "g-adapter", gauge, {"level": 0.72, "label": "Fixture"})
-        proc.kill()  # SIGKILL skips the normal DELETE /mcp.
-        proc.wait(timeout=5)
-    with stdio_adapter(run, label) as (_, tool, _):
-        adapter = observe(tool, "g-adapter", gauge, before, replaced=False)
-        before = prepare(tool, "g-runtime", dock, {"progress": 0.45, "label": "Fixture"})
-        restart_owned(run)
-        runtime = observe(tool, "g-runtime", dock, before, replaced=True)
+    with stdio_environment(run, label) as env:
+        with stdio_adapter(env) as (proc, tool):
+            before = prepare(tool, "g-adapter", gauge, {"level": 0.72, "label": "Fixture"})
+            check_adapter_scope(run.status(), tool("hud_surfaces", {}), recovered=True)
+            proc.kill()  # SIGKILL skips the normal DELETE /mcp.
+            proc.wait(timeout=5)
+        with stdio_adapter(env) as (replacement, tool):
+            adapter = observe(tool, "g-adapter", gauge, before, replaced=False)
+            if any(adapter[k] != "same" for k in ("first line", "portal rect", "keyed question", "widget drawn")):
+                raise ScenarioFailed("adapter recovery preserves the original drawings", adapter)
+        if replacement.returncode != 0:
+            raise ScenarioFailed("recovered adapter exits cleanly", {"returncode": replacement.returncode})
+        run.expect("clean exit releases recovered scope", lambda s: not adapter_scopes(s))
+        with stdio_adapter(env) as (_, tool):
+            fresh = tool("hud_surfaces", {})
+            check_adapter_scope(run.status(), fresh, recovered=False)
+            if "restarted" in fresh:
+                raise ScenarioFailed("clean exit is not a restart", {})
+            before = prepare(tool, "g-runtime", dock, {"progress": 0.45, "label": "Fixture"})
+            restart_owned(run)
+            runtime = observe(tool, "g-runtime", dock, before, replaced=True)
 
     rows = {k: [adapter[k], runtime[k], "unmeasured"] for k in before}
     columns = ["adapter kill", "HUD restart", "signed update"]
@@ -4700,9 +4735,8 @@ def reply_push_latency_payload(
 
 
 @contextmanager
-def stdio_adapter(run: Run, label: str):
-    """One real Linux adapter with an isolated pairing, hook socket and session record."""
-    adapter_script = REPO / ".claude/skills/user-test/scripts/hud_mcp_stdio.py"
+def stdio_environment(run: Run, label: str):
+    """Keep a private pairing, hook socket directory and session record across launches."""
     # Keep AF_UNIX hook paths short even with a long inherited TMPDIR.
     with tempfile.TemporaryDirectory(prefix="hud-stdio-", dir="/tmp") as tmp:
         root = Path(tmp)
@@ -4722,17 +4756,23 @@ def stdio_adapter(run: Run, label: str):
             "grpc_target": None,
         }), encoding="utf-8")
         ep_path.chmod(0o600)
-        env = {
+        yield {
             "PATH": os.environ["PATH"], "CLAUDE_PROJECT_DIR": label,
             "HOME": str(home),
             "XDG_RUNTIME_DIR": str(xdg),
             "HUD_HOST": f"127.0.0.1:{run.port}",
         }
-        proc = subprocess.Popen(
-            [sys.executable, "-u", str(adapter_script)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, bufsize=0,
-        )
+
+
+@contextmanager
+def stdio_adapter(env: dict):
+    """Launch one real Linux adapter as a direct child of the gesture runner."""
+    adapter_script = REPO / ".claude/skills/user-test/scripts/hud_mcp_stdio.py"
+    with subprocess.Popen(
+        [sys.executable, "-u", str(adapter_script)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, bufsize=0,
+    ) as proc:
         req_seq = 0
 
         def send_rpc(method: str, params: dict | None = None, *, notify: bool = False) -> dict | None:
@@ -4770,10 +4810,10 @@ def stdio_adapter(run: Run, label: str):
             send_rpc("initialize", {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": label, "version": "1"},
+                "clientInfo": {"name": env["CLAUDE_PROJECT_DIR"], "version": "1"},
             })
             send_rpc("notifications/initialized", notify=True)
-            yield proc, tool_ok, env
+            yield proc, tool_ok
         finally:
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
@@ -4782,10 +4822,6 @@ def stdio_adapter(run: Run, label: str):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            if proc.stdout and not proc.stdout.closed:
-                proc.stdout.close()
-            if proc.stderr and not proc.stderr.closed:
-                proc.stderr.close()
 
 
 def scenario_reply_latency_push(run: Run) -> None:
@@ -4799,7 +4835,7 @@ def scenario_reply_latency_push(run: Run) -> None:
     hook_empty_ms: list[float] = []
     hook_pending_ms: list[float] = []
 
-    with stdio_adapter(run, "gesture-push") as (_, tool_ok, env):
+    with stdio_environment(run, "gesture-push") as env, stdio_adapter(env) as (_, tool_ok):
         def send_hook(event_name: str, **extra: object) -> None:
             payload = {"hook_event_name": event_name, "session_id": "g-push", "prompt_id": prompt_id, **extra}
             res = subprocess.run(

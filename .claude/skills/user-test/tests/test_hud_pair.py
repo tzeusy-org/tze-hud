@@ -141,6 +141,12 @@ class FakeHud(BaseHTTPRequestHandler):
                 if mode == "rpc-error":
                     return self.reply(200, {"jsonrpc": "2.0", "id": request_id,
                                             "error": {"code": -32001, "message": "sessions unavailable"}})
+                prior = body.get("params", {}).get("_meta", {}).get("tze-hud/resume")
+                if prior and mode == "echo":
+                    result["instructions"] = prior
+                if prior and prior in self.sessions and mode != "legacy":
+                    return self.reply(200, {"jsonrpc": "2.0", "id": request_id, "result": result},
+                                      {"Mcp-Session-Id": prior})
                 if not self.no_session:
                     with self.condition:
                         parent = body.get("params", {}).get("_meta", {}).get("tze.hud/parent")
@@ -2281,6 +2287,109 @@ def test_a_background_waiter_joins_the_adapter_session(hud):
         assert polls and {r["session"] for r in polls} == {"session-1"}
         adapter.stop(None)
     assert not record.exists()
+
+
+def crash_adapter(home):
+    with AdapterProcess(home) as adapter:
+        adapter.ready()
+        assert adapter.stop(signal.SIGKILL) == -signal.SIGKILL
+    return home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
+
+
+def test_recover_same_client_then_release_on_clean_exit(hud):
+    host, home = hud
+    pair(host, home)
+    record = crash_adapter(home)
+    saved = json.loads(record.read_text())
+    saved["unacked"] = ["handled"]
+    record.write_text(json.dumps(saved))
+    FakeHud.reply_mode = True
+    FakeHud.inputs["session-1"] = [{"id": "handled"}, {"id": "new"}]
+    with AdapterProcess(home) as resumed:
+        initialized = resumed.ready()
+        assert FakeHud.opened == 1 and FakeHud.requests[-1]["session"] == "session-1"
+        assert "session-1" not in json.dumps(initialized)
+        assert json.loads(record.read_text())["unacked"] == ["handled"]
+        resumed.send("tools/call", 7, {"name": "hud_input", "arguments": {"wait_ms": 0}})
+        assert next_tool_text(resumed)["items"] == [{"id": "new"}]
+        with AdapterProcess(home) as concurrent:
+            concurrent.ready()
+            assert FakeHud.requests[-1]["session"] == "session-2"
+            assert json.loads(record.read_text())["adapter"] == resumed.process.pid
+        assert record.exists()
+    assert not record.exists() and not FakeHud.sessions
+    with AdapterProcess(home) as clean:
+        clean.ready()
+        assert FakeHud.requests[-1]["session"] == "session-3"
+
+
+@pytest.mark.parametrize("case", ["legacy", "removed", "rotated", "moved", "tampered", "old-schema", "unsafe"])
+def test_recovery_requires_private_matching_proof_and_server_acceptance(hud, case):
+    host, home = hud
+    pair(host, home)
+    record = crash_adapter(home)
+    saved = json.loads(record.read_text())
+    if case == "rotated":
+        assert pair(host, home).returncode == 0
+    elif case == "removed":
+        FakeHud.sessions.clear()
+    elif case == "legacy":
+        FakeHud.modes[1] = "legacy"
+    elif case == "unsafe":
+        record.chmod(0o644)
+    elif case == "moved":
+        saved["url"] = "http://127.0.0.1:1/mcp"
+    elif case == "tampered":
+        saved["session"] = "session-other"
+    else:
+        del saved["proof"]
+    record.write_text(json.dumps(dict(saved, unacked=["other"])))
+    with AdapterProcess(home) as replacement:
+        replacement.ready()
+        assert FakeHud.requests[-1]["session"] == "session-2"
+        assert "unacked" not in json.loads(record.read_text())
+        sent = FakeHud.requests[-2]["body"]["params"]["_meta"]
+        assert ("tze-hud/resume" in sent) == (case in ("removed", "legacy"))
+
+
+def test_recovery_rejects_echoed_private_id(hud):
+    host, home = hud
+    pair(host, home)
+    crash_adapter(home)
+    FakeHud.modes[1] = "echo"
+    with AdapterProcess(home) as adapter:
+        adapter.send("initialize", 1, {"clientInfo": {"name": "fixture", "version": "1"}})
+        result = adapter.receive()
+        assert "error" in result and "session-1" not in json.dumps(result)
+
+
+def test_recovery_links_hooks_only_from_the_winning_adapter(hud):
+    host, home = hud
+    pair(host, home)
+    crash_adapter(home)
+    with tempfile.TemporaryDirectory(prefix="recover-") as runtime, AdapterProcess(home, runtime=runtime) as primary:
+        primary.ready()
+        path = Path(runtime) / "tze-hud" / f"claude-{os.getpid()}.sock"
+        inode = path.stat().st_ino
+        epoch = FakeHud.requests[-2]["body"]["params"]["_meta"]["tze-hud/adapter"]
+        with AdapterProcess(home, runtime=runtime) as other:
+            other.ready()
+            assert path.stat().st_ino == inode
+        assert path.stat().st_ino == inode
+        with card_peer(primary) as peer:
+            assert receive_card(peer)["ok"] is True
+            link = next(r["body"]["params"]["_meta"] for r in FakeHud.requests
+                        if "tze.hud/parent" in r["body"].get("params", {}).get("_meta", {}))
+            assert link == {"tze.hud/parent": "session-1", "tze-hud/adapter": epoch}
+
+
+def test_recovery_metadata_cannot_be_supplied_by_model(hud):
+    host, home = hud
+    pair(host, home)
+    with AdapterProcess(home) as adapter:
+        adapter.send("initialize", 1, {"_meta": {"tze-hud/resume": "other", "tze.hud/parent": "other", "tze-hud/adapter": 123}})
+        assert "result" in adapter.receive()
+        assert FakeHud.requests[-1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
 
 
 def test_a_crashed_adapters_record_is_not_joined(hud):

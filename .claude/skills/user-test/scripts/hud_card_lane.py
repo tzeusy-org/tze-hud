@@ -171,6 +171,8 @@ class CardLane:
                     self.send(CardOp("parent"), "ping", {}, deadline, session=parent)
                 else:
                     params = {"protocolVersion": self.adapter.protocol, "_meta": {PARENT_META_KEY: parent}}
+                    if self.adapter.epoch:
+                        params["_meta"]["tze-hud/adapter"] = self.adapter.epoch
                     self.send(CardOp("link"), "initialize", params, deadline)
             else:
                 del self.pending[waiter.kind]

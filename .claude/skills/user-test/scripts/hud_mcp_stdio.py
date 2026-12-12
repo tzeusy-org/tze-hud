@@ -1,41 +1,20 @@
 #!/usr/bin/env python3
-"""Bounded Linux/WSL stdio client for the HUD's existing authenticated HTTP MCP.
+"""Linux/WSL stdio adapter for authenticated HTTP MCP.
 
-Initialize has a 3s absolute startup deadline; established messages retain 60s.
-Each model call owns one of four child slots until reaped. Presence and hook
-cards each have a separate serialized slot. Cancellation is local best effort.
-An accepted POST can finish remotely. The adapter runs on Linux and WSL.
-
-The adapter consumes the model's `notifications/initialized` locally.
-A session is ready once that notice follows a successful initialize.
-
-Each adapter opens a primary HUD session. Initialize sends the working folder's name
-as the label and project (`_meta`, outside model context) and keeps the returned
-`Mcp-Session-Id` for later calls, so this client owns only its own content and
-input. Hook cards lazily open a sibling with its own input and holdings.
-A clean stop (stdin EOF, SIGTERM, SIGINT or SIGHUP) sends `DELETE /mcp`
-with a 1 s deadline, even with calls in flight, releasing the session. A 404
-(the HUD restarted or released the session) re-initializes once, single-flight
-across concurrent calls and replaying the client's initialize, and retries
-each refused call once. The first successful model tool result on the new
-scope carries restarted:true. Background traffic never consumes the notice.
-A stopping adapter never re-initializes. If initialize returns no
-`Mcp-Session-Id` (a scope-less HUD build), the adapter stays unscoped:
-`tools/list` and `ping` still run, hook state stays in memory (stale
-deliveries discarded), and each `tools/call`, each hook card, and the
-first hook event at least 30 s after the previous attempt re-initializes
-single-flight; `tools/call` is refused until a session is returned.
-Once a session has existed no call goes out without one: after a failed
-re-initialize the next call waits on a fresh one. The live session id is also kept in
-`~/.config/tze-hud/sessions/<client-pid>.json` (mode 0600, removed on a
-clean stop) so a helper the client starts, such as portal_client.py's
-background waiter, joins this session instead of running unscoped.
+An initialize has 3s, other calls 60s. Four model workers and independent
+hook lanes share a selector. Cancellation is local: a POST may have run.
+The private client record binds one primary scope to one live parent. Only
+a verified successor may rejoin it. Clean shutdown sends DELETE within 1s.
+After 404, reinitialize single-flight, retry each refused call once and mark
+the first successful tool result restarted:true. An older unscoped HUD may
+serve ping and tools/list only. Once scoped, never fall back to unscoped.
 """
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -92,6 +71,36 @@ def valid_id(value):
     return type(value) in (str, int)
 
 
+def recovery_proof(key, owner, endpoint, request, adapter, session):
+    """Only an authenticated initialize worker handles the selected pairing key."""
+    try:
+        start = Path(f"/proc/{owner}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        identity = ["hud-rejoin-v1", boot, owner, start, os.getcwd(), session_label(),
+                    request["params"].get("clientInfo"), endpoint["host"], endpoint["url"], adapter, session]
+        return hmac.digest(key.encode(), json.dumps(identity, sort_keys=True).encode(), "sha256").hex()
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def previous_scope(owner, endpoint, request, key):
+    try:
+        record = json.loads(hud_env._private_bytes(hud_env.session_path(owner), 16384))
+        pid, session = record["adapter"], record["session"]
+        if (record["schema"] != 1 or type(pid) is not int or pid <= 1 or not re_session(session)
+                or any(record[k] != endpoint[k] for k in ("host", "url"))):
+            return None
+        proof = recovery_proof(key, owner, endpoint, request, pid, session)
+        if proof and hmac.compare_digest(proof, record["proof"]):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return session
+    except (hud_env.HudEnvError, KeyError, OSError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def worker(parent: int, deadline: float) -> int:
     """Arm death/deadline before IPC, key loading or network; no worker descendants."""
     libc = ctypes.CDLL(None, use_errno=True)
@@ -102,12 +111,8 @@ def worker(parent: int, deadline: float) -> int:
         return 1
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.setitimer(signal.ITIMER_REAL, remaining)
-    request_id = None
-    notification = False
-    failed = False
-    may_have_dispatched = False
-    initializing = False
-    opened = None
+    request_id = opened = prior = None
+    notification = failed = may_have_dispatched = initializing = False
     phase = "protocol"
     try:
         data = sys.stdin.buffer.read(MAX_REQUEST + 4097)
@@ -124,11 +129,14 @@ def worker(parent: int, deadline: float) -> int:
         initializing = request["method"] == "initialize"
         ending = job.get("end") is True
         session = job.get("session")
-        if session is not None and not (isinstance(session, str) and session.isascii()
-                                        and session.isprintable() and " " not in session and session):
+        if session is not None and not re_session(session):
             raise ValueError("invalid session id")
         phase = "auth"
         key = hud_env.adapter_key(job["endpoint"])
+        owner = job.get("owner") if initializing else None
+        if owner and job.get("resume") and (prior := previous_scope(owner, job["endpoint"], request, key)):
+            nonce = int.from_bytes(os.urandom(8), "big") or 1
+            request["params"]["_meta"].update({"tze-hud/resume": prior, "tze-hud/adapter": nonce})
         phase = "protocol"
         url = urlsplit(job["endpoint"]["url"])
         body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
@@ -172,28 +180,26 @@ def worker(parent: int, deadline: float) -> int:
         if len(raw) > MAX_RESPONSE or key.encode() in raw:
             raise ValueError("unsafe or oversized response")
         result = None if notification else json.loads(raw, parse_constant=invalid_number)
-        if key in json.dumps(result, ensure_ascii=False, allow_nan=False):
+        decoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        if key in decoded or (prior and prior in decoded):
             raise ValueError("selected credential in decoded response")
         if not notification and (not isinstance(result, dict) or result.get("jsonrpc") != "2.0"
                                  or not valid_id(result.get("id")) or result.get("id") != request_id):
             raise ValueError("invalid response")
-    except socket.gaierror:
+    except Exception as error:
         failed = True
-        result = None if notification else failure(
-            request_id, "HUD initialize DNS lookup failed" if initializing else "HUD connection failed"
-        )
-    except Exception:
-        failed = True
-        result = None if notification else failure(
-            request_id, f"HUD initialize {phase} failed" if initializing else "HUD connection failed"
-        )
+        phase = "DNS lookup" if isinstance(error, socket.gaierror) else phase
+        message = f"HUD initialize {phase} failed" if initializing else "HUD connection failed"
+        result = None if notification else failure(request_id, message)
     # Parent owns stdout; this pipe carries one bounded private result only.
     envelope = {"response": result}
     if failed:
-        envelope["failed"] = True
-        envelope["may_have_dispatched"] = may_have_dispatched
-    if not failed and opened is not None and re_session(opened):
+        envelope.update(failed=True, may_have_dispatched=may_have_dispatched)
+    elif re_session(opened):
         envelope["session"] = opened
+        if owner:
+            envelope["proof"] = recovery_proof(key, owner, job["endpoint"], request, parent, opened)
+            envelope["epoch"] = nonce if prior == opened else None
     sys.stdout.buffer.write(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
     sys.stdout.buffer.flush()
     return 1 if notification and failed else 0
@@ -204,15 +210,9 @@ class Task:
         self.process, self.pidfd, self.request, self.deadline = process, pidfd, request, deadline
         self.payload = memoryview(payload)
         self.output = bytearray()
-        self.abort_phase = None
-        self.abort_deadline = None
-        self.cancelled = False
-        self.result_seen = False
-        self.retried = False
-        self.internal = False
-        self.presence = None
-        self.card = None
-        self.reply = None
+        self.abort_phase = self.abort_deadline = None
+        self.cancelled = self.result_seen = self.retried = self.internal = False
+        self.presence = self.card = self.reply = None
         self.model_input = False
         self.reply_ack = ()
 
@@ -224,6 +224,7 @@ class Adapter:
     reinitializing = False
     ending = None
     owner = None  # The client process whose helpers may join this session.
+    epoch = None
     restart_pending = False
     had_session = False  # Once true, no call ever goes out unscoped.
     unscoped = False  # True after initialize returned a result without Mcp-Session-Id.
@@ -232,18 +233,22 @@ class Adapter:
 
     def __init__(self, endpoint):
         self.endpoint = endpoint
-        self.owner = os.getppid()
+        owner = os.getppid()
+        self.owner = owner if owner > 1 else None
+        # The kernel drops the exclusive claim even on SIGKILL.
+        self.claim = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            self.claim.bind(f"\0tze-hud.sessions.{os.getuid()}.{self.owner}")
+        except OSError:
+            self.owner = None
         self.selector = selectors.DefaultSelector()
         self.tasks = []
         self.input = bytearray()
         self.output = bytearray()
         self.output_progress = None
-        self.stop = False
-        self.fatal = False
-        self.initializing = False
+        self.stop = self.fatal = self.output_registered = False
+        self.initializing = self.initialized = False
         self.protocol = None
-        self.initialized = False
-        self.output_registered = False
         self.retry = []  # (request, deadline, retried) waiting for a session
         self.wake_read, self.wake_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
         self.old_wakeup = signal.set_wakeup_fd(self.wake_write, warn_on_full_buffer=False)
@@ -254,7 +259,7 @@ class Adapter:
         os.set_blocking(sys.stdout.fileno(), False)
         self.selector.register(sys.stdin.fileno(), selectors.EVENT_READ, ("input", None))
         self.selector.register(self.wake_read, selectors.EVENT_READ, ("wake", None))
-        self.hooks = hud_hook_socket.HookListener.open(self.owner)
+        self.hooks = hud_hook_socket.HookListener.open(owner, replace=self.owner is not None)
         self.peers = {}
         self.presence = SessionPresence(os.environ.get("TZE_HUD_MIRROR") == "1")
         self.cards = CardLane(self)
@@ -370,9 +375,7 @@ class Adapter:
             self.hooks = None
 
     def start_presence(self):
-        if self.stop or self.session is None or self.reinitializing:
-            return
-        if any(task.presence is not None for task in self.tasks):
+        if self.stop or not self.session or self.reinitializing or any(t.presence for t in self.tasks):
             return
         op = self.presence.take()
         if op is None:
@@ -514,7 +517,8 @@ class Adapter:
         )
         try:
             payload = json.dumps({"request": wire_request, "endpoint": self.endpoint, "protocol": self.protocol,
-                                  "session": session},
+                                  "session": session, "owner": self.owner if card is None else None,
+                                  "resume": not internal and method == "initialize"},
                                  ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         except (TypeError, ValueError):
             if has_id and model:
@@ -585,34 +589,30 @@ class Adapter:
                     self.queue(failure(request["id"], error or "HUD connection failed"))
 
     def sync_session_record(self):
-        if self.owner is None or self.session is None or not re_session(self.session):
+        if self.owner is None:
             return
+        if not re_session(self.session):
+            return hud_env.remove_session(self.owner)
         try:
             unacked = self.replies.unacked if self.replies is not None else None
-            hud_env.write_session(self.owner, self.endpoint, self.session, unacked)
+            hud_env.write_session(self.owner, self.endpoint, self.session, unacked, self.proof)
         except OSError:
             print("hud_mcp_stdio: cannot record the session for helpers", file=sys.stderr)
 
-    def set_session(self, session):
-        """Adopt `session` and record it privately for helpers the client
-        starts (portal_client.py's background waiter joins it)."""
+    def set_session(self, session, envelope=None):
         if self.session is not None and session != self.session:
             self.cards.reset()
             if self.replies is not None:
                 self.replies.reset_session()
         self.session = session
+        self.proof = (envelope or {}).get("proof")
+        self.epoch = (envelope or {}).get("epoch")
+        if self.epoch:
+            joined = dict(self.endpoint, owner=self.owner, session=session)
+            self.replies.unacked = hud_env.read_session_unacked(joined)
         if session is not None:
-            self.had_session = True
-            self.unscoped = False
-        if self.owner is None:
-            return
-        if session is None or not re_session(session):
-            try:
-                hud_env.remove_session(self.owner)
-            except OSError:
-                print("hud_mcp_stdio: cannot record the session for helpers", file=sys.stderr)
-        else:
-            self.sync_session_record()
+            self.had_session, self.unscoped = True, False
+        self.sync_session_record()
 
     def end_session(self):
         """DELETE this session once, without waiting on calls in flight."""
@@ -731,7 +731,7 @@ class Adapter:
             if isinstance(result, dict):
                 if isinstance(opened, str):
                     self.restart_pending = self.had_session
-                    self.set_session(opened)
+                    self.set_session(opened, envelope)
                     self.reinitialized(True)
                 else:
                     self.reinitialized(False, NO_SCOPES)
@@ -760,7 +760,7 @@ class Adapter:
             result = response.get("result") if isinstance(response, dict) else None
             if isinstance(result, dict):
                 if isinstance(opened, str):
-                    self.set_session(opened)
+                    self.set_session(opened, envelope)
                 else:
                     self.unscoped = True
                     self.last_rescope = time.monotonic()
@@ -820,11 +820,8 @@ class Adapter:
                 print("hud_mcp_stdio: unreaped worker; stopping admission", file=sys.stderr)
                 return False
             elif task.abort_phase is None and now >= task.deadline:
-                if task.internal:
-                    self.abort([task])
-                    continue
-                if task.card is not None:
-                    self.abort([task], card_failure=True)
+                if task.internal or task.card is not None:
+                    self.abort([task], card_failure=task.card is not None)
                     continue
                 if task.presence is None and task.reply is None and "id" in task.request:
                     message = INITIALIZE_TIMEOUT if task.request["method"] == "initialize" else "HUD request deadline exceeded"
@@ -926,6 +923,7 @@ class Adapter:
             signal.set_wakeup_fd(self.old_wakeup)
             for sig, handler in self.old_handlers.items():
                 signal.signal(sig, handler)
+            self.claim.close()
             self.selector.close()
             os.close(self.wake_read)
             os.close(self.wake_write)
@@ -934,7 +932,7 @@ class Adapter:
 
 def re_session(value):
     """A session id is visible ASCII the adapter may send back as a header."""
-    return bool(value) and len(value) <= 128 and value.isascii() and value.isprintable() and " " not in value
+    return isinstance(value, str) and 0 < len(value) <= 128 and value.isascii() and value.isprintable() and " " not in value
 
 
 def session_label():
@@ -949,11 +947,11 @@ def with_label(request):
     params = dict(params) if isinstance(params, dict) else {}
     meta = params.get("_meta")
     meta = dict(meta) if isinstance(meta, dict) else {}
-    label = session_label()
-    if label:
+    for reserved in ("tze-hud/resume", "tze.hud/parent", "tze-hud/adapter"):
+        meta.pop(reserved, None)
+    if label := session_label():
         meta[LABEL_META_KEY] = label
-        meta = {**hud_env.project_meta(), **meta}
-        params["_meta"] = meta
+    params["_meta"] = {**hud_env.project_meta(), **meta}
     return {**request, "params": params}
 
 

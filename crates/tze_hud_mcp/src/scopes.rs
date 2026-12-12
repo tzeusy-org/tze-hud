@@ -34,6 +34,8 @@ pub struct Scope {
     pub parent: Option<String>,
     /// Explicit project supplied by the adapter, independent of card labels.
     pub(crate) project: Option<String>,
+    // Under the live table lock. Zero permits legacy links until the first resume.
+    adapter_nonce: AtomicU64,
     label: Mutex<Option<SessionLabel>>,
     last_call: AtomicU64,
     last_call_ms: Arc<AtomicU64>,
@@ -217,7 +219,7 @@ impl Scopes {
         label: Option<&str>,
         idle: impl Fn(&Scope) -> bool,
     ) -> (Arc<Scope>, Vec<Arc<Scope>>) {
-        self.open_with_parent(agent, label, None, None, idle)
+        self.open_with_parent(agent, label, None, None, 0, idle)
             .expect("opening an ordinary scope cannot reject a parent")
     }
 
@@ -230,6 +232,7 @@ impl Scopes {
         label: Option<&str>,
         project: Option<&str>,
         parent: Option<&str>,
+        adapter_nonce: u64,
         idle: impl Fn(&Scope) -> bool,
     ) -> Option<(Arc<Scope>, Vec<Arc<Scope>>)> {
         let mut live = self.live();
@@ -238,6 +241,10 @@ impl Scopes {
                 let primary = live
                     .get(id)
                     .filter(|s| s.agent == agent && s.parent.is_none())?;
+                let required = primary.adapter_nonce.load(Ordering::Relaxed);
+                if required != 0 && required != adapter_nonce {
+                    return None;
+                }
                 if live.values().any(|s| s.parent.as_deref() == Some(id)) {
                     return None;
                 }
@@ -280,6 +287,7 @@ impl Scopes {
                 None => project.map(str::to_owned),
             },
             parent: parent.map(|p| p.id.clone()),
+            adapter_nonce: AtomicU64::new(0),
             label: Mutex::new(label),
             last_call: AtomicU64::new(self.tick()),
             last_call_ms: Arc::new(AtomicU64::new(self.clock.now_millis())),
@@ -288,6 +296,31 @@ impl Scopes {
         });
         live.insert(id, Arc::clone(&scope));
         Some((scope, evicted))
+    }
+
+    /// Reuse only a live primary. Detach its previous hook lane under the
+    /// same lock so a racing sibling admission cannot be mistaken for it.
+    pub(crate) fn resume(
+        &self,
+        agent: &str,
+        id: &str,
+        adapter_nonce: u64,
+    ) -> Option<(Arc<Scope>, Option<Arc<Scope>>)> {
+        if adapter_nonce == 0 {
+            return None;
+        }
+        let mut live = self.live();
+        let primary = live
+            .get(id)
+            .filter(|s| s.agent == agent && s.parent.is_none())?
+            .clone();
+        // A delayed link from the previous adapter must not take the reopened slot.
+        primary
+            .adapter_nonce
+            .store(adapter_nonce, Ordering::Relaxed);
+        self.record_call(&primary);
+        let sibling = Self::detach_sibling(&mut live, id);
+        Some((primary, sibling))
     }
 
     /// End scope `id` of `agent` and its sibling, if any.
@@ -302,17 +335,22 @@ impl Scopes {
 
     fn remove(live: &mut HashMap<String, Arc<Scope>>, id: &str) -> Vec<Arc<Scope>> {
         let mut released = live.remove(id).into_iter().collect::<Vec<_>>();
-        let sibling = live
-            .values()
-            .find(|s| s.parent.as_deref() == Some(id))
-            .map(|s| s.id.clone());
-        if let Some(sibling) = sibling.and_then(|s| live.remove(&s)) {
-            released.push(sibling);
-        }
         for scope in &released {
             scope.released.store(true, Ordering::SeqCst);
         }
+        released.extend(Self::detach_sibling(live, id));
         released
+    }
+
+    fn detach_sibling(live: &mut HashMap<String, Arc<Scope>>, id: &str) -> Option<Arc<Scope>> {
+        let sibling = live
+            .values()
+            .find(|s| s.parent.as_deref() == Some(id))?
+            .id
+            .clone();
+        let scope = live.remove(&sibling)?;
+        scope.released.store(true, Ordering::SeqCst);
+        Some(scope)
     }
 
     /// The live scope owning `namespace`, if any.
@@ -481,7 +519,7 @@ mod tests {
         let scopes = Scopes::with_clock(Arc::new(clock.clone()));
         let (scope, _) = scopes.open("claude", None, |_| true);
         let (sibling_client, _) = scopes
-            .open_with_parent("claude", None, None, Some(&scope.id), |_| true)
+            .open_with_parent("claude", None, None, Some(&scope.id), 0, |_| true)
             .unwrap();
         let working = serde_json::json!({"state": "working", "progress": [1,2]});
         for absent in [

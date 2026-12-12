@@ -197,7 +197,7 @@ class HookListener:
         self.inode = inode
 
     @classmethod
-    def open(cls, pid):
+    def open(cls, pid, *, replace=True):
         """Publish a new listener atomically, with absence on setup failure."""
         path = hud_env.runtime_socket(pid, create=True)
         if path is None:
@@ -216,6 +216,8 @@ class HookListener:
                 return None
             fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             sweep_dead_sockets(directory_fd)
+            if not replace and os.path.lexists(path):
+                return None
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             listener.setblocking(False)
             listener.bind(os.fspath(path.parent / temporary))
