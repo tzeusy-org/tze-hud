@@ -886,6 +886,7 @@ async fn poc_hide_chord_blurs_the_composer_and_works_while_paused() {
     let (x, y) = poc.hud.composer_center().expect("a composer");
     poc.hud.click(x, y);
     poc.hud.type_text("draft");
+    poc.settle().await;
     assert_eq!(poc.hud.composer_draft().as_deref(), Some("draft"));
 
     poc.hud.press_chord(ChordRole::Hide);
