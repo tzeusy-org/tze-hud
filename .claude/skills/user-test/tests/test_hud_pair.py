@@ -2389,7 +2389,7 @@ def test_recovery_metadata_cannot_be_supplied_by_model(hud):
     with AdapterProcess(home) as adapter:
         adapter.send("initialize", 1, {"_meta": {"tze-hud/resume": "other", "tze.hud/parent": "other", "tze-hud/adapter": 123}})
         assert "result" in adapter.receive()
-        assert FakeHud.requests[-1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert FakeHud.requests[-1]["body"]["params"]["_meta"] == PROJECT_META
 
 
 def test_a_crashed_adapters_record_is_not_joined(hud):
