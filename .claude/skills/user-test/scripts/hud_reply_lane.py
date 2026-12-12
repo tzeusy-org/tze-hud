@@ -79,8 +79,7 @@ class ReplyLane:
     def __init__(self, adapter):
         self.adapter = adapter
         self.opted_in = os.environ.get("TZE_HUD_ROSTER_REPLY") == "1"
-        self.hook_seen = False
-        self.binding = None
+        self.hook_seen, self.dock_only, self.binding = False, False, None
         self.turn_active = self.published = self.want_poll = False
         self.cache, self.unacked = [], []
         self.previewed, self.model_seen = set(), set()
@@ -131,23 +130,21 @@ class ReplyLane:
             if self.binding != binding:
                 presence.reply_turn = secrets.randbits(63) if binding else None
             self.binding = binding
+            self.dock_only = False
             presence.reply_waiting = paused
             self.abort_task()
             self.cache = [i for i in self.cache if i["s"] != "dock:session"]
             self.reservation = None
             presence.resend_state()
-            self.want_poll = self.turn_active and not self.cache
+            self.want_poll = self.turn_active and (not self.cache or binding is not None)
 
     def on_event(self, event, accepted_stop):
         kind = event["event"]
-        if event.get("clear") and (kind == "SessionStart"
-                                   or (kind == "SessionEnd" and event["session"] == self.adapter.presence.session)):
-            self.turn_active = self.want_poll = False
-            self.cache.clear()
-            self.previewed.clear()
-            self.reservation = None
-            self.abort_task()
-        elif kind == "Stop" and accepted_stop:
+        clear = event.get("clear") and (kind == "SessionStart"
+                                        or (kind == "SessionEnd" and event["session"] == self.adapter.presence.session))
+        if clear or accepted_stop:
+            if clear:
+                self.previewed.clear()
             self.turn_active = self.want_poll = False
             self.cache.clear()
             self.reservation = None
@@ -159,11 +156,11 @@ class ReplyLane:
             if not self.cache and self.task() is None:
                 self.want_poll = True
 
-        if self.opted_in:
-            self.sync_turn(self.waiter_active())
+        self.sync_turn(self.opted_in and self.waiter_active())
 
     def note_publish(self):
-        if self.binding and not self.published:
+        if self.dock_only:
+            self.dock_only = False
             self.abort_task()
             self.want_poll = True
         self.published = True
@@ -174,7 +171,7 @@ class ReplyLane:
         if self.reservation is not None:
             yield self.reservation[3]
 
-    def start(self, now):
+    def paused(self, now):
         self.expire(now)
         waiting = self.waiter_active()
         self.sync_turn(waiting)
@@ -182,6 +179,10 @@ class ReplyLane:
             self.cache.clear()
             self.want_poll = False
             self.abort_task()
+        return waiting
+
+    def start(self, now):
+        if self.paused(now):
             return
         dock = self.binding and not self.adapter.presence.reply_waiting
         if (self.task() is not None or self.adapter.stop or self.adapter.reinitializing
@@ -194,9 +195,10 @@ class ReplyLane:
         args = {"wait_ms": REPLY_WAIT_MS, **({"ack": list(ack)} if ack else {})}
         req = {"jsonrpc": "2.0", "id": REPLY_CALL_ID, "method": "tools/call",
                "params": {"name": "hud_input", "arguments": args}}
+        self.dock_only = bool(dock and (not self.published or self.dock_only and not ack))
         if dock:
             req["params"]["_meta"] = {"tze-hud/turn": self.adapter.presence.reply_turn,
-                                      "tze-hud/dock-only": not self.published}
+                                      "tze-hud/dock-only": self.dock_only}
         self.adapter.admit(req, now + REPLY_WAIT_MS / 1000 + REPLY_GRACE, reply=ack)
 
     def result(self, sent_ack, response):
@@ -205,7 +207,7 @@ class ReplyLane:
             return
         self.drop_acked(sent_ack)
         items = decoded["items"]
-        if decoded.get("remaining", 0) == 0:
+        if not self.dock_only and decoded.get("remaining", 0) == 0:
             present = {i["id"] for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)}
             self.previewed &= present
             self.model_seen &= present
@@ -214,29 +216,27 @@ class ReplyLane:
             self.want_poll = False
             return
         skip = set(self.unacked) | self.previewed | self.model_seen
-        # Older HUD builds ignore private poll metadata. A pre-publication
-        # roster read must never consume unrelated portal or card replies.
-        self.cache = [i for i in items if classify(i) is not None and i["id"] not in skip
-                      and (self.published or i["s"] == "dock:session")]
-        self.want_poll = bool(self.unacked) or not items
+        incoming = [i for i in items if classify(i) is not None and i["id"] not in skip]
+        if self.dock_only:
+            self.cache[:0] = [i for i in incoming if i["s"] == "dock:session"]
+            self.want_poll = not items
+        else:
+            self.cache = incoming
+            # Ordinary receipts must not disarm the turn's instruction wait.
+            self.dock_only = bool(self.binding and items and not any(i["s"] == "dock:session" for i in incoming))
+            self.want_poll = bool(self.unacked) or not items or self.dock_only
 
-    def query(self, now):
-        self.hook_seen = True
-        self.sync_turn(self.waiter_active())
-        self.expire(now)
-        if (self.adapter.session is None or self.adapter.reinitializing or self.adapter.stop
-                or not self.turn_active or any(t.model_input for t in self.adapter.tasks)):
-            return b"0", None
-        if self.waiter_active():
-            self.cache.clear()
-            self.want_poll = False
-            self.abort_task()
-            return b"0", None
-        if self.reservation is not None:
+    def query(self, now, roster):
+        self.hook_seen |= roster
+        if (self.paused(now) or self.reservation is not None or self.adapter.session is None
+                or self.adapter.reinitializing or self.adapter.stop or not self.turn_active
+                or any(t.model_input for t in self.adapter.tasks)):
             return b"0", None
         skip = set(self.unacked) | self.previewed | self.model_seen
         lines, ack_ids, preview_ids, used = [], [], [], 0
         for item in self.cache:
+            if item["s"] == "dock:session" and not (roster and self.binding):
+                continue
             item_id = item["id"]
             if item_id in skip:
                 continue
@@ -251,14 +251,19 @@ class ReplyLane:
             used += size
             (preview_ids if is_preview else ack_ids).append(item_id)
         if not lines:
-            if (self.published or self.binding) and self.task() is None:
+            if self.published:
+                self.note_publish()
+            elif self.binding and self.task() is None:
                 self.want_poll = True
             return b"0", None
         context = HEADER + "\n" + "\n".join(lines)
         body = json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": context}},
                           ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         token = secrets.token_hex(8)
-        packet = token.encode("ascii") + b"\n" + body
+        tag = token
+        if any(i["s"] == "dock:session" and i["id"] in ack_ids for i in self.cache):
+            tag += ":" + ":".join(self.binding)
+        packet = tag.encode("ascii") + b"\n" + body
         if len(packet) > MAX_PACKET:
             return b"0", None
         expires = now + RESERVATION_S
@@ -277,6 +282,9 @@ class ReplyLane:
         if ack_ids:
             self.unacked = list(dict.fromkeys([*self.unacked, *ack_ids]))
             self.adapter.sync_session_record()
+        if self.dock_only:
+            self.dock_only = False
+            self.abort_task()
         self.want_poll = True
 
     def augment_model_input(self, request):
@@ -302,6 +310,8 @@ class ReplyLane:
         raw_ack = args.get("ack") if isinstance(args, dict) else None
         own_ack = {i for i in raw_ack if isinstance(i, str)} if isinstance(raw_ack, list) else set()
         if own_ack:
+            if self.dock_only and self.published:
+                self.note_publish()
             self.model_seen.update(own_ack)
             self.cache = [i for i in self.cache if i["id"] not in own_ack]
         items = decoded.get("items")

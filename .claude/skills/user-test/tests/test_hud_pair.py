@@ -200,12 +200,16 @@ class FakeHud(BaseHTTPRequestHandler):
                             value = {"items": [], "remaining": len(items)}
                         else:
                             wait_ms = args.get("wait_ms", 0)
-                            if wait_ms and not items:
+                            def available():
+                                if body["params"].get("_meta", {}).get("tze-hud/dock-only"):
+                                    return [i for i in items if i["s"] == "dock:session"]
+                                return list(items)
+                            if wait_ms and not available():
                                 self.condition.wait_for(
-                                    lambda: bool(items) or session not in self.sessions or self.release.is_set(),
+                                    lambda: bool(available()) or session not in self.sessions or self.release.is_set(),
                                     wait_ms / 1000,
                                 )
-                            value = {"items": list(items), "remaining": 0}
+                            value = {"items": available(), "remaining": 0}
                 result = {"content": [{"type": "text", "text": json.dumps(value)}]}
             elif method == "tools/call" and body["params"].get("name") == "hud_input" and session in self.inputs:
                 text = json.dumps({"items": self.inputs[session]})
@@ -2695,7 +2699,8 @@ def test_roster_instruction_before_first_publish(hud, monkeypatch):
             adapter.ready()
             hook_event(adapter, "UserPromptSubmit")
             assert "reply_turn" not in wait_state("working")["body"]["params"]
-            assert run_reply_hook(adapter) is None
+            current = {"session_id": "fixture", "prompt_id": PROMPT}
+            assert run_reply_hook(adapter, json.dumps(current).encode()) is None
             state = wait_call(lambda r: r["body"]["method"] == STATE_METHOD
                               and "reply_turn" in r["body"]["params"])
             poll = wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
@@ -2711,13 +2716,29 @@ def test_roster_instruction_before_first_publish(hud, monkeypatch):
             lease.unlink()
             push_input("session-1", {"id": "d1", "s": "dock:session", "text": "use staging"},
                        {"id": "x", "s": "portal:other", "text": "leave alone"})
-            assert run_reply_hook(adapter, b'{"agent_id":"sub"}') is None
-            assert wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"].endswith(
-                "dock:session: use staging")
+            assert run_reply_hook(adapter, json.dumps(current).encode()) is None  # resume polling
+            for invalid in ({**current, "session_id": "other"}, {**current, "prompt_id": "old"},
+                            {**current, "agent_id": "sub"}, {}, {**current, "session_id": None}):
+                time.sleep(0.08)  # let a rejected reservation expire
+                payload = json.dumps(invalid, separators=(",", " : ")).encode()
+                assert run_reply_hook(adapter, payload) is None
+            time.sleep(0.08)
+            got = run_reply_hook(adapter, json.dumps(current).encode())
+            assert got["hookSpecificOutput"]["additionalContext"].endswith("dock:session: use staging")
             wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
                       and "d1" in r["body"]["params"]["arguments"].get("ack", []))
             assert run_reply_hook(adapter) is None
             assert [i["id"] for i in FakeHud.inputs["session-1"]] == ["x"]
+            publish_portal(adapter)
+            wait_call(lambda r: r["body"].get("params", {}).get("_meta", {}).get("tze-hud/dock-only") is False)
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies" and
+                      sum(e["body"].get("params", {}).get("_meta", {}).get("tze-hud/dock-only", False)
+                          for e in FakeHud.requests) >= 4)
+            push_input("session-1", {"id": "d2", "s": "dock:session", "text": "second"})
+            time.sleep(0.1)
+            got = run_reply_hook(adapter, json.dumps(current).encode())
+            context = got["hookSpecificOutput"]["additionalContext"]
+            assert "dock:session: second" in context and "portal:other: leave alone" in context
             hook_event(adapter, "Stop")
             assert "reply_turn" not in wait_state("done")["body"]["params"]
 
