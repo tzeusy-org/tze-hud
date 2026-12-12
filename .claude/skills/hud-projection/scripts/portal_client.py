@@ -488,7 +488,7 @@ def waiter_lease(record):
             if signum is not None:
                 previous[signum] = signal.signal(signum, stop)
         time.sleep(0.07)
-        yield hud_env.read_session_unacked(owner)
+        yield hud_env.read_session_unacked(record)
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
@@ -501,9 +501,7 @@ def waiter_lease(record):
 
 def cmd_poll(args):
     """Long-poll input; print each new item as one NDJSON line."""
-    got = 0
     with waiter_lease(session()) as ack:
-        ack = list(ack)
         for _ in range(max(1, args.rounds)):
             arguments = {"wait_ms": args.wait_ms, "max_items": args.max_items}
             if ack:
@@ -512,13 +510,12 @@ def cmd_poll(args):
             items = result.get("items", [])
             for item in items:
                 emit(item)
-            got += len(items)
             ack = [item["id"] for item in items] if args.ack else []
             if items:
                 break
         if ack:
             call_tool("hud_input", {"ack": ack})
-    if got == 0:
+    if not items:
         sys.exit(3)
 
 
