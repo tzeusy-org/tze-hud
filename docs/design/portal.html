@@ -141,9 +141,9 @@
     }
     #messages,
     footer {
-      width: min(100%, 736px);
+      width: 100%;
       margin: auto;
-      padding: 20px 24px;
+      padding: 16px;
     }
     article {
       overflow-wrap: anywhere;
@@ -151,7 +151,8 @@
     article + article {
       margin-top: 20px;
     }
-    p {
+    p,
+    .body {
       margin: 6px 0 0;
       white-space: pre-wrap;
     }
@@ -160,7 +161,7 @@
       align-items: end;
       flex-direction: column;
     }
-    .mine p {
+    .mine .body {
       background: #1e3a66;
       color: #d6e3ff;
       border-radius: 16px 16px 4px 16px;
@@ -236,13 +237,14 @@
       margin-top: 8px;
     }
     #latest {
-      position: absolute;
-      bottom: 100%;
-      left: 50%;
-      transform: translateX(-50%);
+      font-size: 13px;
+      padding: 4px 8px;
       background: #d6e3ff;
       color: #0b1b36;
       white-space: nowrap;
+    }
+    #latest:not([hidden]) + small {
+      display: none;
     }
     #notice {
       color: #f2c14e;
@@ -285,7 +287,7 @@
       align-self: end;
       margin-bottom: 8px;
     }
-    .folded :is(footer, #log) {
+    .folded :is(footer, #log, #context) {
       display: none;
     }
     @media (max-width: 650px), (max-height: 560px) {
@@ -299,9 +301,9 @@
       }
       #messages,
       footer {
-        padding: 12px;
+        padding: 10px;
       }
-      .mine p {
+      .mine .body {
         max-width: 95%;
       }
       #count {
@@ -309,6 +311,102 @@
       }
       #meta {
         font-size: 12px;
+      }
+    }
+
+    .body {
+      min-width: 0;
+    }
+    .body > * + * {
+      margin-top: 10px;
+    }
+    blockquote {
+      margin: 0;
+      padding: 2px 12px;
+      border-left: 3px solid var(--accent);
+      color: inherit;
+      background: #0f12164d;
+    }
+    code {
+      font:
+        0.9em/1.5 "Cascadia Mono",
+        monospace;
+      background: #0f1216;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    figure {
+      margin: 0;
+      background: #0f1216;
+      border-radius: 8px;
+      overflow: hidden;
+      max-width: 100%;
+      color: var(--ink);
+    }
+    figcaption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--dim);
+      font-size: 13px;
+      padding: 0 6px 0 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    pre {
+      margin: 0;
+      overflow: auto;
+      padding: 12px 14px;
+      tab-size: 4;
+    }
+    pre code {
+      padding: 0;
+      background: none;
+    }
+    #context {
+      background: var(--raised);
+      flex: none;
+    }
+    #context button {
+      display: flex;
+      width: 100%;
+      border-radius: 0;
+      border-bottom: 1px solid var(--line);
+      padding: 6px 16px;
+      gap: 12px;
+    }
+    #context span {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: left;
+      font-weight: 400;
+    }
+    #context strong {
+      color: var(--accent);
+    }
+    #detail {
+      width: min(740px, 94vw);
+      max-height: 75dvh;
+      overflow-wrap: anywhere;
+      padding: 16px;
+    }
+    #detail .row {
+      padding-left: 0;
+    }
+    #detail .body {
+      margin: 0;
+    }
+    @media (max-height: 450px) {
+      #context button {
+        min-height: 28px;
+        padding: 2px 10px;
+      }
+      #meta {
+        display: none;
+      }
+      textarea {
+        max-height: 15dvh;
       }
     }
   </style>
@@ -323,16 +421,17 @@
       </h1>
       <span id="count"></span><button id="fold"></button>
     </header>
+    <aside id="context" aria-label="Latest messages" hidden></aside>
     <div id="log" tabindex="0" aria-label="Conversation history" role="region">
       <div id="messages"></div>
     </div>
     <footer>
-      <button id="latest" hidden>Jump to latest ↓</button>
       <div id="notice" role="status"></div>
       <form>
         <textarea rows="1" id="draft" aria-label="Message"></textarea>
         <div class="row">
-          <small>Shift + Enter for a new line</small
+          <button id="latest" hidden>Jump to latest ↓</button
+          ><small>Shift + Enter for a new line</small
           ><button id="send" type="submit">Send</button>
         </div>
       </form>
@@ -344,6 +443,13 @@
         ><button id="close" aria-label="Close"></button>
       </div>
       <div id="list"></div>
+    </dialog>
+    <dialog id="detail" aria-labelledby="author">
+      <div class="row">
+        <strong id="author"></strong
+        ><button id="dismiss" aria-label="Close message"></button>
+      </div>
+      <div class="body"></div>
     </dialog>
   </main>
   <script>
@@ -381,14 +487,10 @@
             "I’d keep the conversation in one column. Your messages sit on the right, with my replies directly below them. The reply box stays put as the thread grows.",
             "14:21",
           ],
-          [
-            1,
-            "What if I’m halfway through an answer when more text arrives?",
-            "14:22",
-          ],
+          [1, "Why does this Python function return None?", "14:22"],
           [
             0,
-            "Your reading position stays put. A “Jump to latest” button appears above the reply box.\n\nYou can also quote a passage and start typing while the rest of my answer comes in.",
+            'The condition is **always false**, so Python *implicitly* returns `None`.\n\n```python\ndef test_fn() -> None:\n    if False:\n        return "hello world"\n```\n\n> Remove the condition and change the return annotation to `str` to return the greeting.',
             "14:22",
           ],
         ],
@@ -449,14 +551,172 @@
       );
       $("fold").title = $("fold").ariaLabel;
     }
-    function turn([mine, text, time]) {
+
+    // A deliberately small Markdown subset. Never interpret message HTML.
+    function inline(parent, text, depth = 0) {
+      if (depth > 2) {
+        parent.append(text);
+        return;
+      }
+      const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+      let from = 0;
+      for (const m of text.matchAll(pattern)) {
+        parent.append(text.slice(from, m.index));
+        if (m[1]) parent.append(node("code", m[1]));
+        else {
+          const part = node(m[2] ? "strong" : "em", "");
+          inline(part, m[2] || m[3], depth + 1);
+          parent.append(part);
+        }
+        from = m.index + m[0].length;
+      }
+      parent.append(text.slice(from));
+    }
+    function format(body, text, quoted = false) {
+      body.replaceChildren();
+      const lines = text.split(/\r?\n/);
+      const fence = /^ {0,3}```\s*([^`]*)$/;
+      const quote = /^ {0,3}> ?/;
+      for (let i = 0; i < lines.length;) {
+        const line = lines[i++],
+          start = line.match(fence);
+        if (start) {
+          const source = [];
+          while (i < lines.length && !/^ {0,3}```\s*$/.test(lines[i]))
+            source.push(lines[i++]);
+          i++;
+          const code = source.join("\n");
+          const figure = node("figure", ""),
+            caption = node("figcaption", start[1].trim() || "Code");
+          const copy = node("button", "Copy code");
+          copy.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(code);
+              copy.textContent = "Copied";
+            } catch {
+              copy.textContent = "Select code to copy";
+            }
+            setTimeout(() => (copy.textContent = "Copy code"), 1800);
+          };
+          caption.append(copy);
+          const pre = node("pre", "");
+          pre.append(node("code", code));
+          figure.append(caption, pre);
+          body.append(figure);
+        } else if (!quoted && quote.test(line)) {
+          const group = [line.replace(quote, "")];
+          while (i < lines.length && quote.test(lines[i]))
+            group.push(lines[i++].replace(quote, ""));
+          const block = node("blockquote", "");
+          format(block, group.join("\n"), true);
+          body.append(block);
+        } else if (line.trim()) {
+          const group = [line];
+          while (
+            i < lines.length &&
+            lines[i].trim() &&
+            !fence.test(lines[i]) &&
+            (quoted || !quote.test(lines[i]))
+          )
+            group.push(lines[i++]);
+          const part = node("div", "");
+          inline(part, group.join("\n"));
+          body.append(part);
+        }
+      }
+    }
+    $("dismiss").innerHTML = icon("close");
+    $("dismiss").onclick = () => $("detail").close();
+    // Measure against the viewport without previews so the previews cannot
+    // force themselves to remain visible. Keep the reading offset stable.
+    const context = $("context");
+    function updateContext() {
+      if (main.classList.contains("folded")) return;
+      const turns = $("messages").children;
+      const bounds = log.getBoundingClientRect();
+      const available = bounds.height + context.offsetHeight;
+      const visible = [];
+      for (const side of [0, 1]) {
+        const index = current.history.findLastIndex(
+          (m) => m[0] === side && m[1],
+        );
+        if (index < 0) continue;
+        const rect = turns[index]
+          .querySelector(".body")
+          .getBoundingClientRect();
+        const top =
+          rect.top - bounds.top + (current.follow ? context.offsetHeight : 0);
+        visible.push({ index, top, end: top + rect.height });
+      }
+      // A preview for one side may also push the other side off screen.
+      const clipped = (reserved) =>
+        visible
+          .filter(({ top, end }) =>
+            current.follow
+              ? top < reserved - 1 || end > available + 1
+              : top < -1 || end > available - reserved + 1,
+          )
+          .map((m) => m.index);
+      let pinned = clipped(0);
+      if (pinned.length === 1 && visible.length === 2) {
+        const rowHeight = matchMedia("(max-height:450px)").matches ? 28 : 36;
+        pinned = clipped(rowHeight);
+      }
+      pinned.sort((a, b) => a - b);
+      const ids = pinned.join(",");
+      if (context.dataset.ids !== ids) {
+        context.dataset.ids = ids;
+        context.replaceChildren();
+        for (const i of pinned) {
+          const m = current.history[i],
+            who = m[0] ? "You" : current.agent;
+          const b = node("button", "");
+          b.append(node("strong", who), node("span", ""));
+          b.insertAdjacentHTML("beforeend", icon("down"));
+          b.setAttribute("aria-haspopup", "dialog");
+          b.onclick = () => {
+            $("author").textContent = who + " · " + m[2];
+            const detail = $("detail");
+            format(detail.querySelector(".body"), m[1]);
+            detail.showModal();
+            detail.scrollTop = 0;
+          };
+          context.append(b);
+        }
+        context.hidden = !pinned.length;
+        if (current.follow) log.scrollTop = log.scrollHeight;
+      }
+      pinned.forEach((index, j) => {
+        const body = turns[index].querySelector(".body");
+        const preview = (
+          body.querySelector("pre code") && body.firstChild.tagName === "FIGURE"
+            ? body.querySelector("pre code").textContent
+            : body.innerText
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 200);
+        const span = context.children[j].querySelector("span");
+        if (span.textContent !== preview) span.textContent = preview;
+      });
+    }
+    new ResizeObserver(() => {
+      if (current.follow && !main.classList.contains("folded"))
+        log.scrollTop = log.scrollHeight;
+      updateContext();
+    }).observe(log);
+    function turn(message) {
+      const [mine, text, time] = message;
+
       const a = node("article", "", mine ? "mine" : "");
       if (!mine) {
         const name = node("div", current.agent, "row agent");
         name.append(node("time", time));
         a.append(name);
       }
-      a.append(node("p", text));
+      const body = node("div", "", "body");
+      format(body, text);
+      a.append(body);
       if (mine) a.append(node("small", "You · " + time));
       else {
         const tools = node("div", "", "tools");
@@ -464,7 +724,7 @@
           const b = node("button", action);
           b.insertAdjacentHTML("afterbegin", icon(action.toLowerCase()));
           b.onclick = async () => {
-            const text = a.querySelector("p").textContent;
+            const text = message[1];
             if (action === "Quote") {
               input.setRangeText(
                 "> " + text.replaceAll("\n", "\n> ") + "\n\n",
@@ -489,17 +749,19 @@
         a.append(tools);
       }
       $("messages").append(a);
-      return a.querySelector("p");
+      return body;
     }
     function bottom() {
       log.scrollTop = log.scrollHeight;
       current.follow = true;
+      updateContext();
       $("latest").hidden = true;
     }
     log.onscroll = () => {
       if (main.classList.contains("folded")) return;
       current.follow = log.scrollHeight - log.clientHeight - log.scrollTop < 8;
       $("latest").hidden = current.follow;
+      updateContext();
     };
     $("latest").onclick = () => {
       bottom();
@@ -532,6 +794,9 @@
       if (!main.classList.contains("folded")) current.top = log.scrollTop;
       current.selection = [input.selectionStart, input.selectionEnd];
       current = t;
+      context.hidden = true;
+      context.replaceChildren();
+      delete context.dataset.ids;
       t.unread = false;
       main.classList.remove("folded");
       header();
@@ -551,6 +816,7 @@
       resize();
       if (!t.follow) log.scrollTop = t.top;
       $("latest").hidden = t.follow;
+      updateContext();
       input.focus();
     }
     function picker() {
@@ -613,7 +879,7 @@
       header();
     };
     document.onkeydown = (e) => {
-      if (dialog.open) return;
+      if (dialog.open || $("detail").open) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         picker();
@@ -643,8 +909,8 @@
     document.querySelector("form").onsubmit = (e) => {
       e.preventDefault();
       const t = current,
-        text = input.value.trim();
-      if (!text || t.busy || t.offline) return;
+        text = input.value;
+      if (!text.trim() || t.busy || t.offline) return;
       if (!t.history.length) $("messages").replaceChildren();
       const message = [1, text, now()],
         reply = [0, "", now()];
@@ -660,7 +926,7 @@
       const samples = [
         "Try scrolling up now. I’ll keep writing here while you read. When you’re ready, use Jump to latest to return to this message.",
         "You can switch conversations while I reply. Your draft will stay with this thread, even if you minimize the portal.",
-        "Select Quote under a reply to put it in the composer. You can edit the quote before sending it back.",
+        "**Try a longer reply.** Select Quote below to put this text in the composer.\n\n> Your draft stays with this conversation.\n\nUse *Shift + Enter* to start a new line.",
         "This is a simulated conversation. Try a multiline message with Shift + Enter, then press Enter to send it.",
       ];
       const words =
@@ -670,9 +936,8 @@
       const timer = setInterval(() => {
         reply[1] += (reply[1] ? " " : "") + words.shift();
         if (t === current) {
-          t.tail.append(
-            document.createTextNode(reply[1].slice(t.tail.textContent.length)),
-          );
+          format(t.tail, reply[1]);
+          updateContext();
           if (t.follow && !main.classList.contains("folded")) bottom();
         }
         if (words.length) return;
