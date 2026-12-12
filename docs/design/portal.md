@@ -37,6 +37,12 @@ background tabs unread without switching tabs or taking focus.
 
 ## Tabs and closing the drawer
 
+Every conversation requires a nonblank `project` at creation. Show the project
+first in the tab and Ctrl+K picker. Keep it visible when minimized. The topic
+distinguishes sessions in the same project. Show the full project, topic and
+agent on hover. Project is display metadata. Routing and drafts stay scoped
+to the owning session even for identical project names.
+
 Select a tab to resume its conversation. With a tab focused, Left and Right
 cycle through conversations. Home and End select the first and last. The tab
 row scrolls horizontally. The chevron and Ctrl+K list all conversations,
@@ -137,6 +143,11 @@ lifetime, token budget and keyed revisions before adding any such API.
 No new read or persistence behavior is part of this prototype.
 
 ## Native handoff
+
+The [current session label](../api/identity.md) is optional and a portal
+display name can override it. For native integration, provide the project once
+at conversation creation and keep it independent of the editable title.
+The prototype does not change the MCP schema.
 
 Keep the [focus and IME guarantees](../api/controls.md). Ctrl+K is local to
 the focused portal. Preserve the answer hotkey, Esc focus return, selection,

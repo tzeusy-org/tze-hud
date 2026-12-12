@@ -132,7 +132,15 @@
       box-shadow: inset 0 -2px var(--accent);
       color: var(--ink);
     }
-    #tabs span {
+    #tabs button {
+      grid-template-columns: minmax(0, 1fr) auto;
+      column-gap: 6px;
+    }
+    #tabs .topic {
+      grid-column: 1/-1;
+    }
+    #tabs span,
+    #tabs small {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -145,7 +153,7 @@
     .agent {
       color: var(--accent);
     }
-    #tabs .unread span::before {
+    #tabs .unread .project::before {
       content: "";
       background: var(--accent);
       display: inline-block;
@@ -161,8 +169,16 @@
     .header-actions #hide:hover {
       background: #5c1a17;
     }
-    .folded #tabs small {
+    .folded #tabs .model {
       display: none;
+    }
+    .folded #tabs button {
+      display: flex;
+      justify-content: flex-start;
+    }
+    .folded #tabs .project {
+      flex-shrink: 0;
+      max-width: 60%;
     }
     #panel {
       min-height: 0;
@@ -366,6 +382,7 @@
       padding: 0 4px 8px 12px;
     }
     #list button {
+      overflow-wrap: anywhere;
       width: 100%;
       flex-wrap: wrap;
       justify-content: space-between;
@@ -802,10 +819,11 @@
       paths[name] +
       '"/></svg>';
     const sessions = [
-      [
-        "Portal layout",
-        "Codex",
-        [
+      {
+        project: "tze-hud",
+        title: "Portal layout",
+        agent: "Codex",
+        history: [
           [
             1,
             "Can we make the portal easier to read while I’m coding?",
@@ -823,11 +841,12 @@
             "14:22",
           ],
         ],
-      ],
-      [
-        "Windows build",
-        "Claude",
-        [
+      },
+      {
+        project: "tze-hud",
+        title: "Windows build",
+        agent: "Claude",
+        history: [
           [1, "Where did the build slow down?", "14:05"],
           [
             0,
@@ -835,29 +854,41 @@
             "14:12",
           ],
         ],
-      ],
-      ["Release notes", "Codex", []],
-      [
-        "Test coverage",
-        "Claude",
-        [
+      },
+      {
+        project: "syzygy",
+        title: "Release notes",
+        agent: "Codex",
+        history: [],
+      },
+      {
+        project: "butlers",
+        title: "Test coverage",
+        agent: "Claude",
+        history: [
           [
             0,
             "The connection dropped during the last run. Your draft is still here.",
             "14:17",
           ],
         ],
-      ],
-    ].map(([title, agent, history], i) => ({
-      title,
-      agent,
-      history,
-      draft: i === 3 ? "Which tests are left?" : "",
-      unread: i === 1,
-      offline: i === 3,
-      follow: true,
-      top: 0,
-    }));
+      },
+    ].map(createSession);
+    function createSession({ project, title, agent, history }, i) {
+      if (typeof project !== "string" || !project.trim())
+        throw new TypeError("A conversation requires a project");
+      return {
+        project: project.trim(),
+        title,
+        agent,
+        history,
+        draft: i === 3 ? "Which tests are left?" : "",
+        unread: i === 1,
+        offline: i === 3,
+        follow: true,
+        top: 0,
+      };
+    }
     let current = sessions[0];
     const now = () => new Date().toTimeString().slice(0, 5);
     function node(tag, text, cls) {
@@ -873,8 +904,12 @@
       tab.id = "tab-" + i;
       tab.setAttribute("role", "tab");
       tab.setAttribute("aria-controls", "panel");
-      tab.title = t.title + " · " + t.agent;
-      tab.append(node("span", t.title), node("small", t.agent));
+      tab.title = [t.project, t.title, t.agent].join(" · ");
+      tab.append(
+        node("span", t.project, "project"),
+        node("small", t.agent, "model"),
+        node("small", t.title, "topic"),
+      );
       tab.onclick = () => openThread(t);
       tab.onkeydown = (e) => {
         const last = sessions.length - 1;
@@ -910,7 +945,12 @@
             : t.offline
               ? "Offline"
               : "";
-        t.tab.lastChild.textContent = t.agent + (state ? " · " + state : "");
+        t.tab.lastChild.textContent =
+          (state && !t.unread ? state + " · " : "") + t.title;
+        t.tab.title = [t.project, t.title, t.agent, state]
+          .filter(Boolean)
+          .join(" · ");
+        if (t.unread) t.tab.lastChild.append(node("span", " Unread", "sr"));
       }
       $("panel").setAttribute("aria-labelledby", current.tab.id);
       const folded = main.classList.contains("folded");
@@ -1272,7 +1312,10 @@
       }
       input.placeholder = "Message " + t.agent + "…";
       input.value = t.draft;
-      input.setAttribute("aria-label", "Message " + t.agent + " in " + t.title);
+      input.setAttribute(
+        "aria-label",
+        "Message " + t.agent + " in " + t.project + " · " + t.title,
+      );
       input.setSelectionRange(
         ...(t.selection || [t.draft.length, t.draft.length]),
       );
@@ -1290,7 +1333,7 @@
 
       $("list").replaceChildren();
       for (const t of sessions) {
-        const b = node("button", t.title + " · " + t.agent);
+        const b = node("button", [t.project, t.title, t.agent].join(" · "));
         if (t === current) b.setAttribute("aria-current", "true");
         b.append(
           node(
