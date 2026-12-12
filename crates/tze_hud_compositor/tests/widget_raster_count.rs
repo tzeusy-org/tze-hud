@@ -2151,13 +2151,13 @@ async fn dock_session_caption_follows_only_its_accepted_display() {
     );
     let headless_without_caption = gpu.render_pixels(&mut scene);
 
-    caption(&mut scene, "hud".into());
+    caption(&mut scene, "ab".into());
     let short = build(&mut gpu.compositor, &mut scene);
     let short_pixels = named(&mut gpu.compositor, &short);
-    caption(&mut scene, "hud (2)".into());
+    caption(&mut scene, "ab (2)".into());
     let suffixed = build(&mut gpu.compositor, &mut scene);
     let suffixed_pixels = named(&mut gpu.compositor, &suffixed);
-    assert_eq!(scene.dock_caption(&scoped), Some("hud (2)"));
+    assert_eq!(scene.dock_caption(&scoped), Some("ab (2)"));
     assert_ne!(short_pixels, suffixed_pixels, "the suffix draws");
     let diff: Vec<_> = suffixed_pixels
         .chunks_exact(4)
@@ -2250,11 +2250,15 @@ async fn dock_session_caption_follows_only_its_accepted_display() {
     assert_eq!(raster_count(&gpu.compositor, &instance), 1);
 
     // The bundled monospace face advances 0.6 em per accented grapheme or
-    // ellipsis. At 12 dp * 1.5 * 0.75, ten cells fit 84 px and eleven do not.
-    caption(&mut scene, format!("{}…", "A\u{0301}".repeat(9)));
+    // ellipsis. At 18 dp * 1.5 * 0.75, six cells fit 84 px and seven do not.
+    caption(&mut scene, format!("{}…", "A\u{0301}".repeat(5)));
     let explicit = build(&mut gpu.compositor, &mut scene);
     assert_eq!(named(&mut gpu.compositor, &explicit), overflow_pixels);
     assert_ne!(overflow_pixels, suffixed_pixels);
+    caption(&mut scene, format!("{}…", "A\u{0301}".repeat(4)));
+    let shorter = build(&mut gpu.compositor, &mut scene);
+    assert_ne!(named(&mut gpu.compositor, &shorter), overflow_pixels);
+    caption(&mut scene, long);
 
     project(&mut scene, &primary);
     assert_eq!(
@@ -2272,7 +2276,7 @@ async fn dock_session_caption_follows_only_its_accepted_display() {
     // formerly unscoped top row has no caption to contaminate the glyph oracle.
     scene.clear_dock_widget(&scoped, &gauge);
     project(&mut scene, &selected);
-    caption(&mut scene, "hud (2)".into());
+    caption(&mut scene, "ab (2)".into());
     scene
         .publish_to_dock(&gauge, HashMap::new(), &scoped, None, 0, 0)
         .unwrap();
