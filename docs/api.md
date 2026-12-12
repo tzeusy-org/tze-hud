@@ -59,6 +59,11 @@ must not require it. A result is one text content block of compact
 JSON. Agents never send geometry, styling, or z-order. Times are
 milliseconds, named `*_ms`, everywhere.
 
+When the paired stdio adapter replaces an established session after HTTP 404,
+the first successful tool result on the new scope includes `restarted:true`
+once. Rediscover holdings before republishing. The old scope may have expired
+or been released. No pending question is replayed automatically.
+
 **`hud_surfaces`** has no params. It returns one compact entry per surface:
 
 ```json

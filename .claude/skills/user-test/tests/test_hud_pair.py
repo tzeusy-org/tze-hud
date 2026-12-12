@@ -1019,6 +1019,9 @@ def test_internal_state_404_reinitializes_once_and_resends_current_state(hud):
             started = wait_state("working", original)
             assert started["session"] == original
             wait_state("working", "session-2")
+            FakeHud.reply_mode = True
+            adapter.send("tools/call", 99, {"name": "hud_publish", "arguments": {}})
+            assert next_tool_text(adapter) == {"ok": True, "restarted": True}
             adapter.send("ping", 100)
             assert adapter.receive()["id"] == 100
             assert FakeHud.opened == 2
@@ -2111,6 +2114,74 @@ def test_adapter_is_one_labeled_session_released_on_a_clean_stop(hud, stop):
         assert "session-1" not in FakeHud.sessions
 
 
+def next_tool_text(adapter):
+    response = adapter.receive()
+    return json.loads(response["result"]["content"][0]["text"])
+
+
+def test_restart_notice_is_on_first_success_in_completion_order(hud):
+    host, home = hud
+    pair(host, home)
+    FakeHud.reply_mode = True
+    with AdapterProcess(home) as adapter:
+        adapter.ready()
+        publish = {"name": "hud_publish", "arguments": {}}
+        adapter.send("tools/call", "fresh", publish)
+        assert next_tool_text(adapter) == {"ok": True}
+        FakeHud.sessions.clear()
+        adapter.send("tools/call", "failure", {"name": "hud_surfaces", "arguments": {}})
+        failed = adapter.receive()["result"]
+        assert failed["isError"] and "restarted" not in failed["content"][0]["text"]
+        adapter.send("tools/list", "list")
+        assert "tools" in adapter.receive()["result"]
+        for i in range(4):
+            adapter.send("tools/call", i, publish)
+        assert [next_tool_text(adapter) for _ in range(4)] == [
+            {"ok": True, "restarted": True}, {"ok": True}, {"ok": True}, {"ok": True}]
+        # A second loss can be detected by the tool call itself.
+        FakeHud.sessions.clear()
+        adapter.send("tools/call", "again", publish)
+        assert next_tool_text(adapter) == {"ok": True, "restarted": True}
+
+
+def test_late_success_never_consumes_the_new_scope_notice(monkeypatch):
+    _, client, _, _ = reinit_adapter(monkeypatch)
+    client.session = "session-1"
+    client.admit({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hud_surfaces"}})
+    stale = client.tasks[-1]
+    client.session = "session-2"
+    client.restart_pending = True
+
+    def complete(task, text):
+        response = {"jsonrpc": "2.0", "id": task.request["id"],
+                    "result": {"content": [{"type": "text", "text": text}]}}
+        task.output = json.dumps({"response": response}).encode()
+        client.output.clear()
+        client.result(task)
+        return json.loads(client.output)["result"]["content"][0]["text"]
+
+    assert complete(stale, "{}") == "{}"
+    client.admit(dict(stale.request, id=2))
+    original = r' {"s":"\u0061\u0062}"} '
+    assert complete(client.tasks[-1], original) == original[:-2] + ',"restarted":true} '
+    assert not client.restart_pending
+    client.restart_pending = True
+    client.admit(dict(stale.request, id=3))
+    assert json.loads(complete(client.tasks[-1], " { } ")) == {"restarted": True}
+
+
+def test_initial_upgrade_to_scopes_is_not_a_restart(hud):
+    host, home = hud
+    pair(host, home)
+    FakeHud.no_session = True
+    FakeHud.reply_mode = True
+    with AdapterProcess(home) as adapter:
+        adapter.ready()
+        FakeHud.no_session = False
+        adapter.send("tools/call", 100, {"name": "hud_publish", "arguments": {}})
+        assert next_tool_text(adapter) == {"ok": True}
+
+
 def test_adapter_reinitializes_once_after_404_and_retries_each_call(hud):
     """Four calls refused as an unknown session share one internal
     initialize (never forwarded) and are each retried once on the new id."""
@@ -2248,6 +2319,9 @@ def test_a_failed_reinitialize_never_leaves_the_adapter_unscoped(hud):
         FakeHud.release.set()
         adapter.send("ping", "later")
         assert adapter.receive(timeout=6) == {"jsonrpc": "2.0", "id": "later", "result": {}}
+        FakeHud.reply_mode = True
+        adapter.send("tools/call", "after-ping", {"name": "hud_publish", "arguments": {}})
+        assert next_tool_text(adapter) == {"ok": True, "restarted": True}
         later = [r["session"] for r in FakeHud.requests if r["body"].get("id") == "later"]
         assert later and None not in later, later
         assert all(r["session"] is not None for r in FakeHud.requests
