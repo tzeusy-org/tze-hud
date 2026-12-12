@@ -476,8 +476,134 @@ pub(crate) struct LiveScope {
     pub arrival_order: u64,
     pub last_call_ms: Arc<AtomicU64>,
     pub hue_index: Option<u8>,
+    pub instruction: Option<Instruction>,
     pub presence: Option<DockScopePresence>,
     pub progress: Option<[u16; 2]>,
+}
+
+pub const INSTRUCTION_BYTES: usize = 512;
+
+/// At most one unacknowledged line per primary turn. The local id keeps
+/// pointer presses and drafts distinct even if two clients use the same turn.
+#[derive(Clone, Debug)]
+pub(crate) struct Instruction {
+    turn: u64,
+    waiting: bool,
+    local: SceneId,
+    pending: Option<(String, String)>,
+}
+
+impl SceneGraph {
+    pub fn set_reply_turn(&mut self, ns: &str, turn: Option<(u64, bool)>) -> bool {
+        let Some(scope) = self
+            .live_scopes
+            .iter_mut()
+            .find(|s| s.namespace == ns && s.parent_namespace.is_none())
+        else {
+            return false;
+        };
+        if scope.instruction.as_ref().map(|i| (i.turn, i.waiting)) == turn {
+            return false;
+        }
+        let previous = scope.instruction.take();
+        scope.instruction = turn.map(|(turn, waiting)| Instruction {
+            turn,
+            waiting,
+            local: SceneId::new(),
+            pending: previous
+                .filter(|old| old.turn == turn)
+                .and_then(|old| old.pending),
+        });
+        self.version += 1;
+        true
+    }
+
+    /// Only individually labelled, active primary rows are actionable.
+    pub fn dock_reply_target(&self, ns: &str) -> Result<SceneId, &'static str> {
+        let scope = self
+            .live_scopes
+            .iter()
+            .find(|s| s.namespace == ns)
+            .ok_or("Gone")?;
+        if scope.parent_namespace.is_some() || self.dock_caption(ns).is_none() {
+            return Err("No target");
+        }
+        if self.scope_is_waiting(ns) || scope.instruction.as_ref().is_some_and(|i| i.waiting) {
+            return Err("Waiting");
+        }
+        match scope.presence.map(|p| p.state) {
+            Some(DockReportedState::Working) => (),
+            Some(DockReportedState::Blocked(_)) => return Err("Waiting"),
+            _ => return Err("Idle"),
+        }
+        let slot = scope.instruction.as_ref().ok_or("No hook")?;
+        if slot.pending.is_some() {
+            return Err("Queued");
+        }
+        Ok(slot.local)
+    }
+
+    /// Keep this line out of ordinary model and background-waiter input.
+    /// Recheck both the turn and the pressed row at commit time.
+    pub fn send_dock_reply(
+        &mut self,
+        ns: &str,
+        local: SceneId,
+    ) -> Option<crate::render_wake::RenderWakeNotifier> {
+        let view = self.overlay.dock_reply.as_ref()?;
+        if view.publication_id != local
+            || self.dock_reply_target(ns) != Ok(local)
+            || view.text.trim().is_empty()
+            || view.text.len() > INSTRUCTION_BYTES
+            || view
+                .text
+                .contains(crate::types::NOTIFICATION_REPLY_LINE_BREAKS)
+            || view.text.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let slot = self
+            .live_scopes
+            .iter_mut()
+            .find(|s| s.namespace == ns)?
+            .instruction
+            .as_mut()?;
+        slot.pending = Some((format!("d{}", SceneId::new()), view.text.clone()));
+        self.overlay.dock_reply = None;
+        self.version += 1;
+        Some(
+            self.pending_action_notifiers
+                .get(ns)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn poll_dock_reply(
+        &mut self,
+        ns: &str,
+        turn: Option<u64>,
+        ack: &[String],
+    ) -> Option<(String, String)> {
+        let slot = self
+            .live_scopes
+            .iter_mut()
+            .find(|s| s.namespace == ns)?
+            .instruction
+            .as_mut()?;
+        // A concurrent model call can piggyback a confirmed ACK without
+        // participating in the hook's private read.
+        let (id, _) = slot.pending.as_ref()?;
+        if ack.contains(id) {
+            slot.pending = None;
+            self.version += 1;
+            return None;
+        }
+        if Some(slot.turn) != turn || slot.waiting {
+            return None;
+        }
+        slot.pending.clone()
+    }
 }
 
 /// Owner mode for caption-only session rows in the dock.
@@ -1279,7 +1405,7 @@ impl SceneGraph {
             dock.roster_collapse_due_us = None;
             return false;
         }
-        if windowed && dock.pointer_inside() {
+        if self.overlay.dock_reply.is_some() || (windowed && dock.pointer_inside()) {
             dock.roster_collapse_due_us = None;
             return false;
         }

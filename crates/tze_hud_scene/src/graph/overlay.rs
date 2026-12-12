@@ -403,6 +403,9 @@ pub struct RuntimeOverlayState {
     /// Ephemeral: skipped during serialization.
     #[serde(skip, default)]
     pub dock_hovered_row: Option<String>,
+    /// Owner's local single-line editor, bound to a runtime-generated turn ID.
+    #[serde(skip, default)]
+    pub dock_reply: Option<NotificationReplyView>,
     /// Tile IDs removed since the last runtime drain.
     ///
     /// Populated by `SceneGraph::remove_tile_and_nodes` on every tile

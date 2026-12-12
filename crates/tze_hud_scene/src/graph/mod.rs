@@ -136,7 +136,7 @@ pub struct SceneGraph {
     pub pending_actions: HashMap<String, Vec<PendingAction>>,
     /// Input readiness callbacks, invoked by the producer only after scene unlock.
     #[serde(skip, default)]
-    pending_action_notifiers: HashMap<String, RenderWakeNotifier>,
+    pub(crate) pending_action_notifiers: HashMap<String, RenderWakeNotifier>,
     /// Caption for each labeled MCP session's new publications, by namespace.
     #[serde(skip, default)]
     session_labels: HashMap<String, crate::scope::SessionLabel>,
@@ -388,6 +388,7 @@ impl SceneGraph {
             arrival_order,
             last_call_ms,
             hue_index,
+            instruction: None,
             presence: None,
             progress: None,
         });

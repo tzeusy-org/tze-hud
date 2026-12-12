@@ -137,7 +137,8 @@ class SessionPresence:
         self.session = None
         self.prompt = None
         self.closed = deque(maxlen=16)
-        self.state = self.asker = None
+        self.state = self.asker = self.reply_turn = None
+        self.reply_waiting = False
         self.pending = {}
         self.reset_session()
 
@@ -163,6 +164,8 @@ class SessionPresence:
         if self.state is not None:
             state, reason = self.state
             snapshot = {"state": state, "reason": reason, "progress": self.progress}
+            if state != "done" and self.reply_turn is not None:
+                snapshot.update(reply_turn=self.reply_turn, reply_waiting=self.reply_waiting or None)
             params = {k: v for k, v in snapshot.items() if v is not None}
             self.enqueue(PresenceOp("state", STATE_METHOD, params, True))
 

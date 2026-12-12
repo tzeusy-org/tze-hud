@@ -181,6 +181,7 @@ pub(super) fn pressable_control_regions(scene: &SceneGraph, safe_mode: bool) -> 
             }
             Kind::JumpToLatest { .. }
             | Kind::DismissTile { .. }
+            | Kind::DockReply { .. }
             | Kind::DockCloseSession { .. }
             | Kind::DockExpandRoster => true,
             Kind::ReplyField | Kind::DragHandle { .. } => false,

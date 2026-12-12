@@ -182,14 +182,27 @@ impl SystemCardHandle {
 
     /// Show `card` under a new generation (returned), replacing any current
     /// one, and wake the render loop.
-    pub(crate) fn set(&self, mut card: SystemCard) -> u64 {
+    pub(crate) fn set(&self, card: SystemCard) -> u64 {
+        self.install(card, true)
+    }
+
+    pub(crate) fn show_if_idle(&self, card: SystemCard) {
+        self.install(card, false);
+    }
+
+    fn install(&self, mut card: SystemCard, replace: bool) -> u64 {
         card.generation = {
             let mut local = self.local();
             local.generations += 1;
             local.generations
         };
         let generation = card.generation;
-        *self.slot.write().unwrap_or_else(|e| e.into_inner()) = Some(card);
+        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        if !replace && slot.is_some() {
+            return 0;
+        }
+        *slot = Some(card);
+        drop(slot);
         self.render_wake.notify();
         generation
     }

@@ -262,6 +262,28 @@ target = "config"
 rust = 1691
 rust_test = 2329
 
+# hud-ywji8.23, measured against 658ddf19 with no spare headroom. The
+# signed amendment covers the existing gap plus measured growth only.
+[[allowances]]
+feature = "hud-ywji8.23"
+approval = "hud-ywji8.23 active roster controls spec and permanent size amendment signed by owner in chat 2026-12-12 (core Rust gap 304 + growth 132 of 160)"
+target = "core"
+rust = 436
+
+[[allowances]]
+feature = "hud-ywji8.23"
+approval = "hud-ywji8.23 active roster controls spec and permanent size amendment signed by owner in chat 2026-12-12 (UI Rust gap 387 + growth 139 of 200, tests gap 435 + growth 99 of 150)"
+target = "ui_and_shell"
+rust = 526
+rust_test = 534
+
+[[allowances]]
+feature = "hud-ywji8.23"
+approval = "hud-ywji8.23 active roster controls spec and permanent size amendment signed by owner in chat 2026-12-12 (Python gap 369 + growth 67 of 70, Markdown gap 129 + growth 11 of 15)"
+target = "client_skills"
+python = 436
+markdown = 140
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

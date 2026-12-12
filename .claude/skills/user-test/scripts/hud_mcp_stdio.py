@@ -304,8 +304,8 @@ class Adapter:
             else:
                 self.reply_card(peer, {"end": "error"}, terminal=True)
             return
-        if event is not None and event.get("op") == "replies":
-            packet, expires = (self.replies.query(time.monotonic())
+        if event is not None and event.get("op") in ("replies", "roster"):
+            packet, expires = (self.replies.query(time.monotonic(), event["op"] == "roster")
                                if self.replies is not None and self.initialized else (b"0", None))
             try:
                 sent = peer.send(packet) == len(packet)
@@ -572,7 +572,7 @@ class Adapter:
         self.reinitializing = False
         if ok:
             self.presence.resend_state()
-            if self.replies is not None and self.replies.turn_active and self.replies.published:
+            if self.replies is not None and self.replies.turn_active and (self.replies.published or self.replies.binding):
                 self.replies.want_poll = True
         elif self.cards.pending:
             self.cards.fail_pending(CardOp("parent"))

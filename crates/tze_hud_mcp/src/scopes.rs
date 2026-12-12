@@ -47,6 +47,8 @@ pub struct ScopePresence {
     pub since_ms: u64,
     #[serde(skip)]
     pub(crate) progress: Option<[u16; 2]>,
+    #[serde(skip)]
+    pub(crate) reply_turn: Option<(u64, bool)>,
 }
 
 impl Scope {
@@ -178,15 +180,21 @@ impl Scopes {
             DockReportedState::Blocked(reason) => Some(reason.as_str()),
             _ => None,
         };
+        let reply_turn = params
+            .get("reply_turn")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|_| state != "done")
+            .map(|turn| (turn, state != "working" || params["reply_waiting"] == true));
         let mut current = scope.presence.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(previous) = current.as_mut()
             && previous.state == state
             && previous.reason == reason
         {
-            if previous.progress == progress {
+            if previous.progress == progress && previous.reply_turn == reply_turn {
                 return None;
             }
             previous.progress = progress;
+            previous.reply_turn = reply_turn;
             return Some((*previous, None));
         }
         let next = ScopePresence {
@@ -194,6 +202,7 @@ impl Scopes {
             reason,
             since_ms: self.clock.now_millis(),
             progress,
+            reply_turn,
         };
         *current = Some(next);
         Some((next, Some(reported)))

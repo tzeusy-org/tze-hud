@@ -49,8 +49,12 @@ def main():
     if sys.platform != "linux" or sys.argv[1:]:
         return
     try:
-        if b'"agent_id":' in sys.stdin.buffer.read():
+        data = sys.stdin.buffer.read()
+        if b'"agent_id"' in data:
             return
+        roster = (os.environ.get("TZE_HUD_ROSTER_REPLY") == "1"
+                  and b'"prompt_id"' in data and b'"session_id"' in data)
+        request = b'{"v":1,"op":"roster"}' if roster else REQUEST
         path = runtime_socket(os.getppid())
         if path is None:
             return
@@ -59,7 +63,7 @@ def main():
             peer.setblocking(False)
             started = time.monotonic()
             peer.connect(path)
-            if peer_uid(peer) != os.getuid() or peer.send(REQUEST) != len(REQUEST):
+            if peer_uid(peer) != os.getuid() or peer.send(request) != len(request):
                 return
             rem = REPLY_TIMEOUT - (time.monotonic() - started)
             if rem <= 0:
@@ -69,6 +73,16 @@ def main():
             if not reply or reply == b"0" or len(reply) > MAX_REPLY or b"\n" not in reply:
                 return
             token, _, out = reply.partition(b"\n")
+            if roster and b":" in token:
+                token, *identity = token.split(b":")
+                if len(identity) != 2:
+                    return
+                for key, value in zip((b'"session_id"', b'"prompt_id"'), identity):
+                    offset = data.find(key) + len(key)
+                    field = data[offset:offset + 128].lstrip()
+                    if (data.count(key) != 1 or not field.startswith(b":")
+                            or not field[1:].lstrip().startswith(b'"' + value + b'"')):
+                        return
             if len(token) != 16 or not out or any(b not in HEX_BYTES for b in token):
                 return
             if time.monotonic() - started >= TOOK_DEADLINE:

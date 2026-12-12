@@ -498,7 +498,35 @@ impl super::Compositor {
             return;
         };
         let Some(hover) = &dock.hover else { return };
-        let Some(request) = self.dock_tooltip_current.as_ref() else {
+        // Pin the local editor to its live caption, even when the pointer leaves.
+        let editor = scene.overlay.dock_reply.as_ref().and_then(|view| {
+            let row = hover
+                .captions
+                .iter()
+                .find(|row| scene.dock_reply_target(&row.namespace) == Ok(view.publication_id))?;
+            let mut text = view.text.clone();
+            if view.selection_anchor != view.cursor_byte {
+                text.insert(view.selection_anchor.max(view.cursor_byte), '│');
+            }
+            text.insert(view.selection_anchor.min(view.cursor_byte), '│');
+            let limit = if view.at_capacity {
+                " · 512 byte limit"
+            } else {
+                ""
+            };
+            let label = format!(
+                "{}{}\n{text}\nClick Send on the row · Esc to cancel",
+                row.label, limit
+            );
+            Some(Arc::new(DockTooltipRequest::new_caption(
+                hover.column.clone(),
+                row.clone(),
+                label.into(),
+                Arc::new(AtomicBool::new(true)),
+                hover.column.display,
+            )))
+        });
+        let Some(request) = editor.as_ref().or(self.dock_tooltip_current.as_ref()) else {
             return;
         };
         let target_matches = match &request.target {
@@ -905,10 +933,40 @@ impl super::Compositor {
                     None => {}
                 }
             }
-            if let Some(caption) = row.caption().as_deref() {
+            let target = scene.dock_reply_target(&row.namespace);
+            let editing = scene
+                .overlay
+                .dock_reply
+                .as_ref()
+                .is_some_and(|v| target == Ok(v.publication_id));
+            let control = if editing {
+                Some("Send")
+            } else if hovered_row == Some(row.namespace.as_str()) {
+                Some(target.map_or_else(|reason| reason, |_| "Reply"))
+            } else {
+                None
+            };
+            if let Some(caption) = control.or(row.caption().as_deref()) {
                 let text_w = bounds.width - slot_reserve;
                 if text_w >= 1.0 {
-                    let policy = if row.unread > 0 {
+                    let actionable = control.is_some() && target.is_ok();
+                    if actionable
+                        && !for_cache
+                        && let Some(ink) = primary_color
+                    {
+                        marks.push(self.border_only_cmd(
+                            Rect::new(local_x + slot_reserve, local_top, text_w, bounds.height),
+                            close_radius,
+                            number("stroke.border.width") * scale,
+                            ink,
+                        ));
+                    }
+                    let policy = if actionable {
+                        &RenderingPolicy {
+                            text_align: Some(tze_hud_scene::types::TextAlign::Center),
+                            ..primary_policy.clone()
+                        }
+                    } else if row.unread > 0 {
                         &primary_policy
                     } else {
                         &secondary_policy
@@ -1319,7 +1377,7 @@ fn layout_dock_tooltip(
     let inside_edge = column.x + column.width + padding;
     let left_room = (outer_edge - area.x).min(area.width);
     let right_room = (area.x + area.width - inside_edge).min(area.width);
-    let outward = left_room >= natural;
+    let outward = left_room >= natural || (natural > right_room && left_room > right_room);
     let room = if outward { left_room } else { right_room };
     let width = natural.min(room);
     let inner_width = width - 2.0 * padding;

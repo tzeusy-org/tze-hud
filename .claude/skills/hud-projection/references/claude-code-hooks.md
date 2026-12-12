@@ -177,7 +177,7 @@ entry for permission, input and idle signals.
 
 The mirroring hook accepts up to 64 KiB of JSON on stdin and emits one
 normalized packet of at most 16 KiB. The PostToolBatch reply entry reads stdin
-to EOF without parsing it, refuses any payload containing `"agent_id":`, and
+to EOF without parsing it, refuses any payload containing `"agent_id"`, and
 copies nothing from it. It drops raw tool inputs and results, command
 descriptions, cwd, transcript names, and notification message text. Known
 tool names become fixed labels. The optional mirror displays main-session
@@ -249,6 +249,17 @@ arrive once as a 512-byte preview and stay in `hud_input`; displaced receipts
 stay in `hud_input`). Confirmed items are ACKed by the adapter; subagents,
 unscoped sessions and idle sessions get nothing. `SKILL.md:66` ("A silent
 portal degrades after 30 s") stays true outside an armed reply-lane wait.
+
+## Roster instructions
+
+Set `TZE_HUD_ROSTER_REPLY=1` for both the paired stdio adapter and the
+PostToolBatch hook, with main presence enabled. The roster hook checks the
+session and prompt IDs locally against the adapter's expected pair. Missing,
+duplicate or mismatched IDs decline delivery. After the first main reply hook,
+hover an active session, press **Reply**, type one line (512 UTF-8 bytes)
+and press **Send**. Esc cancels. **Queued** means the next eligible hook
+can collect the line. Waiting pauses delivery. End of turn, /clear and
+disconnect discard it. Sending never wakes a session.
 
 ## Verification and remaining acceptance
 

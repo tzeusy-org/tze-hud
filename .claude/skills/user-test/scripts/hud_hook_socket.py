@@ -106,7 +106,7 @@ def valid_reply(message):
     if not isinstance(message, dict) or type(message.get("v")) is not int or message["v"] != 1:
         return False
     op = message.get("op")
-    if op == "replies":
+    if op in ("replies", "roster"):
         return message.keys() == {"v", "op"}
     if op == "took":
         return message.keys() == {"v", "op", "t"} and matches(REPLY_TOKEN, message.get("t"))
