@@ -1,11 +1,13 @@
 # Claude Code session state and optional portal mirror
 
-Report the state of an interactive Claude Code session through its paired
-stdio MCP adapter. To show safe main-session tool progress and final replies
-in a portal, set `TZE_HUD_MIRROR=1` in that workspace's Claude settings
-`env`. Explicit portal publication and input collection remain available.
-The [five-hour usage gauge](claude-code-usage.md) has separate settings.
-This transport supersedes the independent hooks from `hud-o4ixb.1`.
+Report session state through the paired stdio adapter. Workspace `env` options
+are independent. `TZE_HUD_MIRROR=1` shows main tool events and final replies
+in a portal. See also the [five-hour usage gauge](claude-code-usage.md).
+
+Set `TZE_HUD_TODO_PROGRESS=1` for a roster prefix like `3/7`. For ordered
+updates remove `"async": true` from PostToolUse. Each successful main TodoWrite
+reports only completed and total counts. Empty lists, /clear and exit erase
+them. Other tools, failures and subagents leave them alone. The hook is silent.
 
 Use an interactive Claude Code host on Linux or WSL2 with Python 3.10+.
 The HUD may run on Windows. Claude Code 2.1.330 was verified against the
@@ -15,19 +17,13 @@ Prompt-bound events require the documented `prompt_id`.
 
 ## Enable this block
 
-Start the paired stdio MCP adapter from the same Claude session. Merge these
-entries into your chosen Claude settings file and preserve unrelated settings.
-Use absolute interpreter and repository paths. The separate `command` and
-`args` make Claude exec the hook directly. Trust the workspace explicitly.
-Keep the SessionStart matcher restricted to startup, resume and clear. Use an
-ordinary hook configuration without `asyncRewake`, decision output or new
-model calls, except that one synchronous main-session PostToolBatch entry may
-return the owner's HUD replies, presses and dismisses as `additionalContext`
-(see Reply delivery).
-
-For an existing hand-pasted hook block, copy the Notification entry to pick
-up permission, input and idle signals. Set `TZE_HUD_MIRROR=1` in the
-workspace's `env` to keep the earlier visible portal mirror.
+Start the paired adapter in the same Claude session. Merge these settings
+without overwriting other entries. Trust the workspace explicitly and use
+absolute paths with separate `command` and `args` for direct execution.
+Keep the SessionStart matcher as shown. Avoid `asyncRewake`, decisions and model
+calls. Only synchronous main-session PostToolBatch returns HUD answers as
+`additionalContext` (see Reply delivery). Older blocks need the Notification
+entry for permission, input and idle signals.
 
 <!-- example: partial -->
 ```json

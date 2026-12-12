@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -41,11 +42,9 @@ def final_text(value):
 
 def normalize_event(payload, transport):
     """Discard transcripts, raw tool inputs, messages and other payload fields."""
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or not isinstance(payload.get("hook_event_name"), str):
         return None
-    kind = payload.get("hook_event_name")
-    if not isinstance(kind, str):
-        return None
+    kind = payload["hook_event_name"]
     event = {"event": kind, "session": payload.get("session_id")}
     if kind == "SessionStart":
         source = payload.get("source")
@@ -67,14 +66,22 @@ def normalize_event(payload, transport):
         if kind in transport.TOOL_EVENTS:
             tool = payload.get("tool_name")
             tool_id = payload.get("tool_use_id")
-            if not isinstance(tool, str) or not isinstance(tool_id, str) or not tool_id:
-                return None
-            if len(tool_id.encode("utf-8")) > 256 or "prompt" not in event:
+            if (not isinstance(tool, str) or not isinstance(tool_id, str)
+                    or not 1 <= len(tool_id.encode("utf-8")) <= 256 or "prompt" not in event):
                 return None
             event["key"] = "cc-tool-" + digest(event["prompt"] + "\0" + tool_id)
             event["tool"] = tool if tool in transport.TOOL_LABELS else (
                 "MCP tool" if tool.startswith("mcp__") else "Tool"
             )
+            if (kind == "PostToolUse" and tool == "TodoWrite" and "agent_id" not in payload
+                    and os.environ.get("TZE_HUD_TODO_PROGRESS") == "1"):
+                data = payload.get("tool_input")
+                todos = data.get("todos") if isinstance(data, dict) else None
+                if isinstance(todos, list) and all(
+                    isinstance(todo, dict) and todo.get("status") in ("pending", "in_progress", "completed")
+                    for todo in todos
+                ):
+                    event["progress"] = [sum(t["status"] == "completed" for t in todos), len(todos)]
         elif kind == "Stop":
             event["content"] = final_text(payload.get("last_assistant_message"))
         elif kind == "Notification":
@@ -200,7 +207,7 @@ def main():
         hud_hook_socket = hook_transport()
         raw = sys.stdin.buffer.read(INPUT_LIMIT + 1)
         if len(raw) <= INPUT_LIMIT:
-            event = normalize_event(json.loads(raw), hud_hook_socket)
+            event = normalize_event(json.loads(raw, object_pairs_hook=unique_object), hud_hook_socket)
             if event is not None:
                 hud_hook_socket.send_event(event)
     except (ImportError, OSError, ValueError, TypeError, RecursionError):

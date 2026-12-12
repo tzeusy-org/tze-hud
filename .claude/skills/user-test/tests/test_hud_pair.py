@@ -928,6 +928,52 @@ def test_live_hook_state_and_mirror_share_the_primary_scope(hud):
         assert [sid for sid, _ in FakeHud.deletes] == [primary]
 
 
+def test_todo_counts_only_change_private_presence_not_the_transcript(hud):
+    host, home = hud
+    assert pair(host, home).returncode == 0
+    with tempfile.TemporaryDirectory(prefix="hud-todo-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            adapter.env.pop("TZE_HUD_TODO_PROGRESS", None)
+
+            def todo(statuses, event="PostToolUse", **fields):
+                tasks = [{"status": status, "content": "private canary"} for status in statuses]
+                hook_event(adapter, event, tool_name="TodoWrite", tool_use_id="tool-t",
+                           tool_input={"todos": tasks}, **fields)
+
+            def ping():
+                adapter.send("ping", 101)
+                return adapter.receive()
+
+            baseline = ping()
+            todo(["completed"])
+            primary = wait_state("working")["session"]
+            adapter.env["TZE_HUD_TODO_PROGRESS"] = "1"
+            todo(["completed"], agent_id="sub")
+            todo(["completed"], "PostToolUseFailure")
+            todo(["completed", "unknown"])
+            todo(["completed", "in_progress", "pending"])
+            wait_call(lambda e: e["body"].get("params", {}).get("progress") == [1, 3])
+            todo(["completed", "completed", "pending"])
+            wait_call(lambda e: e["body"].get("params", {}).get("progress") == [2, 3])
+            todo([])
+            hook_event(adapter, "Notification", notification_type="permission_prompt")
+            assert wait_state("blocked")["body"]["params"] == {"state": "blocked", "reason": "permission"}
+            todo(["pending"])
+            wait_call(lambda e: e["body"].get("params", {}).get("progress") == [0, 1])
+            hook_event(adapter, "SessionEnd", reason="clear")
+            hook_event(adapter, "SessionStart", source="clear")
+            todo(["completed"])  # late event from the closed prompt
+            hook_event(adapter, "Stop", prompt_id="a" + PROMPT[1:])
+            assert wait_state("done")["body"]["params"] == {"state": "done"}
+            assert ping() == baseline and baseline["id"] == 101
+            assert "private canary" not in json.dumps(FakeHud.requests)
+            states = [r["body"]["params"] for r in FakeHud.requests if r["body"]["method"] == STATE_METHOD]
+            assert [s["progress"] for s in states if "progress" in s] == [[1, 3], [2, 3], [0, 1]]
+            assert all(r["session"] == primary for r in FakeHud.requests if r["body"]["method"] == STATE_METHOD)
+            assert not any(r["body"]["method"] == "tools/call" for r in FakeHud.requests)
+
+
 def test_malformed_packets_and_unsafe_listener_leave_model_calls_intact(hud):
     host, home = hud
     assert pair(host, home).returncode == 0

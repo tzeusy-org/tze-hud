@@ -477,6 +477,7 @@ pub(crate) struct LiveScope {
     pub last_call_ms: Arc<AtomicU64>,
     pub hue_index: Option<u8>,
     pub presence: Option<DockScopePresence>,
+    pub progress: Option<[u16; 2]>,
 }
 
 /// Owner mode for caption-only session rows in the dock.
@@ -514,6 +515,7 @@ pub struct DockRosterRowView {
     pub waiting: bool,
     pub mark: Option<DockRowMark>,
     pub reported: Option<DockScopePresence>,
+    pub progress: Option<[u16; 2]>,
     pub unread: usize,
     pub drawn: bool,
     pub caption_rect: Option<Rect>,
@@ -521,6 +523,19 @@ pub struct DockRosterRowView {
     pub close_rect: Option<Rect>,
     pub hue_index: Option<u8>,
     pub last_call_ms: Option<Arc<AtomicU64>>,
+}
+
+impl DockRosterRowView {
+    /// Keep the count ahead of an ellipsized label without changing session identity.
+    pub fn caption(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self.progress {
+            Some([done, total]) => {
+                let label = self.session.as_ref().unwrap_or(&self.agent);
+                Some(format!("{done}/{total} {label}").into())
+            }
+            None => self.session.as_deref().map(Into::into),
+        }
+    }
 }
 
 /// Summary line drawn for either a collapsed roster (`expandable: true`) or
@@ -1119,6 +1134,26 @@ impl SceneGraph {
         })
     }
 
+    /// Plan counts survive changes of mark, including the expiry of a done check.
+    pub fn set_scope_progress(&mut self, namespace: &str, progress: Option<[u16; 2]>) -> bool {
+        let Some(scope) = self
+            .live_scopes
+            .iter_mut()
+            .find(|s| s.namespace == namespace && s.parent_namespace.is_none())
+        else {
+            return false;
+        };
+        if scope.progress == progress {
+            return false;
+        }
+        scope.progress = progress;
+        if !self.dock_roster_enabled() {
+            return false;
+        }
+        self.version += 1;
+        true
+    }
+
     /// Record a hook-fed reported session state (`working | blocked | done`) on
     /// a primary live scope (R10.11). Storing the same active
     /// state again is a no-op and does not bump `scene.version`.
@@ -1369,23 +1404,6 @@ impl SceneGraph {
             .sum()
     }
 
-    fn scope_last_call_handle(&self, namespace: &str) -> Option<Arc<AtomicU64>> {
-        self.live_scopes
-            .iter()
-            .find(|s| s.namespace == namespace)
-            .map(|s| Arc::clone(&s.last_call_ms))
-    }
-
-    fn scope_hue_index(&self, dock: &DockState, namespace: &str) -> Option<u8> {
-        if !dock.session_hue {
-            return None;
-        }
-        self.live_scopes
-            .iter()
-            .find(|s| s.namespace == namespace)
-            .and_then(|s| s.hue_index)
-    }
-
     fn row_close_and_band(
         projection: &DockProjection,
         caption_rect: Rect,
@@ -1431,6 +1449,28 @@ impl SceneGraph {
             return None;
         }
         let projection = dock.projection.as_ref();
+        let make_row =
+            |ns: &str, section, waiting, caption_rect: Option<Rect>, row_rect, close_rect| {
+                let live = self.live_scopes.iter().find(|s| s.namespace == ns);
+                let reported = self.active_scope_presence(ns);
+                DockRosterRowView {
+                    agent: crate::scope::owner_agent(ns).to_owned(),
+                    session: self.dock_caption(ns).map(str::to_owned),
+                    section,
+                    waiting,
+                    mark: Self::resolve_row_mark(waiting, reported),
+                    reported,
+                    progress: live.and_then(|s| s.progress),
+                    unread: self.scope_unread_count(ns),
+                    drawn: caption_rect.is_some(),
+                    caption_rect,
+                    row_rect,
+                    close_rect,
+                    hue_index: live.filter(|_| dock.session_hue).and_then(|s| s.hue_index),
+                    last_call_ms: live.map(|s| Arc::clone(&s.last_call_ms)),
+                    namespace: ns.to_owned(),
+                }
+            };
         let mut rows = Vec::with_capacity(dock.rows.len() + dock.roster_rows.len());
         for (index, row) in dock.rows.iter().enumerate() {
             if !row.namespace.contains(crate::scope::SCOPE_SEPARATOR) {
@@ -1454,24 +1494,14 @@ impl SceneGraph {
                 _ => (None, None),
             };
             let waiting = self.scope_is_waiting(&row.namespace);
-            let reported = self.active_scope_presence(&row.namespace);
-            let mark = Self::resolve_row_mark(waiting, reported);
-            rows.push(DockRosterRowView {
-                agent: crate::scope::owner_agent(&row.namespace).to_owned(),
-                session: self.dock_caption(&row.namespace).map(str::to_owned),
-                section: DockRowSection::Widget,
+            rows.push(make_row(
+                &row.namespace,
+                DockRowSection::Widget,
                 waiting,
-                mark,
-                reported,
-                unread: self.scope_unread_count(&row.namespace),
-                drawn: caption_rect.is_some(),
                 caption_rect,
                 row_rect,
                 close_rect,
-                hue_index: self.scope_hue_index(dock, &row.namespace),
-                last_call_ms: self.scope_last_call_handle(&row.namespace),
-                namespace: row.namespace.clone(),
-            });
+            ));
         }
 
         let n = dock.roster_rows.len();
@@ -1494,28 +1524,16 @@ impl SceneGraph {
         if !expanded {
             let mut unread_rows = 0usize;
             for slot_row in &dock.roster_rows {
-                let unread = self.scope_unread_count(&slot_row.namespace);
-                if unread > 0 {
-                    unread_rows += 1;
-                }
-                let reported = self.active_scope_presence(&slot_row.namespace);
-                let mark = Self::resolve_row_mark(false, reported);
-                rows.push(DockRosterRowView {
-                    agent: crate::scope::owner_agent(&slot_row.namespace).to_owned(),
-                    session: self.dock_caption(&slot_row.namespace).map(str::to_owned),
-                    section: DockRowSection::Roster,
-                    waiting: false,
-                    mark,
-                    reported,
-                    unread,
-                    drawn: false,
-                    caption_rect: None,
-                    row_rect: None,
-                    close_rect: None,
-                    hue_index: self.scope_hue_index(dock, &slot_row.namespace),
-                    last_call_ms: self.scope_last_call_handle(&slot_row.namespace),
-                    namespace: slot_row.namespace.clone(),
-                });
+                let row = make_row(
+                    &slot_row.namespace,
+                    DockRowSection::Roster,
+                    false,
+                    None,
+                    None,
+                    None,
+                );
+                unread_rows += usize::from(row.unread > 0);
+                rows.push(row);
             }
             let summary = if n > 0 && roster_slots > 0 {
                 projection.map(|p| {
@@ -1546,54 +1564,30 @@ impl SceneGraph {
         }
 
         let overflowing = n > roster_slots && roster_slots > 0;
-        let drawn_limit = if overflowing {
-            roster_slots - 1
-        } else {
-            roster_slots
-        };
+        let drawn_limit = roster_slots - usize::from(overflowing);
         let mut undrawn_waiting = 0usize;
         let mut undrawn_count = 0usize;
-        for (index, slot_row) in dock.roster_rows.iter().enumerate() {
-            let waiting = self.scope_is_waiting(&slot_row.namespace);
-            let unread = self.scope_unread_count(&slot_row.namespace);
-            let drawn = projection.is_some()
-                && index < drawn_limit
-                && (projection.is_none_or(|p| p.target.is_none()) || slot_row.slot < drawn_limit);
-            let (caption_rect, row_rect, close_rect) = if drawn {
-                match projection {
-                    Some(p) => {
-                        let caption = p.layout.roster_caption_at(roster_top, slot_row.position);
-                        let (band, close) =
-                            Self::row_close_and_band(p, caption, caption.x + caption.width);
-                        (Some(caption), Some(band), Some(close))
-                    }
-                    None => (None, None, None),
-                }
+        for (index, slot) in dock.roster_rows.iter().enumerate() {
+            let waiting = self.scope_is_waiting(&slot.namespace);
+            let visible = projection
+                .filter(|p| index < drawn_limit && (p.target.is_none() || slot.slot < drawn_limit));
+            let (caption, band, close) = if let Some(p) = visible {
+                let caption = p.layout.roster_caption_at(roster_top, slot.position);
+                let (band, close) = Self::row_close_and_band(p, caption, caption.x + caption.width);
+                (Some(caption), Some(band), Some(close))
             } else {
                 undrawn_count += 1;
-                if waiting {
-                    undrawn_waiting += 1;
-                }
+                undrawn_waiting += usize::from(waiting);
                 (None, None, None)
             };
-            let reported = self.active_scope_presence(&slot_row.namespace);
-            let mark = Self::resolve_row_mark(waiting, reported);
-            rows.push(DockRosterRowView {
-                agent: crate::scope::owner_agent(&slot_row.namespace).to_owned(),
-                session: self.dock_caption(&slot_row.namespace).map(str::to_owned),
-                section: DockRowSection::Roster,
+            rows.push(make_row(
+                &slot.namespace,
+                DockRowSection::Roster,
                 waiting,
-                mark,
-                reported,
-                unread,
-                drawn,
-                caption_rect,
-                row_rect,
-                close_rect,
-                hue_index: self.scope_hue_index(dock, &slot_row.namespace),
-                last_call_ms: self.scope_last_call_handle(&slot_row.namespace),
-                namespace: slot_row.namespace.clone(),
-            });
+                caption,
+                band,
+                close,
+            ));
         }
         let summary = if overflowing && undrawn_count > 0 {
             projection.map(|p| DockRosterSummary {

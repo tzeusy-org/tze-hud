@@ -905,7 +905,7 @@ impl super::Compositor {
                     None => {}
                 }
             }
-            if let Some(caption) = row.session.as_deref() {
+            if let Some(caption) = row.caption().as_deref() {
                 let text_w = bounds.width - slot_reserve;
                 if text_w >= 1.0 {
                     let policy = if row.unread > 0 {

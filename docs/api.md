@@ -45,7 +45,12 @@ attaches afresh and reports `reattached: true`.
 Standard MCP over JSON-RPC 2.0 (HTTP POST): `initialize`,
 `notifications/initialized` (no response), `tools/list`, and `tools/call`.
 `ping` answers `{}`. The paired stdio adapter also sends the internal
-`notifications/tze/session_state` on its live scope for `/admin/status`.
+`notifications/tze/session_state` on its live scope for `/admin/status` and roster marks.
+The [opt-in Claude hook](../.claude/skills/hud-projection/references/claude-code-hooks.md)
+includes `progress: [completed, total]` in this private snapshot while a plan exists.
+Both are unsigned 16-bit integers with `completed ≤ total` and a positive total.
+Omission clears counts. A malformed pair invalidates the snapshot. No tool
+schema, model response or task text participates in progress delivery.
 The runtime ignores other `notifications/*`; the paired stdio adapter consumes
 `notifications/initialized` locally and does not forward it, so the runtime
 must not require it. A result is one text content block of compact

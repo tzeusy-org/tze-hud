@@ -136,14 +136,10 @@ class SessionPresence:
         self.mirror = mirror
         self.session = None
         self.prompt = None
-        self.idle = None  # (completed prompt, display snippet), local memory only
         self.closed = deque(maxlen=16)
-        self.state = None
-        self.asker = None
-        self.stages = {}
-        self.finals = {}
-        self.last_hold = None
+        self.state = self.asker = None
         self.pending = {}
+        self.reset_session()
 
     def enqueue(self, op):
         if op.key not in self.pending and len(self.pending) == PENDING_LIMIT:
@@ -156,26 +152,18 @@ class SessionPresence:
         self.pending[op.key] = op
 
     def take(self):
-        state = self.pending.pop("state", None)
-        if state is not None:
-            return state
         if self.pending:
-            return self.pending.pop(next(iter(self.pending)))
-        return None
+            key = "state" if "state" in self.pending else next(iter(self.pending))
+            return self.pending.pop(key)
 
     def set_state(self, state, reason=None, asker=None):
-        self.asker = asker
-        current = (state, reason)
-        if self.state != current:
-            self.state = current
-            self.resend_state()
+        self.state, self.asker = (state, reason), asker
 
     def resend_state(self):
         if self.state is not None:
             state, reason = self.state
-            params = {"state": state}
-            if reason is not None:
-                params["reason"] = reason
+            snapshot = {"state": state, "reason": reason, "progress": self.progress}
+            params = {k: v for k, v in snapshot.items() if v is not None}
             self.enqueue(PresenceOp("state", STATE_METHOD, params, True))
 
     def mirror_op(self, operation_key, name, *, terminal=False, **arguments):
@@ -184,7 +172,8 @@ class SessionPresence:
             self.enqueue(PresenceOp(surface + "/" + operation_key, name,
                                     {"surface": surface, **arguments}, terminal))
 
-    def reset_mirror(self):
+    def reset_session(self):
+        self.progress = None
         if self.mirror and self.session is not None:
             surface = "portal:" + self.session
             self.pending = {key: op for key, op in self.pending.items()
@@ -192,7 +181,7 @@ class SessionPresence:
             self.mirror_op("clear", "hud_clear", terminal=True)
         self.close_prompt()
         self.prompt = None
-        self.idle = None
+        self.idle = None  # (completed prompt, display snippet), local memory only
         self.stages = {}
         self.finals = {}
         self.last_hold = None
@@ -221,32 +210,33 @@ class SessionPresence:
         return None
 
     def event(self, item):
+        previous = self.state, self.progress
+        self.apply_event(item)
+        if previous != (self.state, self.progress):
+            self.resend_state()
+
+    def apply_event(self, item):
         event, session = item["event"], item["session"]
         prompt, actor = item.get("prompt"), item.get("agent")
         if event == "SessionEnd":
-            if item["clear"] and session == self.session:
-                self.reset_mirror()
+            if session == self.session:
+                self.reset_session()
             return
         if event == "SessionStart":
-            if item["clear"] and self.prompt is not None:
-                self.reset_mirror()
+            if self.prompt is not None and (item["clear"] or self.session != session):
+                self.reset_session()
             self.session = session
             self.idle = None
             return
-        if self.session is None:
-            self.session = session
+        self.session = self.session or session
         if session != self.session:
             return
 
         if event == "Notification":
-            if prompt is None:
-                prompt = self.prompt
-            if prompt is None or prompt in self.closed:
+            prompt = prompt or self.prompt
+            if not prompt or prompt in self.closed or self.prompt not in (None, prompt):
                 return
-            if self.prompt is None:
-                self.adopt_prompt(prompt)
-            if prompt != self.prompt:
-                return
+            self.adopt_prompt(prompt)
             notice = item["notice"]
             if notice == "idle_prompt":
                 self.close_prompt()
@@ -294,12 +284,12 @@ class SessionPresence:
             elif actor == self.asker:
                 if self.state[1] != "question" or (tool == "AskUserQuestion" and not pre):
                     self.set_state("working")
+            if counts := item.get("progress"):
+                self.progress = counts if counts[1] else None
             if self.mirror and actor is None:
                 key, stage = item["key"], 1 if pre else 2
                 prior = self.stages.get(key, 0)
                 if stage > prior and (prior or len(self.stages) < 256):
                     self.stages[key] = stage
                     label = "running" if pre else "failed" if event == "PostToolUseFailure" else "completed"
-                    self.enqueue(PresenceOp("portal:" + session + "/" + key, "hud_publish",
-                                            {"surface": "portal:" + session, "key": key,
-                                             "status": "active", "content": f"{tool}: {label}"}))
+                    self.mirror_op(key, "hud_publish", key=key, status="active", content=f"{tool}: {label}")
