@@ -1741,9 +1741,21 @@ async fn test_notification_card_border_is_an_sdf_border() {
         ) {
             failures.push("appended runtime control changed priority".into());
         }
-        runtime.kind = ZoneInteractionKind::DismissTile {
-            tile_id: SceneId::null(),
-        };
+        // Runtime controls only take precedence for a live, visible tile.
+        let tab = overlap
+            .active_tab
+            .unwrap_or_else(|| overlap.create_tab("Main", 0).unwrap());
+        let lease = overlap.grant_lease("viewer", 60_000);
+        let tile_id = overlap
+            .create_tile(
+                tab,
+                "viewer",
+                lease,
+                Rect::new(x - 10., y - 10., 20., 20.),
+                1,
+            )
+            .unwrap();
+        runtime.kind = ZoneInteractionKind::DismissTile { tile_id };
         overlap.overlay.zone_hit_regions.insert(0, runtime);
         assert!(matches!(
             overlap.hit_test(x, y),

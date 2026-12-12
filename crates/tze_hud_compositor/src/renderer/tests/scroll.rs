@@ -598,7 +598,7 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
         .map(|i| format!("Input {i:02} — retained reply.\n\n"))
         .collect();
     view.input_history
-        .push(unit(100, replies, OutputKind::Viewer));
+        .push(unit(0, replies, OutputKind::Viewer));
     let mut processor = InputProcessor::new();
     let mut reading = None;
     let smooth_time = std::time::Instant::now();
@@ -609,7 +609,7 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
     };
     let tokens = PortalVisualTokens::default();
     let chrome = |compositor: &Compositor, scene: &SceneGraph, items: &[crate::text::TextItem]| {
-        let labels = ["Reading anchor", "INPUT", "OUTPUT"].map(|label| {
+        let labels = ["Reading anchor", "Alt+I", "You · Input 01"].map(|label| {
             let item = items
                 .iter()
                 .find(|item| item.text.starts_with(label))
@@ -627,6 +627,10 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
             .map(|cmd| Rect::new(cmd.x, cmd.y, cmd.width, cmd.height))
             .collect();
         for part in &scene.portal_surface(tile_id).unwrap().parts {
+            // The divider is a square-corner quad outside the rounded pass.
+            if part.kind == PortalPartKind::Divider {
+                continue;
+            }
             let mut expected = part.bounds;
             expected.x += tile_bounds.x;
             expected.y += tile_bounds.y;
@@ -655,59 +659,25 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
         compositor.resize_reprime_last_at = None; // A settled native commit, outside resize cadence.
         prime_text(&mut compositor, &scene);
         compositor.publish_portal_document_layouts(&mut scene);
-        for (kind, factor) in [
-            (PortalPartKind::Transcript, 4.0),
-            (PortalPartKind::Composer, 2.0),
-        ] {
-            let document = &scene.overlay.portal_document_layouts[&(tile_id, kind)];
-            assert!(
-                document.height > document.viewport.height * factor,
-                "{kind:?} at {step}"
-            );
-        }
+        let thread = &scene.overlay.portal_document_layouts[&(tile_id, PortalPartKind::Transcript)];
+        assert!(thread.height > thread.viewport.height * 4.0);
+        assert!(thread.content.contains("Input 40"));
+        let hint = &scene.overlay.portal_document_layouts[&(tile_id, PortalPartKind::Composer)];
+        assert!(!hint.content.contains("Input 40"));
+        let part = thread.viewport;
         processor.reconcile_portal_document_layouts(&mut scene);
         if step == 0 {
-            let offsets = |scene: &SceneGraph| {
-                [
-                    scene.tile_scroll_offset_local(tile_id).1,
-                    scene.portal_input_scroll_offset(tile_id).1,
-                ]
-            };
-            for (index, (kind, delta_y)) in [
-                (PortalPartKind::Transcript, -130.0),
-                (PortalPartKind::Composer, -70.0),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let part = scene
-                    .portal_surface(tile_id)
-                    .unwrap()
-                    .parts
-                    .iter()
-                    .find(|part| part.kind == kind)
-                    .unwrap()
-                    .bounds;
+            let before = scene.tile_scroll_offset_local(tile_id).1;
+            for fraction in [0.25, 0.75] {
                 let wheel = ScrollEvent {
-                    x: tile_bounds.x + part.x + part.width / 2.0,
+                    x: tile_bounds.x + part.x + part.width * fraction,
                     y: tile_bounds.y + part.y + part.height / 2.0,
                     delta_x: 0.0,
-                    delta_y,
+                    delta_y: -65.0,
                 };
-                let before = offsets(&scene);
-                let dispatched = processor.process_scroll_event(&wheel, &mut scene);
-                let after = offsets(&scene);
-                assert_eq!(
-                    dispatched.is_some(),
-                    index == 0,
-                    "only OUTPUT reports to the agent"
-                );
-                assert!(
-                    after[index] < before[index],
-                    "{kind:?} scrolls on its own wheel"
-                );
-                assert_eq!(after[1 - index], before[1 - index]);
+                assert!(processor.process_scroll_event(&wheel, &mut scene).is_some());
             }
+            assert_eq!(scene.tile_scroll_offset_local(tile_id).1, before - 130.0);
             assert_eq!(
                 compositor.display_tile_scroll_offset(&scene, tile_id),
                 scene.tile_scroll_offset_local(tile_id)
@@ -843,7 +813,7 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
         scene.tile_scroll_offset_local(tile_id)
     );
     let output_reading = scene.tile_scroll_offset_local(tile_id);
-    assert!(processor.reset_portal_input_scroll_to_tail(tile_id, &mut scene));
+    processor.reset_portal_input_scroll_to_tail(tile_id, &mut scene);
     assert_eq!(
         scene.tile_scroll_offset_local(tile_id),
         output_reading,

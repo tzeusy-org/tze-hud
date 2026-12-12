@@ -1531,9 +1531,10 @@ class WindowsGuardTests(unittest.TestCase):
                     self.assertEqual("card-reply" in selected, mode == "fullscreen")
                     self.assertEqual("card-reveal" in selected, mode == "fullscreen")
                     self.assertEqual("dock-roster" in selected, mode == "fullscreen")
+                    self.assertEqual("drawer" in selected, mode == "fullscreen")
                     self.assertEqual("reply-latency-poll" in selected, mode == "fullscreen")
                     self.assertNotIn("reply-latency-push", selected)
-                    self.assertEqual(len(selected), len(g.OVERLAY_SCENARIOS) if mode == "overlay" else 37)
+                    self.assertEqual(len(selected), len(g.OVERLAY_SCENARIOS) if mode == "overlay" else 38)
                     # Real link handoffs can foreground a browser late, so they run
                     # after every other injecting scenario; MCP-only restart stays last.
                     self.assertEqual(selected[-3:] == ["portal-reading", "card-link", "restart"],
