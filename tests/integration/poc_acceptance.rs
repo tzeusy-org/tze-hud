@@ -870,9 +870,8 @@ async fn poc_portal_attach_stream_reply_detach() {
     );
 }
 
-/// spec R5.1: the hide chord pressed while typing in a portal
-/// composer hides everything and blurs it, so keys can never reach a hidden
-/// surface; pressed while paused it hides and shows without leaving pause.
+/// R5.1: Hide blurs the composer so hidden input cannot reach it.
+/// Hiding and showing while paused must preserve the pause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poc_hide_chord_blurs_the_composer_and_works_while_paused() {
     use tze_hud_scene::config::ChordRole;
