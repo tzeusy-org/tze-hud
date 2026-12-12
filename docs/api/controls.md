@@ -349,6 +349,13 @@ only), Open config file, Open log folder, the display profile and the window
 their `TZE_HUD_WINDOW_*` variables, each row naming its source; change them
 in the config file or the launch arguments and restart), and the version.
 
+If the replacement rejects the configuration before startup, Restart now and
+`/admin/status` (`last_restart.error`) show the TOML line and column when
+available. Open the config file, correct the problem and choose Restart now
+again. The running HUD keeps serving while you edit. The replacement sends
+no file contents, paths or stderr in this report. An older replacement or an
+unexplained early exit can still show only an exit code.
+
 The Layout card shows, per widget, its box as percentages of the display
 ("4%, 8% · 18×12%": x, y, width×height) and how long its content stays up.
 Visible owner-placed `[[tabs.widgets]]` instances also reveal a hover-only move

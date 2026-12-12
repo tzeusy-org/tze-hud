@@ -10,6 +10,8 @@
 //!
 //! * READY with the right nonce: the old instance shuts down (releasing its
 //!   ports and the mutex) and exits 0.
+//! * CONFIG with the right nonce reports only an optional line and column.
+//!   The old instance stays up and shows the owner where to fix the file.
 //! * Wrong nonce, silence until the timeout, or the child exiting first: the
 //!   child is killed and the old instance stays up, untouched.
 //!
@@ -55,6 +57,10 @@ pub enum HandoffError {
     Timeout(Duration),
     #[error("the new instance exited before reporting ready ({0})")]
     ChildExited(String),
+    #[error("Fix the configuration at line {0}, column {1} and retry")]
+    ConfigAt(u32, u32),
+    #[error("Check the configuration file and retry")]
+    Config,
     #[error("the new instance sent an invalid ready report: {0}")]
     BadReady(&'static str),
     #[error("could not check the new instance: {0}")]
@@ -137,16 +143,23 @@ fn ready_line(ready: &Ready) -> String {
 }
 
 fn parse_ready_line(line: &str, spec: &ChildSpec) -> Result<Ready, HandoffError> {
-    let body = line
-        .trim_end()
-        .strip_prefix("READY ")
-        .ok_or(HandoffError::BadReady("not a READY line"))?;
+    use subtle::ConstantTimeEq;
+    let valid = |nonce: &str| bool::from(spec.nonce.as_bytes().ct_eq(nonce.as_bytes()));
+    let bad = HandoffError::BadReady("invalid startup report");
+    let line = line.trim_end();
+    if let Some(body) = line.strip_prefix("CONFIG ") {
+        let (_, location) = body.split_once(' ').filter(|(n, _)| valid(n)).ok_or(bad)?;
+        let location: Option<(u32, u32)> = serde_json::from_str(location)
+            .map_err(|_| HandoffError::BadReady("invalid location"))?;
+        return Err(match location {
+            Some((l, c)) => HandoffError::ConfigAt(l, c),
+            None => HandoffError::Config,
+        });
+    }
+    let body = line.strip_prefix("READY ").ok_or(bad)?;
     let ready: Ready =
         serde_json::from_str(body).map_err(|_| HandoffError::BadReady("malformed READY json"))?;
-    if !bool::from(subtle::ConstantTimeEq::ct_eq(
-        ready.nonce.as_bytes(),
-        spec.nonce.as_bytes(),
-    )) {
+    if !valid(&ready.nonce) {
         return Err(HandoffError::BadReady("wrong nonce"));
     }
     Ok(ready)
@@ -250,22 +263,15 @@ pub fn handoff(
     let spec = ChildSpec::fresh(listener.local_addr().map_err(HandoffError::Listen)?);
     let deadline = Instant::now() + timeout;
     let mut child = spawn(&spec).map_err(HandoffError::Spawn)?;
-    let result =
-        wait_ready(&listener, &spec, child.as_mut(), deadline, timeout).and_then(|ready| {
-            if Instant::now() >= deadline {
-                Err(HandoffError::Timeout(timeout))
-            } else {
-                Ok(ready)
-            }
-        });
+    let result = wait_ready(&listener, &spec, child.as_mut(), deadline, timeout);
     match result {
-        Ok(ready) => {
+        Ok(ready) if Instant::now() < deadline => {
             on_ready();
             Ok(ready)
         }
-        Err(e) => {
+        other => {
             child.kill();
-            Err(e)
+            other.and(Err(HandoffError::Timeout(timeout)))
         }
     }
 }
@@ -288,20 +294,16 @@ fn wait_ready(
             // Anything else that connects (wrong nonce, junk, silence) is
             // dropped and the wait goes on, so a stray local connection cannot
             // burn the attempt.
-            Ok((stream, _)) => {
-                if let Ok(ready) = read_ready(stream, spec, deadline, timeout) {
-                    return Ok(ready);
+            Ok((stream, _)) => match read_ready(stream, spec, deadline, timeout) {
+                report @ (Ok(_) | Err(HandoffError::Config | HandoffError::ConfigAt(..))) => {
+                    return report;
                 }
-                continue;
-            }
+                _ => continue,
+            },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(HandoffError::Listen(e)),
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(HandoffError::Timeout(timeout));
-        }
-        std::thread::sleep(POLL_STEP.min(deadline - now));
+        std::thread::sleep(POLL_STEP.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -363,11 +365,11 @@ fn read_ready_with(
     }
     let line = String::from_utf8(line)
         .map_err(|e| HandoffError::Wait(io::Error::new(io::ErrorKind::InvalidData, e)))?;
-    let ready = parse_ready_line(&line, spec)?;
+    let report = parse_ready_line(&line, spec);
     if now() >= line_deadline {
         return Err(HandoffError::Timeout(timeout));
     }
-    Ok(ready)
+    report
 }
 
 // ── Restart (POST /admin/restart) ────────────────────────────────────────────
@@ -467,17 +469,16 @@ impl RestartHandle {
     pub fn request(&self) -> Result<(), RestartError> {
         let guard = self.0.busy.try_acquire().ok_or(RestartError::Busy)?;
         let inner = Arc::clone(&self.0);
-        let started = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("restart".into())
             .spawn(move || {
-                let quit = Arc::clone(&inner.quit);
-                let result = handoff(|spec| (inner.spawn)(spec), inner.timeout, move || quit());
+                let result = handoff(&inner.spawn, inner.timeout, || (inner.quit)());
                 match &result {
                     // Stay busy: this instance is shutting down.
                     Ok(ready) => {
                         tracing::info!(
                             pid = ready.pid,
-                            "restart: new instance is ready; shutting down"
+                            "restart: replacement ready, shutting down"
                         );
                         guard.keep();
                     }
@@ -489,12 +490,9 @@ impl RestartHandle {
                 }
                 *inner.last.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(result.map_err(|e| e.to_string()));
-            });
-        // A failed spawn drops the closure, and with it the guard.
-        if started.is_err() {
-            return Err(RestartError::Unavailable);
-        }
-        Ok(())
+            })
+            .map(|_| ())
+            .map_err(|_| RestartError::Unavailable)
     }
 
     /// `last_restart` for `/admin/status`: `null` until a restart finishes.
@@ -689,6 +687,7 @@ mod tests {
 
     /// A stand-in for the new instance: runs `script` on a thread when
     /// started, and reports whether it was killed.
+    #[derive(Default)]
     struct Fake {
         exited: Arc<Mutex<Option<String>>>,
         killed: Arc<AtomicBool>,
@@ -709,13 +708,14 @@ mod tests {
         Ready,
         WrongNonce,
         Silent,
+        InvalidConfig,
         ExitEarly,
     }
 
     fn run(behaviour: Behaviour, timeout: Duration) -> (Result<Ready, HandoffError>, bool, usize) {
         let killed = Arc::new(AtomicBool::new(false));
-        let shutdowns = Arc::new(AtomicUsize::new(0));
-        let (k, s) = (Arc::clone(&killed), Arc::clone(&shutdowns));
+        let k = killed.clone();
+        let mut shutdowns = 0;
         let result = handoff(
             move |spec| {
                 let exited = Arc::new(Mutex::new(None));
@@ -737,21 +737,20 @@ mod tests {
                             report_ready(&spec).unwrap()
                         });
                     }
+                    Behaviour::InvalidConfig => {
+                        use std::io::Write;
+                        let mut stream = TcpStream::connect(spec.addr)?;
+                        writeln!(stream, "CONFIG {} [67,19]", spec.nonce)?;
+                    }
                     Behaviour::Silent => {}
                     Behaviour::ExitEarly => *exited.lock().unwrap() = Some("exit status: 3".into()),
                 }
                 Ok(Box::new(Fake { exited, killed: k }))
             },
             timeout,
-            move || {
-                s.fetch_add(1, Ordering::SeqCst);
-            },
+            || shutdowns += 1,
         );
-        (
-            result,
-            killed.load(Ordering::SeqCst),
-            shutdowns.load(Ordering::SeqCst),
-        )
+        (result, killed.load(Ordering::SeqCst), shutdowns)
     }
 
     #[test]
@@ -765,25 +764,30 @@ mod tests {
 
     #[test]
     fn wrong_nonce_silence_and_early_exit_kill_the_child_and_keep_the_old_instance() {
+        use HandoffError::{BadReady, Config, ConfigAt};
         // A wrong nonce is ignored (not an instant failure), so it times out.
-        let (r, killed, shutdowns) = run(Behaviour::WrongNonce, SHORT);
-        assert!(matches!(r, Err(HandoffError::Timeout(_))), "{r:?}");
-        assert!(killed && shutdowns == 0);
-
-        let (r, killed, shutdowns) = run(Behaviour::Silent, SHORT);
-        assert!(matches!(r, Err(HandoffError::Timeout(_))), "{r:?}");
-        assert!(killed && shutdowns == 0);
-
-        let (r, killed, shutdowns) = run(Behaviour::ExitEarly, Duration::from_secs(5));
-        assert!(matches!(r, Err(HandoffError::ChildExited(_))), "{r:?}");
-        assert!(killed && shutdowns == 0);
+        for behaviour in [Behaviour::WrongNonce, Behaviour::Silent] {
+            assert!(matches!(
+                run(behaviour, SHORT),
+                (Err(HandoffError::Timeout(_)), true, 0)
+            ));
+        }
+        let failure = |b| run(b, Duration::from_secs(5));
+        assert!(matches!(
+            failure(Behaviour::ExitEarly),
+            (Err(HandoffError::ChildExited(_)), true, 0)
+        ));
+        assert!(matches!(
+            failure(Behaviour::InvalidConfig),
+            (Err(ConfigAt(67, 19)), true, 0)
+        ));
 
         // Queue the report before spawn returns: an expired attempt must not
         // accept READY just because it is already waiting in the listener.
         for (valid, exited) in [(true, false), (false, false), (true, true)] {
             let killed = Arc::new(AtomicBool::new(false));
-            let shutdowns = Arc::new(AtomicUsize::new(0));
-            let (k, s) = (Arc::clone(&killed), Arc::clone(&shutdowns));
+            let mut shutdowns = 0;
+            let k = killed.clone();
             let r = handoff(
                 move |spec| {
                     let mut report = spec.clone();
@@ -797,9 +801,7 @@ mod tests {
                     }))
                 },
                 if exited { SHORT } else { Duration::ZERO },
-                move || {
-                    s.fetch_add(1, Ordering::SeqCst);
-                },
+                || shutdowns += 1,
             );
             if exited {
                 assert!(matches!(r, Err(HandoffError::ChildExited(_))), "{r:?}");
@@ -807,11 +809,20 @@ mod tests {
                 assert!(matches!(r, Err(HandoffError::Timeout(_))), "{r:?}");
             }
             assert!(killed.load(Ordering::SeqCst));
-            assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
+            assert_eq!(shutdowns, 0);
         }
 
         use std::cell::{Cell, RefCell};
         let spec = ChildSpec::parse("127.0.0.1:1:abcdef0123456789").unwrap();
+        let report = |body| parse_ready_line(&format!("CONFIG {body}"), &spec).unwrap_err();
+        for body in [
+            "wrongnonce [1,2]",
+            "abcdef0123456789 invalid",
+            "abcdef0123456789 [1,2,3]",
+        ] {
+            assert!(matches!(report(body), BadReady(_)));
+        }
+        assert!(matches!(report("abcdef0123456789 null"), Config));
         let start = Instant::now();
         let r = read_ready_with(
             &spec,
@@ -930,24 +941,15 @@ mod tests {
         let restarted = child_args(&spec);
         assert_eq!(restarted, base);
         assert_eq!(child_args(&restarted), base);
-        assert_eq!(
-            child_args(&a(&["--handoff=127.0.0.1:1:abcdef0123", "--mcp-port", "9"])),
-            a(&["--mcp-port", "9"])
-        );
-        // The update marker is one-shot: a relaunch never inherits it.
-        assert_eq!(
-            child_args(&a(&["--updated-from", "abc1234", "--mcp-port", "9"])),
-            a(&["--mcp-port", "9"])
-        );
-        assert_eq!(
-            child_args(&a(&["--updated-from=abc1234", "--mcp-port", "9"])),
-            a(&["--mcp-port", "9"])
-        );
-        // A bare --handoff before another flag keeps that flag.
-        assert_eq!(
-            child_args(&a(&["--handoff", "--mcp-port", "9"])),
-            a(&["--mcp-port", "9"])
-        );
+        let ports = ["--mcp-port", "9"];
+        for prefix in [
+            &["--handoff=127.0.0.1:1:abcdef0123"][..],
+            &["--updated-from", "abc1234"],
+            &["--updated-from=abc1234"],
+            &["--handoff"],
+        ] {
+            assert_eq!(child_args(&a(&[prefix, &ports].concat())), ports);
+        }
     }
 
     #[test]
@@ -962,10 +964,7 @@ mod tests {
                 if s.fetch_add(1, Ordering::SeqCst) == 1 {
                     return Err(io::Error::other(RETRY_FINISHED));
                 }
-                Ok(Box::new(Fake {
-                    exited: Arc::new(Mutex::new(None)),
-                    killed: Arc::new(AtomicBool::new(false)),
-                }))
+                Ok(Box::<Fake>::default())
             }),
             Arc::new(move || {
                 q.fetch_add(1, Ordering::SeqCst);
@@ -976,26 +975,22 @@ mod tests {
         assert_eq!(h.last_json(), Value::Null);
         h.request().unwrap();
         assert_eq!(h.request(), Err(RestartError::Busy));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while h.last_json().is_null() {
-            assert!(Instant::now() < deadline, "restart never finished");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(h.last_json()["ok"], json!(false));
-        assert_eq!(quit_calls.load(Ordering::SeqCst), 0);
-        // The silent child timed out, so the old instance may try again.
+        let check_failure = |handle: &RestartHandle, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !handle.last_json()["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(expected))
+            {
+                assert!(Instant::now() < deadline, "missing {expected}");
+                std::thread::sleep(POLL_STEP);
+            }
+            assert_eq!(handle.last_json()["ok"], false);
+            assert_eq!(quit_calls.load(Ordering::SeqCst), 0);
+        };
+        check_failure(&h, "did not report ready");
         h.request().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !h.last_json()["error"]
-            .as_str()
-            .is_some_and(|error| error.contains(RETRY_FINISHED))
-        {
-            assert!(Instant::now() < deadline, "second restart never finished");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        check_failure(&h, RETRY_FINISHED);
         assert_eq!(spawn_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(h.last_json()["ok"], json!(false));
-        assert_eq!(quit_calls.load(Ordering::SeqCst), 0);
 
         // Panic inside the actual restart worker, with its BusyGuard held.
         // A distinct retry result proves completion, rather than a stale result.
@@ -1034,17 +1029,8 @@ mod tests {
                 Err(error) => panic!("retry could not start: {error:?}"),
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !panicking.last_json()["error"]
-            .as_str()
-            .is_some_and(|error| error.contains(AFTER_PANIC))
-        {
-            assert!(Instant::now() < deadline, "panic retry never finished");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        check_failure(&panicking, AFTER_PANIC);
         assert_eq!(panic_entries.load(Ordering::SeqCst), 2);
-        assert_eq!(panicking.last_json()["ok"], json!(false));
-        assert_eq!(quit_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

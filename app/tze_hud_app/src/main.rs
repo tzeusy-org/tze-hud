@@ -416,6 +416,26 @@ fn load_agents(
     }
 }
 
+/// Only send coordinates over the handoff channel. Neither the source nor the
+/// parser diagnostic is safe to copy into the panel or admin status.
+fn report_invalid_config(spec: &handoff::ChildSpec, source: &str) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let timeout = Duration::from_secs(2);
+    let location = match tze_hud_config::loader::TzeHudConfig::parse(source) {
+        Err(e) => format!("[{},{}]", e.line, e.column),
+        Ok(_) => "null".into(),
+    };
+    let mut stream = std::net::TcpStream::connect_timeout(&spec.addr, timeout)?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))?;
+    writeln!(stream, "CONFIG {} {location}", spec.nonce)?;
+    // Keep the child alive until the parent consumes the report. An older
+    // parent drops unknown reports and will still see the ordinary exit code.
+    let _ = stream.read(&mut [0])?;
+    Ok(())
+}
+
 fn validate_config_toml_for_startup(toml_src: &str) -> Result<(), String> {
     validate_config(toml_src).map_err(|errors| {
         let mut rendered = String::new();
@@ -1317,6 +1337,9 @@ set {DEV_ALLOW_INSECURE_STARTUP_ENV}=1 only in debug/dev runs if you need fallba
             .as_ref()
             .expect("strict mode already checked config_toml presence");
         if let Err(msg) = validate_config_toml_for_startup(toml_src) {
+            if let Some(spec) = &opts.handoff_child {
+                let _ = report_invalid_config(spec, toml_src);
+            }
             eprintln!("error: {msg}");
             std::process::exit(1);
         }

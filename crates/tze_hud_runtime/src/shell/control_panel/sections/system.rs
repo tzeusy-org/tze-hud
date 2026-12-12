@@ -104,18 +104,20 @@ impl SystemSection {
         }
     }
 
+    fn restart_detail(last: &serde_json::Value, pending: usize) -> String {
+        match (last["error"].as_str(), pending) {
+            (Some(error), _) => format!("Last restart failed: {error}"),
+            (None, 0) => "Agent content clears; agents reconnect".to_owned(),
+            (None, 1) => "Applies 1 change · agent content clears".to_owned(),
+            (None, n) => format!("Applies {n} changes · agent content clears"),
+        }
+    }
+
     fn rows_for(&self, control: &RuntimeControl) -> Vec<Row> {
         let mut rows = Vec::new();
         if let Some(restart) = &control.restart {
             let pending = control.pending();
-            let last_error = restart.last_json()["error"].as_str().map(str::to_owned);
-            // A failed restart left this instance up: say why first.
-            let detail = match (last_error, pending.len()) {
-                (Some(error), _) => format!("Last restart failed: {error}"),
-                (None, 0) => "Agent content clears; agents reconnect".to_owned(),
-                (None, 1) => "Applies 1 change · agent content clears".to_owned(),
-                (None, n) => format!("Applies {n} changes · agent content clears"),
-            };
+            let detail = Self::restart_detail(&restart.last_json(), pending.len());
             rows.push(
                 Row::new(
                     Self::RESTART,
@@ -391,6 +393,16 @@ mod tests {
                 Some("Set by --window-mode · Set by TZE_HUD_WINDOW_WIDTH · Set by --height".into())
             )],
             "no profile in config: no row rather than a guess"
+        );
+    }
+
+    #[test]
+    fn restart_failure_takes_precedence_over_pending_changes() {
+        let error = crate::operator::handoff::HandoffError::ConfigAt(67, 19);
+        let last = serde_json::json!({"ok":false, "error":error.to_string()});
+        assert_eq!(
+            SystemSection::restart_detail(&last, 2),
+            "Last restart failed: Fix the configuration at line 67, column 19 and retry"
         );
     }
 
