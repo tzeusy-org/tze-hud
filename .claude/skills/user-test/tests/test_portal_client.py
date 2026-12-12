@@ -1083,6 +1083,26 @@ def test_waiter_lease_creates_0600_sends_unacked_once_and_cleans_up(tmp_path, mo
     assert json.loads(capsys.readouterr().out.strip())["id"] == "i9"
 
 
+@pytest.mark.parametrize("change", [
+    {"session": "next-scope"}, {"url": "http://127.0.0.1:9091/mcp"}, {"host": "other.example"},
+])
+def test_waiter_never_acks_a_replacement_record(tmp_path, monkeypatch, change):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    owner = os.getpid()
+    endpoint = {"host": "127.0.0.1", "url": "http://127.0.0.1:9090/mcp"}
+    joined = dict(endpoint, owner=owner, session="first-scope")
+    client.hud_env.write_session(owner, endpoint, joined["session"], ["original-id"])
+
+    def replace_during_handoff(_seconds):
+        replacement = joined | change
+        client.hud_env.write_session(owner, replacement, replacement["session"], ["other-id"])
+
+    monkeypatch.setattr(client.time, "sleep", replace_during_handoff)
+    with client.waiter_lease(joined) as ack:
+        assert ack == []
+    assert not client.hud_env.waiter_path(owner).exists()
+
+
 def test_waiter_lease_replaces_dead_pid_and_preserves_live_pid(tmp_path, monkeypatch):
     home = tmp_path / "home"
     sessions = home / ".config" / "tze-hud" / "sessions"

@@ -309,13 +309,15 @@ def waiter_live(owner: int) -> bool:
         return False
 
 
-def read_session_unacked(owner: int) -> list[str]:
-    """Return confirmed-but-unacked reply ids from `owner`'s session record."""
+def read_session_unacked(joined: dict) -> list[str]:
+    """The client PID can outlive its scope. Check the same snapshot that supplies the IDs."""
     try:
-        record = json.loads(_private_bytes(session_path(owner), 16384))
-        items = record.get("unacked") if isinstance(record, dict) else None
+        record = json.loads(_private_bytes(session_path(joined["owner"]), 16384))
+        if any(record[k] != joined[k] for k in ("host", "url", "session")):
+            return []
+        items = record.get("unacked")
         return [i for i in items if isinstance(i, str)] if isinstance(items, list) else []
-    except (HudEnvError, ValueError, UnicodeError):
+    except (HudEnvError, ValueError, TypeError, KeyError):
         return []
 
 
