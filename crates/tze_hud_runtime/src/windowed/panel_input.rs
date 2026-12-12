@@ -1177,11 +1177,13 @@ pub(super) mod panel_task_tests {
             .await;
         assert!(!f.paused());
 
+        // The pause flag can change before the panel publishes the click's focus.
         let tile = PanelHitTarget::Tile(1, PanelPart::Body);
-        f.send_and_wait(PanelEvent::Click(tile), |f| f.paused())
-            .await;
+        f.send_and_wait(PanelEvent::Click(tile), |f| {
+            f.paused() && f.model().is_some_and(|m| m.focus == PanelFocus::Tile(1))
+        })
+        .await;
         assert!(f.panel.is_open(), "pausing from the panel keeps it open");
-        assert_eq!(f.model().unwrap().focus, PanelFocus::Tile(1));
 
         // The pause chord on a panel opened by the panel chord only toggles.
         f.send_and_wait(PanelEvent::Chord(ChordRole::Pause), |f| !f.paused())
@@ -1195,37 +1197,27 @@ pub(super) mod panel_task_tests {
         assert!(!f.paused(), "closing always resumes");
 
         use crate::shell::control_panel::TrayCommand;
-        f.send_and_wait(
-            PanelEvent::Tray(TrayCommand::OpenPanel, Default::default()),
-            |f| f.panel.is_open(),
-        )
-        .await;
-        f.send_and_wait(
-            PanelEvent::Tray(TrayCommand::TogglePanel, Default::default()),
-            |f| !f.panel.is_open(),
-        )
-        .await;
+        let tray = |command| PanelEvent::Tray(command, Default::default());
+        f.send_and_wait(tray(TrayCommand::OpenPanel), |f| f.panel.is_open())
+            .await;
+        f.send_and_wait(tray(TrayCommand::TogglePanel), |f| !f.panel.is_open())
+            .await;
         // Tray Pause works from a closed panel. Resume also closes a panel
         // regardless of which entry point originally opened it.
-        f.send_and_wait(
-            PanelEvent::Tray(TrayCommand::Pause, Default::default()),
-            |f| f.paused() && f.panel.is_open(),
-        )
+        f.send_and_wait(tray(TrayCommand::Pause), |f| {
+            f.paused() && f.panel.is_open()
+        })
         .await;
-        f.send_and_wait(
-            PanelEvent::Tray(TrayCommand::Resume, Default::default()),
-            |f| !f.paused() && !f.panel.is_open(),
-        )
+        f.send_and_wait(tray(TrayCommand::Resume), |f| {
+            !f.paused() && !f.panel.is_open()
+        })
         .await;
         let shutdown = f.state.shutdown.clone();
         f.panel.set_quit(Arc::new(move || {
             shutdown.trigger(crate::threads::ShutdownReason::Clean)
         }));
-        f.send_and_wait(
-            PanelEvent::Tray(TrayCommand::Quit, Default::default()),
-            |f| f.state.shutdown.is_triggered(),
-        )
-        .await;
+        f.send_and_wait(tray(TrayCommand::Quit), |f| f.state.shutdown.is_triggered())
+            .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
