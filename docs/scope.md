@@ -24,7 +24,7 @@ is a runtime view. Publishing and answering cards do not require hooks.
 | T0–T4 | Remove obsolete governance, unused platforms, media, relay and scaffolding. Keep hard caps, lease lifecycle, Normal/Simplified rendering, flat tokens and reserved wire numbers. | Complete |
 | T5 | [Five MCP tools and resident verbs](api.md#shape), paired identity, allowlists, shared errors and token budgets. | Complete |
 | T6 | [Windows delivery](operations/windows-install.md), per-user install, pairing, firewall guidance and operator-only admin routes. Loopback and Tailscale by default, loopback only with Remote agents off. No relay or SSH dependency. | Source complete (`hud-i2e10.28`). Owner checks open. |
-| T7 | In-process portal hub and direct scene rendering. Preserve MCP and token costs. Wire fields 13–17 reserved. | Source complete. Owner check `hud-lirh2.12` and reconciliation `hud-lirh2.13` open. |
+| T7 | In-process portal hub and direct scene rendering. Preserve MCP and token costs. Wire fields 13–17 reserved. | Source complete. Owner check `hud-lirh2.12` complete. Reconciliation `hud-lirh2.13` deferred. |
 | T8 | Reduce code and tests while preserving [invariants](invariants.md). | [Size targets](../scripts/ci/size_report.py) still open under `hud-3n24e`. |
 | T9 | One overlay per monitor sharing a scene. EDID model and serial identify displays, with connector path for ambiguity. One global `ui.scale` multiplies per-monitor Windows scaling. | Partial. Display keys, live Layout editing and sleep/wake reassertion implemented. `hud-avr7s.4` waived. |
 | T10 | Owner-directed 2026-10-05. [Themes and fonts](api/themes.md), token-only styling, live Appearance settings saved to config. Themes supply values only. | Partial. Zone and widget reviews complete (`hud-h51u7.4.6`, `hud-h51u7.8.6`). Follow-ups tracked separately. |
@@ -72,76 +72,60 @@ Land agent-visible API changes sequentially. Remaining work spans
 - **Roster readability** (`hud-rf026.2`, `hud-jxrpi`). The owner confirmed
   larger labels on 4K with `3a6835e0`. Six controlled rows at 63 physical
   pixels each (150% scale) do not count toward the daily-use trial.
+- **Other recorded outcomes.** The answer window persisted at 15 seconds
+  across restart and applied to a new question (hud-bz9bv.5). Key replacement,
+  the shortcut conflict and the revised late-bind address check passed
+  (hud-bz9bv.6, hud-jm8nq.20, hud-bhs4r). The custom-port leg was waived
+  (hud-x38zn.5). The hook mirror, cross-repo discovery and native Claude HTTP
+  checks have receipts (hud-x38zn.1, hud-ljhku.6, [#1855](operations/native-mcp.md)).
+  Normal Claude HTTP exit cleanup remains open (hud-ajwd8). The owner waived
+  the pairing-card before images and accepted the revised review
+  (hud-h51u7.8.3, hud-h51u7.8.6).
+- **Desktop.** Panel across three displays by chord and tray, Go to session, shell hygiene,
+  IME, wheel and OS motion, browser link launch and capture/share passed
+  (hud-ljhku.12.3, hud-ljhku.15, hud-66nb0.1, hud-ljhku.13, hud-bz9bv.8,
+  hud-rf026.5). The capture RDP waiver does not cover the away clock.
+  Preserve the physical replug waiver on hud-1pt5h.
+- **Portal.** The eleven items passed or were resolved by design
+  (hud-lirh2.12). Reading, selection colour and zone grip receipts are on
+  hud-ljhku.2, hud-x38zn.6 and hud-3to0a. The delayed-subtitle investigation
+  closed without recurrence (hud-rnq52, hud-q26ya). File a new bug if seen.
 
 ## Open owner checks
 
-Each runs on the owner's Windows host and is never a merge gate; automated and
-tier-W results narrow them but do not close them.
+Use hud-aovax plan A and later individual verdicts. These checks do not
+gate merges. Each waiver applies only to its stated criterion.
 
-- **Acceptance session and daily use.** `hud-aovax` (2026-11-14 packet,
-  plan A): the owner-only list stays owner-run; generic daily use with 4–12
-  main sessions (`hud-b5zr9`). A live Claude Code turn checks hook-driven
-  session mirroring and the existing writing cue settling when activity ends
-  (`hud-x38zn.1`).
-- **Delivery, network and install (T6).** Tailnet firewall UX (`hud-lgb6c.3`);
-  pairing, autostart, update, UAC and Explorer behaviour; the late-bind pairing
-  card transition.
-- **Portal (T7).** The eleven-check rebuilt-portal check (`hud-lirh2.12`, partial)
-  and final reconciliation (`hud-lirh2.13`); physical typing, local echo, drag
-  and held-release; the last original zone-grip clause (`hud-3to0a`); portal
-  OUTPUT reading: links, selection/copy, code ranges, cursors (`hud-ljhku.2`).
-- **Monitors (T9).** Mixed-DPI and `WM_DPICHANGED` on the owner rig (`hud-670ds`);
-  three 4K monitors at 150%, NVIDIA and DWM transparency; Windows scanout and
-  multi-monitor presentation of the frame turn (`hud-ximtf.10`).
-- **Visuals (T10).** Theme, density, motion, reply cue, markdown, timestamps.
-- **Control panel (T11, T14).** Windows interaction and focus, opening the
-  panel on each monitor by chord and opening it from the tray, and restart
-  timing. The active-monitor placement is implemented by `hud-ljhku.12.3`.
-- **Session roster and routing** (`hud-rf026.2`, `hud-rf026.3`). Check motion,
-  focus when closing a row, hook-driven activity and unread marks alongside
-  mirrored output. Confirm that actions affect only the intended session.
-- **Choice cards (T12).** A live Claude Code question returned the selected
-  HUD answer on `847cf272`. The `3a6835e0` run exercised terminal fallback.
-  Press-to-answer timing remains open (`hud-bz9bv.3`).
-- **One-tap idle nudges** (`hud-o4ixb.2`). Two controlled Claude Code
-  sessions connected to the Windows HUD. The one with an unsent draft
-  showed no nudge. Both ten-minute expiries passed without a wake. Check a real press,
-  feedback timing, which session wakes, prompt cancellation and dismissal.
-- **Windows experience (T14).**
-  - Ask-and-wait on Windows (`hud-ljhku.3`); real multi-app focus with a
-    browser and the feel of focus return (`hud-ljhku.1`).
-  - Focused-window questions on three monitors, answer chord and Tab across
-    displays, and the full-screen exception (`hud-ljhku.12.2`).
-  - Go to session with Windows Terminal, VS Code, a classic console, a
-    minimized window, background tabs and tmux (`hud-ljhku.15`).
-  - Tray: a real tray click focuses the newest question and Esc returns to the
-    previous app,
-    Win+B Enter matches the click, menu chord labels on light and dark
-    taskbars, a counted-but-undrawn card opens the panel (`hud-ohgc9.5`,
-    `hud-66nb0.3`, #1684).
-  - Hide chord and capture exclusion with Teams, OBS, Snipping Tool,
-    multi-monitor and Remote Desktop (`hud-rf026.5`).
-  - IME, scroll feel, motion and Japanese system fonts (`hud-ljhku.13`); text
-    size at 125% (`hud-ohgc9.12`).
-  - Kept-draft composer look and Esc focus return (`hud-ohgc9.4`, #1669); hand
-    cursor over each control, panel and secondary monitor (`hud-ohgc9.3`,
-    #1674); link feedback wording on cards and portals (#1678); 600 ms
-    destructive hold feel incl. an urgency-3 card (`hud-ohgc9.6`, #1676);
-    fresh-card press guard feel (`hud-ohgc9.1`, #1685).
-  - HTTPS link default-browser foreground and card stays (`hud-bz9bv.8`).
-  - Five-hour usage gauge: genuine Claude recordings and Windows
-    fill/readout/hover/caution/clear and status-line latency (`hud-o4ixb.3`).
-  - Overlay shell hygiene: virtual desktops, Alt+Tab, Alt+F4 (`hud-66nb0.1`).
-  - Widget dock: dock rows and captions on the 4K monitors (`hud-ljhku.10`).
-  - Client layer (`hud-ljhku.6`): the skill diet is in source. Still pending:
-    the `install-tze-hud.sh` run from ai-bootstrap (PR63 merged), the fresh
-    five-tool cross-repo discovery check, and MCP adapter acceptance.
-- **Time-based.** Check the [answer window](api/publish.md) through display
-  off, dimming, sleep and Remote Desktop transitions (`hud-rf026.1`).
-  Explicit card lifetimes such as the ten-minute nudge follow a different
-  clock rule. Hot-plug and overnight leases remain separate checks.
-- **Measurement holds.** Publish-to-present on the Windows host
-  (`hud-ddm2g`) and the delayed-subtitle witness (`hud-rnq52`, `hud-q26ya`).
+### Native acceptance matrix, 2026-12-12
+
+The paired Windows dev HUD ran `3a6835e0c11947548d1d4642f72c57fffc8d2550`.
+Admin reported three visible topmost 3840×2160 overlays, Windows text scale
+1.0, remote agents on, capture exclusion off, safe mode off, and all five
+chords registered. The 78 px widget rows match 150% scaling at the default
+52 dp. Current per-monitor DPI, theme and config provenance are unverified.
+One static progress row stayed drawn over five samples, uptime 24078–24106 s.
+Frames stayed at 913 and two-second CPU samples ranged from 0 to 4.7%.
+This does not cover the 60-second mixed-content idle scenario.
+
+| State | Evidence or next check | Governing beads |
+|---|---|---|
+| Passed | Five MCP tools discovered. Two scoped progress rows drawn, only Blue waiting. Its answer returned to Blue. Gold had no input. Owner closed a separate row with × and confirmed app focus stayed. Closed scope ended while the other survived. | hud-rf026.2, hud-rf026.3 |
+| Passed | Owner confirmed tray click moved focus and Esc restored it. Ctrl+Shift+F9 showed cues and Esc restored focus in a separate trial. | hud-ohgc9.5, hud-ljhku.12 |
+| Failed | Owner saw both progress rows but found text slightly small and could not drag them. Individual handles are absent by design. Caption tooltip appeared about 790 px beyond ×. | hud-ljhku.10, hud-845iv, hud-4c0hs |
+| Failed | Win+B then Enter produced no visible focus cue for the owner. Icon activation unconfirmed. The card expired without an answer. | hud-ohgc9.5, hud-o9bxt |
+| Failed | [Hosted Windows](https://github.com/tzeusy-org/tze-hud/actions/runs/48960642027) at 3b1f7532 passed 36/37 fullscreen and 6/6 overlay. First portal poll measured 0.0 ms. Linux 04e112bb passed 34/34. | hud-2qm3s |
+| Awaiting owner | Roster motion, hook-driven activity and unread saturation alongside mirrored output, sibling identity and targeted wake. | hud-rf026.2, hud-rf026.3 |
+| Awaiting owner | Choice press timing after the live answer on 847cf272. Nudge press, feedback, wake target, cancellation and dismissal. Draft suppression and two unattended expiries passed. | hud-bz9bv.3, hud-o4ixb.2 |
+| Awaiting owner | Multi-app focus return, tray labels and glyph on light and dark taskbars, undrawn question fallback. | hud-ljhku.1, hud-ljhku.12, hud-66nb0.3 |
+| Awaiting owner | Secondary click-through, focused-window placement, answer chord and Tab across monitors, fullscreen exception, mixed DPI changes, transparency and scanout. | hud-1pt5h, hud-ljhku.12.2, hud-670ds, hud-ximtf.10 |
+| Awaiting owner | Theme live apply, easing, density, reply cues, markdown and timestamps. Hand cursors, link feedback, 400 ms press guard, 600 ms hold including urgency 3, 125% text. | hud-x38zn.3, hud-h51u7, hud-ohgc9 |
+| Awaiting owner | Genuine five-hour usage recordings, fill, hover, caution, clear and status-line latency. Held PR review, stale-head refusal, queue and reminder require a suitable authorized PR. | hud-o4ixb.3, hud-o4ixb.5 |
+| Awaiting owner | Firewall blocked state, warning, UAC and loopback (#1830 is installed). Fresh-home pairing and isolated dev run need separate permission. Coordinate autostart, restart, Explorer recovery, Quit and updates with lifecycle work. | hud-lgb6c.3, hud-1dnk5.3, hud-1dnk5.4, hud-ljhku.12 |
+| Awaiting natural occurrence | Screen off without lock, dim, sleep with and without sign-in, RDP with monitor off, lock and user switch with a waiting question. Explicit TTLs differ from the [answer window](api/publish.md). Check focus and recovery within one second after wake. | hud-rf026.1, hud-ljhku.12, hud-1pt5h.3 |
+| Awaiting natural occurrence | Real 4–12 main sessions, attribution, interruptions, resource log and explicit daily verdict. HUD-day timings require hud-ywji8.1–.4 first. Keep simulated controls separate. | hud-b5zr9 |
+| Deferred | Portal redesign, reconciliation and remaining portal-specific visual work including kept draft and Esc. | hud-h51u7.8.5, hud-lirh2.13, hud-ohgc9.4 |
+| Remaining untested | TodoWrite progress (#1851) and direct row instructions (#1853) passed automated checks and require a later running build for owner observation. | hud-ywji8.20, hud-ywji8.23 |
+| Remaining untested | Native idle with static content, paced and burst publish-to-present percentiles after instrumentation. MCP receipt latency cannot establish presentation. | hud-ywji8.6, hud-w2t3x, hud-ddm2g |
 
 ## POC acceptance
 
