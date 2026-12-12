@@ -1,16 +1,19 @@
 # tze_hud
 
-An MCP/gRPC layer that lets models manage the real-estate lifecycle of a HUD
-over the user's screen: claim space, fill it, keep it current, take input,
-and give it back. Surfaces: a session portal (live output plus a reply
-composer), ambient zones (one MCP call to put text on screen),
-and SVG widgets, rendered on a Windows overlay. The runtime
-owns layout, styling, and rendering; models only state intent.
+tze_hud is a Windows overlay for working with several AI sessions. See which
+session needs you, answer a question, or follow a countdown while you keep
+working in your editor. Open the full review in the tool that owns it.
+
+A paired client can publish to a named zone, update a typed SVG widget or
+project a session into a portal with a reply composer. The Windows runtime
+owns placement, rendering, local feedback and cleanup. Clients use five MCP
+tools or a resident gRPC stream for zone and widget updates.
 
 - [vision](docs/vision.md): intent and boundaries
 - [api](docs/api.md): the MCP and gRPC contracts
 - [scope](docs/scope.md): tranche status and open owner checks
 - [architecture](docs/architecture.md): which code owns what
+- [invariants](docs/invariants.md): behavior to preserve and tests that guard it
 - [AGENTS.md](AGENTS.md): `just` recipes and contributor gotchas
 - [Windows development](docs/development/windows.md): native Windows and WSL setup
 
@@ -18,7 +21,9 @@ owns layout, styling, and rendering; models only state intent.
 
 Start with **[docs/QUICKSTART.md](docs/QUICKSTART.md)**: install the Windows
 `dev` release, pair an agent from the code on the HUD card, connect the MCP
-client, and project a real session onto the overlay.
+client, and project a real session onto the overlay. Already paired?
+The [native HTTP guide](docs/operations/native-mcp.md) explains how to test
+a client directly without the Python adapter or its optional hooks.
 
 [Windows CI](.github/workflows/windows.yml) publishes a signed `tze_hud.exe`
 after successful non-docs pushes to `main` (`dev`) and on `v*` tags; docs-only
@@ -58,9 +63,15 @@ If `cl.exe` is not found, build in **Developer PowerShell for VS 2022**.
 
 ## Configuration
 
-`app/tze_hud_app/config/production.toml` is the canonical config (deployed as
-`tze_hud.toml` beside the binary). Window mode and ports are flags
-(`--window-mode`, `--grpc-port`, `--mcp-port`). Agents are paired into
+A normal [Windows installation](docs/operations/windows-install.md#install)
+starts in overlay mode with `%APPDATA%\tze_hud\config.toml`. The installer
+seeds a missing file from [production.toml](app/tze_hud_app/config/production.toml)
+and preserves your edits on upgrade. Use **System → Open config file** in
+the control panel to find the active file.
+
+For a manual launch, choose the file with `--config` and override window
+mode and ports with `--window-mode`, `--grpc-port` and `--mcp-port`.
+Agents are paired into
 `agents.toml` beside the config, which stores only each PSK's SHA-256 and its
 `allow` list. Startup is fail-closed: a missing, unreadable or invalid config,
 an unreadable or invalid `agents.toml`, or a `schema_version` newer than the

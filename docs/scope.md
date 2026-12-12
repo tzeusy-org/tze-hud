@@ -1,31 +1,27 @@
 # Scope and implementation status
 
-The project was cut back from a general "agent presence engine" to an
-MCP/gRPC layer for the HUD real-estate lifecycle (see [vision.md](vision.md)).
-T0–T4 removed what doesn't serve that; T5 redesigned the API that remains;
-T6–T8 prove the result on Windows and shrink the code to match; T9–T14 are
-owner-directed additions. Each tranche must still build, pass tests, and boot
-the overlay.
+The [vision](vision.md) sets the aim. Two questions determine how close the
+HUD is to it.
 
-This file states the present. Per-change evidence (runs, line inventories,
-audits) lives in PR descriptions and beads; update the status cell and the
-owner-check list here when a change moves them. Source implementation,
-automated evidence and owner acceptance are distinct: green CI or a mechanical
-Windows run never closes an owner check.
+| Question | Evidence to look for |
+|---|---|
+| Can a client complete the lifecycle on Windows? | [POC acceptance](#poc-acceptance) covers portals, zones, widgets, owner override and idle cost. |
+| Can the owner leave it on through real work? | [Open owner checks](#open-owner-checks) include a normal coding day with 4–12 main sessions, correct answer routing and focus that stays where the owner puts it. |
+
+Source, automated results and owner acceptance are separate. Record a pass
+only for what the owner observed. Keep run details in PRs and beads, and
+update the [tranche](#tranches) and owner checks when their status changes.
+Every tranche must build, pass tests and boot the overlay.
 
 ## Keep
 
-| Area | Where |
-|---|---|
-| Overlay window, compositor, text/markdown, images | `tze_hud_runtime` (windowed), `tze_hud_compositor` |
-| Scene graph: tabs, tiles, nodes, zones | `tze_hud_scene` |
-| Session portal + projection | `tze_hud_portal`, `tze_hud_runtime` portal modules, `tze_hud_input` |
-| MCP tools (zones, widgets, portal) | `tze_hud_mcp` |
-| gRPC resident session (zones, widgets, uploads, lifecycle notices) | `tze_hud_protocol` |
-| SVG widgets + asset store | `tze_hud_widget`, `tze_hud_resource` |
-| Config, flat design tokens, built-in themes | `tze_hud_config` |
-| Frame/idle telemetry | `tze_hud_telemetry` |
-| App binary | `app/tze_hud_app` |
+The runtime owns the Windows overlay, the shared scene and the input loop.
+The public surfaces are zones, widgets (including the dock) and portals.
+The session roster is a view of runtime state. Client integrations can report
+activity without becoming a prerequisite for publishing or answering cards.
+
+Use the [API matrix](api.md#shape) for what each protocol can do and the
+[code map](architecture.md#where-changes-belong) for the responsible crates.
 
 ## Tranches
 
@@ -58,6 +54,10 @@ Windows run never closes an owner check.
   accepted the revised alert banner and wider subtitle in Tonal Glass on
   December 9. The owner waived the Classic and Blueprint rechecks for those
   two changes on December 12.
+- **Roster readability** (`hud-rf026.2`, `hud-jxrpi`). On Windows build
+  `3a6835e0` the owner confirmed the larger labels were easy to read on 4K.
+  A controlled run showed six rows at 63 physical pixels each at 150% scale.
+  Those six rows were test sessions, excluded from the daily-use trial.
 
 ## Open owner checks
 
@@ -83,12 +83,17 @@ tier-W results narrow them but do not close them.
 - **Control panel (T11, T14).** Windows interaction and focus, opening the
   panel on each monitor by chord and opening it from the tray, and restart
   timing. The active-monitor placement is implemented by `hud-ljhku.12.3`.
-- **Choice cards (T12).** Live Claude Code and Windows AskUserQuestion
-  acceptance (`hud-bz9bv.3`), including press-to-answer latency.
-- **One-tap idle nudges.** The opt-in notification hook is in source
-  (`hud-o4ixb.2`). Claude Code 2.1.340 wakes on the genuine idle notification
-  path. The two-session Windows check covers placement, chosen feedback,
-  prompt cancellation, dismissal and expiry.
+- **Session roster and routing** (`hud-rf026.2`, `hud-rf026.3`). Check motion,
+  focus when closing a row, hook-driven activity and unread marks alongside
+  mirrored output. Confirm that actions affect only the intended session.
+- **Choice cards (T12).** A live Claude Code question returned the selected
+  HUD answer on `847cf272`. The `3a6835e0` run exercised terminal fallback.
+  Press-to-answer timing remains open (`hud-bz9bv.3`).
+- **One-tap idle nudges** (`hud-o4ixb.2`). Two controlled Claude Code
+  sessions connected to the Windows HUD. The one with an unsent draft
+  showed no nudge.
+  Both ten-minute expiries passed without a wake. Check a real press,
+  feedback timing, which session wakes, prompt cancellation and dismissal.
 - **Windows experience (T14).**
   - Ask-and-wait on Windows (`hud-ljhku.3`); real multi-app focus with a
     browser and the feel of focus return (`hud-ljhku.1`).
@@ -116,7 +121,10 @@ tier-W results narrow them but do not close them.
   - Client layer (`hud-ljhku.6`): the skill diet is in source. Still pending:
     the `install-tze-hud.sh` run from ai-bootstrap (PR63 merged), the fresh
     five-tool cross-repo discovery check, and MCP adapter acceptance.
-- **Time-based.** Sleep/wake, hot-plug and overnight leases.
+- **Time-based.** Check the [answer window](api/publish.md) through display
+  off, dimming, sleep and Remote Desktop transitions (`hud-rf026.1`).
+  Explicit card lifetimes such as the ten-minute nudge follow a different
+  clock rule. Hot-plug and overnight leases remain separate checks.
 - **Measurement holds.** Publish-to-present on the Windows host
   (`hud-ddm2g`) and the delayed-subtitle witness (`hud-rnq52`, `hud-q26ya`).
 
