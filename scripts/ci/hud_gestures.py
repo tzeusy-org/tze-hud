@@ -3508,7 +3508,7 @@ def check_adapter_scope(status: dict, surfaces: dict, *, recovered: bool) -> Non
                              {"scopes": scopes, "portal": portal, "zone": zone, "gauge": gauge})
 
 
-def scoped_restart(run: Run) -> None:
+def scoped_restart(run: Run, unscoped: str) -> None:
     """Measure immediately after reconnect, without replaying any question."""
     label = "gesture-restart"
 
@@ -3561,6 +3561,12 @@ def scoped_restart(run: Run) -> None:
             if "restarted" in fresh:
                 raise ScenarioFailed("clean exit is not a restart", {})
             before = prepare(tool, "g-runtime", dock, {"progress": 0.45, "label": "Fixture"})
+            # The drawer renders only its selected conversation. Keep the
+            # measured portal selected and verify the second attachment by scope.
+            run.publish(unscoped, content=lines("x", 0, 5), ttl_ms=0)
+            surfaces = run.smoke.ok("hud_surfaces")["surfaces"]
+            if not any(e["s"] == unscoped and e.get("state") == "active" for e in surfaces):
+                raise ScenarioFailed("unscoped portal attached before restart", {})
             restart_owned(run)
             runtime = observe(tool, "g-runtime", dock, before, replaced=True)
 
@@ -3575,10 +3581,10 @@ def scoped_restart(run: Run) -> None:
 def scenario_restart(run: Run) -> None:
     """14. Across a restart the client sees unavailable, rediscovers, and nothing replays."""
     s = "portal:g-restart"
-    open_portal(run, s, "x", count=5)
     if run.injector == "xtest":
-        scoped_restart(run)
+        scoped_restart(run, s)
     else:
+        open_portal(run, s, "x", count=5)
         restart_owned(run)
     surfaces = run.smoke.ok("hud_surfaces")["surfaces"]
     if any(e["s"] == s and e.get("state") not in {None, "detached"} for e in surfaces):
