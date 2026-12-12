@@ -473,6 +473,8 @@ impl RestartHandle {
             .name("restart".into())
             .spawn(move || {
                 let result = handoff(&inner.spawn, inner.timeout, || (inner.quit)());
+                // Serialize publication with a fast retry before freeing Busy.
+                let mut last = inner.last.lock().unwrap_or_else(|e| e.into_inner());
                 match &result {
                     // Stay busy: this instance is shutting down.
                     Ok(ready) => {
@@ -488,8 +490,7 @@ impl RestartHandle {
                         drop(guard);
                     }
                 }
-                *inner.last.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(result.map_err(|e| e.to_string()));
+                *last = Some(result.map_err(|e| e.to_string()));
             })
             .map(|_| ())
             .map_err(|_| RestartError::Unavailable)

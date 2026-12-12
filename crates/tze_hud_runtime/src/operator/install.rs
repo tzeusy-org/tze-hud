@@ -258,6 +258,10 @@ fn stage_files(
 
 /// Delete the exes parked by a previous upgrade or a rolled-back one. Best effort.
 pub fn cleanup_old_exe(paths: &InstallPaths) {
+    // A failed restore may have left the only working copy parked.
+    if !paths.exe.is_file() {
+        return;
+    }
     for path in [&paths.old_exe, &paths.failed_exe()] {
         if let Err(e) = fs::remove_file(path)
             && e.kind() != io::ErrorKind::NotFound
@@ -955,6 +959,10 @@ mod tests {
         // Re-running from the installed exe copies nothing.
         let third = stage_files(&p.exe, &p, "cfg").unwrap();
         assert!(!third.exe_copied);
+        fs::remove_file(&p.exe).unwrap();
+        cleanup_old_exe(&p);
+        assert_eq!(fs::read_to_string(&p.old_exe).unwrap(), "v1");
+        fs::write(&p.exe, "v2").unwrap();
         cleanup_old_exe(&p);
         assert!(!p.old_exe.exists());
         fs::remove_dir_all(dir).unwrap();
