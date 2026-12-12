@@ -700,8 +700,8 @@ impl super::Compositor {
                 .unwrap_or_else(|| canonical_number(key))
         };
         let scale = projection.pixels_per_dp * projection.layout.scale;
-        let size = number("type.label.m.size") * scale;
-        let line = number("type.label.m.line_height") * scale;
+        let size = number("type.label.m.size") * scale * 1.5;
+        let line = number("type.label.m.line_height") * scale * 1.5;
         if !size.is_finite() || !line.is_finite() || size <= 0.0 || line < 1.0 {
             return (Vec::new(), Vec::new());
         }
@@ -840,7 +840,7 @@ impl super::Compositor {
                     mark_size,
                     mark_size,
                 );
-                let ring_stroke = (1.5 * scale).max(1.0).min(mark_size * 0.3);
+                let ring_stroke = (2.25 * scale).max(1.0).min(mark_size * 0.3);
                 match row.mark {
                     Some(tze_hud_scene::dock::DockRowMark::Waiting) => {
                         if !for_cache && let Some(caution) = caution_color {

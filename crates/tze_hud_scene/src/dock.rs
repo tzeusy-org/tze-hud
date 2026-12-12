@@ -22,10 +22,10 @@ pub const ROSTER_COLLAPSE_SETTLE_US: u64 = 3_000_000;
 /// Duration a reported `done` mark stays shown before clearing (10 min, R10.11 S2).
 pub const ROSTER_DONE_EXPIRY_US: u64 = 10 * 60 * 1_000_000;
 /// Logical-pixel size of the dock row close button (`×`, matching card `×`).
-pub const CLOSE_BUTTON_DP: f32 = 20.0;
+pub const CLOSE_BUTTON_DP: f32 = 30.0;
 /// Minimum logical width of a roster summary line so `"9 sessions · 2 unread"`
 /// fits even when no dock widget types are configured.
-const ROSTER_SUMMARY_MIN_WIDTH_DP: f32 = 180.0;
+const ROSTER_SUMMARY_MIN_WIDTH_DP: f32 = 270.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DockMetrics {
@@ -185,8 +185,8 @@ impl DockLayout {
             scale: scale as f32,
             max_rows,
             physical_capacity,
-            roster_row_height: metrics.row_height * (28.0 / 52.0),
-            mark_size: metrics.row_height * (10.0 / 52.0),
+            roster_row_height: metrics.row_height * (42.0 / 52.0),
+            mark_size: metrics.row_height * (15.0 / 52.0),
             metrics,
         }
     }
@@ -264,7 +264,7 @@ impl DockLayout {
     }
 
     pub fn close_button_size(&self, pixels_per_dp: f32) -> f32 {
-        CLOSE_BUTTON_DP * pixels_per_dp * self.scale
+        (CLOSE_BUTTON_DP * pixels_per_dp * self.scale).min(self.roster_row_height)
     }
 
     pub fn roster_passive_column(&self, pixels_per_dp: f32) -> Rect {

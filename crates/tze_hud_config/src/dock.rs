@@ -10,9 +10,9 @@ pub const CAPTION_WIDTH_TOKEN: &str = "dock.caption.width";
 pub const ROSTER_ROW_HEIGHT_TOKEN: &str = "dock.roster.row.height";
 pub const MARK_SIZE_TOKEN: &str = "dock.mark.size";
 pub const DEFAULT_ROW_HEIGHT_DP: f32 = 52.0;
-pub const DEFAULT_CAPTION_WIDTH_DP: f32 = 96.0;
-pub const DEFAULT_ROSTER_ROW_HEIGHT_DP: f32 = 28.0;
-pub const DEFAULT_MARK_SIZE_DP: f32 = 10.0;
+pub const DEFAULT_CAPTION_WIDTH_DP: f32 = 136.0;
+pub const DEFAULT_ROSTER_ROW_HEIGHT_DP: f32 = 42.0;
+pub const DEFAULT_MARK_SIZE_DP: f32 = 15.0;
 pub const DEFAULT_AUTO_CLEAR_MS: u64 = 900_000;
 /// The longest dock lifetime, so a crashed session's row always frees.
 pub const MAX_AUTO_CLEAR_MS: u64 = 3_600_000;
@@ -240,19 +240,19 @@ mod tests {
             crate::tokens::canonical_token(CAPTION_WIDTH_TOKEN)
                 .unwrap()
                 .default_value,
-            "96",
+            "136",
         );
         assert_eq!(
             crate::tokens::canonical_token(ROSTER_ROW_HEIGHT_TOKEN)
                 .unwrap()
                 .default_value,
-            "28",
+            "42",
         );
         assert_eq!(
             crate::tokens::canonical_token(MARK_SIZE_TOKEN)
                 .unwrap()
                 .default_value,
-            "10",
+            "15",
         );
         for n in 1..=8 {
             let key = format!("color.session.{n}");

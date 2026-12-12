@@ -1012,7 +1012,7 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
             aspects.iter().map(|(_, aspect)| *aspect),
         );
         assert_eq!(layout.capacity, capacity, "{name} at scale {scale}");
-        assert_eq!(layout.column.width, 632.0 * scale);
+        assert_eq!(layout.column.width, 672.0 * scale);
         assert_eq!(
             layout.scale, 1.0,
             "default dock fits without width compression"
@@ -1128,7 +1128,7 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
                 assert_eq!(bounds.height, 52.0 * scale);
                 bounds
             });
-            assert_eq!(progress.x, layout.column.x + (96.0 + 8.0) * scale);
+            assert_eq!(progress.x, layout.column.x + (136.0 + 8.0) * scale);
             assert_eq!(progress.width, 360.0 * scale);
             assert_eq!(countdown.x, progress.x + progress.width + 8.0 * scale);
             assert_eq!(countdown.width, 160.0 * scale);
