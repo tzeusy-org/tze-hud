@@ -544,34 +544,8 @@ fn move_drag_tile(scene: &mut SceneGraph, id: SceneId, x: f32, y: f32) -> bool {
     false
 }
 
-/// Compute the maximum resize dimensions for a portal tile, combining the
-/// display boundary clamp with the tile's lease-granted spatial budget.
-///
-/// The display boundary (`display_w`, `display_h`) is always the hard outer
-/// clamp.  When the tile's lease carries a non-zero `max_tile_width_px` /
-/// `max_tile_height_px`, whichever is smaller wins (most-restrictive policy).
-///
-/// `lease_max_width_px` and `lease_max_height_px` should be sourced from
-/// the `Lease.resource_budget` in `scene.leases` (the authoritative location
-/// for spatial budget limits).  Pass `0.0` for each to indicate unconstrained.
-///
-/// A lease budget value of `0.0` means unconstrained: only the display boundary
-/// applies.
-///
-/// `min_*` values are from the portal tokens and serve as the floor (a portal
-/// can always be grown to at least the minimum size even if the lease limit is
-/// somehow smaller — the lease limit is not allowed to shrink a portal below the
-/// token minimum, design intent).
-///
-/// ## Why `display_w`, not `display_w − tile.x`
-///
-/// `PortalRect::clamped` enforces that the portal fits on-screen by adjusting
-/// both the size **and** the origin together: `x.clamp(0, display_w − w)`.
-/// If the portal is at x=500 on a 1000px display, it can still grow to
-/// 1000px wide — `clamped` will shift the origin left to x=0 so the right
-/// edge lands exactly at the screen edge.  Using `display_w − tile.x` as the
-/// max would prevent this shift and cap the portal at half the display width,
-/// which is incorrect.
+/// Clamp size against the full display and any positive lease limit, with
+/// the token minimum as a floor. PortalRect::clamped adjusts origin separately.
 fn compute_portal_max_dims(
     lease_max_width_px: f32,
     lease_max_height_px: f32,
@@ -580,48 +554,58 @@ fn compute_portal_max_dims(
     min_width_px: f32,
     min_height_px: f32,
 ) -> (f32, f32) {
-    // Display boundary: the portal cannot be wider/taller than the display.
-    // The origin is clamped separately by PortalRect::clamped, so we do not
-    // subtract tile.x / tile.y here (that was the pre-fix incorrect bound).
-    let display_max_w = display_w.max(min_width_px);
-    let display_max_h = display_h.max(min_height_px);
-
-    // Lease budget: intersect with display boundary (most restrictive wins).
-    // A lease value of 0.0 means unconstrained; skip the intersection.
-    let max_w = if lease_max_width_px > 0.0 {
-        display_max_w.min(lease_max_width_px).max(min_width_px)
-    } else {
-        display_max_w
+    let limit = |display: f32, lease: f32, min: f32| {
+        let max = display.max(min);
+        if lease > 0.0 {
+            max.min(lease).max(min)
+        } else {
+            max
+        }
     };
-    let max_h = if lease_max_height_px > 0.0 {
-        display_max_h.min(lease_max_height_px).max(min_height_px)
-    } else {
-        display_max_h
-    };
-    (max_w, max_h)
+    (
+        limit(display_w, lease_max_width_px, min_width_px),
+        limit(display_h, lease_max_height_px, min_height_px),
+    )
 }
 
-// ── Portal-group resolution ──────────────────────────────────────
+/// Keyboard and pointer gestures use the same budget from the anchor lease.
+fn resize_bounds(
+    scene: &SceneGraph,
+    anchor: SceneId,
+    display_w: f32,
+    display_h: f32,
+    tokens: PortalWindowTokens,
+) -> Option<ResizeBounds> {
+    let lease = scene.tiles.get(&anchor)?.lease_id;
+    let (width, height) = scene
+        .leases
+        .get(&lease)
+        .map(|l| {
+            (
+                l.spatial_budget.max_tile_width_px,
+                l.spatial_budget.max_tile_height_px,
+            )
+        })
+        .unwrap_or_default();
+    let (max_width_px, max_height_px) = compute_portal_max_dims(
+        width,
+        height,
+        display_w,
+        display_h,
+        tokens.min_width_px,
+        tokens.min_height_px,
+    );
+    Some(ResizeBounds {
+        tokens,
+        max_width_px,
+        max_height_px,
+        display_w,
+        display_h,
+    })
+}
 
-/// A resolved portal group: the constituent scene tiles that move and resize as
-/// one coherent unit.
-///
-/// A text-stream portal is composed of several independent scene tiles that
-/// share a single lease (frame, transcript/output pane, composer/input pane,
-/// minimized icon, capture backstop, drag shield). The runtime has no explicit
-/// portal-group field on [`tze_hud_scene::types::Tile`], so the group is resolved
-/// structurally: the frame is the largest-area lease member (the portal-sized
-/// frame / capture backstop), and its top-left is the fixed anchor for
-/// grow/shrink (matching the top-left anchor semantics from PR #981). Members
-/// are the lease's tiles whose bounds lie within the frame rect.
-///
-/// This deliberately EXCLUDES the drag shield, which the client parks in a far
-/// display corner and which must not scale with the portal — mirroring the
-/// client-side `portal_bounds_mutations` layout, which omits the drag shield
-/// from the visible-portal geometry.
-///
-/// A single-tile lease resolves to a one-member group (the tile is its own
-/// anchor), preserving the pre-fix single-surface behavior.
+/// Native drawers have a single frame. Older clients can place panes on
+/// separate tiles inside the frame and a drag shield outside it.
 pub(super) struct PortalGroup {
     /// The frame/anchor tile — its bounds are the whole-portal rect.
     pub(super) anchor_tile_id: tze_hud_scene::SceneId,
@@ -701,148 +685,38 @@ pub(super) fn resolve_portal_group(
     })
 }
 
-/// Compute new bounds for every group member under a top-left-anchored uniform
-/// scale from `old_rect` → `new_rect`.
-///
-/// The portal's top-left (`new_rect` origin) is the fixed anchor. Each member's
-/// offset from the anchor and its size scale by the per-axis ratio, preserving
-/// relative layout. Returns `(tile_id, new_rect)` pairs for members that still
-/// exist in the scene.
-fn scale_portal_members(
-    scene: &tze_hud_scene::graph::SceneGraph,
-    group: &PortalGroup,
-    old_rect: PortalRect,
-    new_rect: PortalRect,
-) -> Vec<(tze_hud_scene::SceneId, tze_hud_scene::Rect)> {
-    let r_w = if old_rect.width > 0.0 {
-        new_rect.width / old_rect.width
-    } else {
-        1.0
-    };
-    let r_h = if old_rect.height > 0.0 {
-        new_rect.height / old_rect.height
-    } else {
-        1.0
-    };
-    let mut updates = Vec::with_capacity(group.member_ids.len());
-    for &tile_id in &group.member_ids {
-        let Some(tile) = scene.tiles.get(&tile_id) else {
-            continue;
-        };
-        // The anchor/frame IS the whole-portal rect: assign it exactly rather
-        // than round-tripping through the scale ratio. This keeps a single-tile
-        // portal bit-identical to the new rect (no float drift), which matters
-        // for the `scene.version` size-change guard driving the compositor's
-        // truncation-cache re-prime cadence.
-        let new_bounds = if tile_id == group.anchor_tile_id {
-            tze_hud_scene::Rect::new(new_rect.x, new_rect.y, new_rect.width, new_rect.height)
-        } else {
-            let b = tile.bounds;
-            tze_hud_scene::Rect::new(
-                new_rect.x + (b.x - old_rect.x) * r_w,
-                new_rect.y + (b.y - old_rect.y) * r_h,
-                b.width * r_w,
-                b.height * r_h,
-            )
-        };
-        updates.push((tile_id, new_bounds));
-    }
-    updates
+fn scale_local_rect(bounds: &mut Rect, width: f32, height: f32) {
+    bounds.x *= width;
+    bounds.y *= height;
+    bounds.width *= width;
+    bounds.height *= height;
 }
 
-/// Scale a tile's node tree in place by the per-axis ratio `(r_w, r_h)`.
-///
-/// Node bounds are **tile-local** (origin + extent relative to the tile's
-/// top-left) and independent of `Tile::bounds` — nothing derives them from the
-/// tile size. So when the viewer resizes a tile, the node tree must scale by the
-/// same ratio or content keeps laying out to the old geometry. In particular the
-/// compositor wraps `TextMarkdownNode` text to `node.bounds.width` (the layout
-/// column in `TextItem::from_text_markdown_cached` / `from_text_markdown_node`),
-/// so without this the transcript/composer text keeps its attach-time wrap width
-/// and does not re-flow to the resized pane. Font size is untouched —
-/// text reflows to the new width, it does not zoom.
-fn scale_tile_node_tree(
-    scene: &mut tze_hud_scene::graph::SceneGraph,
-    tile_id: tze_hud_scene::SceneId,
-    r_w: f32,
-    r_h: f32,
-) {
+/// Scale tile-local nodes and their corresponding clip regions together.
+/// The Markdown wrap column comes from the text node's width.
+fn scale_tile_node_tree(scene: &mut SceneGraph, tile_id: SceneId, width: f32, height: f32) {
     let Some(root) = scene.tiles.get(&tile_id).and_then(|t| t.root_node) else {
         return;
     };
-    // Collect the subtree ids with an immutable walk first, then mutate — a
-    // tile's node tree is a small DAG-free tree (≤ MAX_NODES_PER_TILE) so this
-    // avoids aliasing the node store while descending `children`.
     let mut stack = vec![root];
-    let mut ids = Vec::new();
     while let Some(id) = stack.pop() {
-        let Some(node) = scene.nodes.get(&id) else {
-            continue;
-        };
-        ids.push(id);
-        stack.extend(node.children.iter().copied());
-    }
-    for id in ids {
         if let Some(node) = scene.nodes.get_mut(&id) {
-            let b = node.data.bounds_mut();
-            b.x *= r_w;
-            b.y *= r_h;
-            b.width *= r_w;
-            b.height *= r_h;
+            stack.extend(node.children.iter().copied());
+            scale_local_rect(node.data.bounds_mut(), width, height);
         }
     }
 }
 
-/// Scale a tile's first-class [`PortalSurface`] part bounds in lock-step with a
-/// whole-portal resize.
-///
-/// `PortalPart::bounds` is tile-local surface geometry — the per-part clip band
-/// the compositor uses to keep one part's content (e.g. an overlong transcript)
-/// from painting over a sibling part's region. When the viewer resizes the
-/// portal, [`scale_tile_node_tree`] re-flows the part *nodes* to the new pane;
-/// the surface descriptor's declared part bounds must scale by the same per-axis
-/// ratio or the render-side clip band drifts off the content and the per-part
-/// overflow invariant no longer holds at the new geometry.
-///
-/// Part bounds are tile-local (origin relative to the tile top-left), so — like
-/// the node tree — they scale by the raw ratio; a whole-portal *drag* leaves
-/// them untouched (only `tile.bounds` moves). No-op when the tile carries no
-/// surface. Mutates the public `overlay.portal_surfaces` state directly (no
-/// lease/capability gate): this is viewer-driven geometry authority, the same
-/// path that writes `tile.bounds` above.
-fn scale_portal_surface_parts(
-    scene: &mut tze_hud_scene::graph::SceneGraph,
-    tile_id: tze_hud_scene::SceneId,
-    r_w: f32,
-    r_h: f32,
-) {
-    let Some(surface) = scene.overlay.portal_surfaces.get_mut(&tile_id) else {
-        return;
-    };
-    for part in &mut surface.parts {
-        part.bounds.x *= r_w;
-        part.bounds.y *= r_h;
-        part.bounds.width *= r_w;
-        part.bounds.height *= r_h;
+fn scale_portal_surface_parts(scene: &mut SceneGraph, tile_id: SceneId, width: f32, height: f32) {
+    if let Some(surface) = scene.overlay.portal_surfaces.get_mut(&tile_id) {
+        for part in &mut surface.parts {
+            scale_local_rect(&mut part.bounds, width, height);
+        }
     }
 }
 
-/// Write a durable `Relative` geometry override into the element store for each
-/// `(SceneId, rect)` member, keyed by its stable scene id.
-///
-/// Shared by the whole-portal resize persist path
-/// ([`WinitApp::persist_portal_member_overrides`]) and the whole-portal drag
-/// persist path ([`WinitApp::persist_drag_release`]). Keying by id — not by the
-/// shared portal namespace — is what gives *every* member its own durable
-/// override, so `list_elements` reports `has_user_override=true` for all members
-/// (not just the drag-release/namespace one) and an adapter republish can never
-/// reposition a member post-restart (the stored override is authoritative at the
-/// publish ingress). `rect` is absolute display-pixel bounds, normalised to a
-/// `Relative` policy against `display_w`/`display_h` before storage.
-///
-/// Members with no matching store entry are skipped (the id-keyed setter is a
-/// no-op) — a member tile must be registered in the store before it can carry a
-/// durable override.
+/// Persist by stable tile id so each registered member retains its own bounds
+/// across adapter republishes and restarts. Unregistered tiles are skipped.
 fn write_member_geometry_overrides(
     store: &mut tze_hud_scene::element_store::ElementStore,
     members: &[(tze_hud_scene::SceneId, tze_hud_scene::types::Rect)],
@@ -856,123 +730,69 @@ fn write_member_geometry_overrides(
     }
 }
 
-/// Apply a resolved whole-portal resize to the scene: write each member's scaled
-/// bounds, bump the scene version once if any geometry changed, and build the
-/// per-member geometry snapshots for terminal persistence.
-///
-/// `primary` is the whole-portal geometry snapshot produced by the resize state
-/// machine (its `rect` is the new anchor/frame rect). Each returned member
-/// snapshot carries the same sequence / gesture flag but with that member's own
-/// scaled rect for the persisted geometry override.
+/// Apply a top-left anchored resize in one pass. Positions are frame-relative,
+/// node and part bounds are tile-local, and font scaling is uniform across the group.
 fn commit_portal_group_resize(
-    scene: &mut tze_hud_scene::graph::SceneGraph,
+    scene: &mut SceneGraph,
     group: &PortalGroup,
     old_rect: PortalRect,
     primary: tze_hud_input::GeometrySnapshot,
 ) -> Vec<PortalMemberGeometry> {
-    let new_rect = primary.rect;
-    let updates = scale_portal_members(scene, group, old_rect, new_rect);
-    let mut any_changed = false;
-    // Whole-portal WIDTH ratio — the single deterministic ratio the spec mandates
-    // for text scaling (never anisotropic): the viewer-local per-tile font-scale
-    // multiplier accumulates this factor across resize steps so transcript and
-    // composer text grow/shrink with the portal. Applied per member
-    // below (gated on a real change); the compositor clamps the effective font to
-    // the token-defined legible min/max at render, never mutating the
-    // adapter-published `font_size_px`.
-    let font_ratio = if old_rect.width > 0.0 {
-        new_rect.width / old_rect.width
-    } else {
-        1.0
-    };
-    let mut members = Vec::with_capacity(updates.len());
-    for (tile_id, new_bounds) in updates {
-        let old_tile_bounds = scene.tiles.get(&tile_id).map(|t| t.bounds);
-        if let Some(tile) = scene.tiles.get_mut(&tile_id) {
-            if tile.bounds.width != new_bounds.width || tile.bounds.height != new_bounds.height {
-                any_changed = true;
-            }
-            tile.bounds = new_bounds;
-        }
-        // Scale the tile's node tree in lock-step with the tile so tile-local
-        // node geometry — and the text wrap width the compositor reads from
-        // `TextMarkdownNode::bounds.width` — re-resolves to the new pane. Use
-        // each tile's OWN size ratio (not the whole-portal ratio) so the nodes
-        // track exactly the tile they live in. Without this the frame scales but
-        // the transcript/composer text stays wrapped at the old width.
-        if let Some(old) = old_tile_bounds {
-            let node_r_w = if old.width > 0.0 {
-                new_bounds.width / old.width
-            } else {
-                1.0
-            };
-            let node_r_h = if old.height > 0.0 {
-                new_bounds.height / old.height
-            } else {
-                1.0
-            };
-            if node_r_w != 1.0 || node_r_h != 1.0 {
-                scale_tile_node_tree(scene, tile_id, node_r_w, node_r_h);
-                // Keep any first-class portal-surface part bounds in lock-step
-                // with the re-flowed node tree so the compositor's per-part clip
-                // band stays aligned at the new geometry. No-op for
-                // legacy raw-tile portals with no surface descriptor.
-                scale_portal_surface_parts(scene, tile_id, node_r_w, node_r_h);
-            }
-        }
-        // The viewer now owns this member's geometry: take authority so an
-        // adapter republishing its stale client-side layout on the next content
-        // publish or drag cannot stomp the member back and fracture the portal
-        // group. Viewer-driven resize writes `tile.bounds` directly
-        // (above), so this only gates adapter-originated `UpdateTileBounds`.
-        scene.lock_viewer_geometry(tile_id);
-        // Accumulate the whole-portal width ratio into this member's viewer-local
-        // font-scale. Gated on a real ratio so a clamped-at-boundary
-        // press does not drift the scale. Uniform across members (all get the same
-        // portal ratio) so text stays consistent portal-wide.
-        if (font_ratio - 1.0).abs() > f32::EPSILON {
-            let next = scene.tile_font_scale(tile_id) * font_ratio;
-            scene.set_tile_font_scale(tile_id, next);
-        }
-        let snapshot = tze_hud_input::GeometrySnapshot {
-            rect: PortalRect {
-                x: new_bounds.x,
-                y: new_bounds.y,
-                width: new_bounds.width,
-                height: new_bounds.height,
-            },
-            ..primary
+    let ratio = |new: f32, old: f32| if old > 0.0 { new / old } else { 1.0 };
+    let frame = primary.rect;
+    let width = ratio(frame.width, old_rect.width);
+    let height = ratio(frame.height, old_rect.height);
+    let mut members = Vec::with_capacity(group.member_ids.len());
+    let mut resized = false;
+    for &tile_id in &group.member_ids {
+        let Some(tile) = scene.tiles.get_mut(&tile_id) else {
+            continue;
         };
-        members.push(PortalMemberGeometry { tile_id, snapshot });
+        let old = tile.bounds;
+        let bounds = if tile_id == group.anchor_tile_id {
+            // Avoid drift when a clamped resize round-trips through a ratio.
+            Rect::new(frame.x, frame.y, frame.width, frame.height)
+        } else {
+            Rect::new(
+                frame.x + (old.x - old_rect.x) * width,
+                frame.y + (old.y - old_rect.y) * height,
+                old.width * width,
+                old.height * height,
+            )
+        };
+        tile.bounds = bounds;
+        resized |= old.width != bounds.width || old.height != bounds.height;
+        let sx = ratio(bounds.width, old.width);
+        let sy = ratio(bounds.height, old.height);
+        if sx != 1.0 || sy != 1.0 {
+            scale_tile_node_tree(scene, tile_id, sx, sy);
+            scale_portal_surface_parts(scene, tile_id, sx, sy);
+        }
+        // Viewer overrides survive the next publish from an older adapter.
+        scene.lock_viewer_geometry(tile_id);
+        if (width - 1.0).abs() > f32::EPSILON {
+            scene.set_tile_font_scale(tile_id, scene.tile_font_scale(tile_id) * width);
+        }
+        let rect = PortalRect {
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+        };
+        members.push(PortalMemberGeometry {
+            tile_id,
+            snapshot: tze_hud_input::GeometrySnapshot { rect, ..primary },
+        });
     }
-    // The scene version drives the compositor's truncation-cache re-prime at the
-    // new (intermediate) geometry; bump once per whole-portal step, guarded on a
-    // real size change so a clamped-at-boundary press does not churn the cache.
-    if any_changed {
+    // Re-prime the compositor's truncation cache once per actual size change.
+    if resized {
         scene.version += 1;
     }
     members
 }
 
-/// Translate a whole portal group by `(dx, dy)` when the viewer drags one of its
-/// constituent surfaces, preserving the group's relative layout and taking
-/// viewer geometry authority over every member.
-///
-/// A text-stream portal is N independent tiles (frame + scrollable panes + drag
-/// shield). Before this, the chrome drag handler moved only the single grabbed
-/// tile, so dragging a portal fractured it (and, after a prior whole-portal
-/// resize, the grabbed surface floated away from the rest). Here the dragged
-/// tile's motion delta is applied to every group member so the portal moves as
-/// one coherent unit — the completion of the whole-unit gesture work started for
-/// resize in PR #984.
-///
-/// Gated to real portals: the resolved group must have more than one member and
-/// contain at least one scrollable constituent surface. A plain single tile /
-/// widget / zone drag resolves to a lone or non-portal group and is left to the
-/// single-element move path (returns `false`). The far-corner drag shield is
-/// excluded by `resolve_portal_group` and stays parked.
-///
-/// Returns `true` when a whole-portal translate was applied.
+/// Translate every pane of a multi-tile portal. Plain widgets and single-tile
+/// drawers use the caller's single-element move path.
 fn translate_portal_group_on_drag(
     scene: &mut tze_hud_scene::graph::SceneGraph,
     dragged_tile_id: tze_hud_scene::SceneId,
@@ -1000,51 +820,14 @@ fn translate_portal_group_on_drag(
         // republish cannot pull a member back to its stale layout.
         scene.lock_viewer_geometry(tile_id);
     }
-    // Position-only mutation: bump the geometry epoch (re-arms the present-gate
-    // so every member paints at its new position this frame) but NOT
-    // scene.version — a translation changes no content and no size, so the
-    // compositor's version-gated markdown/truncation caches must NOT re-prime.
-    // Bumping version here forced a full per-frame re-hash/re-shape and made the
-    // live drag low-fps / flickery. #986 group coherence and #989
-    // resize reflow both key off size and are unaffected.
+    // Repaint the translation without invalidating text layout caches.
     scene.bump_geometry_epoch();
     true
 }
 
-/// Pointer-driven portal resize state machine step.
-///
-/// Called from [`WinitApp::enqueue_pointer_event`] while the scene lock is held.
-/// Drives `PortalResizeState` through the pointer-down / pointer-move / pointer-up
-/// lifecycle for resize affordances.
-///
-/// On **PointerDown**: resolves the portal from the tile UNDER THE POINTER
-/// (falling back to the focused tile only when the pointer is over no tile) and
-/// hit-tests its resize affordances.  Resolving from the pointer rather than the
-/// focused tile is deliberate: the initiating click-to-focus moves focus onto
-/// the non-scrollable frame under the affordance corner, so a focus-gated resize
-/// never starts under real OS pointer input. If the pointer lands on
-/// an affordance, starts the gesture and returns a [`PortalResizePointerOutcome`]
-/// with the initial snapshot after applying local bounds.
-///
-/// On **PointerMove**: if a gesture is active for `device_id`, computes the new
-/// intermediate rect and applies it to the scene immediately (local-first).
-///
-/// On **PointerUp**: ends the gesture, applies the final clamped rect, and
-/// returns the final geometry for durable persistence.
-///
-/// Returns `None` when there is nothing to do (no portal under the pointer,
-/// pointer outside affordances, no gesture active, or lock contention).
-///
-/// ## Gesture authority
-///
-/// The gesture epoch is advanced inside `PortalResizeState::on_pointer_down` (to
-/// odd, blocking adapter publishes) and `on_pointer_up` (back to even, releasing
-/// the block after the gesture ends).  The caller MUST propagate snapshots with
-/// `gesture_active = true` to prevent adapter geometry from stomping the in-flight
-/// resize.
-// The scene, pointer, focus, resize-state, display-dims, and token arguments
-// are all necessary and unrelated — merging them into a struct would create an
-// ad-hoc context object with no benefit.
+/// Apply every gesture step while holding the scene lock. Only release requests
+/// persistence. PortalResizeState tracks device ownership and gesture epochs so
+/// the adapter cannot overwrite an active resize.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_portal_resize_pointer_event(
     pointer_event: &PointerEvent,
@@ -1060,65 +843,17 @@ pub(super) fn apply_portal_resize_pointer_event(
     let x = pointer_event.x;
     let y = pointer_event.y;
 
-    // Build the clamping bounds for a whole-portal rect owned by `anchor_lease`.
-    let resize_bounds_for_lease =
-        |scene: &tze_hud_scene::graph::SceneGraph, anchor_lease: tze_hud_scene::SceneId| {
-            let (lease_max_w, lease_max_h) = scene
-                .leases
-                .get(&anchor_lease)
-                .map(|l| {
-                    (
-                        l.spatial_budget.max_tile_width_px,
-                        l.spatial_budget.max_tile_height_px,
-                    )
-                })
-                .unwrap_or((0.0, 0.0));
-            let (max_width_px, max_height_px) = compute_portal_max_dims(
-                lease_max_w,
-                lease_max_h,
-                display_w,
-                display_h,
-                tokens.min_width_px,
-                tokens.min_height_px,
-            );
-            ResizeBounds {
-                tokens,
-                max_width_px,
-                max_height_px,
-                display_w,
-                display_h,
-            }
-        };
-
-    match pointer_event.kind {
+    let bounds_for = |anchor| resize_bounds(scene, anchor, display_w, display_h, tokens);
+    let persist = pointer_event.kind == PointerEventKind::Up;
+    let (group, snapshot) = match pointer_event.kind {
         PointerEventKind::Down => {
-            // Resolve the portal from the tile UNDER THE POINTER, not the
-            // *focused* tile. The resize affordance sits on the frame's
-            // bottom-right corner — a non-scrollable tile — and the very same
-            // pointer-down first runs click-to-focus (`process_with_focus` in
-            // `enqueue_pointer_event`), which moves keyboard focus onto that
-            // frame tile before this handler runs. Gating the gesture on the
-            // *focused* tile being scrollable therefore made whole-portal
-            // resize inert under real OS pointer input: the focus the gate
-            // required had already been pulled off the scrollable pane by the
-            // initiating click. Mirror the whole-portal move path
-            // (`translate_portal_group_on_drag`), which resolves the group from
-            // the tile under the pointer and gates portal-ness across the whole
-            // group rather than the focused tile. Fall back to the focused tile
-            // only when the pointer is not over any tile (e.g. injected events
-            // in tests that pre-seed focus without a hittable frame).
-            let seed_tile_id = match scene.hit_test(x, y) {
-                HitResult::NodeHit { tile_id, .. } | HitResult::TileHit { tile_id } => {
-                    Some(tile_id)
-                }
-                _ => active_tab.and_then(|tab| focus_manager.current_owner(tab).tile_id()),
-            }?;
-            // Resolve the whole portal; the affordance strip lives on the frame.
-            let group = resolve_portal_group(scene, seed_tile_id)?;
-            // Portal-ness gate: the resolved group must contain at least one
-            // scrollable constituent surface (same check as the move path).
-            // This keeps a plain widget / zone from acting as a resize target
-            // without requiring the *focused* tile to be the scrollable one.
+            // Click-to-focus can target a non-scrollable frame. Resolve from
+            // the pointer first and check scrollability across the whole group.
+            let seed = match scene.hit_test(x, y) {
+                HitResult::NodeHit { tile_id, .. } | HitResult::TileHit { tile_id } => tile_id,
+                _ => focus_manager.current_owner(active_tab?).tile_id()?,
+            };
+            let group = resolve_portal_group(scene, seed)?;
             if !group
                 .member_ids
                 .iter()
@@ -1126,135 +861,59 @@ pub(super) fn apply_portal_resize_pointer_event(
             {
                 return None;
             }
-            let old_rect = group.portal_rect;
-            let edge: ResizeEdge = hit_affordance(x, y, &old_rect, tokens.affordance_px)?;
-
-            // Spatial budget from the anchor/frame's lease (the whole-portal
-            // rect clamps against the portal's lease budget).
-            let anchor_lease = scene.tiles.get(&group.anchor_tile_id)?.lease_id;
-            let resize_bounds = resize_bounds_for_lease(scene, anchor_lease);
-
-            let resize_state = portal_resize_states
+            let rect = group.portal_rect;
+            let edge: ResizeEdge = hit_affordance(x, y, &rect, tokens.affordance_px)?;
+            let bounds = bounds_for(group.anchor_tile_id)?;
+            let state = portal_resize_states
                 .entry(group.anchor_tile_id)
                 .or_insert_with(|| PortalResizeState::new(group.portal_id_hash));
-
-            let outcome =
-                resize_state.on_pointer_down(device_id, edge, x, y, old_rect, &resize_bounds);
-            let snapshot = match outcome {
-                ResizeOutcome::GestureStarted { snapshot } => snapshot,
-                _ => return None,
+            let ResizeOutcome::GestureStarted { snapshot } =
+                state.on_pointer_down(device_id, edge, x, y, rect, &bounds)
+            else {
+                return None;
             };
-            let gesture_epoch = resize_state.current_gesture_epoch();
-
-            // Apply initial (clamped) rect to the whole portal — local-first.
-            let members = commit_portal_group_resize(scene, &group, old_rect, snapshot);
-
-            tracing::debug!(
-                anchor_tile_id = ?group.anchor_tile_id,
-                members = members.len(),
-                ?edge,
-                x,
-                y,
-                gesture_epoch,
-                "portal resize: pointer-down on affordance — whole-portal gesture started"
-            );
-
-            Some(PortalResizePointerOutcome {
-                members,
-                display_w,
-                display_h,
-                persist: false,
-            })
+            tracing::debug!(anchor_tile_id = ?group.anchor_tile_id, ?edge, x, y,
+                gesture_epoch = state.current_gesture_epoch(), "portal resize started");
+            (group, snapshot)
         }
-
-        PointerEventKind::Move => {
-            let mut active_gesture = None;
-            for (&anchor_id, resize_state) in portal_resize_states.iter_mut() {
-                if !resize_state.gesture_active() {
-                    continue;
-                }
-                let Some(anchor_lease) = scene.tiles.get(&anchor_id).map(|t| t.lease_id) else {
-                    continue;
-                };
-                let resize_bounds = resize_bounds_for_lease(scene, anchor_lease);
-                if let ResizeOutcome::GestureUpdate { snapshot } =
-                    resize_state.on_pointer_move(device_id, x, y, &resize_bounds)
-                {
-                    active_gesture = Some((anchor_id, snapshot));
-                    break;
-                }
-            }
-
-            let (anchor_id, snapshot) = active_gesture?;
-            let group = resolve_portal_group(scene, anchor_id)?;
-            let old_rect = group.portal_rect;
-
-            // Apply the updated whole-portal rect immediately (local-first).
-            let members = commit_portal_group_resize(scene, &group, old_rect, snapshot);
-
-            tracing::trace!(
-                anchor_tile_id = ?group.anchor_tile_id,
-                members = members.len(),
-                x,
-                y,
-                new_w = snapshot.rect.width,
-                new_h = snapshot.rect.height,
-                "portal resize: pointer-move — whole-portal bounds updated locally"
-            );
-
-            Some(PortalResizePointerOutcome {
-                members,
-                display_w,
-                display_h,
-                persist: false,
-            })
+        PointerEventKind::Move | PointerEventKind::Up => {
+            // A different device may have an active gesture on another
+            // frame. Skip missing anchors and states that decline this event.
+            let (anchor, snapshot) =
+                portal_resize_states
+                    .iter_mut()
+                    .find_map(|(&anchor, state)| {
+                        if !state.gesture_active() {
+                            return None;
+                        }
+                        let bounds = bounds_for(anchor)?;
+                        let outcome = if persist {
+                            state.on_pointer_up(device_id, x, y, &bounds)
+                        } else {
+                            state.on_pointer_move(device_id, x, y, &bounds)
+                        };
+                        match outcome {
+                            ResizeOutcome::GestureUpdate { snapshot } => Some((anchor, snapshot)),
+                            ResizeOutcome::GestureEnded { snapshot } => {
+                                tracing::debug!(anchor_tile_id = ?anchor, x, y,
+                            gesture_epoch = state.current_gesture_epoch(), "portal resize ended");
+                                Some((anchor, snapshot))
+                            }
+                            _ => None,
+                        }
+                    })?;
+            (resolve_portal_group(scene, anchor)?, snapshot)
         }
-
-        PointerEventKind::Up => {
-            let mut active_gesture = None;
-            for (&anchor_id, resize_state) in portal_resize_states.iter_mut() {
-                if !resize_state.gesture_active() {
-                    continue;
-                }
-                let Some(anchor_lease) = scene.tiles.get(&anchor_id).map(|t| t.lease_id) else {
-                    continue;
-                };
-                let resize_bounds = resize_bounds_for_lease(scene, anchor_lease);
-                if let ResizeOutcome::GestureEnded { snapshot } =
-                    resize_state.on_pointer_up(device_id, x, y, &resize_bounds)
-                {
-                    active_gesture =
-                        Some((anchor_id, snapshot, resize_state.current_gesture_epoch()));
-                    break;
-                }
-            }
-
-            let (anchor_id, snapshot, gesture_epoch) = active_gesture?;
-            let group = resolve_portal_group(scene, anchor_id)?;
-            let old_rect = group.portal_rect;
-
-            // Apply final clamped whole-portal rect (local-first).
-            let members = commit_portal_group_resize(scene, &group, old_rect, snapshot);
-
-            tracing::debug!(
-                anchor_tile_id = ?group.anchor_tile_id,
-                members = members.len(),
-                x,
-                y,
-                final_w = snapshot.rect.width,
-                final_h = snapshot.rect.height,
-                gesture_epoch,
-                "portal resize: pointer-up — whole-portal gesture ended, final bounds applied"
-            );
-
-            Some(PortalResizePointerOutcome {
-                members,
-                display_w,
-                display_h,
-                persist: true,
-            })
-        }
-    }
+    };
+    let members = commit_portal_group_resize(scene, &group, group.portal_rect, snapshot);
+    tracing::trace!(anchor_tile_id = ?group.anchor_tile_id, members = members.len(),
+        x, y, new_w = snapshot.rect.width, new_h = snapshot.rect.height, "portal resize applied");
+    Some(PortalResizePointerOutcome {
+        members,
+        display_w,
+        display_h,
+        persist,
+    })
 }
 
 /// Persist a detached snapshot after the caller has released shared/scene guards.
@@ -1655,147 +1314,68 @@ impl WinitApp {
             scene_changed: scene.geometry_epoch != epoch_before,
         }
     }
-    /// Apply a Ctrl-gated portal resize hotkey to the focused portal tile.
-    ///
-    /// Looks up the currently focused tile in `tab_id`. If the focused tile is
-    /// a portal tile (has a registered scroll config), applies the resize step
-    /// locally, updates the scene tile bounds, and persists the geometry override.
-    ///
-    /// Returns `true` when the hotkey was consumed (applied to a focused portal
-    /// tile) so the caller knows to stop propagating the key event.
-    /// Returns `false` when no focused portal tile was found (the key must not
-    /// be consumed and should fall through to the normal dispatch path).
-    ///
-    /// `axis` selects which axis/axes the step grows/shrinks:
-    /// [`HotkeyResizeAxis::Both`](tze_hud_input::HotkeyResizeAxis::Both) for the
-    /// symmetric Ctrl+`+`/`-` chord, or
-    /// [`Width`](tze_hud_input::HotkeyResizeAxis::Width) /
-    /// [`Height`](tze_hud_input::HotkeyResizeAxis::Height) for the directional
-    /// Ctrl+Shift+Arrow chord. A width step reflows the transcript
-    /// text (it changes the wrap column) and takes the viewer-geometry-lock, so
-    /// it drives the dynamic reconcile-on-republish path without pointer
-    /// injection.
+    /// Apply Ctrl+/- or directional Ctrl+Shift+Arrow to the focused portal.
+    /// Fall through to regular keyboard dispatch when focus is elsewhere.
     pub(super) fn apply_portal_resize_hotkey(
         &mut self,
         tab_id: tze_hud_scene::SceneId,
         dir: tze_hud_input::HotkeyResizeDir,
         axis: tze_hud_input::HotkeyResizeAxis,
     ) -> bool {
-        // Resolve the focused tile from the focus manager.
-        let focused_tile_id = match self.state.focus_manager.current_owner(tab_id).tile_id() {
-            Some(id) => id,
-            None => return false,
+        let Some(focused) = self.state.focus_manager.current_owner(tab_id).tile_id() else {
+            return false;
         };
-
         let display_w = self.state.config.window.width as f32;
         let display_h = self.state.config.window.height as f32;
+        let part = tze_hud_config::resolve_portal_tokens(&self.state.global_tokens);
+        let tokens = PortalWindowTokens {
+            min_width_px: part.window_min_width_px,
+            min_height_px: part.window_min_height_px,
+            resize_step_px: part.window_resize_step_px,
+            affordance_px: part.window_resize_affordance_px,
+        };
 
-        // Acquire scene + check if the focused tile is a portal surface (has a
-        // scroll config), resolve the whole-portal group, and build the bounds
-        // for clamping the whole-portal rect.
-        let (group, old_rect, bounds) = {
-            // A resize hotkey is a deliberate user action that must produce
-            // visible feedback this frame; acquire with a bounded spin rather
-            // than a single try_lock so a contended scene lock (compositor /
-            // streaming publish) cannot silently swallow the resize.
+        // Resolve and commit under the same lock, so a publish cannot
+        // invalidate the anchor between these steps. Persist outside the lock.
+        let (group, snapshot, members) = {
             let Some(state) = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
             else {
                 return false;
-            };
-            let Some(scene) = spin_acquire(&state.scene, INTERACTION_LOCK_BUDGET) else {
-                return false;
-            };
-            // Only scrollable portal tiles accept resize hotkeys.
-            if scene.tile_scroll_config(focused_tile_id).is_none() {
-                return false;
-            }
-            // Resolve the whole portal (frame anchor + constituent surfaces)
-            // that owns the focused surface, so the step scales the unit rather
-            // than the single focused tile.
-            let Some(group) = resolve_portal_group(&scene, focused_tile_id) else {
-                return false;
-            };
-            let Some(anchor_lease) = scene.tiles.get(&group.anchor_tile_id).map(|t| t.lease_id)
-            else {
-                return false;
-            };
-            let old_rect = group.portal_rect;
-            let portal_part = tze_hud_config::resolve_portal_tokens(&self.state.global_tokens);
-            let tokens = PortalWindowTokens {
-                min_width_px: portal_part.window_min_width_px,
-                min_height_px: portal_part.window_min_height_px,
-                resize_step_px: portal_part.window_resize_step_px,
-                affordance_px: portal_part.window_resize_affordance_px,
-            };
-            // Resolve spatial budget from the anchor/frame's lease (the
-            // whole-portal rect clamps against the portal's lease budget).
-            let (lease_max_w, lease_max_h) = scene
-                .leases
-                .get(&anchor_lease)
-                .map(|l| {
-                    (
-                        l.spatial_budget.max_tile_width_px,
-                        l.spatial_budget.max_tile_height_px,
-                    )
-                })
-                .unwrap_or((0.0, 0.0));
-            let (max_width_px, max_height_px) = compute_portal_max_dims(
-                lease_max_w,
-                lease_max_h,
-                display_w,
-                display_h,
-                tokens.min_width_px,
-                tokens.min_height_px,
-            );
-            let resize_bounds = ResizeBounds {
-                tokens,
-                max_width_px,
-                max_height_px,
-                display_w,
-                display_h,
-            };
-            (group, old_rect, resize_bounds)
-        };
-
-        // Get or lazily create the per-portal resize state, keyed by the anchor
-        // (frame) tile so one gesture state tracks the whole portal.
-        let resize_state = self
-            .state
-            .portal_resize_states
-            .entry(group.anchor_tile_id)
-            .or_insert_with(|| PortalResizeState::new(group.portal_id_hash));
-
-        // Apply the hotkey resize to the whole-portal rect (O(1) on the hot path).
-        let outcome = tze_hud_input::apply_hotkey_resize_axis(
-            true, // portal is focused (checked above)
-            dir,
-            axis,
-            old_rect,
-            &bounds,
-            resize_state,
-        );
-
-        let snapshot = match outcome {
-            tze_hud_input::HotkeyResizeOutcome::Applied { snapshot } => snapshot,
-            tze_hud_input::HotkeyResizeOutcome::NotFocused => return false,
-        };
-
-        // Local-first feedback: scale every constituent surface immediately in
-        // the scene (same frame, no adapter roundtrip), preserving relative layout
-        // around the top-left
-        // anchor. `commit_portal_group_resize` bumps `scene.version` once when
-        // the geometry actually changes, so the compositor re-primes the
-        // truncation cache at the new geometry without
-        // churning at a clamped boundary.
-        let members = {
-            let Some(state) = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
-            else {
-                return true; // hotkey consumed even if local update fails
             };
             let Some(mut scene) = spin_acquire(&state.scene, INTERACTION_LOCK_BUDGET) else {
-                return true;
+                return false;
             };
-            commit_portal_group_resize(&mut scene, &group, old_rect, snapshot)
+            if scene.tile_scroll_config(focused).is_none() {
+                return false;
+            }
+            let Some(group) = resolve_portal_group(&scene, focused) else {
+                return false;
+            };
+            let Some(bounds) =
+                resize_bounds(&scene, group.anchor_tile_id, display_w, display_h, tokens)
+            else {
+                return false;
+            };
+            let resize_state = self
+                .state
+                .portal_resize_states
+                .entry(group.anchor_tile_id)
+                .or_insert_with(|| PortalResizeState::new(group.portal_id_hash));
+            let tze_hud_input::HotkeyResizeOutcome::Applied { snapshot } =
+                tze_hud_input::apply_hotkey_resize_axis(
+                    true,
+                    dir,
+                    axis,
+                    group.portal_rect,
+                    &bounds,
+                    resize_state,
+                )
+            else {
+                return false;
+            };
+            let members =
+                commit_portal_group_resize(&mut scene, &group, group.portal_rect, snapshot);
+            (group, snapshot, members)
         };
 
         // A hotkey is a discrete committed step; pointer completion passes its

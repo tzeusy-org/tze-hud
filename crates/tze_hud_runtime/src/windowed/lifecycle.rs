@@ -1852,6 +1852,43 @@ impl WinitApp {
                         .then_some(tze_hud_input::PortalCursor::Text)
                     });
 
+                if !safe_mode
+                    && let Some(tab) = active_tab
+                    && let Some(action) = self.state.portal_projection_driver.drawer_pointer(
+                        &scene,
+                        &pointer_event,
+                        &result.hit,
+                    )
+                {
+                    let chosen = self
+                        .state
+                        .portal_projection_driver
+                        .drawer_action(&mut scene, action);
+                    if let Some(id) = chosen
+                        && scene.tile_id_shown(id)
+                        && let Some(&node) = scene.overlay.tile_composer_nodes.get(&id)
+                    {
+                        self.state.input_processor.recover_composer_focus(
+                            &mut self.state.focus_manager,
+                            &mut scene,
+                            tab,
+                            id,
+                            node,
+                        );
+                        take_text_focus = true;
+                        composer_selection_changed = true;
+                    } else if matches!(
+                        action,
+                        crate::portal::DrawerAction::Close | crate::portal::DrawerAction::Minimize
+                    ) {
+                        self.state.input_processor.clear_keyboard_focus(
+                            &mut self.state.focus_manager,
+                            &mut scene,
+                            tab,
+                        );
+                        composer_focus_lost = true;
+                    }
+                }
                 // ── Zone interaction dispatch (local feedback first) ──────────
                 // On pointer-up, check whether the hit landed on a compositor-
                 // managed zone interaction element (e.g. a notification dismiss
@@ -2100,19 +2137,31 @@ impl WinitApp {
                             }
                             ZoneInteractionKind::ReplyField => {}
                             ZoneInteractionKind::DismissTile { tile_id } => {
-                                // Human override: reclaim the tile's lease on
-                                // this thread's own scene lock, so the tile is
-                                // gone before the next frame, without waiting
-                                // for the agent.
-                                let dismissed = self
-                                    .state
-                                    .portal_projection_driver
-                                    .viewer_dismiss_tile(&mut scene, *tile_id);
-                                tracing::debug!(
-                                    tile_id = ?tile_id,
-                                    reclaimed = dismissed.expiry.is_some(),
-                                    "viewer dismiss: tile close button pressed"
-                                );
+                                if self.state.portal_projection_driver.active_conversation()
+                                    == Some(*tile_id)
+                                {
+                                    self.state.portal_projection_driver.drawer_action(
+                                        &mut scene,
+                                        crate::portal::DrawerAction::Close,
+                                    );
+                                    if let Some(tab) = active_tab {
+                                        self.state.input_processor.clear_keyboard_focus(
+                                            &mut self.state.focus_manager,
+                                            &mut scene,
+                                            tab,
+                                        );
+                                        composer_focus_lost = true;
+                                    }
+                                } else {
+                                    let dismissed = self
+                                        .state
+                                        .portal_projection_driver
+                                        .viewer_dismiss_tile(&mut scene, *tile_id);
+                                    tracing::debug!(
+                                        reclaimed = dismissed.expiry.is_some(),
+                                        "viewer dismissed tile"
+                                    );
+                                }
                             }
                             ZoneInteractionKind::JumpToLatest { tile_id } => {
                                 // Local feedback first: snap the tile's

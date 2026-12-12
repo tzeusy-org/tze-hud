@@ -1226,39 +1226,36 @@ def scenario_output_anchor(run: Run) -> None:
 
 
 def scenario_independent_scroll(run: Run) -> None:
-    """2. INPUT and OUTPUT scroll independently; typing and submit reset only INPUT."""
+    """2. Both speakers share the transcript and the composer stays fixed."""
     s = "portal:g-panes"
     open_portal(run, s, "p", expects_reply=True)
-    header = portal_entry(run.status(), s)["panes"]["header"]
+    panes = run.portal(s)["panes"]
     run.click(f"{s}/composer")
     run.expect("composer focused", on(s, lambda p: p["focus"] == "composer"))
-    sent = 0
-    for i in range(30):  # INPUT holds the sent-reply history: overflow it
+    for i in range(30):
         run.type(f"reply {i:02d}")
         run.key("Return")
         if i % 10 == 9:
-            sent += len(run.take(10))
-    if sent != 30:
-        raise ScenarioFailed("30 replies reach hud_input", {"sent": sent})
-    run.expect("INPUT history at its tail", on(s, lambda p: p["input"]["at_tail"] is True))
+            if [item.get("text") for item in run.take(10)] != [f"reply {j:02d}" for j in range(i - 9, i + 1)]:
+                raise ScenarioFailed("ten replies reach hud_input in order", {"last_index": i})
+    run.expect("the last local reply is visible in the transcript",
+               on(s, lambda p: p["output"]["at_tail"] and "reply 29" in (p["output"]["last_visible_line"] or "")))
+    run.publish(s, content="After reply 29", expects_reply=True)
+    run.expect("agent output follows the local reply in the same transcript",
+               on(s, lambda p: "After reply 29" in (p["output"]["last_visible_line"] or "")))
     run.settle()
-    run.wheel(f"{s}/input", 5)
-    run.expect("INPUT scrolled, OUTPUT untouched",
-               on(s, lambda p: p["input"]["at_tail"] is False and p["output"]["at_tail"] is True))
     run.wheel(f"{s}/output", 3)
-    run.expect("OUTPUT scrolled, INPUT kept",
-               on(s, lambda p: p["output"]["at_tail"] is False and p["input"]["at_tail"] is False))
+    run.expect("reading earlier messages", on(s, lambda p: p["output"]["at_tail"] is False))
+    anchor = first_line(portal_entry(run.settle(), s))
     run.type("z")
-    run.expect("typing resets only INPUT",
-               on(s, lambda p: p["input"]["at_tail"] is True and p["output"]["at_tail"] is False))
-    run.wheel(f"{s}/input", 5)
-    run.expect("INPUT scrolled again", on(s, lambda p: p["input"]["at_tail"] is False))
+    run.expect("typing keeps the reading position",
+               on(s, lambda p: p["input"]["draft_chars"] == 1 and first_line(p) == anchor))
     run.key("Return")
     if [i.get("text") for i in run.take(1)] != ["z"]:
         raise ScenarioFailed("submit sends the draft", {})
-    run.expect("submit resets only INPUT",
-               on(s, lambda p: p["input"]["at_tail"] is True and p["output"]["at_tail"] is False))
-    run.expect("header stays fixed", on(s, lambda p: p["panes"]["header"] == header))
+    run.expect("composer and header stay fixed across replies",
+               on(s, lambda p: p["input"]["draft_chars"] == 0 and p["panes"]["composer"] == panes["composer"]
+                  and p["panes"]["header"] == panes["header"]))
 
 
 def scenario_unread(run: Run) -> None:
@@ -1368,6 +1365,42 @@ def scenario_composer(run: Run) -> None:
     items = run.take(1)
     if [i.get("text") for i in items] != ["abc"]:
         raise ScenarioFailed("Enter sends the kept text once", {"items": items})
+
+
+def scenario_drawer(run: Run) -> None:
+    """Switch between live conversations without losing drafts or misrouting a reply."""
+    a, b = "portal:g-first", "portal:g-second"
+    open_portal(run, a, "a", count=3, expects_reply=True)
+    run.click(f"{a}/composer")
+    run.type("kept")
+    kept = on(a, lambda p: p["input"]["draft_chars"] == 4)
+    run.expect("first draft", kept)
+    run.publish(b, content="```python\ndef test_fn() -> None:\n    if False:\n        return 'hello world'\n```",
+                ttl_ms=0, expects_reply=True)
+    run.settle()
+    run.snapshot("drawer.tabs")
+    h = run.portal(a)["panes"]["header"]
+    run.glide(int(h["x"] + h["w"] * 0.58), int(h["y"] + h["h"] * 2.1))
+    run.click()
+    run.expect("second tab active", on(b, lambda p: p["focus"] == "composer"))
+    run.snapshot("drawer.python")
+    run.key("alt+i")
+    run.type("reply")
+    run.key("Return")
+    items = run.take(1)
+    if [(item.get("s"), item.get("text")) for item in items] != [(b, "reply")]:
+        raise ScenarioFailed("second tab receives its own reply", {"items": items})
+    run.key("ctrl+k")
+    run.expect("first draft restored", kept)
+    run.settle()
+    run.glide(int(h["x"] + h["w"] - 3 * h["h"]), int(h["y"] + h["h"] * 2.1))
+    run.click()
+    run.expect("minimized to tab row", on(a, lambda p: p["rect"]["h"] < 5 * h["h"]))
+    run.settle()
+    run.snapshot("drawer.minimized")
+    run.glide(int(h["x"] + h["w"] * 0.15), int(h["y"] + h["h"] * 2.1))
+    run.click()
+    run.expect("draft restored after minimize", kept)
 
 
 def scenario_keyboard(run: Run) -> None:
@@ -3278,10 +3311,10 @@ def scenario_drag_release(run: Run) -> None:
 
 
 def output_background(frame: tuple[int, int, bytes], portal: dict) -> bytes:
-    """The actual OUTPUT background, left of the text inset and away from rounded corners."""
+    """The transcript background, away from its left lifecycle accent and rounded corners."""
     width, height, rgba = frame
     rect = portal["panes"]["output"]
-    x, y = int(rect["x"]) + 2, int(rect["y"] + rect["h"] / 2)
+    x, y = int(rect["x"] + rect["w"] * 0.75), int(rect["y"] + rect["h"] / 2)
     if not (0 <= x < width and 0 <= y < height):
         raise ScenarioFailed("OUTPUT background pixel is on screen", {"rect": rect, "frame": [width, height]})
     at = (y * width + x) * 4
@@ -3371,7 +3404,7 @@ def scenario_lifecycle(run: Run) -> None:
 
 
 def scenario_dismiss(run: Run) -> None:
-    """A real close-button click dismisses the portal; same-id publication creates a fresh attachment."""
+    """Close hides the drawer until new content arrives on the same attachment."""
     s = "portal:g-dismiss"
     open_portal(run, s, "old", count=5, expects_reply=True)
     run.point(f"{s}/header")
@@ -3381,12 +3414,12 @@ def scenario_dismiss(run: Run) -> None:
     run.expect("the pointer close removes the portal",
                lambda st: isinstance(st.get("portals"), list) and portal_entry(st, s) is None)
     run.snapshot("dismiss.closed")
-    reply = run.publish(s, content="fresh attachment", expects_reply=True, ttl_ms=0)
-    if reply.get("reattached") is not True:
-        raise ScenarioFailed("same-id publish explicitly reattaches", {"reply": reply})
-    run.expect("reattachment has only fresh output and empty draft",
-               on(s, lambda p: (p["output"]["first_visible_line"] or "").startswith("fresh attachment")
-                  and (p["output"]["last_visible_line"] or "").startswith("fresh attachment") and p["input"]["draft_chars"] == 0))
+    reply = run.publish(s, content="new message", expects_reply=True, ttl_ms=0)
+    if reply.get("reattached"):
+        raise ScenarioFailed("close must preserve the attachment", {"reply": reply})
+    run.expect("reopened conversation keeps previous output",
+               on(s, lambda p: "old" in (p["output"]["first_visible_line"] or "")
+                  and "new message" in (p["output"]["last_visible_line"] or "")))
     run.click(f"{s}/composer")
     run.type("fresh reply")
     run.key("Return")
@@ -3591,18 +3624,19 @@ def scenario_resize_hotkey(run: Run) -> None:
     # internal reflow is allowed, but both layouts must keep paint and hits coherent.
     for layout in (before, after):
         outer, panes = layout["rect"], layout["panes"]
-        header, left, right = (panes[name] for name in ("header", "input", "output"))
+        header, composer, transcript = (panes[name] for name in ("header", "input", "output"))
         for name in ("header", "input", "output", "composer"):
             pane = panes[name]
             if not (outer["x"] <= pane["x"] < pane["x"] + pane["w"] <= outer["x"] + outer["w"]
                     and outer["y"] <= pane["y"] < pane["y"] + pane["h"] <= outer["y"] + outer["h"]):
                 raise ScenarioFailed("resized panes and hit rect stay inside the frame", {"pane": name, "rect": pane, "frame": outer})
         if not (header["x"] == outer["x"] and header["y"] == outer["y"] and header["w"] == outer["w"]
-                and left["y"] == right["y"] == header["y"] + header["h"]
-                and left["y"] + left["h"] == right["y"] + right["h"] == outer["y"] + outer["h"]
-                and left["x"] == outer["x"] and left["x"] + left["w"] <= right["x"]
-                and right["x"] + right["w"] == outer["x"] + outer["w"] and panes["composer"] == left):
-            raise ScenarioFailed("header, independent panes and composer hit stay aligned", {"layout": layout})
+                and transcript["y"] >= header["y"] + header["h"]
+                and transcript["y"] + transcript["h"] <= composer["y"]
+                and composer["y"] + composer["h"] == outer["y"] + outer["h"]
+                and transcript["x"] == composer["x"] == outer["x"]
+                and transcript["w"] == composer["w"] == outer["w"] and panes["composer"] == composer):
+            raise ScenarioFailed("header, transcript and bottom composer hit stay aligned", {"layout": layout})
     run.click(f"{s}/output")
     run.expect("republished OUTPUT remains outside the composer hit", on(s, lambda p: p["focus"] == "tile"))
     run.click(f"{s}/composer")
@@ -4969,6 +5003,7 @@ SCENARIOS: dict[str, Callable[[Run], None]] = {
     "jump-to-latest": scenario_jump_to_latest,        # 4
     "badge-opaque": scenario_badge_opaque,            # 5
     "composer": scenario_composer,                    # 6
+    "drawer": scenario_drawer,
     "keyboard": scenario_keyboard,                    # 7
     "card-click": scenario_card_click,
     "card-keyboard": scenario_card_keyboard,

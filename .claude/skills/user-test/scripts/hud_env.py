@@ -28,6 +28,15 @@ class HudEnvError(Exception):
     """Misconfiguration; the message never contains a PSK."""
 
 
+def project_meta() -> dict[str, str]:
+    """Public project name only. Repo-local worktrees share their project's tab caption."""
+    folder = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    if folder.parent.name == ".worktrees":
+        folder = folder.parent.parent
+    name = "".join(c for c in folder.name if c.isprintable()).strip()
+    return {"tze-hud/project": name.encode()[:128].decode(errors="ignore")} if name else {}
+
+
 def config_dir() -> Path:
     return Path.home() / ".config" / "tze-hud"
 

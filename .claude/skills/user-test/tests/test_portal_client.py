@@ -88,6 +88,12 @@ def test_publish_attaches_through_hud_publish(capsys):
         assert http.call_args.kwargs["timeout"] == 60
         client.rpc("tools/call", {}, timeout=0.35)
         assert http.call_args.kwargs["timeout"] == 0.35
+        with mock.patch.object(client, "session", return_value=None), mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": "/dev/butlers"}):
+            client.call_tool("hud_publish", {"surface": "portal:s1"})
+            assert json.loads(http.call_args.args[0].data)["params"] == {
+                "name": "hud_publish", "arguments": {"surface": "portal:s1"},
+                "_meta": {"tze-hud/project": "butlers"},
+            }
 
     import hud_mcp
     response.__enter__.return_value.read.return_value = json.dumps(tool_response({"ok": True})).encode()

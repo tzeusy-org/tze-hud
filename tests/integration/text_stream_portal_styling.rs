@@ -106,7 +106,7 @@ fn portal_node_uses_injected_visual_tokens() {
     assert!(solids.contains(&tokens.composer_background));
     let input = text_nodes(&expanded)
         .into_iter()
-        .find(|t| t.content.contains("composer: ready"))
+        .find(|t| t.content.contains("Alt+I to reply"))
         .unwrap();
     assert_eq!(input.color, tokens.composer_text_color);
     assert_eq!(input.font_size_px, 19.0);
@@ -153,8 +153,8 @@ fn per_turn_timestamps_render_stamp_and_token_sentinel() {
         appended_at_wall_us: 86_400_000_000,
     });
     for (granularity, expected) in [
-        ("per_turn", "23:59 · assistant output"),
-        ("grouped", "23:59 · assistant output"),
+        ("per_turn", "23:59\nassistant output"),
+        ("grouped", "23:59\nassistant output"),
         ("off", "assistant output"),
     ] {
         let token = tokens(&[
@@ -167,7 +167,7 @@ fn per_turn_timestamps_render_stamp_and_token_sentinel() {
         if granularity == "off" {
             assert!(!body.content.contains("23:59"));
         } else {
-            assert!(body.content.contains("00:00 · next day"));
+            assert!(body.content.contains("00:00\nnext day"));
             assert!(
                 body.color_runs.iter().any(|r| r.start_byte == 0
                     && r.end_byte == 0
@@ -255,6 +255,6 @@ fn resize_and_interaction_changes_keep_surface_and_nodes_in_sync() {
     assert!(
         text_nodes(&rendered)
             .iter()
-            .any(|t| t.content.contains("composer: unavailable"))
+            .any(|t| t.content.contains("Replies paused"))
     );
 }

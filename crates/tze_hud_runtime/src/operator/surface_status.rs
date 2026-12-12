@@ -466,6 +466,9 @@ fn part_text(scene: &SceneGraph, tile: SceneId, kind: PortalPartKind) -> Option<
 pub(crate) fn portals_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect]) -> Value {
     let mut entries: Vec<(String, Value)> = Vec::new();
     for (&tile_id, tile) in &scene.tiles {
+        if scene.overlay.parked_portals.contains(&tile_id) {
+            continue;
+        }
         let Some(surface) = scene.portal_surface(tile_id) else {
             continue;
         };

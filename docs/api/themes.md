@@ -30,6 +30,17 @@ does not resize widgets, since their boxes already follow the display. The runti
 records the result as `runtime.px_scale` (and `runtime.px_scale@<zone>`
 for a zone on a secondary), which config may not set.
 
+The portal transcript renders bold, italic, inline code and indented
+`>` quotations. Label a fenced code block with Python, Rust, JavaScript,
+TypeScript, Go, SQL, shell, JSON, YAML or TOML for local syntax highlighting.
+The first word of the label selects a lightweight lexer. Unknown or missing
+labels keep ordinary code styling. Colors use `color.primary` for keywords,
+`color.success` for strings, `color.caution` for literals,
+`color.on_surface.variant` for comments and `color.on_primary.container`
+for function names. Missing roles inherit the code foreground. The parser
+limits highlighting on dense input without shortening the code copy range.
+Embedded languages and nested comments may be colored inaccurately.
+
 Widget bundles resolve placeholders at load in their SVG layers and in
 `widget.toml`: discrete `value_map` values (e.g. a status color), string color
 defaults (`default = "{{token.color.primary}}"`; a literal `#RRGGBB[AA]` also

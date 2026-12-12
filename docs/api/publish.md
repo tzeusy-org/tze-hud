@@ -342,7 +342,7 @@ with the same cancellation and idle semantics as a `hud_input` wait.
   viewer replies do not inflate it; backscroll without new output keeps it clear.
   At zero unread, the portal badge background, label and click target disappear
   together, including when the viewer scrolls back through already-read output.
-  The local header close reclaims that portal; a later publish reattaches it.
+  Closing the drawer preserves live sessions until clear, expiry or disconnect.
   OUTPUT is readable in place (hud-ljhku.2). Markdown `[text](url)`, `<url>`
   and bare `https://` URLs become links only when the URL is HTTPS with a host
   and at most 2048 bytes; other links render as plain text and are never

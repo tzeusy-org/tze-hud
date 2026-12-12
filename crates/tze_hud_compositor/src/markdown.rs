@@ -19,6 +19,7 @@
 //! - Inline code (`` `code` ``)
 //! - Fenced code blocks (`` ``` `` and `~~~`)
 //! - Indented code blocks (4-space / tab indent)
+//! - Blockquotes with inline formatting and quoted fences
 //! - Ordered lists (` 1. item`)
 //! - Unordered lists (`- item`, `* item`, `+ item`)
 //! - Links: `[text](https://…)`, `<https://…>` and bare `https://…` keep their
@@ -29,7 +30,6 @@
 //! - Tables
 //! - Images (`![alt](url)`)
 //! - Raw HTML
-//! - Blockquotes (`> text`)
 //! - Footnotes
 //! - Strikethrough (`~~text~~`)
 //! - Task lists (`- [ ] item`)
@@ -49,6 +49,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tze_hud_scene::types::Rgba;
+
+mod syntax;
 
 // ─── MarkdownTokens ──────────────────────────────────────────────────────────
 
@@ -91,6 +93,9 @@ pub struct MarkdownTokens {
     ///
     /// Resolved from `color.code.text`.
     pub code_color: Option<Rgba>,
+    /// Portal code colors for keywords, strings, literals, comments and calls.
+    /// Missing roles inherit the regular code foreground.
+    pub syntax_colors: [Option<Rgba>; 5],
     /// Optional backdrop panel color drawn behind inline code and fenced/indented
     /// code blocks.
     ///
@@ -149,6 +154,7 @@ impl Default for MarkdownTokens {
             link_color: None,
             code_monospace: true,
             code_color: None,
+            syntax_colors: [None; 5],
             code_background: None,
             line_height_multiplier: crate::text::LINE_HEIGHT_MULTIPLIER,
             heading_margin_top: 0.0,
@@ -216,54 +222,51 @@ impl MarkdownTokens {
     ) -> Self {
         let mut tokens = Self::default();
 
-        // Heading weights: typography.heading.{1..6}.weight
+        let weight = |key: &str| {
+            map.get(key)?
+                .parse::<u16>()
+                .ok()
+                .filter(|w| (100..=900).contains(w))
+        };
+        let number = |key: &str| map.get(key)?.parse::<f32>().ok().filter(|v| v.is_finite());
         for (i, level) in (1u8..=6).enumerate() {
-            let key = format!("typography.heading.{level}.weight");
-            if let Some(w) = map.get(&key).and_then(|v| v.parse::<u16>().ok()) {
-                if (100..=900).contains(&w) {
-                    tokens.heading_weight[i] = w;
-                }
+            if let Some(w) = weight(&format!("typography.heading.{level}.weight")) {
+                tokens.heading_weight[i] = w;
+            }
+            if let Some(s) =
+                number(&format!("typography.heading.{level}.scale")).filter(|s| *s > 0.0)
+            {
+                tokens.heading_scale[i] = s;
+            }
+        }
+        if let Some(w) = weight("typography.bold.weight") {
+            tokens.bold_weight = w;
+        }
+        if let Some(h) =
+            number("typography.line_height.multiplier").filter(|h| (1.0..=4.0).contains(h))
+        {
+            tokens.line_height_multiplier = h;
+        }
+        for (key, field) in [
+            ("spacing.heading.top", &mut tokens.heading_margin_top),
+            ("spacing.heading.bottom", &mut tokens.heading_margin_bottom),
+            ("spacing.list.item", &mut tokens.list_item_spacing),
+        ] {
+            if let Some(value) = number(key).filter(|v| (0.0..=4.0).contains(v)) {
+                *field = value;
             }
         }
 
-        // Heading scales: typography.heading.{1..6}.scale
-        for (i, level) in (1u8..=6).enumerate() {
-            let key = format!("typography.heading.{level}.scale");
-            if let Some(s) = map.get(&key).and_then(|v| v.parse::<f32>().ok()) {
-                if s > 0.0 {
-                    tokens.heading_scale[i] = s;
-                }
-            }
-        }
-
-        // Portal markdown-subset preference (Promotion P2): for the
-        // markdown-subset code/link styling the transcript renders, prefer the
-        // portal-scoped canonical keys (`portal.transcript.*`) over the generic
-        // ones (`color.code.*` / `color.link.text` / `typography.code.family`),
-        // falling back to the generic key when the portal key is unset. This lets
-        // a portal profile restyle its own code/link treatment while the generic
-        // markdown defaults are preserved when no portal key is present.
-        //
-        // Per-tile scoping: for the portal surface, prefer the
-        // portal-scoped key over the generic fallback; for any non-portal
-        // surface (`Generic`), resolve ONLY the generic key so a portal
-        // preference can never leak onto it. The resolved token-set identity is
-        // folded into the parse cache key (see `hash_into`), so the two scopes'
-        // parses of the same content never collide.
         let prefer = |portal_key: &str, generic_key: &str| match scope {
             MarkdownScope::Portal => map.get(portal_key).or_else(|| map.get(generic_key)),
             MarkdownScope::Generic => map.get(generic_key),
         };
 
-        // Link color: portal.transcript.link_color → color.link.text (hex).
-        if let Some(c) = prefer("portal.transcript.link_color", "color.link.text")
-            .and_then(|v| parse_hex_color(v))
-        {
-            tokens.link_color = Some(c);
-        }
-
-        // Code family: portal.transcript.code_font_family → typography.code.family
-        // = "monospace" | "sans-serif" |...
+        let color = |portal, generic| prefer(portal, generic).and_then(|v| parse_hex_color(v));
+        tokens.link_color = color("portal.transcript.link_color", "color.link.text");
+        tokens.code_color = color("portal.transcript.code_text", "color.code.text");
+        tokens.code_background =
+            color("portal.transcript.code_background", "color.code.background");
         if let Some(fam) = prefer(
             "portal.transcript.code_font_family",
             "typography.code.family",
@@ -271,88 +274,16 @@ impl MarkdownTokens {
             tokens.code_monospace = fam.to_lowercase().contains("mono");
         }
 
-        // Code foreground: portal.transcript.code_text → color.code.text.
-        if let Some(c) = prefer("portal.transcript.code_text", "color.code.text")
-            .and_then(|v| parse_hex_color(v))
-        {
-            tokens.code_color = Some(c);
-        }
-
-        // Code background: portal.transcript.code_background → color.code.background.
-        // Phase 1: stored for use as a foreground color modifier when no
-        // code_color is set (see StyleAttr::code_effective_color).
-        if let Some(c) = prefer("portal.transcript.code_background", "color.code.background")
-            .and_then(|v| parse_hex_color(v))
-        {
-            tokens.code_background = Some(c);
-        }
-
-        // Bold weight: typography.bold.weight
-        if let Some(w) = map
-            .get("typography.bold.weight")
-            .and_then(|v| v.parse::<u16>().ok())
-        {
-            if (100..=900).contains(&w) {
-                tokens.bold_weight = w;
-            }
-        }
-
-        // Line-height multiplier: typography.line_height.multiplier
-        if let Some(m) = map
-            .get("typography.line_height.multiplier")
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            if m.is_finite() && (1.0..=4.0).contains(&m) {
-                tokens.line_height_multiplier = m;
-            }
-        }
-
-        // Heading block spacing: spacing.heading.top / spacing.heading.bottom
-        if let Some(v) = map
-            .get("spacing.heading.top")
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            if v.is_finite() && (0.0..=4.0).contains(&v) {
-                tokens.heading_margin_top = v;
-            }
-        }
-        if let Some(v) = map
-            .get("spacing.heading.bottom")
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            if v.is_finite() && (0.0..=4.0).contains(&v) {
-                tokens.heading_margin_bottom = v;
-            }
-        }
-
-        // List item spacing: spacing.list.item
-        if let Some(v) = map
-            .get("spacing.list.item")
-            .and_then(|v| v.parse::<f32>().ok())
-        {
-            if v.is_finite() && (0.0..=4.0).contains(&v) {
-                tokens.list_item_spacing = v;
-            }
-        }
-
-        // Transcript turn separator: portal.divider.color /.thickness_px.
-        // These are `portal.`-namespaced, so they resolve for the portal scope
-        // only; a non-portal (`Generic`) surface leaves the separator disabled
-        // (a `---` line renders as ordinary text).
+        // Transcript separators and syntax colors belong to portal surfaces.
         if scope == MarkdownScope::Portal {
-            if let Some(c) = map
+            tokens.syntax_colors =
+                syntax::COLORS.map(|key| map.get(key).and_then(|color| parse_hex_color(color)));
+
+            tokens.separator_color = map
                 .get("portal.divider.color")
-                .and_then(|v| parse_hex_color(v))
-            {
-                tokens.separator_color = Some(c);
-            }
-            if let Some(t) = map
-                .get("portal.divider.thickness_px")
-                .and_then(|v| v.parse::<f32>().ok())
-            {
-                if t.is_finite() && t > 0.0 {
-                    tokens.separator_thickness_px = t;
-                }
+                .and_then(|v| parse_hex_color(v));
+            if let Some(t) = number("portal.divider.thickness_px").filter(|t| *t > 0.0) {
+                tokens.separator_thickness_px = t;
             }
             // A hairline: dp × px per dp, whole pixels, never thinner than one.
             tokens.separator_thickness_px = (tokens.separator_thickness_px
@@ -390,6 +321,9 @@ impl MarkdownTokens {
         hash_opt_rgba(hasher, self.link_color);
         hasher.update(&[self.code_monospace as u8]);
         hash_opt_rgba(hasher, self.code_color);
+        for color in self.syntax_colors {
+            hash_opt_rgba(hasher, color);
+        }
         hash_opt_rgba(hasher, self.code_background);
         hasher.update(&self.line_height_multiplier.to_le_bytes());
         hasher.update(&self.heading_margin_top.to_le_bytes());
@@ -1159,7 +1093,7 @@ thread_local! {
 ///
 /// # Excluded constructs
 ///
-/// Tables, images, raw HTML, blockquotes, footnotes, strikethrough, task lists,
+/// Tables, images, raw HTML, footnotes, strikethrough, task lists,
 /// and non-HTTPS autolinks are **not** parsed.  Their literal source text is included in
 /// the output verbatim so transcript content is never silently dropped.
 pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> ParsedMarkdown {
@@ -1167,283 +1101,162 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
     PARSE_MARKDOWN_SUBSET_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut plain = String::with_capacity(content.len());
     let mut spans: Vec<StyledSpan> = Vec::new();
-    // Code-panel backdrop regions: populated when tokens.code_background is Some.
-    // Each entry records a contiguous code region in plain-text byte space so the
-    // renderer can emit a geometry quad behind that region.
-    let mut code_panels: Vec<CodePanelSpan> = Vec::new();
-    // Per-list-item hanging-indent metadata.
-    let mut list_items: Vec<ListItemSpan> = Vec::new();
-    // Thematic-break divider offsets (transcript turn separators).
-    let mut thematic_breaks: Vec<usize> = Vec::new();
-    // Fenced code block contents (copy targets, hud-ljhku.2).
-    let mut code_blocks: Vec<(usize, usize)> = Vec::new();
-
-    let mut in_fenced_block = false;
-    let mut fence_char: Option<char> = None;
-    let mut fence_marker_len: usize = 0;
-    // Track whether the previous output line was non-empty for blank-line
-    // separation between blocks.
+    let mut code_panels = Vec::new();
+    let mut list_items = Vec::new();
+    let mut thematic_breaks = Vec::new();
+    let mut code_blocks = Vec::new();
     let mut prev_was_empty = true;
+    let mut lines = content.lines().peekable();
+    while let Some(raw) = lines.next() {
+        let separate = !prev_was_empty && !plain.is_empty();
+        if separate {
+            plain.push('\n');
+        }
+        prev_was_empty = false;
+        let quote = quote_body(raw);
+        let line = quote.unwrap_or(raw);
 
-    let lines: Vec<&str> = content.lines().collect();
-    let n = lines.len();
-    let mut i = 0;
-
-    while i < n {
-        let raw = lines[i];
-
-        // ── Fenced code block (``` or ~~~) ───────────────────────────────
-        if let Some((ch, len)) = detect_fence_open(raw) {
-            if !in_fenced_block {
-                in_fenced_block = true;
-                fence_char = Some(ch);
-                fence_marker_len = len;
-                // Emit blank line separator if needed.
-                if !prev_was_empty && !plain.is_empty() {
-                    plain.push('\n');
+        // Consume a complete fence or a partial one at the end of a stream.
+        // Quoted fences stop before the first unquoted line, even if incomplete.
+        if let Some((ch, len)) = detect_fence_open(line) {
+            let info = &line.trim_start()[len..];
+            let start = plain.len();
+            while let Some(&next) = lines.peek() {
+                let body = if quote.is_some() {
+                    let Some(body) = quote_body(next) else { break };
+                    body
+                } else {
+                    next
+                };
+                lines.next();
+                if is_fence_close(body, ch, len) {
+                    break;
                 }
-                i += 1;
-                // Record panel start before collecting the fence body.
-                let panel_start = plain.len();
-                // Collect fence body until closing fence or EOF.
-                while i < n {
-                    let body_line = lines[i];
-                    if is_fence_close(body_line, ch, len) {
-                        in_fenced_block = false;
-                        fence_char = None;
-                        fence_marker_len = 0;
-                        i += 1;
-                        break;
-                    }
-                    // Emit body as monospace styled span.
-                    let start = plain.len();
-                    plain.push_str(body_line);
-                    plain.push('\n');
-                    let end = plain.len() - 1; // exclude trailing newline from span
-                    if start < end {
-                        spans.push(StyledSpan {
-                            start_byte: start,
-                            end_byte: end,
-                            attr: StyleAttr {
-                                weight: None,
-                                italic: false,
-                                monospace: tokens.code_monospace,
-                                // code_color sets the foreground; code_background is a
-                                // backdrop panel (not a text color modifier).
-                                color: tokens.code_color,
-                                background_color: tokens.code_background,
-                                size_scale: None,
-                                href: None,
-                            },
-                        });
-                    }
-                    prev_was_empty = body_line.is_empty();
-                    i += 1;
-                }
-                if plain.len() > panel_start {
-                    code_blocks.push((panel_start, plain.len() - 1));
-                }
-                // Emit one panel record for the entire fenced block (even if
-                // it is a multi-line block — the renderer approximates it as a
-                // single rect spanning the block's plain-text byte range).
-                if tokens.code_background.is_some() && plain.len() > panel_start {
+                plain.push_str(body);
+                plain.push('\n');
+                prev_was_empty = body.is_empty();
+            }
+            if start < plain.len() {
+                // Exclude the final layout newline from both Copy and styling.
+                let end = plain.len() - 1;
+                code_blocks.push((start, end));
+                syntax::code(&mut spans, &plain[start..end], start, info, tokens);
+                if tokens.code_background.is_some() {
                     code_panels.push(CodePanelSpan {
-                        start_byte: panel_start,
+                        start_byte: start,
                         end_byte: plain.len(),
                         kind: CodePanelKind::Block,
                     });
                 }
-                continue;
-            }
-        }
-
-        // ── Indented code block (4-space or tab) ─────────────────────────
-        if !in_fenced_block && (raw.starts_with("    ") || raw.starts_with('\t')) {
-            let body = if let Some(stripped) = raw.strip_prefix("    ") {
-                stripped
             } else {
-                &raw[1..]
-            };
-            if !prev_was_empty && !plain.is_empty() {
-                plain.push('\n');
+                prev_was_empty = true;
             }
-            let start = plain.len();
-            plain.push_str(body);
-            let end = plain.len();
-            if start < end {
-                spans.push(StyledSpan {
-                    start_byte: start,
-                    end_byte: end,
-                    attr: StyleAttr {
-                        weight: None,
-                        italic: false,
-                        monospace: tokens.code_monospace,
-                        // code_color sets the foreground; code_background is a
-                        // backdrop panel (not a text color modifier).
-                        color: tokens.code_color,
-                        background_color: tokens.code_background,
-                        size_scale: None,
-                        href: None,
-                    },
-                });
-                if tokens.code_background.is_some() {
-                    code_panels.push(CodePanelSpan {
-                        start_byte: start,
-                        end_byte: end,
-                        kind: CodePanelKind::Block,
-                    });
-                }
-            }
-            prev_was_empty = body.is_empty();
-            i += 1;
             continue;
         }
 
-        // ── Thematic break (---, ***, ___) → transcript turn separator ───
-        // Gated on a configured separator color so surfaces without the
-        // `portal.divider.color` token keep the prior behavior (a `---` line
-        // renders as ordinary text). The break occupies one blank line the
-        // renderer draws a token-styled divider quad on.
-        if !in_fenced_block && tokens.separator_color.is_some() && is_thematic_break(raw) {
-            // Close the previous line so the break sits on its own row.
-            if !prev_was_empty && !plain.is_empty() {
-                plain.push('\n');
+        if let Some(body) = raw.strip_prefix("    ").or_else(|| raw.strip_prefix('\t')) {
+            let start = plain.len();
+            plain.push_str(body);
+            syntax::code(&mut spans, body, start, "", tokens);
+            if tokens.code_background.is_some() && !body.is_empty() {
+                code_panels.push(CodePanelSpan {
+                    start_byte: start,
+                    end_byte: plain.len(),
+                    kind: CodePanelKind::Block,
+                });
             }
-            // Record the divider's (blank) line start, then reserve the line.
+            prev_was_empty = body.is_empty();
+            continue;
+        }
+
+        if tokens.separator_color.is_some() && is_thematic_break(raw) {
             thematic_breaks.push(plain.len());
             plain.push('\n');
             prev_was_empty = true;
-            i += 1;
             continue;
         }
 
-        // ── ATX heading (# … ######) ─────────────────────────────────────
-        if !in_fenced_block {
-            if let Some((level, heading_text)) = parse_atx_heading(raw) {
-                // Heading top margin: insert a blank line before the heading when
-                // tokens.heading_margin_top ≥ 1.0 and there is preceding content.
-                // Values in (0.0, 1.0) are treated as 0 (no blank line) because
-                // plain-text output does not support fractional line gaps.
-                if !plain.is_empty() {
-                    if !prev_was_empty {
-                        plain.push('\n');
-                    }
-                    if tokens.heading_margin_top >= 1.0 && !prev_was_empty {
-                        plain.push('\n');
-                    }
-                }
-                let level_idx = (level as usize).saturating_sub(1).min(5);
-                let scale = tokens.heading_scale[level_idx];
-                let attr = StyleAttr {
-                    weight: Some(tokens.heading_weight[level_idx]),
-                    italic: false,
-                    monospace: false,
-                    color: None,
-                    background_color: None,
-                    // Apply heading scale so the font size actually changes at render time.
-                    size_scale: if (scale - 1.0).abs() > f32::EPSILON {
-                        Some(scale)
-                    } else {
-                        None
-                    },
-                    href: None,
-                };
-                let start = plain.len();
-                let prev_len = spans.len();
-                // Process inline markup inside the heading text.
-                // base_override propagates heading weight into nested spans.
-                let heading_chars: Vec<char> = heading_text.chars().collect();
-                process_inline(&heading_chars, &mut plain, &mut spans, tokens, Some(&attr));
-                let end = plain.len();
-                // Fill only the unstyled *gaps* within [start, end) with the
-                // heading base style.  This avoids inserting a wide overlapping
-                // span across ranges that already have inner-markup spans.
-                if start < end {
-                    fill_gaps_with_base(&attr, start, end, prev_len, &mut spans);
-                }
-                // Heading bottom margin: insert a blank line after the heading when
-                // tokens.heading_margin_bottom ≥ 1.0.
-                if tokens.heading_margin_bottom >= 1.0 {
-                    plain.push('\n');
-                    prev_was_empty = true;
-                } else {
-                    prev_was_empty = false;
-                }
-                i += 1;
-                continue;
-            }
-        }
-
-        // ── List item (unordered or ordered) ────────────────────────────
-        if !in_fenced_block {
-            if let Some((indent_spaces, bullet, item_text)) = parse_list_item(raw) {
-                // List item spacing: insert a blank line between items when
-                // tokens.list_item_spacing ≥ 1.0 and there is a preceding item.
-                if !prev_was_empty && !plain.is_empty() {
-                    plain.push('\n');
-                    if tokens.list_item_spacing >= 1.0 {
-                        plain.push('\n');
-                    }
-                }
-                // Record item start byte (before any indent/bullet prefix).
-                let item_start_byte = plain.len();
-                // Emit indent (2 spaces per level, minimum 0, maximum 4 levels).
-                let indent_level = ((indent_spaces / 2) as u8).min(4);
-                let indent = "  ".repeat(indent_level as usize);
-                plain.push_str(&indent);
-                // `bullet` is "• " for unordered or "N. " / "N) " for ordered,
-                // preserving the ordinal so the rendered text matches the source.
-                plain.push_str(&bullet);
-                // Record content start byte (after indent + bullet prefix).
-                // The difference (content_start_byte - item_start_byte) gives the
-                // hanging-indent width: continuation lines align here, not at the bullet.
-                let content_start_byte = plain.len();
-                list_items.push(ListItemSpan {
-                    item_start_byte,
-                    content_start_byte,
-                    indent_level,
-                });
-                let item_chars: Vec<char> = item_text.chars().collect();
-                process_inline(&item_chars, &mut plain, &mut spans, tokens, None);
-                prev_was_empty = false;
-                i += 1;
-                continue;
-            }
-        }
-
-        // ── Blank line ───────────────────────────────────────────────────
-        if raw.trim().is_empty() {
-            if !prev_was_empty && !plain.is_empty() {
+        if let Some((level, heading_text)) = parse_atx_heading(raw) {
+            if separate && tokens.heading_margin_top >= 1.0 {
                 plain.push('\n');
             }
-            prev_was_empty = true;
-            i += 1;
+            let idx = usize::from(level - 1);
+            let scale = tokens.heading_scale[idx];
+            let attr = StyleAttr {
+                weight: Some(tokens.heading_weight[idx]),
+                size_scale: ((scale - 1.0).abs() > f32::EPSILON).then_some(scale),
+                ..StyleAttr::plain()
+            };
+            let start = plain.len();
+            let prev_len = spans.len();
+            let chars: Vec<char> = heading_text.chars().collect();
+            process_inline(&chars, &mut plain, &mut spans, tokens, Some(&attr));
+            fill_gaps_with_base(&attr, start, plain.len(), prev_len, &mut spans);
+            if tokens.heading_margin_bottom >= 1.0 {
+                plain.push('\n');
+                prev_was_empty = true;
+            }
             continue;
         }
 
-        // ── Normal paragraph line ────────────────────────────────────────
-        if !prev_was_empty && !plain.is_empty() {
-            plain.push('\n');
-        }
-        let line_chars: Vec<char> = raw.chars().collect();
-        process_inline(&line_chars, &mut plain, &mut spans, tokens, None);
-        prev_was_empty = false;
-        i += 1;
-
-        // suppress unused variable warnings for fence variables in non-fenced path
-        let _ = fence_char;
-        let _ = fence_marker_len;
+        // A quotation shares the hanging indent of a list item. Emit its
+        // margin separately so inline markdown and links keep exact ranges.
+        let text = if let Some(body) = quote {
+            let start = plain.len();
+            plain.push_str("  │ ");
+            list_items.push(ListItemSpan {
+                item_start_byte: start,
+                content_start_byte: plain.len(),
+                indent_level: 1,
+            });
+            spans.push(StyledSpan {
+                start_byte: start,
+                end_byte: plain.len(),
+                attr: StyleAttr {
+                    color: tokens.link_color,
+                    ..StyleAttr::plain()
+                },
+            });
+            body
+        } else if let Some((spaces, bullet, body)) = parse_list_item(raw) {
+            if separate && tokens.list_item_spacing >= 1.0 {
+                plain.push('\n');
+            }
+            let start = plain.len();
+            let indent_level = ((spaces / 2).min(4)) as u8;
+            plain.push_str(&"  ".repeat(usize::from(indent_level)));
+            plain.push_str(bullet);
+            list_items.push(ListItemSpan {
+                item_start_byte: start,
+                content_start_byte: plain.len(),
+                indent_level,
+            });
+            body
+        } else if raw.trim().is_empty() {
+            prev_was_empty = true;
+            continue;
+        } else {
+            raw
+        };
+        let chars: Vec<char> = text.chars().collect();
+        process_inline(&chars, &mut plain, &mut spans, tokens, None);
     }
 
     // Normalise: sort spans and remove zero-length ones.
     spans.sort_by_key(|s| (s.start_byte, s.end_byte));
     spans.retain(|s| s.start_byte < s.end_byte && s.end_byte <= plain.len());
 
-    // Post-process: build inline code_panels from spans that carry a
-    // background_color (set by the inline-code handler below).  Doing this
-    // as a post-processing step avoids threading a `&mut Vec<CodePanelSpan>`
-    // through all the recursive process_inline_inner calls.
+    // A highlighted block may have many foreground runs, but is only one
+    // panel. Skip those runs when registering inline code backgrounds.
+    let blocks = code_panels.len();
+    let mut block = 0;
     for span in &spans {
+        while block < blocks && code_panels[block].end_byte <= span.start_byte {
+            block += 1;
+        }
+        if block < blocks && code_panels[block].start_byte <= span.start_byte {
+            continue;
+        }
         if span.attr.background_color.is_some() && span.attr.monospace {
             code_panels.push(CodePanelSpan {
                 start_byte: span.start_byte,
@@ -2084,62 +1897,40 @@ fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
 /// - `bullet` — the prefix string to emit (`"• "` for unordered; `"N. "` or
 ///   `"N) "` for ordered, preserving the original ordinal number),
 /// - `item_text` — the item body text after the list marker.
-fn parse_list_item(line: &str) -> Option<(usize, String, &str)> {
-    // Count leading spaces.
-    let trimmed_start = line.len() - line.trim_start().len();
+fn parse_list_item(line: &str) -> Option<(usize, &str, &str)> {
     let rest = line.trim_start();
-
-    // Unordered: starts with `- `, `* `, or `+ `.
-    // `&rest[2..]` is safe even when `rest.len() == 2` (returns "").
+    let indent = line.len() - rest.len();
     if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
-        return Some((trimmed_start, "• ".to_string(), &rest[2..]));
+        return Some((indent, "• ", &rest[2..]));
     }
-
-    // Ordered: starts with digits followed by `.` or `)` and a space.
-    // Preserve the ordinal and punctuation so "1. first" renders as "1. first",
-    // not "• first".
-    let mut digit_count = 0;
-    for ch in rest.chars() {
-        if ch.is_ascii_digit() {
-            digit_count += 1;
-        } else {
-            break;
-        }
+    // Copy the original ordinal and separator directly from the source.
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let after = &rest[digits..];
+    if (1..=9).contains(&digits) && (after.starts_with(". ") || after.starts_with(") ")) {
+        let (prefix, body) = rest.split_at(digits + 2);
+        return Some((indent, prefix, body));
     }
-    if digit_count > 0 && digit_count <= 9 {
-        let after_digits = &rest[digit_count..];
-        if let Some(item_text) = after_digits.strip_prefix(". ") {
-            // "1. item" → bullet "1. "
-            let bullet = format!("{}. ", &rest[..digit_count]);
-            return Some((trimmed_start, bullet, item_text));
-        }
-        if let Some(item_text) = after_digits.strip_prefix(") ") {
-            // "1) item" → bullet "1) "
-            let bullet = format!("{}) ", &rest[..digit_count]);
-            return Some((trimmed_start, bullet, item_text));
-        }
-    }
-
     None
 }
 
-/// Detect a fenced code block opening line (```` ``` ```` or `~~~`).
-/// Returns `(fence_char, fence_len)` or `None`.
+fn quote_body(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let body = trimmed.strip_prefix('>')?;
+    Some(body.strip_prefix(' ').unwrap_or(body))
+}
+
+/// Fence markers are ASCII, so their character count also indexes the info string.
 fn detect_fence_open(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("```") {
-        let count = trimmed.chars().take_while(|&c| c == '`').count();
-        if count >= 3 {
-            return Some(('`', count));
-        }
+    let marker = trimmed.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
     }
-    if trimmed.starts_with("~~~") {
-        let count = trimmed.chars().take_while(|&c| c == '~').count();
-        if count >= 3 {
-            return Some(('~', count));
-        }
-    }
-    None
+    let len = trimmed.chars().take_while(|&c| c == marker).count();
+    (len >= 3).then_some((marker, len))
 }
 
 /// Return `true` if `line` is a closing fence for a block opened with `(fence_char, fence_len)`.
@@ -2812,11 +2603,6 @@ mod tests {
         let cases: &[(&str, &str, &[&str])] = &[
             ("table", "| A | B |\n|---|---|\n| 1 | 2 |", &["|", "A"]),
             ("raw html", "<strong>bold</strong>", &["<"]),
-            (
-                "blockquote",
-                "> This is a blockquote",
-                &[">", "This is a blockquote"],
-            ),
             ("strikethrough", "~~crossed out~~", &["crossed out", "~~"]),
             ("task list", "- [ ] todo item", &["todo item"]),
         ];

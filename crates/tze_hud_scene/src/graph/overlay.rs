@@ -389,6 +389,9 @@ pub struct RuntimeOverlayState {
     /// Ephemeral: skipped during serialization.
     #[serde(skip, default)]
     pub portal_surfaces: HashMap<SceneId, PortalSurface>,
+    /// Other conversations retain their leases and drafts behind the selected tab.
+    #[serde(skip, default)]
+    pub parked_portals: HashSet<SceneId>,
     /// Runtime-synced portal owner namespace (`PortalKey.agent`) per tile.
     ///
     /// Used when `PortalSurface.identity.session_id` falls back to

@@ -245,6 +245,8 @@ struct PausedLiveness {
 #[derive(Clone, Debug)]
 pub struct Portal {
     incarnation: u64,
+    /// Stable tab caption. Ownership and reply routing use PortalKey exclusively.
+    pub project: String,
     pub display_name: String,
     pub status: PortalStatus,
     pub transcript: VecDeque<Unit>,
@@ -277,9 +279,10 @@ pub struct Portal {
 }
 
 impl Portal {
-    fn new(display_name: String, now_us: u64) -> Self {
+    fn new(display_name: String, project: String, now_us: u64) -> Self {
         Self {
             incarnation: 0,
+            project,
             display_name,
             status: PortalStatus::Attached,
             transcript: VecDeque::new(),
@@ -310,7 +313,7 @@ impl Portal {
     }
 
     fn tombstone() -> Self {
-        let mut portal = Self::new(String::new(), 0);
+        let mut portal = Self::new(String::new(), String::new(), 0);
         portal.status = PortalStatus::Detached;
         portal.reclaimed_by_runtime = true;
         portal.dirty = false;
@@ -624,8 +627,23 @@ impl PortalHub {
         ttl_ms: Option<u64>,
         now_us: u64,
     ) -> Result<PublishOutcome, PortalError> {
+        self.publish_in_project(key, &key.id, p, ttl_ms, now_us)
+    }
+
+    /// Capture the project once per attachment. Later topic edits and session
+    /// relabeling must not move a conversation into another project.
+    pub fn publish_in_project(
+        &mut self,
+        key: &PortalKey,
+        project: &str,
+        p: Publish,
+        ttl_ms: Option<u64>,
+        now_us: u64,
+    ) -> Result<PublishOutcome, PortalError> {
         let name_ok = |s: &str| !s.is_empty() && s.len() <= MAX_NAME_BYTES;
         if !name_ok(&key.id)
+            || !name_ok(project.trim())
+            || project.chars().any(char::is_control)
             || !p.display_name.as_deref().is_none_or(name_ok)
             || !p.key.as_deref().is_none_or(name_ok)
         {
@@ -645,7 +663,7 @@ impl PortalHub {
                 .next_incarnation
                 .checked_add(1)
                 .ok_or(PortalError::InvalidArgument)?;
-            let mut portal = Portal::new(key.id.clone(), now_us);
+            let mut portal = Portal::new(key.id.clone(), project.trim().to_owned(), now_us);
             portal.incarnation = self.next_incarnation;
             self.portals.insert(key.clone(), portal);
         }

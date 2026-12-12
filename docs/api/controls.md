@@ -140,12 +140,26 @@ a URL digit uses the same two-second per-action limit, leaves the card visible,
 and finishes the keyboard visit. A replaced or expired card cannot redirect a
 held key to a different card or the composer.
 
+**Conversation drawer.** Drag the centered grip above the tabs to move the
+drawer. Pick a project tab to resume its draft. The chevron advances to the
+next conversation. With the portal focused, Alt+I returns to the composer,
+Ctrl+K or Ctrl+PageDown cycles forward, and Ctrl+Shift+K or Ctrl+PageUp
+cycles back. Enter sends and Shift+Enter inserts a newline. The composer
+sits below the shared chronological transcript. A preview of the previous
+speaker appears when the latest exchange is estimated to overflow.
+
+Use Aa for text size, compact spacing, fill, restore and reset. Resize from
+the lower right to keep the top left fixed. Minus leaves the tab row visible.
+Select a tab to expand it. The hover × hides the drawer until fresh output.
+The unread dot marks a tab with new output. The transcript has its own
+unread count while reading older messages.
+
 Esc unwinds one layer at a time: it leaves nested card/control focus, clears an
 OUTPUT selection or link/Copy focus, or collapses a composer selection before
 the outer Esc leaves the HUD. Esc never changes a composer draft: the text is
 kept and returns when that composer is focused again. Each composer keeps its
 own unsent draft, shown as text without a caret while unfocused, until it is
-sent or its portal is cleared, reclaimed or dismissed. In settings it cancels an edit/section or clears search
+sent or its portal is cleared or reclaimed. In settings it cancels an edit/section or clears search
 before closing. An answer-chord visit entered from another app uses Esc to
 leave without answering. Key repeats, text and matching releases from a card
 activation stay local; native focus returns after the activation key releases.

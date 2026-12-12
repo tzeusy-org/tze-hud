@@ -126,7 +126,7 @@ This does not cover the 60-second mixed-content idle scenario.
 | Awaiting owner | Firewall blocked state, warning, UAC and loopback (#1830 is installed). Fresh-home pairing and isolated dev run need separate permission. Coordinate autostart, restart, Explorer recovery, Quit and updates with lifecycle work. | hud-lgb6c.3, hud-1dnk5.3, hud-1dnk5.4, hud-ljhku.12 |
 | Awaiting natural occurrence | Screen off without lock, dim, sleep with and without sign-in, RDP with monitor off, lock and user switch with a waiting question. Explicit TTLs differ from the [answer window](api/publish.md). Check focus and recovery within one second after wake. | hud-rf026.1, hud-ljhku.12, hud-1pt5h.3 |
 | Awaiting natural occurrence | Real 4–12 main sessions, attribution, interruptions, resource log and explicit daily verdict. HUD-day timings require hud-ywji8.1–.4 first. Keep simulated controls separate. | hud-b5zr9 |
-| Deferred | Portal redesign, reconciliation and remaining portal-specific visual work including kept draft and Esc. | hud-h51u7.8.5, hud-lirh2.13, hud-ohgc9.4 |
+| Owner check pending | Native conversation drawer, draft recovery, drag opacity and mixed-DPI sizing. | hud-h51u7.8.5, hud-lirh2.13, hud-ohgc9.4 |
 | Remaining untested | TodoWrite progress (#1851) and direct row instructions (#1853) passed automated checks and require a later running build for owner observation. | hud-ywji8.20, hud-ywji8.23 |
 | Remaining untested | Full mixed-content idle scenario, paced and burst publish-to-present percentiles after instrumentation. MCP receipt latency cannot establish presentation. | hud-ywji8.6, hud-w2t3x, hud-ddm2g |
 

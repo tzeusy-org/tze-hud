@@ -292,7 +292,7 @@ impl Compositor {
     /// owner hid (`SceneGraph::tile_shown`). Degradation never hides tiles.
     pub(super) fn policy_visible_tiles<'a>(&self, scene: &'a SceneGraph) -> Vec<&'a Tile> {
         let mut tiles = scene.visible_tiles();
-        if scene.owner_hidden().any() {
+        if scene.owner_hidden().any() || !scene.overlay.parked_portals.is_empty() {
             tiles.retain(|t| scene.tile_shown(t));
         }
         tiles
@@ -605,7 +605,7 @@ impl Compositor {
         };
 
         let tokens = resolve_composer_overlay_tokens(&self.token_map);
-        let font_size_px = self.scaled_portal_font(tokens.font_size_px, tile.id, scene);
+        let font_size_px = self.composer_font(tokens.font_size_px, tile.id, scene);
         let line_height_multiplier =
             crate::markdown::MarkdownTokens::default().line_height_multiplier;
         let layout = self.composer_layout;
@@ -714,7 +714,7 @@ impl Compositor {
             return;
         };
         let tokens = resolve_composer_overlay_tokens(&self.token_map);
-        let font_size_px = self.scaled_portal_font(tokens.font_size_px, tile.id, scene);
+        let font_size_px = self.composer_font(tokens.font_size_px, tile.id, scene);
         let line_height_multiplier =
             crate::markdown::MarkdownTokens::default().line_height_multiplier;
         let layout = self.composer_layout;
@@ -1210,7 +1210,7 @@ impl Compositor {
             // `collect_composer_text_item`, which anchors the draft to the same box.
             let line_height_multiplier =
                 crate::markdown::MarkdownTokens::default().line_height_multiplier;
-            let font_size_px = self.scaled_portal_font(tokens.font_size_px, tile.id, scene);
+            let font_size_px = self.composer_font(tokens.font_size_px, tile.id, scene);
             let input_box = Self::composer_input_box(
                 region,
                 font_size_px,
@@ -1253,6 +1253,24 @@ impl Compositor {
         }
     }
 
+    // Native drawer hints carry the viewer's locally adjusted font and the
+    // bottom edge of the editable area. Raw tiles have no such contract.
+    fn composer_hint(scene: &SceneGraph, tile_id: SceneId) -> Option<&TextMarkdownNode> {
+        let root = scene.tiles.get(&tile_id)?.root_node?;
+        scene.nodes.get(&root)?.children.iter().find_map(|&id| {
+            let NodeData::TextMarkdown(hint) = &scene.nodes.get(&id)?.data else {
+                return None;
+            };
+            (scene.portal_document_kind(tile_id, id) == Some(PortalPartKind::Composer))
+                .then_some(hint)
+        })
+    }
+
+    fn composer_font(&self, fallback: f32, tile_id: SceneId, scene: &SceneGraph) -> f32 {
+        let base = Self::composer_hint(scene, tile_id).map_or(fallback, |hint| hint.font_size_px);
+        self.scaled_portal_font(base, tile_id, scene)
+    }
+
     /// Return display-space bounds for the focused composer HitRegion inside a
     /// tile, clamped to the tile bounds.
     ///
@@ -1266,7 +1284,15 @@ impl Compositor {
         let left = local.x.clamp(0.0, tile.bounds.width);
         let top = local.y.clamp(0.0, tile.bounds.height);
         let right = (local.x + local.width).clamp(0.0, tile.bounds.width);
-        let bottom = (local.y + local.height).clamp(0.0, tile.bounds.height);
+        // The native composer includes a fixed hint/feedback row beneath
+        // the draft. Keep the pointer target whole, but stop all draft paint,
+        // caret tracking and wrap measurements at the same row boundary.
+        let mut bottom = (local.y + local.height).min(tile.bounds.height);
+        if scene.overlay.tile_composer_nodes.get(&tile.id) == Some(&target)
+            && let Some(hint) = Self::composer_hint(scene, tile.id)
+        {
+            bottom = bottom.min(hint.bounds.y);
+        }
         if right <= left || bottom <= top {
             return None;
         }
@@ -1415,7 +1441,7 @@ impl Compositor {
         };
 
         let tokens = resolve_composer_overlay_tokens(&self.token_map);
-        let font_size_px = self.scaled_portal_font(tokens.font_size_px, tile_id, scene);
+        let font_size_px = self.composer_font(tokens.font_size_px, tile_id, scene);
         let max_lines = tokens.max_lines.max(1);
         // Token-driven composer content inset; the caret-follow window
         // and keep-visible margin below key off the same value the draft render
@@ -1590,7 +1616,7 @@ impl Compositor {
     ) -> Option<crate::text::TextItem> {
         self.text_rasterizer.as_ref()?;
         let region = Self::composer_region_bounds(tile, scene, cs.node_id)?;
-        let font_size_px = self.scaled_portal_font(tokens.font_size_px, tile.id, scene);
+        let font_size_px = self.composer_font(tokens.font_size_px, tile.id, scene);
         // The full HitRegion spans the whole portal (click-anywhere-to-focus,
         // ); confine the rendered draft to the input box at its bottom
         // edge so it does not stretch across the portal. The box grows

@@ -1,0 +1,1688 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>HUD conversations · Interactive prototype</title>
+  <style>
+    @font-face {
+      font-family: Plex;
+      src: url(../../crates/tze_hud_compositor/fonts/ibm-plex/IBMPlexSans-Regular.ttf);
+    }
+    @font-face {
+      font-family: Plex;
+      font-weight: 600;
+      src: url(../../crates/tze_hud_compositor/fonts/ibm-plex/IBMPlexSans-SemiBold.ttf);
+    }
+    :root {
+      color-scheme: dark;
+      --ink: #e8ebf0;
+      --dim: #a9b1be;
+      --accent: #8ab4ff;
+      --line: #343b47;
+      --base: #161a20;
+      --raised: #222833;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #0f1216;
+      color: var(--ink);
+      font:
+        16px/1.5 Plex,
+        "Segoe UI",
+        sans-serif;
+      height: 100dvh;
+      display: grid;
+      place-items: center;
+    }
+    main {
+      background: var(--base);
+      container-type: inline-size;
+      width: min(var(--width, 820px), 100vw);
+      height: min(var(--height, min(860px, 100dvh - 32px)), 100dvh);
+      font-size: var(--type, 16px);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+    }
+    button,
+    textarea {
+      color: inherit;
+      font: inherit;
+      border: none;
+      background: none;
+    }
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 14px;
+      min-height: 36px;
+    }
+    button:hover {
+      background: #2a313d;
+      color: white;
+    }
+    button:focus-visible,
+    #log:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+    svg {
+      height: 20px;
+      width: 20px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      stroke-linejoin: round;
+      stroke-linecap: round;
+      flex: none;
+    }
+    .row,
+    summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    header {
+      background: #1b2028;
+      border-bottom: 1px solid var(--line);
+      flex: none;
+    }
+    .drawer {
+      display: flex;
+      align-items: center;
+      padding: 0 6px;
+      gap: 4px;
+    }
+    #tabs {
+      display: flex;
+      flex: 1;
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: thin;
+      scrollbar-color: #5a6475 transparent;
+      overscroll-behavior-x: contain;
+      scroll-snap-type: x mandatory;
+    }
+    #tabs button {
+      display: grid;
+      gap: 0;
+      justify-content: stretch;
+      text-align: left;
+      flex: 1 0 25%;
+      scroll-snap-align: start;
+      min-width: 0;
+      padding: 4px 10px 6px;
+      border-radius: 6px 6px 0 0;
+      color: var(--dim);
+    }
+    #tabs button[aria-selected="true"] {
+      background: var(--raised);
+      box-shadow: inset 0 -2px var(--accent);
+      color: var(--ink);
+    }
+    #tabs button {
+      grid-template-columns: minmax(0, 1fr) auto;
+      column-gap: 6px;
+    }
+    #tabs .topic {
+      grid-column: 1/-1;
+    }
+    #tabs span,
+    #tabs small {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #tabs small {
+      font-size: 12px;
+      font-weight: 400;
+    }
+    #tabs .unread small,
+    .agent {
+      color: var(--accent);
+    }
+    #tabs .unread .project::before {
+      content: "";
+      background: var(--accent);
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 6px;
+    }
+    .header-actions button {
+      padding: 6px;
+      min-width: 32px;
+    }
+    .header-actions #hide:hover {
+      background: #5c1a17;
+    }
+    .folded #tabs .model {
+      display: none;
+    }
+    .folded #tabs button {
+      display: flex;
+      justify-content: flex-start;
+    }
+    .folded #tabs .project {
+      flex-shrink: 0;
+      max-width: 60%;
+    }
+    #panel {
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+    }
+    .folded #panel {
+      display: none;
+    }
+    main:not(.folded) .header-actions {
+      border-left: 1px solid var(--line);
+      padding-left: 4px;
+    }
+    .sr {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    main.placed:not(.full) {
+      position: fixed;
+      left: var(--left);
+      top: var(--top);
+    }
+    main:not(.full) #move {
+      cursor: grab;
+      user-select: none;
+      touch-action: none;
+    }
+    main:not(.full) #move:active {
+      cursor: grabbing;
+    }
+    #move {
+      display: grid;
+      place-items: center;
+      height: 20px;
+      color: var(--dim);
+      border-radius: 6px;
+    }
+    #move:focus-visible {
+      outline: 2px solid var(--accent);
+    }
+    #move:hover {
+      color: var(--accent);
+    }
+    .full #move {
+      display: none;
+    }
+    #move svg {
+      width: 28px;
+      height: 12px;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: inherit;
+    }
+
+    small,
+    time,
+    .tools,
+    #meta {
+      font-size: 13px;
+      color: var(--dim);
+    }
+
+    #log {
+      overflow: auto;
+      min-height: 0;
+      flex: 1;
+      scrollbar-width: thin;
+      scrollbar-color: #5a6475 transparent;
+      overflow-anchor: none;
+    }
+    #messages,
+    footer {
+      width: 100%;
+      margin: auto;
+      padding: 16px;
+    }
+    article {
+      overflow-wrap: anywhere;
+    }
+    article + article {
+      margin-top: 20px;
+    }
+    p,
+    .body {
+      margin: 6px 0 0;
+      white-space: pre-wrap;
+    }
+    .mine {
+      display: flex;
+      align-items: end;
+      flex-direction: column;
+    }
+    .mine .body {
+      background: #1e3a66;
+      color: #d6e3ff;
+      border-radius: 16px 16px 4px 16px;
+      padding: 10px 16px;
+      max-width: 88%;
+      margin: 0;
+    }
+    .mine small {
+      margin: 4px 4px 0;
+    }
+    .agent {
+      font-weight: 600;
+    }
+    .agent time {
+      font-weight: 400;
+    }
+    .tools {
+      display: flex;
+      gap: 4px;
+      margin: 4px 0 -6px -8px;
+    }
+    .tools button {
+      font-size: 13px;
+      font-weight: 400;
+      padding: 4px 8px;
+    }
+    .tools svg {
+      width: 16px;
+    }
+    footer {
+      padding-top: 8px;
+      padding-bottom: 12px;
+      position: relative;
+    }
+    form {
+      background: var(--raised);
+      border: 1px solid #788497;
+      border-radius: 16px;
+      padding: 12px 12px 10px 16px;
+    }
+    form:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    textarea {
+      width: 100%;
+      resize: none;
+      display: block;
+      outline: none;
+      padding: 0;
+      max-height: min(21dvh, 160px, var(--draft-limit, 160px));
+      min-height: 32px;
+    }
+    textarea::placeholder {
+      color: var(--dim);
+    }
+    #send {
+      margin-left: auto;
+      background: var(--accent);
+      color: #0b1b36;
+      padding: 6px 16px;
+    }
+    #send:disabled {
+      color: #bac4d3;
+      background: #343e4d;
+      cursor: default;
+    }
+    #send:enabled:hover {
+      background: #b6d0ff;
+    }
+    #meta {
+      text-align: center;
+      margin-top: 8px;
+    }
+    #latest {
+      font-size: 13px;
+      padding: 4px 8px;
+      background: #d6e3ff;
+      color: #0b1b36;
+      white-space: nowrap;
+    }
+    #latest:not([hidden]) + small {
+      display: none;
+    }
+    #notice {
+      color: #f2c14e;
+    }
+    dialog {
+      background: #1b2028;
+      color: var(--ink);
+      border: 1px solid #5a6475;
+      border-radius: 16px;
+      width: min(420px, 94vw);
+      padding: 12px;
+    }
+    dialog::backdrop {
+      background: #0f1216b8;
+    }
+    dialog .row {
+      justify-content: space-between;
+      padding: 0 4px 8px 12px;
+    }
+    #list button {
+      overflow-wrap: anywhere;
+      width: 100%;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      padding: 12px;
+      text-align: left;
+      gap: 2px;
+    }
+    #list small {
+      width: 100%;
+      font-weight: 400;
+    }
+    [aria-current="true"] {
+      background: #1e3a66;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    main.folded {
+      height: auto;
+      align-self: end;
+      margin-bottom: 8px;
+    }
+
+    @media (max-width: 650px), (max-height: 560px) {
+      main {
+        height: 100dvh;
+        border-radius: 0;
+        border: 0;
+      }
+
+      #messages,
+      footer {
+        padding: 10px;
+      }
+      .mine .body {
+        max-width: 95%;
+      }
+
+      #meta {
+        font-size: 12px;
+      }
+    }
+
+    .body {
+      min-width: 0;
+    }
+    .body > * + * {
+      margin-top: 10px;
+    }
+    blockquote {
+      margin: 0;
+      padding: 2px 12px;
+      border-left: 3px solid var(--accent);
+      color: inherit;
+      background: #0f12164d;
+    }
+    code {
+      font:
+        0.9em/1.5 "Cascadia Mono",
+        monospace;
+      background: #0f1216;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    figure {
+      margin: 0;
+      background: #0f1216;
+      border-radius: 8px;
+      overflow: hidden;
+      max-width: 100%;
+      color: var(--ink);
+    }
+    figcaption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--dim);
+      font-size: 13px;
+      padding: 0 6px 0 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    pre {
+      margin: 0;
+      overflow: auto;
+      padding: 12px 14px;
+      tab-size: 4;
+    }
+    pre code {
+      padding: 0;
+      background: none;
+    }
+    #context {
+      background: var(--raised);
+      flex: none;
+    }
+    #context button {
+      display: flex;
+      width: 100%;
+      border-radius: 0;
+      border-bottom: 1px solid var(--line);
+      padding: 6px 16px;
+      gap: 12px;
+    }
+    #context span {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: left;
+      font-weight: 400;
+    }
+    #context strong {
+      color: var(--accent);
+    }
+    #detail {
+      width: min(740px, 94vw);
+      max-height: 75dvh;
+      overflow-wrap: anywhere;
+      padding: 16px;
+    }
+    #detail .row {
+      padding-left: 0;
+    }
+    #detail .body {
+      margin: 0;
+    }
+    @media (max-height: 450px) {
+      #context button {
+        min-height: 28px;
+        padding: 2px 10px;
+      }
+      #meta {
+        display: none;
+      }
+      textarea {
+        max-height: 15dvh;
+      }
+    }
+
+    main.full:not(.folded) {
+      width: 100vw;
+      height: 100dvh;
+      border-radius: 0;
+    }
+
+    #grip {
+      position: absolute;
+      bottom: 0;
+      right: 0;
+      width: 26px;
+      height: 26px;
+      cursor: nwse-resize;
+      touch-action: none;
+      color: var(--dim);
+    }
+    #grip:hover {
+      color: var(--accent);
+    }
+    .folded :is(#grip, #appearance),
+    .full #grip {
+      display: none;
+    }
+    #appearance {
+      font-size: 16px;
+      flex: none;
+    }
+    #settings {
+      width: min(350px, 94vw);
+      font-size: 16px;
+      padding: 16px;
+    }
+    #settings::backdrop {
+      background: #0f121624;
+    }
+    @media (min-width: 740px) {
+      #settings {
+        margin: min(10dvh, 96px) 16px auto auto;
+        max-height: 85dvh;
+      }
+    }
+    #settings .row {
+      padding: 0;
+    }
+    #settings label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    #settings input {
+      accent-color: var(--accent);
+    }
+    #settings input[type="range"] {
+      width: 100%;
+      margin: 4px 0;
+    }
+    #settings input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+    }
+    #settings .actions {
+      margin-top: 16px;
+      display: flex;
+      justify-content: space-between;
+    }
+    #settings output {
+      color: var(--accent);
+    }
+    #done {
+      color: var(--accent);
+    }
+    .compact :is(.body, textarea, code) {
+      line-height: 1.32;
+    }
+    .compact article + article {
+      margin-top: 8px;
+    }
+    .compact .body > * + * {
+      margin-top: 6px;
+    }
+    .compact .mine .body,
+    .compact pre {
+      padding: 6px 12px;
+    }
+    .compact .tools {
+      margin-top: 0;
+    }
+    .compact #tabs button {
+      padding-block: 2px 4px;
+    }
+    .compact #messages,
+    .compact footer {
+      padding-block: 8px;
+    }
+    .compact form {
+      padding-block: 6px;
+    }
+    .compact .tools button {
+      min-height: 28px;
+    }
+    @container (max-width:710px) {
+      #tabs button {
+        flex-basis: calc(100% / 3);
+      }
+    }
+    @container (max-width:560px) {
+      .drawer {
+        padding-inline: 2px;
+        gap: 0;
+      }
+      #tabs button {
+        flex-basis: 50%;
+        padding-inline: 7px;
+      }
+      .header-actions button {
+        padding-inline: 5px;
+      }
+      #messages,
+      footer {
+        padding: 10px;
+      }
+
+      #meta {
+        margin-inline: 14px;
+      }
+    }
+    @media (max-width: 650px), (max-height: 560px) {
+      main:not(.folded) {
+        height: min(var(--height, 100dvh), 100dvh);
+      }
+      main.full:not(.folded) {
+        height: 100dvh;
+      }
+    }
+    @container (max-width:410px) {
+      #tabs button {
+        flex-basis: 100%;
+      }
+    }
+    .keyword {
+      color: var(--accent);
+    }
+    .literal {
+      color: #f2c14e;
+    }
+    .string {
+      color: #7bd88f;
+    }
+    .comment {
+      color: var(--dim);
+      font-style: italic;
+    }
+    .function {
+      color: #8bd4eb;
+    }
+    figcaption {
+      overflow-wrap: anywhere;
+    }
+    figcaption button {
+      flex: none;
+    }
+  </style>
+  <main>
+    <header>
+      <h1 class="sr">Conversations</h1>
+      <div
+        id="move"
+        role="group"
+        aria-label="Move portal with arrow keys"
+        tabindex="0"
+        title="Drag to move or use arrow keys"
+      >
+        <svg viewBox="0 0 28 12" aria-hidden="true">
+          <path d="M2 4h24M2 8h24" />
+        </svg>
+      </div>
+      <div class="drawer">
+        <div id="tabs" role="tablist" aria-label="Conversations"></div>
+        <div class="header-actions">
+          <button
+            id="switch"
+            aria-label="All conversations"
+            aria-haspopup="dialog"
+            title="All conversations (Ctrl+K)"
+          ></button>
+          <button
+            id="appearance"
+            title="Text and size"
+            aria-label="Text and size"
+            aria-haspopup="dialog"
+          >
+            Aa
+          </button>
+          <button id="fold"></button>
+          <button
+            id="hide"
+            aria-label="Close until next message"
+            title="Close until next message · Alt+N simulates a message"
+          ></button>
+        </div>
+      </div>
+    </header>
+    <div id="panel" role="tabpanel">
+      <aside id="context" aria-label="Latest messages" hidden></aside>
+      <div
+        id="log"
+        tabindex="0"
+        aria-label="Conversation history"
+        role="region"
+      >
+        <div id="messages"></div>
+      </div>
+      <footer>
+        <div id="notice" role="status"></div>
+        <form>
+          <textarea
+            rows="1"
+            id="draft"
+            aria-label="Message"
+            aria-keyshortcuts="Alt+I"
+            title="Focus reply (Alt+I)"
+          ></textarea>
+          <div class="row">
+            <button id="latest" type="button" hidden>Jump to latest ↓</button
+            ><small>Shift + Enter for a new line</small
+            ><button id="send" type="submit">Send</button>
+          </div>
+        </form>
+        <div id="meta">
+          Simulated replies · Alt+I to reply · Alt+N for a new message
+        </div>
+      </footer>
+    </div>
+    <dialog aria-labelledby="heading">
+      <div class="row">
+        <strong id="heading">Conversations</strong
+        ><button id="close" aria-label="Close"></button>
+      </div>
+      <div id="list"></div>
+    </dialog>
+    <dialog id="detail" aria-labelledby="author">
+      <div class="row">
+        <strong id="author"></strong
+        ><button id="dismiss" aria-label="Close message"></button>
+      </div>
+      <div class="body"></div>
+    </dialog>
+    <svg id="grip" aria-hidden="true" viewBox="0 0 26 26">
+      <title>Drag to resize</title>
+      <path d="M6 20 20 6M12 20 20 12M18 20 20 18" />
+    </svg>
+    <dialog id="settings" aria-labelledby="settingsTitle">
+      <div class="row">
+        <strong id="settingsTitle">Text and size</strong
+        ><button id="done">Done</button>
+      </div>
+      <label for="type"
+        >Text size <output id="typeValue" for="type"></output
+      ></label>
+      <input type="range" min="13" max="22" id="type" />
+      <label>Compact spacing <input type="checkbox" id="compact" /></label>
+      <label for="width"
+        >Width <output id="widthValue" for="width"></output
+      ></label>
+      <input type="range" id="width" />
+      <label for="height"
+        >Height <output id="heightValue" for="height"></output
+      ></label>
+      <input type="range" id="height" />
+      <div class="actions">
+        <button id="reset">Reset</button><button id="fit">Fill window</button>
+      </div>
+    </dialog>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      main = document.querySelector("main"),
+      dialog = document.querySelector("dialog"),
+      log = $("log"),
+      input = $("draft"),
+      send = $("send");
+    const paths = {
+      chat: "M21 14a4 4 0 0 1-4 4H9l-6 4V6a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z M8 8h8 M8 12h5",
+      down: "M6 9l6 6 6-6",
+      minus: "M5 12h14",
+      up: "M12 20V4m-7 7 7-7 7 7",
+      copy: "M9 9h12v12H9z M15 6V3H3v12h3",
+      quote: "M4 6h6v7l-4 5M4 6v7h6 M14 6h6v7l-4 5M14 6v7h6",
+      close: "M6 6l12 12M6 18 18 6",
+    };
+    const icon = (name) =>
+      '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="' +
+      paths[name] +
+      '"/></svg>';
+    const sessions = [
+      {
+        project: "tze-hud",
+        title: "Portal layout",
+        agent: "Codex",
+        history: [
+          [
+            1,
+            "Can we make the portal easier to read while I’m coding?",
+            "14:20",
+          ],
+          [
+            0,
+            "I’d keep the conversation in one column. Your messages sit on the right, with my replies directly below them. The reply box stays put as the thread grows.",
+            "14:21",
+          ],
+          [1, "Why does this Python function return None?", "14:22"],
+          [
+            0,
+            'The condition is **always false**, so Python *implicitly* returns `None`.\n\n```python\ndef test_fn() -> None:\n    if False:\n        return "hello world"\n```\n\n> Remove the condition and change the return annotation to `str` to return the greeting.',
+            "14:22",
+          ],
+        ],
+      },
+      {
+        project: "tze-hud",
+        title: "Windows build",
+        agent: "Claude",
+        history: [
+          [1, "Where did the build slow down?", "14:05"],
+          [
+            0,
+            "Most of the time went into linking. Want the breakdown by step?",
+            "14:12",
+          ],
+        ],
+      },
+      {
+        project: "syzygy",
+        title: "Release notes",
+        agent: "Codex",
+        history: [],
+      },
+      {
+        project: "butlers",
+        title: "Test coverage",
+        agent: "Claude",
+        history: [
+          [
+            0,
+            "The connection dropped during the last run. Your draft is still here.",
+            "14:17",
+          ],
+        ],
+      },
+    ].map(createSession);
+    function createSession({ project, title, agent, history }, i) {
+      if (typeof project !== "string" || !project.trim())
+        throw new TypeError("A conversation requires a project");
+      return {
+        project: project.trim(),
+        title,
+        agent,
+        history,
+        draft: i === 3 ? "Which tests are left?" : "",
+        unread: i === 1,
+        offline: i === 3,
+        follow: true,
+        top: 0,
+      };
+    }
+    let current = sessions[0];
+    const now = () => new Date().toTimeString().slice(0, 5);
+    function node(tag, text, cls) {
+      const n = document.createElement(tag);
+      n.textContent = text;
+      if (cls) n.className = cls;
+      return n;
+    }
+    $("switch").innerHTML = icon("down");
+    $("hide").innerHTML = icon("close");
+    for (const [i, t] of sessions.entries()) {
+      const tab = node("button", "");
+      tab.id = "tab-" + i;
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-controls", "panel");
+      tab.title = [t.project, t.title, t.agent].join(" · ");
+      tab.append(
+        node("span", t.project, "project"),
+        node("small", t.agent, "model"),
+        node("small", t.title, "topic"),
+      );
+      tab.onclick = () => openThread(t);
+      tab.onkeydown = (e) => {
+        const last = sessions.length - 1;
+        const target = {
+          ArrowLeft: i === 0 ? last : i - 1,
+          ArrowRight: i === last ? 0 : i + 1,
+          Home: 0,
+          End: last,
+        }[e.key];
+        if (target === undefined) return;
+        e.preventDefault();
+        openThread(sessions[target], false);
+        sessions[target].tab.focus({ preventScroll: true });
+      };
+      t.tab = tab;
+      $("tabs").append(tab);
+    }
+    function revealTab() {
+      if (!main.hidden)
+        current.tab.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
+    new ResizeObserver(revealTab).observe($("tabs"));
+    function header() {
+      for (const t of sessions) {
+        const active = t === current;
+        t.tab.setAttribute("aria-selected", String(active));
+        t.tab.tabIndex = active ? 0 : -1;
+        t.tab.classList.toggle("unread", t.unread);
+        const state = t.unread
+          ? "Unread"
+          : t.busy
+            ? "Replying…"
+            : t.offline
+              ? "Offline"
+              : "";
+        t.tab.lastChild.textContent =
+          (state && !t.unread ? state + " · " : "") + t.title;
+        t.tab.title = [t.project, t.title, t.agent, state]
+          .filter(Boolean)
+          .join(" · ");
+        if (t.unread) t.tab.lastChild.append(node("span", " Unread", "sr"));
+      }
+      $("panel").setAttribute("aria-labelledby", current.tab.id);
+      const folded = main.classList.contains("folded");
+      $("fold").innerHTML = folded ? "Resume" : icon("minus");
+      $("fold").setAttribute(
+        "aria-label",
+        folded ? "Resume" : "Minimize conversations",
+      );
+      $("fold").title = $("fold").ariaLabel;
+    }
+
+    // A deliberately small Markdown subset. Never interpret message HTML.
+    function inline(parent, text, depth = 0) {
+      if (depth > 2) {
+        parent.append(text);
+        return;
+      }
+      const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+      let from = 0;
+      for (const m of text.matchAll(pattern)) {
+        parent.append(text.slice(from, m.index));
+        if (m[1]) parent.append(node("code", m[1]));
+        else {
+          const part = node(m[2] ? "strong" : "em", "");
+          inline(part, m[2] || m[3], depth + 1);
+          parent.append(part);
+        }
+        from = m.index + m[0].length;
+      }
+      parent.append(text.slice(from));
+    }
+
+    // Lightweight, local lexical highlighting for the prototype. Preserve the
+    // source exactly, including whitespace. No HTML or automatic language guesses.
+    const languages = new Map();
+    function grammar(names, words, comment, literals = "true false null") {
+      const spec = {
+        keywords: new Set(words.split(" ")),
+        comment,
+        literals: new Set(literals.split(" ")),
+      };
+      for (const name of names.split(" ")) languages.set(name, spec);
+    }
+    grammar(
+      "python py",
+      "and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield",
+      "#",
+      "True False None",
+    );
+    grammar(
+      "rust rs",
+      "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while",
+      "//",
+      "true false None Some Ok Err",
+    );
+    const js =
+      "async await break case catch class const continue default delete do else export extends finally for from function if import in instanceof let new of return static switch this throw try typeof var void while yield";
+    grammar("javascript js jsx", js, "//", "true false null undefined");
+    grammar(
+      "typescript ts tsx",
+      js +
+        " as declare enum implements interface keyof namespace private public readonly type unknown number string boolean",
+      "//",
+      "true false null undefined",
+    );
+    grammar(
+      "go golang",
+      "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
+      "//",
+      "true false nil",
+    );
+    grammar(
+      "sql",
+      "SELECT DISTINCT FROM WHERE GROUP BY HAVING ORDER ASC DESC LIMIT OFFSET JOIN INNER LEFT OUTER RIGHT ON AS AND OR NOT IN IS LIKE WITH UNION ALL INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE DROP ALTER CASE WHEN THEN ELSE END RETURNING",
+      "--",
+      "TRUE FALSE NULL",
+    );
+    grammar(
+      "bash sh shell zsh",
+      "if then else elif fi case esac do done while for in until function return exit export local readonly",
+      "#",
+    );
+    grammar("json", "", "");
+    grammar("yaml yml toml", "", "#");
+    function highlight(source, info) {
+      const lang = info.trim().toLowerCase().split(/\s+/)[0],
+        spec = languages.get(lang);
+      if (!spec) return node("code", source);
+      const output = node("code", "");
+      const tokens =
+        /\/\/|--|#|\/\*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`|[a-zA-Z_$][\w$]*|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?)\b/g;
+      let start = 0,
+        match;
+      while ((match = tokens.exec(source))) {
+        const raw = match[0],
+          word = lang === "sql" ? raw.toUpperCase() : raw;
+        let kind;
+        if (raw === spec.comment) {
+          const end = source.indexOf("\n", tokens.lastIndex);
+          tokens.lastIndex = end < 0 ? source.length : end;
+          kind = "comment";
+        } else if (raw === "/*" && (spec.comment === "//" || lang === "sql")) {
+          const end = source.indexOf("*/", tokens.lastIndex);
+          tokens.lastIndex = end < 0 ? source.length : end + 2;
+          kind = "comment";
+        } else if (/^['"`]/.test(raw)) kind = "string";
+        else if (spec.keywords.has(word)) kind = "keyword";
+        else if (spec.literals.has(word) || /^\d/.test(raw)) kind = "literal";
+        else if (source[tokens.lastIndex] === "(" && /^\w/.test(raw))
+          kind = "function";
+        if (!kind) continue;
+        output.append(
+          source.slice(start, match.index),
+          node("span", source.slice(match.index, tokens.lastIndex), kind),
+        );
+        start = tokens.lastIndex;
+      }
+      output.append(source.slice(start));
+      return output;
+    }
+    function format(body, text, quoted = false) {
+      body.replaceChildren();
+      const lines = text.split(/\r?\n/);
+      const fence = /^ {0,3}```\s*([^`]*)$/;
+      const quote = /^ {0,3}> ?/;
+      for (let i = 0; i < lines.length;) {
+        const line = lines[i++],
+          start = line.match(fence);
+        if (start) {
+          const source = [];
+          while (i < lines.length && !/^ {0,3}```\s*$/.test(lines[i]))
+            source.push(lines[i++]);
+          i++;
+          const code = source.join("\n");
+          const figure = node("figure", ""),
+            caption = node("figcaption", start[1].trim() || "Code");
+          const copy = node("button", "Copy code");
+          copy.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(code);
+              copy.textContent = "Copied";
+            } catch {
+              copy.textContent = "Select code to copy";
+            }
+            setTimeout(() => (copy.textContent = "Copy code"), 1800);
+          };
+          caption.append(copy);
+          const pre = node("pre", "");
+          pre.append(highlight(code, start[1]));
+          figure.append(caption, pre);
+          body.append(figure);
+        } else if (!quoted && quote.test(line)) {
+          const group = [line.replace(quote, "")];
+          while (i < lines.length && quote.test(lines[i]))
+            group.push(lines[i++].replace(quote, ""));
+          const block = node("blockquote", "");
+          format(block, group.join("\n"), true);
+          body.append(block);
+        } else if (line.trim()) {
+          const group = [line];
+          while (
+            i < lines.length &&
+            lines[i].trim() &&
+            !fence.test(lines[i]) &&
+            (quoted || !quote.test(lines[i]))
+          )
+            group.push(lines[i++]);
+          const part = node("div", "");
+          inline(part, group.join("\n"));
+          body.append(part);
+        }
+      }
+    }
+    $("dismiss").innerHTML = icon("close");
+    $("dismiss").onclick = () => $("detail").close();
+    // Measure against the viewport without previews so the previews cannot
+    // force themselves to remain visible. Keep the reading offset stable.
+    const context = $("context");
+    function updateContext() {
+      if (main.classList.contains("folded")) return;
+      const turns = $("messages").children;
+      const bounds = log.getBoundingClientRect();
+      const available = bounds.height + context.offsetHeight;
+      const visible = [];
+      for (const side of [0, 1]) {
+        const index = current.history.findLastIndex(
+          (m) => m[0] === side && m[1],
+        );
+        if (index < 0) continue;
+        const rect = turns[index]
+          .querySelector(".body")
+          .getBoundingClientRect();
+        const top =
+          rect.top - bounds.top + (current.follow ? context.offsetHeight : 0);
+        visible.push({ index, top, end: top + rect.height });
+      }
+      // A preview for one side may also push the other side off screen.
+      const clipped = (reserved) =>
+        visible
+          .filter(({ top, end }) =>
+            current.follow
+              ? top < reserved - 1 || end > available + 1
+              : top < -1 || end > available - reserved + 1,
+          )
+          .map((m) => m.index);
+      let pinned = clipped(0);
+      if (pinned.length === 1 && visible.length === 2) {
+        const rowHeight = matchMedia("(max-height:450px)").matches ? 28 : 36;
+        pinned = clipped(rowHeight);
+      }
+      pinned.sort((a, b) => a - b);
+      const ids = pinned.join(",");
+      if (context.dataset.ids !== ids) {
+        context.dataset.ids = ids;
+        context.replaceChildren();
+        for (const i of pinned) {
+          const m = current.history[i],
+            who = m[0] ? "You" : current.agent;
+          const b = node("button", "");
+          b.append(node("strong", who), node("span", ""));
+          b.insertAdjacentHTML("beforeend", icon("down"));
+          b.setAttribute("aria-haspopup", "dialog");
+          b.onclick = () => {
+            $("author").textContent = who + " · " + m[2];
+            const detail = $("detail");
+            format(detail.querySelector(".body"), m[1]);
+            detail.showModal();
+            detail.scrollTop = 0;
+          };
+          context.append(b);
+        }
+        context.hidden = !pinned.length;
+        if (current.follow) log.scrollTop = log.scrollHeight;
+      }
+      pinned.forEach((index, j) => {
+        const body = turns[index].querySelector(".body");
+        const preview = (
+          body.querySelector("pre code") && body.firstChild.tagName === "FIGURE"
+            ? body.querySelector("pre code").textContent
+            : body.innerText
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 200);
+        const span = context.children[j].querySelector("span");
+        if (span.textContent !== preview) span.textContent = preview;
+      });
+    }
+    new ResizeObserver(() => {
+      if (current.follow && !main.classList.contains("folded"))
+        log.scrollTop = log.scrollHeight;
+      updateContext();
+    }).observe(log);
+    function turn(message) {
+      const [mine, text, time] = message;
+
+      const a = node("article", "", mine ? "mine" : "");
+      if (!mine) {
+        const name = node("div", current.agent, "row agent");
+        name.append(node("time", time));
+        a.append(name);
+      }
+      const body = node("div", "", "body");
+      format(body, text);
+      a.append(body);
+      if (mine) a.append(node("small", "You · " + time));
+      else {
+        const tools = node("div", "", "tools");
+        for (const action of ["Copy", "Quote"]) {
+          const b = node("button", action);
+          b.insertAdjacentHTML("afterbegin", icon(action.toLowerCase()));
+          b.onclick = async () => {
+            const text = message[1];
+            if (action === "Quote") {
+              input.setRangeText(
+                "> " + text.replaceAll("\n", "\n> ") + "\n\n",
+                input.selectionStart,
+                input.selectionEnd,
+                "end",
+              );
+              resize();
+              input.focus();
+              return;
+            }
+            try {
+              await navigator.clipboard.writeText(text);
+              b.textContent = "Copied";
+            } catch {
+              b.textContent = "Select text to copy";
+            }
+            setTimeout(() => (b.innerHTML = icon("copy") + "Copy"), 1800);
+          };
+          tools.append(b);
+        }
+        a.append(tools);
+      }
+      $("messages").append(a);
+      return body;
+    }
+    function bottom() {
+      log.scrollTop = log.scrollHeight;
+      current.follow = true;
+      updateContext();
+      $("latest").hidden = true;
+    }
+    log.onscroll = () => {
+      if (main.classList.contains("folded")) return;
+      current.follow = log.scrollHeight - log.clientHeight - log.scrollTop < 8;
+      $("latest").hidden = current.follow;
+      updateContext();
+    };
+    $("latest").onclick = () => {
+      bottom();
+      input.focus();
+    };
+    function resize() {
+      current.draft = input.value;
+      input.style.height = "auto";
+      input.style.height = input.scrollHeight + "px";
+      send.disabled = !input.value.trim() || current.busy || current.offline;
+      if (current.follow && !main.classList.contains("folded")) bottom();
+    }
+    input.oninput = resize;
+    function feedback() {
+      $("notice").replaceChildren();
+      if (current.offline) {
+        const b = node("button", "Reconnect");
+        b.type = "button";
+        b.onclick = () => {
+          current.offline = false;
+          feedback();
+          resize();
+          input.focus();
+        };
+        $("notice").append("Offline · Draft kept ", b);
+      } else if (current.busy)
+        $("notice").textContent = current.agent + " is replying…";
+    }
+    function openThread(t, focusReply = true) {
+      if (!main.classList.contains("folded")) current.top = log.scrollTop;
+      current.selection = [input.selectionStart, input.selectionEnd];
+      main.hidden = false;
+      current = t;
+      context.hidden = true;
+      context.replaceChildren();
+      delete context.dataset.ids;
+      t.unread = false;
+      main.classList.remove("folded");
+      keepInView();
+      header();
+      $("messages").replaceChildren();
+      if (!t.history.length)
+        $("messages").append(
+          node("p", "Start a conversation with " + t.agent + "."),
+        );
+      for (const m of t.history) {
+        const body = turn(m);
+        if (m === t.streaming) t.tail = body;
+      }
+      input.placeholder = "Message " + t.agent + "…";
+      input.value = t.draft;
+      input.setAttribute(
+        "aria-label",
+        "Message " + t.agent + " in " + t.project + " · " + t.title,
+      );
+      input.setSelectionRange(
+        ...(t.selection || [t.draft.length, t.draft.length]),
+      );
+      feedback();
+      resize();
+      if (!t.follow) log.scrollTop = t.top;
+      $("latest").hidden = t.follow;
+      updateContext();
+      revealTab();
+      if (focusReply) input.focus({ preventScroll: true });
+    }
+    function picker() {
+      const wasOpen = dialog.open;
+      const index = [...$("list").children].indexOf(document.activeElement);
+
+      $("list").replaceChildren();
+      for (const t of sessions) {
+        const b = node("button", [t.project, t.title, t.agent].join(" · "));
+        if (t === current) b.setAttribute("aria-current", "true");
+        b.append(
+          node(
+            "span",
+            t.offline
+              ? "Offline"
+              : t.busy
+                ? "Replying…"
+                : t.unread
+                  ? "Unread"
+                  : t.draft
+                    ? "Draft"
+                    : "",
+          ),
+          node(
+            "small",
+            t.history.at(-1)?.[1].slice(0, 56) || "New conversation",
+          ),
+        );
+        b.onclick = () => {
+          dialog.close();
+          openThread(t);
+        };
+        $("list").append(b);
+      }
+      if (wasOpen) {
+        if (index >= 0) $("list").children[index].focus();
+        return;
+      }
+      dialog.showModal();
+      $("list").querySelector("[aria-current]").focus();
+    }
+    $("list").onkeydown = (e) => {
+      if (!["ArrowUp", "ArrowDown"].includes(e.key)) return;
+      e.preventDefault();
+      const rows = [...$("list").children];
+      rows[
+        (rows.indexOf(document.activeElement) +
+          (e.key === "ArrowDown" ? 1 : -1) +
+          rows.length) %
+          rows.length
+      ].focus();
+    };
+    $("switch").onclick = picker;
+    $("close").innerHTML = icon("close");
+    $("close").onclick = () => dialog.close();
+    $("fold").onclick = () => {
+      if (main.classList.contains("folded")) return openThread(current);
+      current.top = log.scrollTop;
+      main.classList.add("folded");
+      header();
+    };
+    $("hide").onclick = () => {
+      if (!main.classList.contains("folded")) current.top = log.scrollTop;
+      main.classList.add("folded");
+      main.hidden = true;
+    };
+    // Only a fresh message can reopen the drawer. Continuing an existing
+    // stream, its completion and other state changes must respect close.
+    function messageStarted(t) {
+      if (main.hidden) {
+        openThread(t, false);
+        return;
+      } else if (t !== current || main.classList.contains("folded"))
+        t.unread = true;
+      header();
+    }
+    function simulateIncoming() {
+      const t = current;
+      const message = [
+        0,
+        "I’ve added a new message to **" +
+          t.title +
+          "**. Your earlier messages and draft are still here.",
+        now(),
+      ];
+      t.history.push(message);
+      if (!main.hidden) {
+        if (t.history.length === 1) $("messages").replaceChildren();
+        turn(message);
+        if (!main.classList.contains("folded")) {
+          if (t.follow) bottom();
+          else updateContext();
+        }
+      }
+      messageStarted(t);
+    }
+    document.onkeydown = (e) => {
+      if (
+        dialog.open ||
+        $("detail").open ||
+        $("settings").open ||
+        e.isComposing ||
+        e.keyCode === 229
+      )
+        return;
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "n"
+      ) {
+        e.preventDefault();
+        if (!e.repeat) simulateIncoming();
+        return;
+      }
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "i"
+      ) {
+        // The browser preview owns the page, including the background after Esc.
+        if (e.target !== document.body && !main.contains(e.target)) return;
+        e.preventDefault();
+        if (e.repeat || document.activeElement === input) return;
+        if (main.classList.contains("folded")) openThread(current);
+        else input.focus({ preventScroll: true });
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (main.hidden) openThread(current, false);
+        picker();
+      }
+      if (
+        e.key === "Escape" &&
+        !e.isComposing &&
+        document.activeElement === input
+      ) {
+        if (input.selectionStart !== input.selectionEnd)
+          input.selectionStart = input.selectionEnd;
+        else input.blur();
+      }
+    };
+    input.onkeydown = (e) => {
+      if (
+        e.key === "Enter" &&
+        !e.shiftKey &&
+        !e.isComposing &&
+        e.keyCode !== 229
+      ) {
+        e.preventDefault();
+        if (!e.repeat && !send.disabled) send.click();
+      }
+    };
+    send.insertAdjacentHTML("beforeend", icon("up"));
+    document.querySelector("form").onsubmit = (e) => {
+      e.preventDefault();
+      const t = current,
+        text = input.value;
+      if (!text.trim() || t.busy || t.offline) return;
+      if (!t.history.length) $("messages").replaceChildren();
+      const message = [1, text, now()],
+        reply = [0, "", now()];
+      t.history.push(message, reply);
+      turn(message);
+      t.streaming = reply;
+      t.tail = turn(reply);
+      t.busy = true;
+      header();
+      input.value = "";
+      feedback();
+      resize();
+      bottom();
+      input.focus();
+      const samples = [
+        "Try scrolling up now. I’ll keep writing here while you read. When you’re ready, use Jump to latest to return to this message.",
+        "You can switch conversations while I reply. Your draft will stay with this thread, even if you minimize the portal.",
+        "**Try a longer reply.** Select Quote below to put this text in the composer.\n\n> Your draft stays with this conversation.\n\nUse *Shift + Enter* to start a new line.",
+        "This is a simulated conversation. Try a multiline message with Shift + Enter, then press Enter to send it.",
+      ];
+      const words =
+        samples[(Math.floor(t.history.length / 2) - 1) % samples.length].split(
+          " ",
+        );
+      const timer = setInterval(() => {
+        if (!reply[1]) messageStarted(t);
+        reply[1] += (reply[1] ? " " : "") + words.shift();
+        if (t === current) {
+          format(t.tail, reply[1]);
+          updateContext();
+          if (t.follow && !main.classList.contains("folded")) bottom();
+        }
+        if (words.length) return;
+        clearInterval(timer);
+        t.busy = false;
+        t.streaming = null;
+        t.tail = null;
+        if (t !== current || main.classList.contains("folded")) t.unread = true;
+        header();
+        if (t === current) {
+          feedback();
+          resize();
+        }
+        if (dialog.open) picker();
+      }, 115);
+    };
+
+    // Portal dimensions and type are viewer preferences shared across sessions.
+    const axes = ["width", "height"];
+    function place(x, y) {
+      const box = main.getBoundingClientRect();
+      main.style.setProperty(
+        "--left",
+        Math.max(0, Math.min(x, innerWidth - box.width)) + "px",
+      );
+      main.style.setProperty(
+        "--top",
+        Math.max(0, Math.min(y, innerHeight - box.height)) + "px",
+      );
+      main.classList.add("placed");
+    }
+    function keepInView() {
+      if (!main.classList.contains("placed") || main.classList.contains("full"))
+        return;
+      const { left, top } = main.getBoundingClientRect();
+      place(left, top);
+    }
+    function syncSettings() {
+      const { left, top } = main.getBoundingClientRect();
+      for (const axis of axes) {
+        const limit = Math.floor(
+          axis === "width" ? innerWidth - left : innerHeight - top,
+        );
+        $(axis).max = limit;
+        $(axis).min = Math.min(limit, axis === "width" ? 320 : 420);
+        $(axis).value = axis === "width" ? main.offsetWidth : main.offsetHeight;
+        $(axis).disabled =
+          main.classList.contains("full") || $(axis).min === $(axis).max;
+      }
+      $("type").value = parseFloat(getComputedStyle(main).fontSize);
+      $("compact").checked = main.classList.contains("compact");
+      for (const key of [...axes, "type"])
+        $(key + "Value").value = $(key).value + " px";
+      $("fit").textContent = main.classList.contains("full")
+        ? "Restore size"
+        : "Fill window";
+    }
+    function reflow(change) {
+      const top = log.getBoundingClientRect().top;
+      const anchor = current.follow
+        ? null
+        : Array.from($("messages").children).find(
+            (a) => a.getBoundingClientRect().bottom > top,
+          );
+      const offset = anchor?.getBoundingClientRect().top - top;
+      change();
+      main.style.setProperty(
+        "--draft-limit",
+        Math.max(48, main.offsetHeight - 360) + "px",
+      );
+      resize();
+      if (anchor)
+        log.scrollTop +=
+          anchor.getBoundingClientRect().top -
+          log.getBoundingClientRect().top -
+          offset;
+      updateContext();
+      syncSettings();
+    }
+    $("appearance").onclick = () => {
+      syncSettings();
+      $("settings").showModal();
+    };
+    $("done").onclick = () => $("settings").close();
+    $("settings").onclose = () => input.focus({ preventScroll: true });
+    for (const key of [...axes, "type"]) {
+      $(key).oninput = () =>
+        reflow(() => {
+          if (key !== "type") {
+            const { left, top } = main.getBoundingClientRect();
+            place(left, top);
+          }
+          main.style.setProperty("--" + key, $(key).value + "px");
+        });
+    }
+    $("compact").onchange = () =>
+      reflow(() => main.classList.toggle("compact", $("compact").checked));
+    $("fit").onclick = () =>
+      reflow(() => {
+        main.classList.toggle("full");
+        keepInView();
+      });
+    $("reset").onclick = () =>
+      reflow(() => {
+        main.classList.remove("full", "compact", "placed");
+        main.style.removeProperty("--left");
+        main.style.removeProperty("--top");
+        for (const key of [...axes, "type"])
+          main.style.removeProperty("--" + key);
+      });
+    const bar = $("move");
+    $("move").onkeydown = (e) => {
+      const step = e.shiftKey ? 1 : 12;
+      const delta = {
+        ArrowLeft: [-step, 0],
+        ArrowRight: [step, 0],
+        ArrowUp: [0, -step],
+        ArrowDown: [0, step],
+      }[e.key];
+      if (!delta) return;
+      e.preventDefault();
+      const { left, top } = main.getBoundingClientRect();
+      place(left + delta[0], top + delta[1]);
+    };
+    for (const handle of [bar, $("grip")]) {
+      handle.onpointerdown = (e) => {
+        if (
+          e.button !== 0 ||
+          !e.isPrimary ||
+          main.classList.contains("full") ||
+          e.target.closest("button")
+        )
+          return;
+        e.preventDefault();
+        const { left, top, width, height } = main.getBoundingClientRect();
+        const { clientX, clientY, pointerId } = e;
+        syncSettings();
+        handle.setPointerCapture(pointerId);
+        handle.onpointermove = (move) => {
+          if (move.pointerId !== pointerId) return;
+          const dx = move.clientX - clientX,
+            dy = move.clientY - clientY;
+          if (handle === bar) {
+            place(left + dx, top + dy);
+            return;
+          }
+          // Pin the initial corner before changing either dimension.
+          place(left, top);
+          $("width").value = width + dx;
+          $("height").value = height + dy;
+          reflow(() => {
+            for (const axis of axes)
+              main.style.setProperty("--" + axis, $(axis).value + "px");
+          });
+        };
+      };
+      handle.onlostpointercapture = (e) => {
+        if (e.target === handle) handle.onpointermove = null;
+      };
+    }
+    window.addEventListener("resize", () => {
+      if (main.hidden) return;
+      keepInView();
+      if (!main.classList.contains("folded")) reflow(() => {});
+    });
+    openThread(current);
+  </script>
+</html>

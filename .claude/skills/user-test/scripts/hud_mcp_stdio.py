@@ -949,9 +949,9 @@ def with_label(request):
     meta = dict(meta) if isinstance(meta, dict) else {}
     for reserved in ("tze-hud/resume", "tze.hud/parent", "tze-hud/adapter"):
         meta.pop(reserved, None)
-    params["_meta"] = meta
     if label := session_label():
         meta[LABEL_META_KEY] = label
+    params["_meta"] = {**hud_env.project_meta(), **meta}
     return {**request, "params": params}
 
 

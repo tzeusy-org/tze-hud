@@ -140,6 +140,7 @@ pub enum SessionEnd {
 
 /// The `initialize` metadata key carrying the session label.
 pub const LABEL_META_KEY: &str = "tze-hud/label";
+const PROJECT_META_KEY: &str = "tze-hud/project";
 const RESUME_META_KEY: &str = "tze-hud/resume";
 const ADAPTER_META_KEY: &str = "tze-hud/adapter";
 const PARENT_META_KEY: &str = "tze.hud/parent";
@@ -599,11 +600,19 @@ impl McpServer {
     async fn open_scope(
         &self,
         agent: &str,
-        label: Option<&str>,
+        meta: Option<&serde_json::Value>,
         parent: Option<&str>,
-        resume: Option<&str>,
-        adapter_nonce: u64,
     ) -> Result<String, JsonRpcError> {
+        let field = |key: &str| meta.and_then(|m| m.get(key));
+        let label = field(LABEL_META_KEY).and_then(serde_json::Value::as_str);
+        let project = field(PROJECT_META_KEY)
+            .map(tools::project_name)
+            .transpose()
+            .map_err(JsonRpcError::invalid_params)?;
+        let resume = field(RESUME_META_KEY).and_then(serde_json::Value::as_str);
+        let adapter_nonce = field(ADAPTER_META_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         let mut scene = self.scene.lock().await;
         // No await between detaching a stale hook sibling and clearing its
         // holdings. Keep the primary's label, scene, portals and input intact.
@@ -625,7 +634,7 @@ impl McpServer {
         }
         let (scope, evicted) = self
             .scopes
-            .open_with_parent(agent, label, parent, adapter_nonce, |s| {
+            .open_with_parent(agent, label, project, parent, adapter_nonce, |s| {
                 !held.contains(&s.namespace)
             })
             .ok_or_else(|| JsonRpcError::invalid_params("Invalid MCP parent session"))?;
@@ -760,17 +769,7 @@ impl McpServer {
                 };
                 // A session's own re-initialize keeps its scope.
                 if scope.is_none() {
-                    let label = meta
-                        .and_then(|m| m.get(LABEL_META_KEY))
-                        .and_then(serde_json::Value::as_str);
-                    let resume = meta.and_then(|m| m.get(RESUME_META_KEY)?.as_str());
-                    let adapter_nonce = meta
-                        .and_then(|m| m.get(ADAPTER_META_KEY)?.as_u64())
-                        .unwrap_or(0);
-                    match self
-                        .open_scope(&identity.agent_id, label, parent, resume, adapter_nonce)
-                        .await
-                    {
+                    match self.open_scope(&identity.agent_id, meta, parent).await {
                         Ok(session) => *opened = Some(session),
                         Err(error) => return respond(McpResponse::err(id, error)),
                     }
@@ -881,7 +880,13 @@ impl McpServer {
                     "hud_surfaces" => tools::hud_surfaces(&tool_ctx)
                         .await
                         .map(crate::publish_wait::PublishReply::plain),
-                    "hud_publish" => tools::hud_publish(&tool_ctx, args).await,
+                    "hud_publish" => {
+                        let project = request
+                            .params
+                            .get("_meta")
+                            .and_then(|meta| meta.get(PROJECT_META_KEY));
+                        tools::hud_publish(&tool_ctx, args, project).await
+                    }
                     "hud_hold" => tools::hud_hold(&tool_ctx, args)
                         .await
                         .map(crate::publish_wait::PublishReply::plain),

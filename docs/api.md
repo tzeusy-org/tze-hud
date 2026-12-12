@@ -35,10 +35,12 @@ discovery.
 
 MCP `tools/list` has five tools. gRPC supports resident zone/widget sessions.
 
-**Viewer dismiss.** Hovering a portal shows a close button
-(`tile.close_button.*` tokens). Pressing it revokes its internal lease and
-detaches the portal immediately. The next `hud_publish` to that portal
-attaches afresh and reports `reattached: true`.
+**Viewer close.** The hover × hides the whole drawer, including its minimized
+row. Live attachments keep their drafts and retained history. A fresh output
+append reopens its tab without taking keyboard focus. A status change, hold,
+ACK or replacement of an existing key leaves it closed. Each append counts
+as new output, including unkeyed chunks of a stream. Normal reclamation and
+`hud_clear` still end the attachment.
 
 ## MCP tools
 
@@ -120,6 +122,13 @@ Widget discovery includes only parameters with `audience = "model"` (the
 manifest default). `owner` and `runtime` parameters remain declared for local
 configuration/rendering but are rejected atomically on both agent transports.
 `dock:` entries follow [Widget dock](api/configuration.md#widget-dock).
+
+**Portal project.** Each native conversation has a project and a separate topic.
+The adapter supplies `params._meta["tze-hud/project"]` on `initialize`, outside
+the model's tool arguments. The project is a nonblank UTF-8 name of up to 128
+bytes without control characters. The topic defaults to the portal id and
+can change via `display_name`. See [session metadata](api/identity.md) for
+inheritance and older clients. The project never selects an input queue.
 
 In `tools/list`, only `hud_surfaces` has `readOnlyHint:true`. Only `hud_hold`
 and `hud_clear` have `idempotentHint:true`; publish/input make neither claim.
@@ -291,7 +300,7 @@ unknown PSK) is a JSON-RPC error.
 |---|---|
 | `INVALID_ARGUMENT` | Unknown field, wrong type, or bad surface string |
 | `NOT_ALLOWED` | The agent's `allow` list doesn't cover the surface, or another of its sessions owns the portal id |
-| `NOT_HELD` | `hud_hold` with nothing to extend (including a portal the viewer dismissed); `hud_clear` on a portal this agent never attached (a dismissed portal's `hud_clear` is an ok no-op) |
+| `NOT_HELD` | `hud_hold` with nothing to extend or a portal the agent never attached |
 | `ZONE_NOT_FOUND` | No such zone |
 | `WIDGET_NOT_FOUND` | No such widget instance, or a type the dock does not accept |
 | `WIDGET_PARAMETER_INVALID` | Unknown widget param, or a value of the wrong type or range |

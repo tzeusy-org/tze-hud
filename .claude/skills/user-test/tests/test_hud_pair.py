@@ -2089,7 +2089,11 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
     assert FakeHud.last_psk not in adapter.stderr
 
 
-PROJECT_LABEL = SCRIPTS.parents[3].name
+PROJECT_ROOT = SCRIPTS.parents[3]
+PROJECT_META = {
+    "tze-hud/label": PROJECT_ROOT.name,
+    "tze-hud/project": PROJECT_ROOT.parent.parent.name if PROJECT_ROOT.parent.name == ".worktrees" else PROJECT_ROOT.name,
+}
 
 
 @pytest.mark.parametrize("stop", [None, signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
@@ -2103,7 +2107,7 @@ def test_adapter_is_one_labeled_session_released_on_a_clean_stop(hud, stop):
     with AdapterProcess(home) as adapter:
         adapter.ready()
         init = next(r for r in FakeHud.requests if r["body"]["method"] == "initialize")
-        assert init["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert init["body"]["params"]["_meta"] == PROJECT_META
         assert init["body"]["params"]["clientInfo"] == {"name": "fixture", "version": "1"}
         assert init["session"] is None
         assert FakeHud.requests[-1]["session"] == "session-1"  # the readiness ping
@@ -2199,7 +2203,7 @@ def test_adapter_reinitializes_once_after_404_and_retries_each_call(hud):
         inits = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"]
         assert len(inits) == 2, "one re-initialize for four refusals"
         assert inits[1]["body"]["params"]["clientInfo"] == {"name": "fixture", "version": "1"}
-        assert inits[1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert inits[1]["body"]["params"]["_meta"] == PROJECT_META
         for n in range(4):
             sent = [r["session"] for r in FakeHud.requests if r["body"].get("id") == f"lost-{n}"]
             assert sent[-1] == "session-2" and len(sent) <= 2, sent
@@ -2242,7 +2246,15 @@ def test_session_label_is_the_project_folder_else_the_cwd(tmp_path, monkeypatch)
     assert module["session_label"]() == tmp_path.name
     sent = module["with_label"]({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                  "params": {"_meta": {"other": 1}}})
-    assert sent["params"]["_meta"] == {"other": 1, "tze-hud/label": tmp_path.name}
+    assert sent["params"]["_meta"] == {
+        "other": 1, "tze-hud/label": tmp_path.name, "tze-hud/project": tmp_path.name,
+    }
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", "/work/tze-hud/.worktrees/portal")
+    assert module["with_label"]({})["params"]["_meta"] == {
+        "tze-hud/label": "portal", "tze-hud/project": "tze-hud",
+    }
+    custom = {"params": {"_meta": {"tze-hud/project": "syzygy"}}}
+    assert module["with_label"](custom)["params"]["_meta"]["tze-hud/project"] == "syzygy"
 
 
 PORTAL_CLIENT = SCRIPTS.parents[1] / "hud-projection" / "scripts" / "portal_client.py"
@@ -2377,7 +2389,7 @@ def test_recovery_metadata_cannot_be_supplied_by_model(hud):
     with AdapterProcess(home) as adapter:
         adapter.send("initialize", 1, {"_meta": {"tze-hud/resume": "other", "tze.hud/parent": "other", "tze-hud/adapter": 123}})
         assert "result" in adapter.receive()
-        assert FakeHud.requests[-1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert FakeHud.requests[-1]["body"]["params"]["_meta"] == PROJECT_META
 
 
 def test_a_crashed_adapters_record_is_not_joined(hud):
@@ -2646,7 +2658,7 @@ def test_unscoped_adapter_scopes_on_next_tool_call_and_helper_joins(hud):
         assert not adapter.buffer, "internal initialize never forwarded to client"
         inits = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"]
         assert len(inits) == inits_before + 1
-        assert inits[-1]["body"]["params"]["_meta"] == {"tze-hud/label": PROJECT_LABEL}
+        assert inits[-1]["body"]["params"]["_meta"] == PROJECT_META
         assert json.loads(record.read_text())["session"] == "session-1"
 
         # Scoped HUD sees no extra initialize on later calls.
@@ -2914,14 +2926,16 @@ def test_roster_instruction_before_first_publish(hud, monkeypatch):
             assert [i["id"] for i in FakeHud.inputs["session-1"]] == ["x"]
             publish_portal(adapter)
             wait_call(lambda r: r["body"].get("params", {}).get("_meta", {}).get("tze-hud/dock-only") is False)
-            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies" and
-                      sum(e["body"].get("params", {}).get("_meta", {}).get("tze-hud/dock-only", False)
-                          for e in FakeHud.requests) >= 4)
+            # The first unrestricted poll can already have returned the held
+            # portal item before the next dock instruction is even enqueued.
+            payload = json.dumps(current).encode()
+            portal = wait_reply_hook(adapter, payload)
+            assert portal["hookSpecificOutput"]["additionalContext"].endswith("portal:other: leave alone")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and "x" in r["body"]["params"]["arguments"].get("ack", []))
             push_input("session-1", {"id": "d2", "s": "dock:session", "text": "second"})
-            time.sleep(0.1)
-            got = run_reply_hook(adapter, json.dumps(current).encode())
-            context = got["hookSpecificOutput"]["additionalContext"]
-            assert "dock:session: second" in context and "portal:other: leave alone" in context
+            dock = wait_reply_hook(adapter, payload)
+            assert dock["hookSpecificOutput"]["additionalContext"].endswith("dock:session: second")
             hook_event(adapter, "Stop")
             assert "reply_turn" not in wait_state("done")["body"]["params"]
 
@@ -3161,8 +3175,11 @@ def test_reply_lane_waiter_lease_coordination(hud):
             try:
                 end = time.monotonic() + 2
                 while time.monotonic() < end:
-                    if lease.exists() and lease.read_text().strip() == str(proc.pid):
-                        break
+                    try:
+                        if lease.read_text().strip() == str(proc.pid):
+                            break
+                    except FileNotFoundError:
+                        pass  # The dead lease has been removed before replacement.
                     time.sleep(0.01)
                 assert lease.read_text().strip() == str(proc.pid)
                 push_input("session-1", {"id": "w-live", "s": "portal:main", "text": "only waiter"})

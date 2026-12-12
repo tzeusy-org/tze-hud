@@ -2936,7 +2936,7 @@ async fn publish_wait_reserves_only_its_exact_answer() {
         let (server, _) = self::server();
         let identity = server.config.agents.load().resolve(&psk(), "").unwrap();
         let tool_ctx = server.tool_context(&identity, None, None);
-        let mut ask = Box::pin(tools::hud_publish(&tool_ctx, question(30000)));
+        let mut ask = Box::pin(tools::hud_publish(&tool_ctx, question(30000), None));
         assert!(ask.as_mut().poll(&mut context).is_pending());
         activate_card(&server, latest_card(&server).await, false).await;
         let Poll::Ready(Ok(prepared)) = ask.as_mut().poll(&mut context) else {

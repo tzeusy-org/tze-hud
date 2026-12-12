@@ -574,6 +574,74 @@ impl WinitApp {
             return;
         };
 
+        if self.state.composer_preedit.is_none()
+            && !raw.modifiers.meta
+            && let Some(id) = self.state.portal_projection_driver.active_conversation()
+            && self
+                .state
+                .focus_manager
+                .current_owner(tab_id)
+                .tile_id()
+                .is_none_or(|focused| focused == id)
+        {
+            use crate::portal::DrawerAction;
+            let action = match (
+                raw.modifiers.alt,
+                raw.modifiers.ctrl,
+                raw.modifiers.shift,
+                raw.key_code.as_str(),
+            ) {
+                (true, false, false, "KeyI") => Some(DrawerAction::Select(id)),
+                (false, true, false, "KeyK" | "PageDown") => Some(DrawerAction::Next),
+                (false, true, true, "KeyK") | (false, true, false, "PageUp") => {
+                    Some(DrawerAction::Previous)
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                {
+                    let Some(state) =
+                        spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
+                    else {
+                        self.state
+                            .pending_keyboard_events
+                            .push_back(PendingKeyboardEvent::KeyDown(raw.clone()));
+                        return;
+                    };
+                    let Some(mut scene) = spin_acquire(&state.scene, INTERACTION_LOCK_BUDGET)
+                    else {
+                        self.state
+                            .pending_keyboard_events
+                            .push_back(PendingKeyboardEvent::KeyDown(raw.clone()));
+                        return;
+                    };
+                    if !scene.tile_id_shown(id) || scene.tiles[&id].tab_id != tab_id {
+                        return;
+                    }
+                    self.state.notification_keydowns.insert(key_identity);
+                    if raw.repeat {
+                        return;
+                    }
+                    if let Some(next) = self
+                        .state
+                        .portal_projection_driver
+                        .drawer_action(&mut scene, action)
+                        && let Some(&node) = scene.overlay.tile_composer_nodes.get(&next)
+                    {
+                        self.state.input_processor.recover_composer_focus(
+                            &mut self.state.focus_manager,
+                            &mut scene,
+                            tab_id,
+                            next,
+                            node,
+                        );
+                    }
+                }
+                self.push_local_composer_echo(Instant::now());
+                return;
+            }
+        }
+
         {
             // ── Priority 4: Portal resize hotkey intercept ────────
             //
@@ -3331,10 +3399,9 @@ mod tests {
     }
 
     /// A hub-backed portal's submission routes to the portal hub, so the
-    /// raw-tile echo path is skipped. The direct submission reset must
-    /// reveal the reply at the tail before the hub echo paints during settle.
+    /// thread keeps its reading position as the hub echo paints during settle.
     #[test]
-    fn authority_attached_submit_snaps_scrolled_back_history_to_tail() {
+    fn authority_attached_submit_preserves_scrolled_back_thread() {
         use tze_hud_input::{FocusManager, InputProcessor, RawCharacterEvent};
         use tze_hud_scene::{NodeData, SceneGraph, SceneId};
 
@@ -3498,7 +3565,7 @@ mod tests {
             "submission must preserve OUTPUT reading position"
         );
         assert_eq!(scene.portal_input_scroll_offset(tile_id).1, 800.0);
-        assert_eq!(scene.tile_scroll_offset_local(tile_id).1, 750.0);
+        assert_eq!(scene.tile_scroll_offset_local(tile_id).1, 700.0);
         drop(scene);
         drop(shared);
         // Execute the actual production settle order: deferred
@@ -3567,7 +3634,7 @@ mod tests {
         let tail_after_first = {
             let shared = app.state.shared_state.try_lock().unwrap();
             let scene = shared.scene.try_lock().unwrap();
-            scene.portal_input_scroll_offset(tile_id).1
+            scene.tile_scroll_offset_local(tile_id).1
         };
         assert!(
             tail_after_first > 0.0,
@@ -3601,7 +3668,7 @@ mod tests {
                 &mut scene,
             );
             assert!(!scene.tile_follow_tail_at_tail(tile_id));
-            assert!(scene.portal_input_scroll_offset(tile_id).1 < tail_after_first);
+            assert!(scene.tile_scroll_offset_local(tile_id).1 < tail_after_first);
         }
         clock.advance_us(1);
         app.dispatch_key_down_event_inner(
@@ -3686,8 +3753,8 @@ mod tests {
             let scene = shared.scene.try_lock().unwrap();
             assert!(!scene.tile_follow_tail_at_tail(tile_id));
             assert!(
-                scene.portal_input_scroll_offset(tile_id).1 >= tail_after_first,
-                "the second accepted reply must reach at least the prior tail"
+                scene.tile_scroll_offset_local(tile_id).1 < tail_after_first,
+                "sending keeps the current reading position"
             );
             let painted = scene
                 .nodes
@@ -3750,7 +3817,7 @@ mod tests {
                     },
                     &mut scene,
                 );
-                assert_eq!(scene.portal_input_scroll_offset(tile_id).1, 750.0);
+                assert_eq!(scene.portal_input_scroll_offset(tile_id).1, 800.0);
                 assert!(!scene.tile_follow_tail_at_tail(tile_id));
                 scene.tile_scroll_offset_local(tile_id)
             };
@@ -3836,8 +3903,7 @@ mod tests {
             format!("{draft_before_retry}!")
         );
 
-        // A newer wheel must win over a retained reset; conversely an older
-        // retained wheel must settle before a later character resets INPUT.
+        // A wheel in either half scrolls the thread. A concurrent edit never resets it.
         app.state.cursor_x = tile_bounds.x + tile_bounds.width * 0.25;
         app.state.cursor_y = tile_bounds.y + 200.0;
         let mut ordered_offsets = Vec::new();
@@ -3919,12 +3985,15 @@ mod tests {
                     .count()
             );
             assert_eq!(status[0]["output"]["at_tail"], false);
-            assert_eq!(scene.tile_scroll_offset_local(tile_id), output_before);
+            assert_eq!(
+                scene.tile_scroll_offset_local(tile_id).1,
+                output_before.1 - 50.0
+            );
             assert!(!scene.tile_follow_tail_at_tail(tile_id));
         }
         assert_eq!(
             (ordered_offsets, observed_tail),
-            (vec![750.0, 800.0], vec![false, true]),
+            (vec![800.0, 800.0], vec![true, true]),
             "wheel and accepted edits must retain their arrival order and actual observer tail"
         );
         assert_eq!(
