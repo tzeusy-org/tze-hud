@@ -17,7 +17,8 @@ A clean stop (stdin EOF, SIGTERM, SIGINT or SIGHUP) sends `DELETE /mcp`
 with a 1 s deadline, even with calls in flight, releasing the session. A 404
 (the HUD restarted or released the session) re-initializes once, single-flight
 across concurrent calls and replaying the client's initialize, and retries
-each refused call once; the client never sees a second initialize result.
+each refused call once. The first successful model tool result on the new
+scope carries restarted:true. Background traffic never consumes the notice.
 A stopping adapter never re-initializes. If initialize returns no
 `Mcp-Session-Id` (a scope-less HUD build), the adapter stays unscoped:
 `tools/list` and `ping` still run, hook state stays in memory (stale
@@ -223,6 +224,7 @@ class Adapter:
     reinitializing = False
     ending = None
     owner = None  # The client process whose helpers may join this session.
+    restart_pending = False
     had_session = False  # Once true, no call ever goes out unscoped.
     unscoped = False  # True after initialize returned a result without Mcp-Session-Id.
     last_rescope = None
@@ -466,18 +468,12 @@ class Adapter:
             if self.protocol is not None:
                 self.initialized = True
             return
-        if self.reinitializing and not internal and card is None and reply is None and method != "initialize":
-            # Wait for the new session rather than run unscoped or on a dead id.
-            self.retry.append((request, deadline if deadline is not None else time.monotonic() + REQUEST_SECONDS,
-                               retried))
-            return
-        if (self.session is None and not internal and card is None and reply is None and method != "initialize"
-                and not self.stop and (self.had_session
-                                       or (self.unscoped and self.initialized and method not in UNSCOPED_METHODS))):
-            # Never send an ownership-bearing call (or anything after a session
-            # existed) unscoped; queue behind a fresh single-flight initialize.
-            self.retry.append((request, deadline if deadline is not None else time.monotonic() + REQUEST_SECONDS,
-                               retried))
+        # Queue behind one initialize. Never fall back to an unscoped call after losing a session.
+        needs_scope = self.had_session or (self.unscoped and self.initialized and method not in UNSCOPED_METHODS)
+        if (not internal and card is None and reply is None and method != "initialize"
+                and (self.reinitializing or (self.session is None and not self.stop and needs_scope))):
+            due = deadline if deadline is not None else time.monotonic() + REQUEST_SECONDS
+            self.retry.append((request, due, retried))
             self.reinitialize()
             return
         # An abandoned re-initialize can still be exiting; its id is not live.
@@ -686,15 +682,10 @@ class Adapter:
                 if task.internal:
                     self.reinitialized(False)
                     return
-                if task.presence is not None:
+                if task.presence is not None or task.reply is not None:
                     if not self.stop and task.session == self.session:
                         self.set_session(None)
                         self.reinitialize(presence=task.presence)
-                    return
-                if task.reply is not None:
-                    if not self.stop and task.session == self.session:
-                        self.set_session(None)
-                        self.reinitialize()
                     return
                 if task.retried or self.stop:
                     if "id" in task.request:
@@ -739,6 +730,7 @@ class Adapter:
             result = response.get("result") if not worker_failed and isinstance(response, dict) else None
             if isinstance(result, dict):
                 if isinstance(opened, str):
+                    self.restart_pending = self.had_session
                     self.set_session(opened)
                     self.reinitialized(True)
                 else:
@@ -781,6 +773,13 @@ class Adapter:
             elif method == "tools/call" and is_reply_publish(task.request) and tool_result(response) is not None:
                 self.replies.note_publish()
         if "id" in task.request:
+            if (self.restart_pending and method == "tools/call" and not worker_failed
+                    and task.session == self.session and (value := tool_result(response)) is not None):
+                # Preserve the worker-checked text, including nested JSON escapes.
+                block = response["result"]["content"][0]
+                body, _, tail = block["text"].rpartition("}")
+                block["text"] = body + ("," if value else "") + '"restarted":true}' + tail
+                self.restart_pending = False
             self.queue(response if isinstance(response, dict) else failure(task.request["id"]))
 
     @staticmethod
