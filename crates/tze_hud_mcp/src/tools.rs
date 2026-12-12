@@ -1862,24 +1862,30 @@ pub(crate) async fn hud_input_with_meta(
     let dock_only = turn.is_some() && meta.is_some_and(|m| m["tze-hud/dock-only"] == true);
     let ns = ctx.owner.to_owned();
 
-    // Acks first, so a poll+ack is one round trip.
-    ctx.state
-        .try_with(&ns, |s| s.delivered.retain(|i| !p.ack.contains(&i.id)))?;
     let mut ack = p.ack;
-
     let wait_ms = p.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     let max_items = p.max_items.unwrap_or(usize::MAX);
-    let input_ready = ctx.input_notifiers.try_for_agent(&ns)?;
     let _active_poll = InputPollLease::start(ctx, &ns, deadline).await?;
-    let action_ready = Arc::clone(&input_ready);
-    {
+    let released = || ctx.scope.is_some_and(crate::scopes::Scope::is_released);
+    let empty = || json!({"items": [], "remaining": 0});
+    let input_ready = {
+        // Serialize registration and each poll with scope cleanup. A released
+        // waiter must not recreate its forgotten state or notification entry.
         let mut scene = lock_scene(ctx, deadline).await?;
+        if released() {
+            return Ok(empty());
+        }
+        ctx.state
+            .try_with(&ns, |s| s.delivered.retain(|i| !ack.contains(&i.id)))?;
+        let ready = ctx.input_notifiers.try_for_agent(&ns)?;
+        let action_ready = Arc::clone(&ready);
         scene.register_action_notifier(
             &ns,
             RenderWakeNotifier::new(move || action_ready.notify_waiters()),
         );
-    }
+        ready
+    };
     loop {
         // Register before both authoritative predicates: a producer between
         // the check and await then leaves this waiter ready, not a lost wake.
@@ -1887,6 +1893,9 @@ pub(crate) async fn hud_input_with_meta(
         notified.as_mut().enable();
         let (mut items, mut backlog, instruction) = {
             let mut scene = lock_scene(ctx, deadline).await?;
+            if released() {
+                return Ok(empty());
+            }
             let prior = scene.version;
             let instruction = scene.poll_dock_reply(&ns, turn, &ack);
             if scene.version != prior {
@@ -1966,8 +1975,7 @@ pub(crate) async fn hud_input_with_meta(
             }
         }
         // A released session's wait ends at once with its deadline reply.
-        let released = ctx.scope.is_some_and(crate::scopes::Scope::is_released);
-        if !items.is_empty() || backlog > 0 || now >= deadline || released {
+        if !items.is_empty() || backlog > 0 || now >= deadline || released() {
             return Ok(json!({ "items": items, "remaining": backlog }));
         }
         {

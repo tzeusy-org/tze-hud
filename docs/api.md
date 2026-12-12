@@ -57,6 +57,21 @@ must not require it. A result is one text content block of compact
 JSON. Agents never send geometry, styling, or z-order. Times are
 milliseconds, named `*_ms`, everywhere.
 
+If a Linux/WSL stdio adapter dies without closing its session, a replacement
+started by the same live client can rejoin the primary session on the running
+HUD. The adapter checks the private record against the client process, working
+directory, client identity, pairing and endpoint, and verifies that the prior
+adapter is gone. Only one replacement can claim the record. The server must
+confirm the same live primary session for that agent. A matching label alone
+does not grant access.
+
+On recovery the original portal, keyed questions, widgets and queued input
+keep their existing lifetimes and ownership. Nothing is republished. Pending
+hook approvals belong to the previous adapter's separate session and are
+discarded. A clean exit releases the session. A missing or unverifiable record,
+a live previous adapter, or an unavailable old scope leads to a fresh session.
+Recovery does not persist the scene across a HUD restart.
+
 When the paired stdio adapter replaces an established session after HTTP 404,
 the first successful tool result on the new scope includes `restarted:true`
 once. Rediscover holdings before republishing. The old scope may have expired
