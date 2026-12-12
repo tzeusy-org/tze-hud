@@ -11,36 +11,10 @@ behavior changes. This file holds recipes and gotchas only.
 
 ## Local Dev Harness
 
-The repo ships a `justfile` that reproduces CI gates locally. Requires [just](https://github.com/casey/just).
-
-```bash
-just bootstrap       # install/report dev-host deps (idempotent; --check reports only)
-just build-windows   # cross-build tze_hud.exe (x86_64-pc-windows-gnu) from Linux/WSL
-just dev-run <dir> [host] # rebuild and hot-swap the running Windows dev HUD (docs/development/windows.md)
-just gesture [scenario...] # tier-L gesture checks: real Linux build, private Xvfb, XTEST input (local only, not in `ci`)
-just check           # cargo check (fast compilation gate)
-just fmt             # cargo fmt --check
-just fmt-fix         # cargo fmt (apply formatting)
-just clippy          # cargo clippy --workspace --all-targets -D warnings
-just pre-push        # current-HEAD Rust/Cargo diff: fmt --all + workspace all-target Clippy
-just test            # cargo nextest run --workspace --all-targets --exclude integration --features tze_hud_runtime/dev-mode (GPU + pixel_readback)
-just test-gpu        # GPU subset only (compositor + pixel_readback), llvmpipe-pinned
-just test-integration # integration headless suites
-just test-python     # pure-Python suites (pytest + scripts/ci unittest)
-just token-footprint # deterministic LLM-facing token-footprint gate
-just current-references # reject retired design citations in current source
-just size-report     # lines per surface, production and test (report only)
-just size-check      # check surface growth against origin/main's merge base
-just idle-efficiency-checker # fail-closed idle artifact contract tests
-just production-boot # vertical_slice production config boot
-just canonical-app-boot # canonical app production config boot
-just deps-unused     # cargo machete: unused dependencies
-just dead-code <crate> # advisory dead pub-item list for one crate
-just dev-mode-guard  # verify dev-mode is not enabled in any package's default-build dependency closure
-just clippy-windows-gnu # clippy on x86_64-pc-windows-gnu (prints SKIPPED and passes if the Rust target is missing)
-just cargo-deny      # advisories/licenses/bans/sources (SKIPPED if cargo-deny is missing)
-just ci              # full local CI sweep (all blocking gates except test-gpu, which `test` already covers; tool-gated gates SKIP loudly when their tool is absent)
-```
+Run `just --list` for the current recipes and `just --show <recipe>` for exact flags.
+Start with `just bootstrap --check`. Use `just check` for quick compilation,
+`just pre-push` before Rust pushes and `just ci` for the local sweep. Check
+for skipped tools. Run `just gesture` separately for UI changes.
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.88, matching CI and the
 `glyphon 0.8.x` / `wgpu 24.x` co-pin). Workspace lint policy is declared in
@@ -144,11 +118,6 @@ Follow `docs/api.md` and the running build, rather than assuming a planned featu
 has shipped. Record dogfooding defects against existing beads where possible;
 an accepted publish or runtime screenshot is not owner visual acceptance.
 
-## LLM Self-Projection
-
-Use the **`hud-projection`** skill to project a session onto the HUD, and
-**`th-hud-publish`** for one-shot zone publishing; CLAUDE.md has pairing details.
-
 ## Non-Interactive Shell Commands
 
 `cp`, `mv` and `rm` may be aliased to `-i`; use `cp -f`, `mv -f`, `rm -f`
@@ -220,7 +189,7 @@ checked out. Its lock serializes hooks, not other Cargo processes.
 - Run mechanical UI checks yourself before asking the owner (T13): `just gesture` (scenario names: `python3 scripts/ci/hud_gestures.py --list`), then the Windows tier: `gh workflow run windows.yml --ref <branch>` runs the same scenarios plus no-focus-steal and the safe-mode chord with real `SendInput` on a hosted VM (fullscreen, WARP; results in the step summary, evidence in the `gestures` artifact; it also runs on PRs touching rendered, input or portal paths). Scenarios in that step's `GESTURES_REQUIRED` fail `windows-build` (withholding `dev`, not merges); the rest are informational. Graduate a scenario only by citing 10 consecutive main runs where it PASSed; demote a flaking one at once, never retry it to green. Tier L launches its own HUD on a private Xvfb display, refuses to inject anywhere else, and writes `timeline.json`, status snapshots and frames to `test_results/gestures/<sha>/<time>-<pid>/`; parallel runs take distinct displays and ports. Ask the owner only about the T13 residual list in `docs/scope.md` (visual preference, owner hardware, network/install, time-based behaviour), with a link to the evidence. A scenario FAIL names the failing step and the last observed portal state; read that before the HUD log.
 - `test_results/` and `.handoff/` hold local execution receipts and are gitignored. Put durable evidence in PR descriptions and CI artifacts; never force-add files from either root. The same Git-index guard runs early in CI and `just ci`.
 - Tracked files never carry real host identifiers: tailnet addresses or MagicDNS names, private-key filenames, or the owner's host names (owner rule, 2026-11-08). Keep them in local config outside the repository, such as the per-host endpoint record under `~/.config/tze-hud/`. Fixtures use the synthetic CGNAT values listed in `scripts/ci/check_host_identifiers.py`, documentation-only IPv4 addresses or `example` names. That check (`just host-identifiers`, in `static checks`, `just ci` and pre-push) fails on any other CGNAT literal. Locally it also applies a literal denylist from `~/.config/tze-hud/host-identifiers.deny`, which CI never sees. It reports `path:line` only, never the value.
-- Merged `agent/*` branches are deleted daily by `.github/workflows/delete-merged-branches.yml` (`scripts/prune-merged-branches.sh --execute`; it skips branches checked out in a local worktree and never force-deletes). Preview with `bash scripts/prune-merged-branches.sh --dry-run`.
+- Preview merged `agent/*` branches with `bash scripts/prune-merged-branches.sh --dry-run`. The scheduled workflow's owner condition skips this organization. Only a local run can see local worktrees.
 
 ## CI / Build
 
