@@ -3170,28 +3170,28 @@ impl WindowedRuntime {
 
         // Self-update needs the installed layout; a copy run from elsewhere
         // answers NOT_INSTALLED.
+        let label = crate::operator::status::build_label();
         let update = cfg.relaunch.as_ref().and_then(|r| {
             let paths = crate::operator::install::InstallPaths::from_env().ok()?;
             let card = system_card.clone();
-            let sha = crate::operator::status::build_sha();
-            Some(crate::operator::update::UpdateHandle::new(
+            let handle = crate::operator::update::UpdateHandle::new(
                 paths,
                 r.exe.clone(),
                 r.args.clone(),
-                sha,
-                crate::operator::status::build_label(),
+                crate::operator::status::build_sha(),
+                label.clone(),
                 Arc::clone(&quit),
                 Box::new(move |title| {
                     card.set(toast_now(title));
                 }),
-                busy.clone(),
-            ))
+                busy,
+            );
+            // MCP cannot serve this initial outcome until the handoff gate opens.
+            handle.record_launch(bind_gate.is_some(), cfg.updated_from.as_deref());
+            Some(handle)
         });
         if cfg.updated_from.is_some() {
-            system_card.set(toast_now(format!(
-                "Updated to {}",
-                crate::operator::status::build_label()
-            )));
+            system_card.set(toast_now(format!("Updated to {label}")));
         }
 
         // ── Network runtime + gRPC + MCP HTTP servers ──────────────────────────

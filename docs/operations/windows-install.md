@@ -374,9 +374,11 @@ A handoff child leaves the parent's rollback copy alone. If the put-back fails,
 `last_update.error` and the toast say to reinstall (the HTTP answer stays
 `UPDATE_FAILED`). Update and restart share one in-flight flag: while either
 runs, the other answers 429 `BUSY`. The new HUD toasts `Updated to dev-<sha7>`; a failure toasts
-`Update failed; still on dev-<sha7>`, `last_update` in `/admin/status` is
-`{ok, sha, error}`, and the cause (download, signature, channel, handoff) is in
-the log. Over HTTP every failure is the same `UPDATE_FAILED`. Downloads are
+`Update failed; still on dev-<sha7>`. Once the installed replacement serves
+`/admin/status`, its `last_update` is `{"ok":true,"sha":"<running build SHA>","error":null}`.
+The SHA identifies the running build. Ordinary launches and plain restarts start
+with `last_update: null`. A failed update records `ok: false` with a null SHA
+and an error hint. The log identifies the cause (download, signature, channel or handoff). Over HTTP every failure is the same `UPDATE_FAILED`. Downloads are
 capped (256 MiB, 120 s per file, 5 redirects) and curl runs with `-q`, so no
 `.curlrc` can add options.
 
