@@ -88,7 +88,6 @@
       stroke-linecap: round;
       flex: none;
     }
-    header,
     .row,
     summary {
       display: flex;
@@ -96,6 +95,10 @@
       gap: 8px;
     }
     header {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr);
+      align-items: center;
+      gap: 8px;
       padding: 10px 16px;
       border-bottom: 1px solid var(--line);
       background: #1b2028;
@@ -133,7 +136,6 @@
       cursor: grabbing;
     }
     #move {
-      flex: 1 0 30px;
       display: grid;
       place-items: center;
       min-height: 32px;
@@ -152,6 +154,12 @@
     #move svg {
       width: 28px;
       height: 12px;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: inherit;
     }
     #count {
       white-space: nowrap;
@@ -619,7 +627,6 @@
           title="Switch conversation (Ctrl+K)"
         ></button>
       </h1>
-      <span id="count"></span>
       <div
         id="move"
         role="group"
@@ -631,15 +638,18 @@
           <path d="M2 4h24M2 8h24" />
         </svg>
       </div>
-      <button
-        id="appearance"
-        title="Text and size"
-        aria-label="Text and size"
-        aria-haspopup="dialog"
-      >
-        Aa
-      </button>
-      <button id="fold"></button>
+      <div class="header-actions">
+        <span id="count"></span>
+        <button
+          id="appearance"
+          title="Text and size"
+          aria-label="Text and size"
+          aria-haspopup="dialog"
+        >
+          Aa
+        </button>
+        <button id="fold"></button>
+      </div>
     </header>
     <aside id="context" aria-label="Latest messages" hidden></aside>
     <div id="log" tabindex="0" aria-label="Conversation history" role="region">

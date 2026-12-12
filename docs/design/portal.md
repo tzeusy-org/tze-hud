@@ -38,7 +38,8 @@ the conversation or activate the window.
 ## Size and density
 
 Drag the header between the conversation selector and **Aa** to move the
-portal within the preview. Tab to the handle and use the arrow keys to move
+portal within the preview. The handle stays centered across the full portal
+width as the title and unread count change. Tab to the handle and use the arrow keys to move
 12 px or Shift+arrow for 1 px. The header buttons keep their normal actions.
 Drag the bottom-right grip to resize. The top-left corner stays fixed, so
 growth stops at the right and bottom edges. Move the portal up or left to
