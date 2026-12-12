@@ -168,7 +168,7 @@ See [Demo](../README.md#demo) and [POC acceptance](scope.md#poc-acceptance).
 | Pairing code rejected | Request a fresh card; codes expire and are single-use. |
 | No host or multiple hosts selected | Pair first or select the intended host with `HUD_HOST`; retain the private key and matching endpoint metadata. |
 | Stale metadata or unsafe key mode | Follow the adapter's refusal and re-pair privately; never print the key to debug it. |
-| Authenticated call refused | Use the key for that host and the same agent; its `allow` list governs tools. See [identity and permissions](api.md#identity-and-permissions). |
+| Authenticated call refused | Use the key for that host and the same agent; its `allow` list governs tools. See [identity and permissions](api/identity.md). |
 | Dev executable exits as already running | Stop the previous Windows instance before the explicit in-place launch. |
 | No overlay or typed reply visible | Verify the actual interactive Windows desktop, portal attachment and input acknowledgement; headless checks cannot prove these. |
 

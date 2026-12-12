@@ -11,36 +11,10 @@ behavior changes. This file holds recipes and gotchas only.
 
 ## Local Dev Harness
 
-The repo ships a `justfile` that reproduces CI gates locally. Requires [just](https://github.com/casey/just).
-
-```bash
-just bootstrap       # install/report dev-host deps (idempotent; --check reports only)
-just build-windows   # cross-build tze_hud.exe (x86_64-pc-windows-gnu) from Linux/WSL
-just dev-run <dir> [host] # rebuild and hot-swap the running Windows dev HUD (docs/development/windows.md)
-just gesture [scenario...] # tier-L gesture checks: real Linux build, private Xvfb, XTEST input (local only, not in `ci`)
-just check           # cargo check (fast compilation gate)
-just fmt             # cargo fmt --check
-just fmt-fix         # cargo fmt (apply formatting)
-just clippy          # cargo clippy --workspace --all-targets -D warnings
-just pre-push        # current-HEAD Rust/Cargo diff: fmt --all + workspace all-target Clippy
-just test            # cargo nextest run --workspace --all-targets --exclude integration --features tze_hud_runtime/dev-mode (GPU + pixel_readback)
-just test-gpu        # GPU subset only (compositor + pixel_readback), llvmpipe-pinned
-just test-integration # integration headless suites
-just test-python     # pure-Python suites (pytest + scripts/ci unittest)
-just token-footprint # deterministic LLM-facing token-footprint gate
-just current-references # reject retired design citations in current source
-just size-report     # lines per surface, production and test (report only)
-just size-check      # check surface growth against origin/main's merge base
-just idle-efficiency-checker # fail-closed idle artifact contract tests
-just production-boot # vertical_slice production config boot
-just canonical-app-boot # canonical app production config boot
-just deps-unused     # cargo machete: unused dependencies
-just dead-code <crate> # advisory dead pub-item list for one crate
-just dev-mode-guard  # verify dev-mode is not enabled in any package's default-build dependency closure
-just clippy-windows-gnu # clippy on x86_64-pc-windows-gnu (prints SKIPPED and passes if the Rust target is missing)
-just cargo-deny      # advisories/licenses/bans/sources (SKIPPED if cargo-deny is missing)
-just ci              # full local CI sweep (all blocking gates except test-gpu, which `test` already covers; tool-gated gates SKIP loudly when their tool is absent)
-```
+Run `just --list` for the current recipes and `just --show <recipe>` for exact flags.
+Start with `just bootstrap --check`. Use `just check` for quick compilation,
+`just pre-push` before Rust pushes and `just ci` for the local sweep. Check
+for skipped tools. Run `just gesture` separately for UI changes.
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.88, matching CI and the
 `glyphon 0.8.x` / `wgpu 24.x` co-pin). Workspace lint policy is declared in
@@ -143,11 +117,6 @@ interactions. Their scripts work without a client-specific hook.
 Follow `docs/api.md` and the running build, rather than assuming a planned feature
 has shipped. Record dogfooding defects against existing beads where possible;
 an accepted publish or runtime screenshot is not owner visual acceptance.
-
-## LLM Self-Projection
-
-Use the **`hud-projection`** skill to project a session onto the HUD, and
-**`th-hud-publish`** for one-shot zone publishing; CLAUDE.md has pairing details.
 
 ## Non-Interactive Shell Commands
 
