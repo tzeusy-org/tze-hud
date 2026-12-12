@@ -15,10 +15,10 @@ text on a 24 dp line for sustained reading. The prototype uses an opaque
 reading surface to keep desktop content from competing with the words.
 
 The [session goals](../vision.md) call for 4–12 concurrent sessions, immediate
-local feedback and owner control. Use the header as a switcher, keeping the
-other conversations out of the reading area. Keep one draft, selection and
-reading position per live session. A newly published message must never switch
-the conversation or activate the window.
+local feedback and owner control. Group conversations in one
+horizontal row of tabs under a separate drag strip. Keep one draft, selection and
+reading position per live session. While visible, incoming messages mark
+background tabs unread without switching tabs or taking focus.
 
 ## Try it
 
@@ -35,6 +35,22 @@ the conversation or activate the window.
 4. Narrow the window and repeat. The author and destination should stay
    identifiable without a second pane.
 
+## Tabs and closing the drawer
+
+Select a tab to resume its conversation. With a tab focused, Left and Right
+cycle through conversations. Home and End select the first and last. The tab
+row scrolls horizontally. The chevron and Ctrl+K list all conversations,
+including those outside the visible row.
+
+- **Minimize (−)** leaves the tab row visible. Incoming replies mark it unread.
+- **Close (×)** hides the entire drawer, including the minimized bar. Keep the
+  live sessions, history, drafts, placement and reading positions. Reopen on
+  the first new assistant message in any tab, showing that tab without taking
+  keyboard focus. Later chunks of a reply already underway, ACKs, holds and
+  status changes must leave the drawer hidden.
+- In this page, close and press **Alt+N** to simulate a new incoming message.
+  **Alt+I** opens the last conversation manually. Reloading clears the demo.
+
 ## Focus the reply box
 
 With the preview active, press **Alt+I** to focus the current conversation’s
@@ -48,8 +64,8 @@ existing global answer hotkey can select a different waiting session or card.
 
 ## Size and density
 
-Drag the header between the conversation selector and **Aa** to move the
-portal within the preview. The handle stays centered across the full portal
+Drag the strip above the tabs to move the portal within the preview.
+The handle stays centered across the full portal
 width as the title and unread count change. Tab to the handle and use the arrow keys to move
 12 px or Shift+arrow for 1 px. The header buttons keep their normal actions.
 Drag the bottom-right grip to resize. The top-left corner stays fixed, so
@@ -124,8 +140,12 @@ No new read or persistence behavior is part of this prototype.
 
 Keep the [focus and IME guarantees](../api/controls.md). Ctrl+K is local to
 the focused portal. Preserve the answer hotkey, Esc focus return, selection,
-code copy, links and owner dismissal. Minimize preserves a live session.
-Dismissal and expiry still end it. No draft should cross a session boundary
+code copy, links and owner dismissal. The proposed × is a local visibility
+change. The [current viewer dismiss](../api.md) detaches a portal.
+Keep actual termination and expiry distinct from hiding. Respect safe mode
+and explicit owner visibility settings over auto-reopen. Full history beyond
+the native retention window requires a session-authorized history source.
+No draft should cross a session boundary
 even if an agent reuses a label. Keep the portal legible while moving it.
 Check the initial bounds against cards and the dock on the intended monitor.
 

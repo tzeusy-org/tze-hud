@@ -95,50 +95,112 @@
       gap: 8px;
     }
     header {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1fr);
-      align-items: center;
-      gap: 8px;
-      padding: 10px 16px;
-      border-bottom: 1px solid var(--line);
       background: #1b2028;
+      border-bottom: 1px solid var(--line);
+      flex: none;
     }
-    h1 {
-      margin: 0;
-      min-width: 0;
+    .drawer {
       display: flex;
+      align-items: center;
+      padding: 0 6px;
+      gap: 4px;
     }
-    #switch {
-      font-size: 16px;
+    #tabs {
+      display: flex;
+      flex: 1;
       min-width: 0;
-      gap: 12px;
+      overflow-x: auto;
+      scrollbar-width: thin;
+      scrollbar-color: #5a6475 transparent;
+      overscroll-behavior-x: contain;
+      scroll-snap-type: x mandatory;
     }
-    #switch span {
+    #tabs button {
+      display: grid;
+      gap: 0;
+      justify-content: stretch;
+      text-align: left;
+      flex: 1 0 25%;
+      scroll-snap-align: start;
+      min-width: 0;
+      padding: 4px 10px 6px;
+      border-radius: 6px 6px 0 0;
+      color: var(--dim);
+    }
+    #tabs button[aria-selected="true"] {
+      background: var(--raised);
+      box-shadow: inset 0 -2px var(--accent);
+      color: var(--ink);
+    }
+    #tabs span {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    #switch svg:first-child,
+    #tabs small {
+      font-size: 12px;
+      font-weight: 400;
+    }
+    #tabs .unread small,
     .agent {
       color: var(--accent);
+    }
+    #tabs .unread span::before {
+      content: "";
+      background: var(--accent);
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 6px;
+    }
+    .header-actions button {
+      padding: 6px;
+      min-width: 32px;
+    }
+    .header-actions #hide:hover {
+      background: #5c1a17;
+    }
+    .folded #tabs small {
+      display: none;
+    }
+    #panel {
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+    }
+    .folded #panel {
+      display: none;
+    }
+    main:not(.folded) .header-actions {
+      border-left: 1px solid var(--line);
+      padding-left: 4px;
+    }
+    .sr {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
     }
     main.placed:not(.full) {
       position: fixed;
       left: var(--left);
       top: var(--top);
     }
-    main:not(.full) header {
+    main:not(.full) #move {
       cursor: grab;
       user-select: none;
       touch-action: none;
     }
-    main:not(.full) header:active {
+    main:not(.full) #move:active {
       cursor: grabbing;
     }
     #move {
       display: grid;
       place-items: center;
-      min-height: 32px;
+      height: 20px;
       color: var(--dim);
       border-radius: 6px;
     }
@@ -149,7 +211,7 @@
       color: var(--accent);
     }
     .full #move {
-      visibility: hidden;
+      display: none;
     }
     #move svg {
       width: 28px;
@@ -161,9 +223,6 @@
       justify-content: flex-end;
       gap: inherit;
     }
-    #count {
-      white-space: nowrap;
-    }
 
     small,
     time,
@@ -172,10 +231,7 @@
       font-size: 13px;
       color: var(--dim);
     }
-    #count {
-      color: var(--accent);
-      font-size: 13px;
-    }
+
     #log {
       overflow: auto;
       min-height: 0;
@@ -332,18 +388,14 @@
       align-self: end;
       margin-bottom: 8px;
     }
-    .folded :is(footer, #log, #context) {
-      display: none;
-    }
+
     @media (max-width: 650px), (max-height: 560px) {
       main {
         height: 100dvh;
         border-radius: 0;
         border: 0;
       }
-      header {
-        padding: 6px;
-      }
+
       #messages,
       footer {
         padding: 10px;
@@ -351,9 +403,7 @@
       .mine .body {
         max-width: 95%;
       }
-      #count {
-        font-size: 12px;
-      }
+
       #meta {
         font-size: 12px;
       }
@@ -544,8 +594,8 @@
     .compact .tools {
       margin-top: 0;
     }
-    .compact header {
-      padding-block: 5px;
+    .compact #tabs button {
+      padding-block: 2px 4px;
     }
     .compact #messages,
     .compact footer {
@@ -557,34 +607,30 @@
     .compact .tools button {
       min-height: 28px;
     }
-    @container (max-width:560px) {
-      header {
-        padding: 6px;
-        gap: 2px;
+    @container (max-width:710px) {
+      #tabs button {
+        flex-basis: calc(100% / 3);
       }
-      #switch {
-        gap: 6px;
-        padding-inline: 4px;
+    }
+    @container (max-width:560px) {
+      .drawer {
+        padding-inline: 2px;
+        gap: 0;
+      }
+      #tabs button {
+        flex-basis: 50%;
+        padding-inline: 7px;
+      }
+      .header-actions button {
+        padding-inline: 5px;
       }
       #messages,
       footer {
         padding: 10px;
       }
-      #count {
-        white-space: nowrap;
-        font-size: 12px;
-      }
+
       #meta {
         margin-inline: 14px;
-      }
-    }
-    @container (max-width:400px) {
-      #switch svg:first-child {
-        display: none;
-      }
-      #appearance,
-      #fold {
-        padding-inline: 7px;
       }
     }
     @media (max-width: 650px), (max-height: 560px) {
@@ -593,6 +639,11 @@
       }
       main.full:not(.folded) {
         height: 100dvh;
+      }
+    }
+    @container (max-width:410px) {
+      #tabs button {
+        flex-basis: 100%;
       }
     }
     .keyword {
@@ -620,13 +671,7 @@
   </style>
   <main>
     <header>
-      <h1>
-        <button
-          id="switch"
-          aria-haspopup="dialog"
-          title="Switch conversation (Ctrl+K)"
-        ></button>
-      </h1>
+      <h1 class="sr">Conversations</h1>
       <div
         id="move"
         role="group"
@@ -638,41 +683,63 @@
           <path d="M2 4h24M2 8h24" />
         </svg>
       </div>
-      <div class="header-actions">
-        <span id="count"></span>
-        <button
-          id="appearance"
-          title="Text and size"
-          aria-label="Text and size"
-          aria-haspopup="dialog"
-        >
-          Aa
-        </button>
-        <button id="fold"></button>
+      <div class="drawer">
+        <div id="tabs" role="tablist" aria-label="Conversations"></div>
+        <div class="header-actions">
+          <button
+            id="switch"
+            aria-label="All conversations"
+            aria-haspopup="dialog"
+            title="All conversations (Ctrl+K)"
+          ></button>
+          <button
+            id="appearance"
+            title="Text and size"
+            aria-label="Text and size"
+            aria-haspopup="dialog"
+          >
+            Aa
+          </button>
+          <button id="fold"></button>
+          <button
+            id="hide"
+            aria-label="Close until next message"
+            title="Close until next message · Alt+N simulates a message"
+          ></button>
+        </div>
       </div>
     </header>
-    <aside id="context" aria-label="Latest messages" hidden></aside>
-    <div id="log" tabindex="0" aria-label="Conversation history" role="region">
-      <div id="messages"></div>
-    </div>
-    <footer>
-      <div id="notice" role="status"></div>
-      <form>
-        <textarea
-          rows="1"
-          id="draft"
-          aria-label="Message"
-          aria-keyshortcuts="Alt+I"
-          title="Focus reply (Alt+I)"
-        ></textarea>
-        <div class="row">
-          <button id="latest" type="button" hidden>Jump to latest ↓</button
-          ><small>Shift + Enter for a new line</small
-          ><button id="send" type="submit">Send</button>
+    <div id="panel" role="tabpanel">
+      <aside id="context" aria-label="Latest messages" hidden></aside>
+      <div
+        id="log"
+        tabindex="0"
+        aria-label="Conversation history"
+        role="region"
+      >
+        <div id="messages"></div>
+      </div>
+      <footer>
+        <div id="notice" role="status"></div>
+        <form>
+          <textarea
+            rows="1"
+            id="draft"
+            aria-label="Message"
+            aria-keyshortcuts="Alt+I"
+            title="Focus reply (Alt+I)"
+          ></textarea>
+          <div class="row">
+            <button id="latest" type="button" hidden>Jump to latest ↓</button
+            ><small>Shift + Enter for a new line</small
+            ><button id="send" type="submit">Send</button>
+          </div>
+        </form>
+        <div id="meta">
+          Simulated replies · Alt+I to reply · Alt+N for a new message
         </div>
-      </form>
-      <div id="meta">Simulated replies · Alt+I to reply · Ctrl+K to switch</div>
-    </footer>
+      </footer>
+    </div>
     <dialog aria-labelledby="heading">
       <div class="row">
         <strong id="heading">Conversations</strong
@@ -799,17 +866,58 @@
       if (cls) n.className = cls;
       return n;
     }
+    $("switch").innerHTML = icon("down");
+    $("hide").innerHTML = icon("close");
+    for (const [i, t] of sessions.entries()) {
+      const tab = node("button", "");
+      tab.id = "tab-" + i;
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-controls", "panel");
+      tab.title = t.title + " · " + t.agent;
+      tab.append(node("span", t.title), node("small", t.agent));
+      tab.onclick = () => openThread(t);
+      tab.onkeydown = (e) => {
+        const last = sessions.length - 1;
+        const target = {
+          ArrowLeft: i === 0 ? last : i - 1,
+          ArrowRight: i === last ? 0 : i + 1,
+          Home: 0,
+          End: last,
+        }[e.key];
+        if (target === undefined) return;
+        e.preventDefault();
+        openThread(sessions[target], false);
+        sessions[target].tab.focus({ preventScroll: true });
+      };
+      t.tab = tab;
+      $("tabs").append(tab);
+    }
+    function revealTab() {
+      if (!main.hidden)
+        current.tab.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
+    new ResizeObserver(revealTab).observe($("tabs"));
     function header() {
-      $("switch").innerHTML = icon("chat") + "<span></span>" + icon("down");
-      $("switch").querySelector("span").textContent =
-        current.title + " · " + current.agent;
-      const n = sessions.filter((t) => t.unread).length;
-      $("count").textContent = n ? n + " unread" : "";
+      for (const t of sessions) {
+        const active = t === current;
+        t.tab.setAttribute("aria-selected", String(active));
+        t.tab.tabIndex = active ? 0 : -1;
+        t.tab.classList.toggle("unread", t.unread);
+        const state = t.unread
+          ? "Unread"
+          : t.busy
+            ? "Replying…"
+            : t.offline
+              ? "Offline"
+              : "";
+        t.tab.lastChild.textContent = t.agent + (state ? " · " + state : "");
+      }
+      $("panel").setAttribute("aria-labelledby", current.tab.id);
       const folded = main.classList.contains("folded");
       $("fold").innerHTML = folded ? "Resume" : icon("minus");
       $("fold").setAttribute(
         "aria-label",
-        folded ? "Resume" : "Minimize conversation",
+        folded ? "Resume" : "Minimize conversations",
       );
       $("fold").title = $("fold").ariaLabel;
     }
@@ -1141,9 +1249,10 @@
       } else if (current.busy)
         $("notice").textContent = current.agent + " is replying…";
     }
-    function openThread(t) {
+    function openThread(t, focusReply = true) {
       if (!main.classList.contains("folded")) current.top = log.scrollTop;
       current.selection = [input.selectionStart, input.selectionEnd];
+      main.hidden = false;
       current = t;
       context.hidden = true;
       context.replaceChildren();
@@ -1157,7 +1266,10 @@
         $("messages").append(
           node("p", "Start a conversation with " + t.agent + "."),
         );
-      for (const m of t.history) t.tail = turn(m);
+      for (const m of t.history) {
+        const body = turn(m);
+        if (m === t.streaming) t.tail = body;
+      }
       input.placeholder = "Message " + t.agent + "…";
       input.value = t.draft;
       input.setAttribute("aria-label", "Message " + t.agent + " in " + t.title);
@@ -1169,7 +1281,8 @@
       if (!t.follow) log.scrollTop = t.top;
       $("latest").hidden = t.follow;
       updateContext();
-      input.focus();
+      revealTab();
+      if (focusReply) input.focus({ preventScroll: true });
     }
     function picker() {
       const wasOpen = dialog.open;
@@ -1230,6 +1343,41 @@
       main.classList.add("folded");
       header();
     };
+    $("hide").onclick = () => {
+      if (!main.classList.contains("folded")) current.top = log.scrollTop;
+      main.classList.add("folded");
+      main.hidden = true;
+    };
+    // Only a fresh message can reopen the drawer. Continuing an existing
+    // stream, its completion and other state changes must respect close.
+    function messageStarted(t) {
+      if (main.hidden) {
+        openThread(t, false);
+        return;
+      } else if (t !== current || main.classList.contains("folded"))
+        t.unread = true;
+      header();
+    }
+    function simulateIncoming() {
+      const t = current;
+      const message = [
+        0,
+        "I’ve added a new message to **" +
+          t.title +
+          "**. Your earlier messages and draft are still here.",
+        now(),
+      ];
+      t.history.push(message);
+      if (!main.hidden) {
+        if (t.history.length === 1) $("messages").replaceChildren();
+        turn(message);
+        if (!main.classList.contains("folded")) {
+          if (t.follow) bottom();
+          else updateContext();
+        }
+      }
+      messageStarted(t);
+    }
     document.onkeydown = (e) => {
       if (
         dialog.open ||
@@ -1239,6 +1387,17 @@
         e.keyCode === 229
       )
         return;
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "n"
+      ) {
+        e.preventDefault();
+        if (!e.repeat) simulateIncoming();
+        return;
+      }
       if (
         e.altKey &&
         !e.ctrlKey &&
@@ -1256,6 +1415,7 @@
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        if (main.hidden) openThread(current, false);
         picker();
       }
       if (
@@ -1290,8 +1450,10 @@
         reply = [0, "", now()];
       t.history.push(message, reply);
       turn(message);
+      t.streaming = reply;
       t.tail = turn(reply);
       t.busy = true;
+      header();
       input.value = "";
       feedback();
       resize();
@@ -1308,6 +1470,7 @@
           " ",
         );
       const timer = setInterval(() => {
+        if (!reply[1]) messageStarted(t);
         reply[1] += (reply[1] ? " " : "") + words.shift();
         if (t === current) {
           format(t.tail, reply[1]);
@@ -1317,6 +1480,8 @@
         if (words.length) return;
         clearInterval(timer);
         t.busy = false;
+        t.streaming = null;
+        t.tail = null;
         if (t !== current || main.classList.contains("folded")) t.unread = true;
         header();
         if (t === current) {
@@ -1420,7 +1585,7 @@
         for (const key of [...axes, "type"])
           main.style.removeProperty("--" + key);
       });
-    const bar = main.querySelector("header");
+    const bar = $("move");
     $("move").onkeydown = (e) => {
       const step = e.shiftKey ? 1 : 12;
       const delta = {
@@ -1471,6 +1636,7 @@
       };
     }
     window.addEventListener("resize", () => {
+      if (main.hidden) return;
       keepInView();
       if (!main.classList.contains("folded")) reflow(() => {});
     });
