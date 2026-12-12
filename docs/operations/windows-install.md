@@ -68,6 +68,9 @@ directories and the two registry entries is touched.
 
 ## Pair an agent
 
+After pairing, a native Windows or macOS client can try the
+[direct HTTP setup and session check](native-mcp.md) without the Python adapter.
+
 With no agents paired, the HUD shows a 6-digit code and its Tailscale address
 (the IPv4 one when the machine has both) on a card. The Tailscale address is one in `100.64.0.0/10` or `fd7a:115c:a1e0::/48` on
 an interface named `Tailscale*`; such an address on any other adapter (ISP or
