@@ -333,6 +333,16 @@ impl Scopes {
         }
     }
 
+    /// Check and remove under the resume lock. A delayed watcher cannot
+    /// close the successor or the new hook lane it may have opened.
+    pub(crate) fn close_adapter(&self, scope: &Scope, nonce: u64) -> Vec<Arc<Scope>> {
+        let mut live = self.live();
+        if scope.parent.is_none() && scope.adapter_nonce.load(Ordering::Relaxed) == nonce {
+            return Self::remove(&mut live, &scope.id);
+        }
+        Vec::new()
+    }
+
     fn remove(live: &mut HashMap<String, Arc<Scope>>, id: &str) -> Vec<Arc<Scope>> {
         let mut released = live.remove(id).into_iter().collect::<Vec<_>>();
         for scope in &released {

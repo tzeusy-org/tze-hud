@@ -129,8 +129,17 @@ agents until one is paired.
   explicit release (`202`): its zone and widget content, delayed publishes
   and portals clear, its un-ACKed input is discarded, and its armed waits
   return at once (`hud_input` with its deadline reply, a `wait_ms` publish
-  with `"gone":"cleared"`). A crashed client sends nothing; its content
-  follows the ordinary TTL and portal idle rules. An unknown or ended id gets
+  with `"gone":"cleared"`). When the initialize result advertises
+  `_meta["tze-hud/adapter-grace"] = true`, the Linux/WSL adapter starts one
+  local watcher. It waits on a process descriptor without polling. After
+  death and 30 seconds of grace, it sends the authenticated, scoped
+  notification `notifications/tze-hud/adapter-dead` with `params.adapter`
+  set to zero for the original adapter or its resume nonce for a successor.
+  Only a matching primary and its linked sibling are released. The HUD
+  checks the nonce and removes the session under the same lock used to
+  resume it. A stale notification cannot release a successor. Without a
+  successful release, ordinary TTL and portal idle rules apply.
+  An unknown or ended id gets
   a bare `404` before anything runs; the client re-initializes. The paired
   stdio adapter never sends a tool call without a session: when `initialize`
   returns no `Mcp-Session-Id`, it re-initializes before each tool call or hook

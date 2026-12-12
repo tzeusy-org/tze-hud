@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Linux/WSL stdio adapter for authenticated HTTP MCP.
 
-An initialize has 3s, other calls 60s. Four model workers and independent
-hook lanes share a selector. Cancellation is local: a POST may have run.
-The private client record binds one primary scope to one live parent. Only
-a verified successor may rejoin it. Clean shutdown sends DELETE within 1s.
-After 404, reinitialize single-flight, retry each refused call once and mark
-the first successful tool result restarted:true. An older unscoped HUD may
-serve ping and tools/list only. Once scoped, never fall back to unscoped.
+Four model workers and independent hook lanes share a selector. Cancellation
+is local. Clean shutdown sends DELETE. On supported HUDs a pidfd watcher
+allows 30s for verified recovery after death. After 404 retry once on a new
+scope and mark the first successful tool reply restarted:true.
 """
 
 from __future__ import annotations
@@ -18,6 +15,7 @@ import hmac
 import http.client
 import json
 import os
+import select
 import selectors
 import signal
 import socket
@@ -41,6 +39,8 @@ INITIALIZE_SECONDS = 3.0
 INITIALIZE_TIMEOUT = "HUD initialize DNS/TCP/startup deadline exceeded (phase unavailable)"
 TERM_SECONDS = 1.0
 END_SECONDS = 1.0
+GRACE_SECONDS = 30
+ADAPTER_DEAD = "notifications/tze-hud/adapter-dead"
 LABEL_META_KEY = "tze-hud/label"
 REINIT_ID = "tze-hud-reinitialize"
 SESSION_HEADER = "Mcp-Session-Id"
@@ -101,10 +101,10 @@ def previous_scope(owner, endpoint, request, key):
     return None
 
 
-def worker(parent: int, deadline: float) -> int:
-    """Arm death/deadline before IPC, key loading or network; no worker descendants."""
+def worker(parent: int | None, deadline: float) -> int:
+    """Arm the deadline before IPC and auth. Only a fired watcher has no parent."""
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
+    if parent is not None and (libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent):
         return 1
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -222,7 +222,7 @@ class Adapter:
     session = None
     init_request = None
     reinitializing = False
-    ending = None
+    watcher = ending = None
     owner = None  # The client process whose helpers may join this session.
     epoch = None
     restart_pending = False
@@ -231,8 +231,8 @@ class Adapter:
     last_rescope = None
     replies = None
 
-    def __init__(self, endpoint):
-        self.endpoint = endpoint
+    def __init__(self, endpoint, pidfd):
+        self.endpoint, self.pidfd = endpoint, pidfd
         owner = os.getppid()
         self.owner = owner if owner > 1 else None
         # The kernel drops the exclusive claim even on SIGKILL.
@@ -314,10 +314,7 @@ class Adapter:
         if event is not None and event.get("op") in ("replies", "roster"):
             packet, expires = (self.replies.query(time.monotonic(), event["op"] == "roster")
                                if self.replies is not None and self.initialized else (b"0", None))
-            try:
-                sent = peer.send(packet) == len(packet)
-            except OSError:
-                sent = False
+            sent = self.send_packet(peer, packet)
             if sent and expires is not None:
                 self.peers[peer] = expires
             else:
@@ -337,8 +334,7 @@ class Adapter:
                 and event["session"] == self.presence.session):
             self.stop = True
             return
-        prior_prompt = self.presence.prompt
-        prior_idle = self.presence.idle
+        prior_prompt, prior_idle = self.presence.prompt, self.presence.idle
         self.presence.event(event)
         if prior_idle is not None and self.presence.idle is not prior_idle:
             self.cards.cancel_nudge()
@@ -353,14 +349,17 @@ class Adapter:
                          or time.monotonic() - self.last_rescope >= HOOK_RESCOPE_SECONDS)):
                 self.reinitialize(presence=True)
 
+    @staticmethod
+    def send_packet(peer, packet):
+        try:
+            return peer.send(packet) == len(packet)
+        except OSError:
+            return False
+
     def reply_card(self, peer, reply, *, terminal=False):
         if peer not in self.peers:
             return False
-        try:
-            packet = hud_hook_socket.packet_bytes(reply)
-            sent = peer.send(packet) == len(packet)
-        except OSError:
-            sent = False
+        sent = self.send_packet(peer, hud_hook_socket.packet_bytes(reply))
         if terminal or not sent:
             self.close_peer(peer)
         return sent
@@ -465,10 +464,9 @@ class Adapter:
                                 and "id" in t.request and t.request["id"] == wanted
                                 and t.request["method"] != "initialize" and not t.result_seen])
             return
-        if method == "notifications/initialized" and not has_id:
-            # Consumed locally (the runtime ignores it): readiness never
-            # depends on a HUD round trip. Premature or repeated: ignored.
-            if self.protocol is not None:
+        if not has_id and method in ("notifications/initialized", ADAPTER_DEAD):
+            # Only the local death watcher may send ADAPTER_DEAD.
+            if method == "notifications/initialized" and self.protocol is not None:
                 self.initialized = True
             return
         # Queue behind one initialize. Never fall back to an unscoped call after losing a session.
@@ -480,29 +478,22 @@ class Adapter:
             self.reinitialize()
             return
         # An abandoned re-initialize can still be exiting; its id is not live.
-        if presence is None and card is None and reply is None and has_id and any(
-                t.presence is None and t.card is None and getattr(t, "reply", None) is None
-                and "id" in t.request and t.request["id"] == request_id
-                and not (internal and t.cancelled) for t in self.tasks):
+        foreground = presence is None and card is None and reply is None
+        pending = [t for t in self.tasks if t.presence is None and t.card is None and getattr(t, "reply", None) is None]
+        if foreground and has_id and any(t.request.get("id") == request_id and not (internal and t.cancelled)
+                                         for t in pending):
             self.queue(failure(request_id, "Request ID is already pending"))
             return
         seconds = INITIALIZE_SECONDS if method == "initialize" else REQUEST_SECONDS
         deadline = deadline if deadline is not None else time.monotonic() + seconds
-        model = not internal and presence is None and card is None and reply is None
-        model_tasks = sum(task.presence is None and task.card is None and getattr(task, "reply", None) is None
-                          for task in self.tasks)
-        if (presence is None and card is None and reply is None and model_tasks >= MAX_WORKERS) or time.monotonic() >= deadline:
+        model = foreground and not internal
+        if (foreground and len(pending) >= MAX_WORKERS) or time.monotonic() >= deadline:
             if has_id and model:
                 self.queue(failure(request_id, "HUD request deadline or capacity exceeded"))
             return
-        if internal or presence is not None or card is not None or reply is not None:
-            permitted = True
-        elif method == "initialize":
-            permitted = not self.initializing and self.protocol is None and has_id
-        else:
-            permitted = self.initialized
-        if not permitted:
-            if has_id and model:
+        ready = (not self.initializing and self.protocol is None and has_id) if method == "initialize" else self.initialized
+        if model and not ready:
+            if has_id:
                 self.queue(failure(request_id, "HUD session not ready; reconnect the tze-hud MCP server"))
             return
         if method == "initialize" and card is None:
@@ -512,9 +503,7 @@ class Adapter:
         wire_request, model_input, reply_ack = (
             self.replies.augment_model_input(request) if model and self.replies is not None else (request, False, ())
         )
-        session = card_session if card is not None else (
-            None if method == "initialize" else self.session
-        )
+        session = card_session if card is not None else (None if method == "initialize" else self.session)
         try:
             payload = json.dumps({"request": wire_request, "endpoint": self.endpoint, "protocol": self.protocol,
                                   "session": session, "owner": self.owner if card is None else None,
@@ -538,12 +527,8 @@ class Adapter:
             return
         task = Task(process, pidfd, request, deadline, payload)
         task.retried, task.internal = retried, internal
-        task.presence = presence
-        task.card = card
-        task.reply = reply
-        task.model_input = model_input
-        task.reply_ack = reply_ack
-        task.session = session
+        task.presence, task.card, task.reply = presence, card, reply
+        task.model_input, task.reply_ack, task.session = model_input, reply_ack, session
         self.tasks.append(task)
         os.set_blocking(process.stdin.fileno(), False)
         os.set_blocking(process.stdout.fileno(), False)
@@ -562,8 +547,6 @@ class Adapter:
         self.last_rescope = time.monotonic()
         request = dict(self.init_request or {"jsonrpc": "2.0", "method": "initialize", "params": {}})
         request["id"] = REINIT_ID
-        if deadline is None:
-            deadline = time.monotonic() + INITIALIZE_SECONDS
         self.admit(request, deadline, internal=True, presence=presence)
         if not any(t.internal and not t.cancelled for t in self.tasks):
             self.reinitialized(False)
@@ -604,35 +587,47 @@ class Adapter:
             self.cards.reset()
             if self.replies is not None:
                 self.replies.reset_session()
+        self.stop_watcher()
         self.session = session
-        self.proof = (envelope or {}).get("proof")
-        self.epoch = (envelope or {}).get("epoch")
+        envelope = envelope or {}
+        self.proof, self.epoch = envelope.get("proof"), envelope.get("epoch")
+        meta = envelope.get("response", {}).get("result", {}).get("_meta")
+        if session and isinstance(meta, dict) and meta.get("tze-hud/adapter-grace") is True:
+            self.watcher = self.release_worker(watch=True)
         if self.epoch:
-            joined = dict(self.endpoint, owner=self.owner, session=session)
-            self.replies.unacked = hud_env.read_session_unacked(joined)
+            self.replies.unacked = hud_env.read_session_unacked(dict(self.endpoint, owner=self.owner, session=session))
         if session is not None:
             self.had_session, self.unscoped = True, False
         self.sync_session_record()
 
+    def stop_watcher(self):
+        if self.watcher:
+            self.watcher.kill()
+            self.watcher.wait()
+            self.watcher = None
+
+    def release_worker(self, *, watch):
+        request = {"jsonrpc": "2.0", "method": ADAPTER_DEAD, "params": {"adapter": self.epoch or 0}}
+        payload = json.dumps({"request": request, "endpoint": self.endpoint, "protocol": self.protocol,
+                              "session": self.session, "end": not watch}).encode()
+        args = (["--watch", str(self.pidfd), str(GRACE_SECONDS)] if watch else
+                ["--worker", str(os.getpid()), str(self.ending_deadline)])
+        try:
+            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *args],
+                                    pass_fds=(self.pidfd,) if watch else (), start_new_session=watch,
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with proc.stdin:
+                proc.stdin.write(payload)
+            return proc
+        except OSError:
+            print("hud_mcp_stdio: session cleanup unavailable", file=sys.stderr)
+
     def end_session(self):
-        """DELETE this session once, without waiting on calls in flight."""
         if self.owner is not None:
             hud_env.remove_session(self.owner)
-        if self.ending is not None or self.session is None:
-            return
-        payload = json.dumps({"request": {"jsonrpc": "2.0", "method": "notifications/end"},
-                              "endpoint": self.endpoint, "protocol": self.protocol,
-                              "session": self.session, "end": True}).encode()
-        deadline = time.monotonic() + END_SECONDS
-        try:
-            self.ending = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--worker", str(os.getpid()), str(deadline)],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.ending.stdin.write(payload)
-            self.ending.stdin.close()
-        except OSError:
-            pass
-        self.ending_deadline = deadline
+        if self.ending is None and self.session is not None:
+            self.ending_deadline = time.monotonic() + END_SECONDS
+            self.ending = self.release_worker(watch=False)
 
     def input_ready(self):
         data = os.read(sys.stdin.fileno(), CHUNK)
@@ -920,6 +915,7 @@ class Adapter:
                 except subprocess.TimeoutExpired:
                     self.ending.kill()
                     self.ending.wait()
+            self.stop_watcher()
             signal.set_wakeup_fd(self.old_wakeup)
             for sig, handler in self.old_handlers.items():
                 signal.signal(sig, handler)
@@ -961,6 +957,14 @@ def re_protocol(value):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--watch":
+        # Inherited pidfd pins the adapter even if its PID is recycled.
+        poll = select.poll()
+        poll.register(int(sys.argv[2]), select.POLLIN)
+        if poll.poll()[0][1] & select.POLLIN:
+            time.sleep(float(sys.argv[3]))
+            return worker(None, time.monotonic() + INITIALIZE_SECONDS)
+        return 1
     if len(sys.argv) == 4 and sys.argv[1] == "--worker":
         return worker(int(sys.argv[2]), float(sys.argv[3]))
     if len(sys.argv) != 1:
@@ -972,9 +976,7 @@ def main():
     try:
         check = os.pidfd_open(os.getpid())
         signal.pidfd_send_signal(check, 0)
-        os.close(check)
-        endpoint = hud_env.adapter_endpoint()
-        return Adapter(endpoint).drive()
+        return Adapter(hud_env.adapter_endpoint(), check).drive()
     except hud_env.HudEnvError as error:
         print(f"hud_mcp_stdio: {error}", file=sys.stderr)
     except Exception:

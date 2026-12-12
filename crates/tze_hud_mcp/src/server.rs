@@ -144,6 +144,7 @@ const PROJECT_META_KEY: &str = "tze-hud/project";
 const RESUME_META_KEY: &str = "tze-hud/resume";
 const ADAPTER_META_KEY: &str = "tze-hud/adapter";
 const PARENT_META_KEY: &str = "tze.hud/parent";
+const ADAPTER_DEAD: &str = "notifications/tze-hud/adapter-dead";
 const SESSION_STATE_METHOD: &str = "notifications/tze/session_state";
 
 /// A successful tool result: one text block of compact JSON.
@@ -517,7 +518,7 @@ impl McpServer {
         };
         if let Some(id) = ctx.session_id.as_deref()
             && self
-                .release_session_inner(&identity.agent_id, id, "ended", false)
+                .release_session_inner(self.scopes.close(&identity.agent_id, id), "ended", false)
                 .await
         {
             SessionEnd::Released
@@ -528,17 +529,16 @@ impl McpServer {
 
     /// End a scope selected by a trusted runtime caller (`×`) and release its sibling.
     pub async fn release_session(&self, agent: &str, id: &str) -> bool {
-        self.release_session_inner(agent, id, "closed", true).await
+        self.release_session_inner(self.scopes.close(agent, id), "closed", true)
+            .await
     }
 
     async fn release_session_inner(
         &self,
-        agent: &str,
-        id: &str,
+        closed: Vec<Arc<crate::scopes::Scope>>,
         reason: &'static str,
         reclaim_portals: bool,
     ) -> bool {
-        let closed = self.scopes.close(agent, id);
         for scope in &closed {
             self.release_scope(self.scene.lock().await, scope, reason, reclaim_portals);
         }
@@ -730,6 +730,7 @@ impl McpServer {
         let respond = |resp: McpResponse| serde_json::to_string(&resp).unwrap_or_default();
         let parsed = serde_json::from_str::<McpRequest>(body);
         if let Some(scope) = scope
+            && !matches!(&parsed, Ok(r) if r.method == ADAPTER_DEAD)
             && (scope.parent.is_none()
                 || !matches!(&parsed, Ok(r) if r.method == SESSION_STATE_METHOD))
         {
@@ -775,6 +776,17 @@ impl McpServer {
                     }
                 }
                 respond(McpResponse::ok(id, crate::schema::initialize_result()))
+            }
+            ADAPTER_DEAD => {
+                if id.is_none()
+                    && let Some(primary) = scope
+                    && let Some(nonce) = request.params["adapter"].as_u64()
+                {
+                    let closed = self.scopes.close_adapter(primary, nonce);
+                    self.release_session_inner(closed, "adapter died", true)
+                        .await;
+                }
+                String::new()
             }
             SESSION_STATE_METHOD => {
                 if id.is_none()
@@ -825,13 +837,10 @@ impl McpServer {
                     .filter(|a| !a.is_null())
                     .unwrap_or_else(|| serde_json::json!({}));
                 debug!(tool = name, agent = %identity.agent_id, "MCP: tools/call");
+                let surface = args["surface"].as_str();
                 if name == "hud_publish"
-                    && args.get("surface").and_then(serde_json::Value::as_str)
-                        == Some("zone:subtitle")
-                    && args
-                        .get("delay_ms")
-                        .and_then(serde_json::Value::as_u64)
-                        .is_some_and(|ms| ms > 0)
+                    && surface == Some("zone:subtitle")
+                    && args["delay_ms"].as_u64().is_some_and(|ms| ms > 0)
                     && tracing::enabled!(target: "tze_hud_delay_diagnostic", tracing::Level::DEBUG)
                 {
                     let span = tracing::Span::current();
@@ -860,13 +869,8 @@ impl McpServer {
                     #[cfg(any(test, feature = "test-harness"))]
                     input_wait_probe.as_ref(),
                 );
-                let args_zone_target = args
-                    .get("surface")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| s.starts_with("zone:"));
-                let portal_target = args
-                    .get("surface")
-                    .and_then(serde_json::Value::as_str)
+                let args_zone_target = surface.is_some_and(|s| s.starts_with("zone:"));
+                let portal_target = surface
                     .and_then(|surface| tools::Surface::parse(surface).ok())
                     .is_some_and(|surface| matches!(surface, tools::Surface::Portal(_)));
                 let tool_started =
@@ -876,26 +880,18 @@ impl McpServer {
                     // `name` has passed the five-name allowlist above.
                     debug!(target: "tze_hud_mcp_phases", phase = "tool_begin", tool = name);
                 }
-                let result = match name {
-                    "hud_surfaces" => tools::hud_surfaces(&tool_ctx)
-                        .await
-                        .map(crate::publish_wait::PublishReply::plain),
-                    "hud_publish" => {
-                        let project = request
-                            .params
-                            .get("_meta")
-                            .and_then(|meta| meta.get(PROJECT_META_KEY));
-                        tools::hud_publish(&tool_ctx, args, project).await
+                let meta = request.params.get("_meta");
+                let result = if name == "hud_publish" {
+                    let project = meta.and_then(|m| m.get(PROJECT_META_KEY));
+                    tools::hud_publish(&tool_ctx, args, project).await
+                } else {
+                    match name {
+                        "hud_surfaces" => tools::hud_surfaces(&tool_ctx).await,
+                        "hud_hold" => tools::hud_hold(&tool_ctx, args).await,
+                        "hud_clear" => tools::hud_clear(&tool_ctx, args).await,
+                        _ => tools::hud_input_with_meta(&tool_ctx, args, meta).await,
                     }
-                    "hud_hold" => tools::hud_hold(&tool_ctx, args)
-                        .await
-                        .map(crate::publish_wait::PublishReply::plain),
-                    "hud_clear" => tools::hud_clear(&tool_ctx, args)
-                        .await
-                        .map(crate::publish_wait::PublishReply::plain),
-                    _ => tools::hud_input_with_meta(&tool_ctx, args, request.params.get("_meta"))
-                        .await
-                        .map(crate::publish_wait::PublishReply::plain),
+                    .map(crate::publish_wait::PublishReply::plain)
                 };
                 if let Some(started) = &tool_started {
                     debug!(
