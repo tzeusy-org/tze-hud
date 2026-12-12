@@ -4,8 +4,16 @@ Use this setup to try the five [MCP tools](../api.md#mcp-tools) directly
 from Claude Code or Codex on Windows or macOS. It skips the Python adapter
 and its session hooks. The [runtime HTTP test](../../crates/tze_hud_runtime/src/mcp.rs)
 `mcp_sessions_are_issued_ended_and_refused_over_http` covers the server.
-Native client compatibility still needs verification, including a visible
-card from Claude Code on Windows.
+On Windows 11, native Claude Code 2.1.346 (`claude -p`) discovered all five
+tools, listed the notification area and displayed the scoped card below
+over loopback HTTP. The owner confirmed both the caption and the title
+on 2026-12-12. This check did not exercise `hud_input`, `hud_hold` or
+`hud_clear`.
+
+**Use a finite TTL.** In that check, the Claude session ended about three
+seconds after publication. The process exited normally, but the card stayed
+visible for its full 15 seconds. No HTTP trace was captured, so whether the
+HUD received `DELETE /mcp` is unknown. Interactive exit remains untested.
 
 ## Configure one client
 
