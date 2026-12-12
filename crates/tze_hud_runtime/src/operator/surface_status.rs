@@ -790,7 +790,7 @@ instance_id = "dock"
         // drawn, and overflow summary without leaking session ids.
         install(
             &mut scene,
-            Some(display(Rect::new(0.0, 0.0, 1920.0, 190.0), 1.0)),
+            Some(display(Rect::new(0.0, 0.0, 1920.0, 270.0), 1.0)),
         );
         assert!(scene.set_dock_roster_enabled(true));
         for i in 0..9 {

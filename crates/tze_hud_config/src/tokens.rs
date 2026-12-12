@@ -1121,17 +1121,17 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: crate::dock::CAPTION_WIDTH_TOKEN,
         description: "Widget dock session-caption width in logical pixels",
-        default_value: "96",
+        default_value: "136",
     },
     CanonicalToken {
         key: crate::dock::ROSTER_ROW_HEIGHT_TOKEN,
         description: "Widget dock caption-only roster row height in logical pixels",
-        default_value: "28",
+        default_value: "42",
     },
     CanonicalToken {
         key: crate::dock::MARK_SIZE_TOKEN,
         description: "Widget dock session status mark size in logical pixels",
-        default_value: "10",
+        default_value: "15",
     },
     CanonicalToken {
         key: "space.s",

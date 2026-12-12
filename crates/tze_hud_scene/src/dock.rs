@@ -22,10 +22,10 @@ pub const ROSTER_COLLAPSE_SETTLE_US: u64 = 3_000_000;
 /// Duration a reported `done` mark stays shown before clearing (10 min, R10.11 S2).
 pub const ROSTER_DONE_EXPIRY_US: u64 = 10 * 60 * 1_000_000;
 /// Logical-pixel size of the dock row close button (`×`, matching card `×`).
-pub const CLOSE_BUTTON_DP: f32 = 20.0;
+pub const CLOSE_BUTTON_DP: f32 = 30.0;
 /// Minimum logical width of a roster summary line so `"9 sessions · 2 unread"`
 /// fits even when no dock widget types are configured.
-const ROSTER_SUMMARY_MIN_WIDTH_DP: f32 = 180.0;
+const ROSTER_SUMMARY_MIN_WIDTH_DP: f32 = 270.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DockMetrics {
@@ -185,8 +185,8 @@ impl DockLayout {
             scale: scale as f32,
             max_rows,
             physical_capacity,
-            roster_row_height: metrics.row_height * (28.0 / 52.0),
-            mark_size: metrics.row_height * (10.0 / 52.0),
+            roster_row_height: metrics.row_height * (42.0 / 52.0),
+            mark_size: metrics.row_height * (15.0 / 52.0),
             metrics,
         }
     }
@@ -1391,12 +1391,12 @@ impl SceneGraph {
         caption_rect: Rect,
         content_right: f32,
     ) -> (Rect, Rect) {
-        let close_size = projection
-            .layout
-            .close_button_size(projection.pixels_per_dp);
-        let gap = projection.layout.gap();
-        let display_right = projection.layout.display.x + projection.layout.display.width;
-        let close_x = (content_right + gap)
+        let layout = &projection.layout;
+        let close_size = layout
+            .close_button_size(projection.pixels_per_dp)
+            .min(caption_rect.height);
+        let display_right = layout.display.x + layout.display.width;
+        let close_x = (content_right + layout.gap())
             .min(display_right - close_size)
             .max(caption_rect.x + caption_rect.width);
         let close_y = caption_rect.y + (caption_rect.height - close_size) * 0.5;

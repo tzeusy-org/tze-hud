@@ -1243,7 +1243,7 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
     for i in 9..12 {
         scene.release_scope(&scoped_namespace("claude", &format!("s-{i}")));
     }
-    // 4 roster rows = 4*28 + 3*8 = 136 dp; column height = 73% of display -> 136 / 0.73 = 187 px.
+    // 4 roster rows = 4*42 + 3*8 = 192 dp, fitting within 73% of a 270 px display.
     // Make two of the undrawn rows (indices 4 and 7) waiting.
     let wait_a = scoped_namespace("claude", "s-4");
     let wait_b = scoped_namespace("claude", "s-7");
@@ -1259,7 +1259,7 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
             )
             .unwrap();
     }
-    let short = named_projection(&scene, 190.0);
+    let short = named_projection(&scene, 270.0);
     assert_eq!(short.layout.roster_capacity_below(0.0), 4);
     place(&mut scene, Some(short));
     let overflow_view = scene.dock_roster_view().unwrap();

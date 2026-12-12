@@ -106,8 +106,8 @@ draws at 75% or more of its designed size. An unknown type, a seventh entry
 or a failing type (the gauge or status-indicator) is a config error naming it
 and, for the shape rule, the height limit. So is a countdown whose type
 tokens or `space.s` leave its two dock text lines no room to draw.
-`dock.row.height` (default 52), `dock.caption.width` (default 96),
-`dock.roster.row.height` (default 28), `dock.mark.size` (default 10) and
+`dock.row.height` (default 52), `dock.caption.width` (default 136),
+`dock.roster.row.height` (default 42), `dock.mark.size` (default 15) and
 `color.session.1`..`color.session.8` are canonical tokens; the gaps use
 `space.s`. `[displays."<key>"] zones = ["dock"]` moves the column to that
 display like a zone (it stays on the primary when the key matches no
@@ -205,7 +205,8 @@ declares a widget instance in config.
 - **Layout.** Runtime-owned. Rows keep the order in which each session's
   first live instance appeared, so a new session's row appends at the bottom.
   A row is `dock.row.height` tall: a `dock.caption.width` caption with the
-  session's current label (with its ` (2)` suffix) in `type.label.m` and
+  session label (including any ` (2)` suffix) at 1.5× the size and line height
+  of `type.label.m` in
   `color.on_surface.variant`, ellipsized and vertically centred (blank for an
   unscoped or unlabeled session), then its instances in arrival order, each
   scaled to the row height with its aspect kept. Items and rows are `space.s`
@@ -250,7 +251,7 @@ declares a widget instance in config.
   live scoped MCP session that is not a linked sibling
   (`_meta["tze.hud/parent"]`) gets exactly one row: its widget row while it
   holds a dock instance, else a compact `dock.roster.row.height` (default
-  28 dp) caption-only row in a roster section below the widget rows, ordered by
+  42 dp) caption-only row in a roster section below the widget rows, ordered by
   scope start. Short-lived non-session scopes such as background `ask` and
   per-PR cards get their own row while live; a linked sibling has no row and
   folds its unanswered questions onto its parent's row. Unscoped calls never
@@ -269,7 +270,7 @@ declares a widget instance in config.
     (one scheduled wake; a new folded wait or block within the 3 s cancels
     collapse).
   - **Marks, swatches and tooltips.** Each scoped row reserves a
-    `dock.mark.size` (default 10 dp) slot inside `dock.caption.width`:
+    `dock.mark.size` (default 15 dp) slot inside `dock.caption.width`:
     - `waiting` (derived by the runtime): filled `color.caution` dot when the
       scope or its linked sibling holds an unanswered callback or reply-field
       card (reusing the notification stack's unanswered-question predicate;
@@ -293,7 +294,7 @@ declares a widget instance in config.
       active marks and unread count in words (e.g.
       `waiting · blocked: permission 4 min · 3 unread`), and `last call <age>`
       computed at hover.
-  - **Row close (`×`).** Hovering any scoped row reveals a 20 dp scaled `×` at
+  - **Row close (`×`).** Hovering any scoped row reveals a 30 dp scaled `×` at
     its trailing end (not on unscoped rows). Pressing and releasing on `×`
     (release-on-origin, works even when the adapter is hung or safe mode is
     active) ends that session's scope and any linked sibling through `.4`'s
