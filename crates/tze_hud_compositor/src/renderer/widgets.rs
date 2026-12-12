@@ -505,24 +505,19 @@ impl super::Compositor {
                 .iter()
                 .find(|row| scene.dock_reply_target(&row.namespace) == Ok(view.publication_id))?;
             let mut text = view.text.clone();
-            text.insert(view.cursor_byte, '│');
             if view.selection_anchor != view.cursor_byte {
-                text.insert(
-                    view.selection_anchor
-                        + if view.selection_anchor > view.cursor_byte {
-                            '│'.len_utf8()
-                        } else {
-                            0
-                        },
-                    '│',
-                );
+                text.insert(view.selection_anchor.max(view.cursor_byte), '│');
             }
-            let hint = if view.at_capacity {
-                "512 byte limit"
+            text.insert(view.selection_anchor.min(view.cursor_byte), '│');
+            let limit = if view.at_capacity {
+                " · 512 byte limit"
             } else {
-                "Esc to cancel"
+                ""
             };
-            let label = format!("{} · {hint}\n{text}", row.label);
+            let label = format!(
+                "{}{}\n{text}\nClick Send on the row · Esc to cancel",
+                row.label, limit
+            );
             Some(Arc::new(DockTooltipRequest::new_caption(
                 hover.column.clone(),
                 row.clone(),
@@ -954,12 +949,28 @@ impl super::Compositor {
             if let Some(caption) = control.or(row.caption().as_deref()) {
                 let text_w = bounds.width - slot_reserve;
                 if text_w >= 1.0 {
-                    let policy =
-                        if row.unread > 0 || editing || (control.is_some() && target.is_ok()) {
-                            &primary_policy
-                        } else {
-                            &secondary_policy
-                        };
+                    let actionable = control.is_some() && target.is_ok();
+                    if actionable
+                        && !for_cache
+                        && let Some(ink) = primary_color
+                    {
+                        marks.push(self.border_only_cmd(
+                            Rect::new(local_x + slot_reserve, local_top, text_w, bounds.height),
+                            close_radius,
+                            number("stroke.border.width") * scale,
+                            ink,
+                        ));
+                    }
+                    let policy = if actionable {
+                        &RenderingPolicy {
+                            text_align: Some(tze_hud_scene::types::TextAlign::Center),
+                            ..primary_policy.clone()
+                        }
+                    } else if row.unread > 0 {
+                        &primary_policy
+                    } else {
+                        &secondary_policy
+                    };
                     items.push(make_text(
                         caption,
                         local_x + slot_reserve,
