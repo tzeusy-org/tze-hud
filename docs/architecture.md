@@ -184,7 +184,8 @@ restart and signed-update semantics belong in the
 **Orderly replacement.** Restart and verified self-update share the
 [handoff](../crates/tze_hud_runtime/src/operator/handoff.rs). When both
 builds support transfer, the parent locks the scene and portal hub after
-the child's first frame. It passes a bounded snapshot through inherited
+the child's first frame and the configured dock's first measured layout.
+It passes a bounded snapshot through inherited
 stdin. The child revalidates each primary against its own agent directory,
 rebuilds leases and content against its own configuration, then returns a
 one-time receipt on the readiness connection. The parent signals shutdown

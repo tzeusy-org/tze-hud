@@ -157,21 +157,15 @@ pub fn child_args(original: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(original.len());
     let mut it = original.iter().peekable();
     while let Some(arg) = it.next() {
-        if arg.starts_with("--handoff=") || arg.starts_with("--updated-from=") {
-            continue;
-        }
-        if arg == "--updated-from" {
-            // The relaunch is not the update: drop the value too.
-            it.next();
-            continue;
-        }
-        if arg == "--handoff" {
-            // Drop the optional spec value too.
-            if it.peek().is_some_and(|next| !next.starts_with("--")) {
+        match arg.as_str() {
+            "--updated-from" => {
                 it.next();
             }
-        } else {
-            out.push(arg.clone());
+            "--handoff" => {
+                it.next_if(|value| !value.starts_with("--"));
+            }
+            s if s.starts_with("--handoff=") || s.starts_with("--updated-from=") => {}
+            _ => out.push(arg.clone()),
         }
     }
     out
@@ -461,12 +455,8 @@ impl RestartHandle {
 
     /// Restart `exe` with `original_args` (this process's own argv).
     pub fn new(exe: PathBuf, original_args: Vec<String>, quit: Quit, busy: Busy) -> Self {
-        Self::with_spawner(
-            Box::new(move |spec| spawn_child(&exe, &original_args, spec)),
-            quit,
-            HANDOFF_TIMEOUT,
-            busy,
-        )
+        let spawn: Box<Spawner> = Box::new(move |spec| spawn_child(&exe, &original_args, spec));
+        Self::with_spawner(spawn, quit, HANDOFF_TIMEOUT, busy)
     }
 
     pub fn with_spawner(spawn: Box<Spawner>, quit: Quit, timeout: Duration, busy: Busy) -> Self {
@@ -778,12 +768,13 @@ pub(crate) fn dock_ready(scene: &tze_hud_scene::SceneGraph) -> bool {
 }
 
 fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
+    const DOCK_WAIT: Duration = Duration::from_secs(10);
     let live = live.filter(|_| std::env::var(PIPE).as_ref() == Ok(&spec.nonce));
     // The first frame may precede the display report. Wait before READY so
     // the old process keeps serving and the receipt deadline hasn't started.
     if let Some(live) = live {
         let scene = live.server.scene_handle();
-        let deadline = Instant::now() + BIND_RETRY;
+        let deadline = Instant::now() + DOCK_WAIT;
         while !scene.try_lock().is_ok_and(|s| dock_ready(&s)) {
             if Instant::now() >= deadline {
                 return Err(io::Error::other("dock layout unavailable"));
@@ -806,18 +797,15 @@ fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
         if let Some((scopes, content, portals)) = state {
             let scene = live.server.scene_handle();
             let mut scene = scene.blocking_lock();
-            let owners = live
-                .server
-                .restore(&live.agents.load(), &mut scene, scopes)
-                .ok_or_else(invalid)?;
-            if !scene.restore_handoff(&owners, content) {
+            let restored = live.server.restore(&live.agents.load(), &mut scene, scopes);
+            let owners = restored.ok_or_else(invalid)?;
+            if !dock_ready(&scene) || !scene.restore_handoff(&owners, content) {
                 return Err(invalid());
             }
-            let hub = &live.portals;
-            hub.hub
-                .lock()
-                .unwrap()
-                .restore_handoff(&owners, portals, hub.clock.now_us());
+            let handle = &live.portals;
+            let mut hub = handle.hub.lock().unwrap();
+            hub.restore_handoff(&owners, portals, handle.clock.now_us());
+            drop(hub);
             drop(scene);
             live.wake.notify();
         }
