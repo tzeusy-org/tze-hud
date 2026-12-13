@@ -105,7 +105,7 @@ impl SystemSection {
         }
     }
 
-    fn rows_for(&self, control: &RuntimeControl) -> Vec<Row> {
+    fn rows_for(&self, control: &RuntimeControl, lag: bool) -> Vec<Row> {
         let mut rows = Vec::new();
         let action = |id, label, confirm| Row::new(id, label, Control::Action { confirm });
         if let Some(restart) = &control.restart {
@@ -125,7 +125,6 @@ impl SystemSection {
         if let Some(update) = &control.update {
             let note = self.note.lock().unwrap_or_else(|e| e.into_inner());
             let channel = &control.channel;
-            let lag = *crate::operator::status::DEV_LAG.borrow();
             let prompt = format!("Install the latest signed {channel} build? The HUD restarts.");
             rows.push(
                 action(Self::UPDATE, "Install update", Some(prompt))
@@ -224,10 +223,11 @@ impl Section for SystemSection {
 
     fn rows(&self) -> BoxFuture<'_, Vec<Row>> {
         Box::pin(async move {
+            let lag = *crate::operator::status::DEV_LAG.borrow();
             let mut rows = self
                 .control
                 .as_ref()
-                .map_or_else(Vec::new, |c| self.rows_for(c));
+                .map_or_else(Vec::new, |c| self.rows_for(c, lag));
             let version = Control::ReadOnly {
                 text: build_label(),
                 mono: true,
@@ -300,13 +300,25 @@ mod tests {
         let update = crate::operator::update::tests::missing_downloader();
         control.update = Some(update.clone());
         control.channel = "dev".into();
-        let section = SystemSection::new(Some(control));
+        let section = SystemSection::new(Some(control.clone()));
         let error = section
             .apply(SystemSection::UPDATE, Edit::Activate)
             .await
             .unwrap_err();
         assert!(error.starts_with("Download failed"));
         assert_eq!(update.last_json()["error"], error);
+        for lag in [false, true] {
+            let row = section
+                .rows_for(&control, lag)
+                .into_iter()
+                .find(|row| row.id == SystemSection::UPDATE)
+                .unwrap();
+            assert_eq!(row.detail.as_deref(), Some(error.as_str()));
+            assert_eq!(
+                row.badge.map(|b| b.text),
+                lag.then(|| "Dev update available".to_owned())
+            );
+        }
     }
 
     fn launch(control: &RuntimeControl) -> Vec<(String, String, Option<String>)> {
