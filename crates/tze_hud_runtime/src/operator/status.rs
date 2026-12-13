@@ -14,38 +14,22 @@ use tze_hud_scene::config::{ChordRole, HudChords, SharedAgents};
 
 use crate::idle_efficiency::IdleEfficiencyCounters;
 
-/// Native desktop presence is admin-only and absent off Windows.
+#[cfg(windows)]
+use crate::windowed::shell_presence::{
+    owner_away_status as owner_away, session_locked, tray_status,
+};
+
+#[cfg(not(windows))]
 fn tray_status() -> Value {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windowed::shell_presence::tray_status()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Value::Null
-    }
+    Value::Null
 }
-
+#[cfg(not(windows))]
 fn session_locked() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windowed::shell_presence::session_locked()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
+    false
 }
-
+#[cfg(not(windows))]
 fn owner_away() -> Value {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windowed::shell_presence::owner_away_status()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Value::Null
-    }
+    Value::Null
 }
 
 /// Build identity, registered once by the binary at startup.
@@ -358,6 +342,10 @@ fn displays_json() -> (Value, Value) {
 pub(crate) fn hotkey(role: ChordRole) -> HotkeyStatus {
     HOTKEYS.lock().unwrap_or_else(|e| e.into_inner())[slot(role)].clone()
 }
+
+/// Set by the installed dev app after two confirmed observations.
+pub static DEV_LAG: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
 
 static BUILD_INFO: OnceLock<BuildInfo> = OnceLock::new();
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();

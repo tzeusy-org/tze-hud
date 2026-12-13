@@ -32,7 +32,7 @@ use super::install::{InstallPaths, same_path};
 pub const PUBLIC_KEY: &str = include_str!("../../../../app/tze_hud_app/minisign.pub");
 
 /// Release downloads for the repository; `TZE_HUD_RELEASES_URL` overrides it.
-const DEFAULT_RELEASES_URL: &str = "https://github.com/tzeusy-org/tze-hud/releases";
+pub const DEFAULT_RELEASES_URL: &str = "https://github.com/tzeusy-org/tze-hud/releases";
 const RELEASES_URL_ENV: &str = "TZE_HUD_RELEASES_URL";
 /// Whole-download budget per file.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);

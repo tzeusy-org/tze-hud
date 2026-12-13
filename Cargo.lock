@@ -3663,6 +3663,7 @@ name = "tze_hud_app"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "toml 0.8.23",
