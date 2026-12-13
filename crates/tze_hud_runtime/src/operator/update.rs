@@ -224,7 +224,7 @@ impl Step {
         match self {
             Self::Download => "Download failed. Check connectivity and retry.",
             Self::Signature => "Signature check failed. Verify the release before retrying.",
-            Self::Channel => "Release channel mismatch. Check the selected channel.",
+            Self::Channel => "Invalid release metadata or channel. Verify the requested release.",
             Self::Files => "Update file operation failed. Check disk space and access.",
             Self::Handoff => "Startup failed. Previous build restored. Check the startup log.",
             Self::Rollback => "Rollback failed. Reinstall from a verified release.",
@@ -660,7 +660,7 @@ impl UpdateJob {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
@@ -877,38 +877,22 @@ mod tests {
     fn channels_parse_a_closed_grammar_and_map_to_release_urls() {
         assert_eq!(Channel::parse("dev"), Some(Channel::Dev));
         assert_eq!(Channel::parse("stable"), Some(Channel::Stable));
-        assert_eq!(
-            Channel::parse("v1.2.3"),
-            Some(Channel::Tag("v1.2.3".into()))
-        );
+        let tag = Channel::Tag("v1.2.3".into());
+        assert_eq!(Channel::parse("v1.2.3"), Some(tag.clone()));
+        let too_long = "v1.2.3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         for bad in [
-            "",
-            "main",
-            "Dev",
-            "v",
-            "vx",
-            "v1/../x",
-            "v1 2",
-            "v1?x",
-            "-o",
-            "v1\n",
-            "v1.2.3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "", "main", "Dev", "v", "vx", "v1/../x", "v1 2", "v1?x", "-o", "v1\n", too_long,
         ] {
             assert_eq!(Channel::parse(bad), None, "{bad:?}");
         }
         let base = "https://h/releases";
-        assert_eq!(
-            Channel::Dev.url(base, "tze_hud.exe"),
-            "https://h/releases/download/dev/tze_hud.exe"
-        );
-        assert_eq!(
-            Channel::Stable.url(base, "tze_hud.exe.minisig"),
-            "https://h/releases/latest/download/tze_hud.exe.minisig"
-        );
-        assert_eq!(
-            Channel::Tag("v1.2.3".into()).url(base, "tze_hud.exe"),
-            "https://h/releases/download/v1.2.3/tze_hud.exe"
-        );
+        for (channel, route, file) in [
+            (Channel::Dev, "download/dev", "tze_hud.exe"),
+            (Channel::Stable, "latest/download", "tze_hud.exe.minisig"),
+            (tag, "download/v1.2.3", "tze_hud.exe"),
+        ] {
+            assert_eq!(channel.url(base, file), format!("{base}/{route}/{file}"));
+        }
     }
 
     #[test]
@@ -1097,6 +1081,12 @@ mod tests {
         }
     }
 
+    pub(crate) fn missing_downloader() -> UpdateHandle {
+        let mut handle = rig("panel", Box::new(|_| unreachable!())).handle;
+        Arc::get_mut(&mut handle.0).unwrap().cfg.curl = PathBuf::new();
+        handle
+    }
+
     fn wait_until(what: &str, cond: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !cond() {
@@ -1127,12 +1117,6 @@ mod tests {
         let rig = rig("locked", Box::new(|_| unreachable!()));
         fs::create_dir(&rig.paths.old_exe).unwrap();
         rig.handle.request("dev").unwrap();
-        for stale in ["Installing abc1234…", "Already up to date"] {
-            assert_eq!(
-                rig.handle.panel_detail(Some(stale), "dev"),
-                Step::Handoff.hint()
-            );
-        }
         wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
         assert_eq!(rig.handle.last_json()["ok"], false);
         assert!(!staged_paths(&rig.paths).0.exists());
@@ -1158,6 +1142,12 @@ mod tests {
         assert_eq!(fs::read(&rig.paths.exe).unwrap(), OLD_EXE);
         assert_eq!(rig.handle.last_json()["ok"], false);
         assert_eq!(rig.handle.last_json()["error"], Step::Handoff.hint());
+        for stale in ["Installing abc1234…", "Already up to date"] {
+            assert_eq!(
+                rig.handle.panel_detail(Some(stale), "dev"),
+                Step::Handoff.hint()
+            );
+        }
         wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
         // Not wedged: another attempt is admitted (and fails the same way).
         assert_ne!(rig.handle.request("dev"), Err(UpdateError::Busy));

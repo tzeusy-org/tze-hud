@@ -192,6 +192,13 @@ one-time receipt on the readiness connection. The parent signals shutdown
 before unlocking. A failed transfer leaves the old instance serving.
 The child still waits for the single-instance mutex before binding ports.
 
+A compatible child advertises support for a failure category in its ready
+report. The parent can then append one category to the private pipe packet,
+independent of the optional session snapshot. The child maps that category
+to fixed guidance only if it has no installed-update success receipt of its
+own. Earlier peers use the original two fields. No log lines or error strings
+cross this boundary.
+
 **Operator diagnostics.** [`graph/holdings`](../crates/tze_hud_scene/src/graph/holdings.rs)
 visits borrowed ownership metadata beside the scene's real publication, lease,
 scheduled publication and orphan owners. `PortalHub::visit_holdings` exposes

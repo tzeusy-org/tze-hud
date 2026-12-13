@@ -12,7 +12,7 @@ use super::super::runtime::RuntimeControl;
 use crate::launch::Source;
 use crate::operator::handoff::RestartError;
 use crate::operator::status::build_label;
-use crate::operator::update::Outcome;
+use crate::operator::update::{Outcome, UpdateError};
 
 #[derive(Default)]
 pub(crate) struct SystemSection {
@@ -124,12 +124,11 @@ impl SystemSection {
         }
         if let Some(update) = &control.update {
             let note = self.note.lock().unwrap_or_else(|e| e.into_inner());
-            let detail = update.panel_detail(note.as_deref(), &control.channel);
             let channel = &control.channel;
             let prompt = format!("Install the latest signed {channel} build? The HUD restarts.");
             rows.push(
                 action(Self::UPDATE, "Install update", Some(prompt))
-                    .detail(detail)
+                    .detail(update.panel_detail(note.as_deref(), channel))
                     .keywords(&["update", "upgrade", "release", "channel"]),
             );
         }
@@ -172,10 +171,15 @@ impl SystemSection {
     async fn install_update(&self, control: &RuntimeControl) -> Result<(), String> {
         let update = control.update.clone().ok_or("No updater in this build")?;
         let channel = control.channel.clone();
-        let outcome = tokio::task::spawn_blocking(move || update.request(&channel))
+        let request = move || {
+            update.request(&channel).map_err(|e| match e {
+                UpdateError::Failed => update.panel_detail(None, &channel),
+                _ => e.hint().to_owned(),
+            })
+        };
+        let outcome = tokio::task::spawn_blocking(request)
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.hint().to_owned())?;
+            .map_err(|e| e.to_string())??;
         let note = match outcome {
             Outcome::UpToDate => "Already up to date".to_owned(),
             Outcome::Started { sha } => {
@@ -280,10 +284,25 @@ impl Section for SystemSection {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::shell::control_panel::runtime::tests::fake;
+
+    #[tokio::test]
+    async fn failed_panel_update_shows_the_same_recovery_as_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut control = fake(&dir.path().join("hud.toml"), Default::default(), None);
+        let update = crate::operator::update::tests::missing_downloader();
+        control.update = Some(update.clone());
+        control.channel = "dev".into();
+        let section = SystemSection::new(Some(control));
+        let error = section
+            .apply(SystemSection::UPDATE, Edit::Activate)
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("Download failed"));
+        assert_eq!(update.last_json()["error"], error);
+    }
 
     fn launch(control: &RuntimeControl) -> Vec<(String, String, Option<String>)> {
         launch_rows(control)
@@ -302,11 +321,7 @@ mod tests {
     #[test]
     fn launch_rows_show_profile_and_window_with_their_source() {
         let dir = tempfile::tempdir().unwrap();
-        let mut control = fake(
-            &dir.path().join("tze_hud.toml"),
-            Arc::new(Mutex::new(Vec::new())),
-            None,
-        );
+        let mut control = fake(&dir.path().join("tze_hud.toml"), Default::default(), None);
         assert_eq!(
             launch(&control),
             [
@@ -364,11 +379,7 @@ mod tests {
     #[test]
     fn summary_flags_a_pending_restart_without_restart_now() {
         let dir = tempfile::tempdir().unwrap();
-        let control = fake(
-            &dir.path().join("tze_hud.toml"),
-            Arc::new(Mutex::new(Vec::new())),
-            None,
-        );
+        let control = fake(&dir.path().join("tze_hud.toml"), Default::default(), None);
         assert!(control.restart.is_none());
         let section = SystemSection::new(Some(control.clone()));
         assert_eq!(section.summary(), None);
