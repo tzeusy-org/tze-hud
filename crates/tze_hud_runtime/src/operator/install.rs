@@ -204,11 +204,8 @@ fn write_default_config(path: &Path, contents: &str) -> io::Result<bool> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
+    let mut options = fs::OpenOptions::new();
+    match options.write(true).create_new(true).open(path) {
         Ok(mut f) => f.write_all(contents.as_bytes()).map(|()| true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e),
@@ -305,20 +302,14 @@ fn cleanup_script(paths: &InstallPaths, purge: bool) -> Result<String, InstallEr
 /// too, so an install is never created that uninstall would refuse.
 #[cfg(any(windows, test))]
 fn validate_owned(paths: &InstallPaths) -> Result<(), InstallError> {
-    for dir in [&paths.install_dir, &paths.config_dir, &paths.data_dir] {
+    let dirs = [&paths.install_dir, &paths.config_dir, &paths.data_dir];
+    for dir in dirs {
         if dir.file_name().is_none_or(|n| n != APP_DIR_NAME) || dir.components().count() < 3 {
             return Err(InstallError::NotOwned(dir.clone()));
         }
     }
-    for path in [
-        &paths.install_dir,
-        &paths.config_dir,
-        &paths.data_dir,
-        &paths.exe,
-        &paths.config_file,
-    ] {
-        let text = path.to_string_lossy();
-        if text.contains('"') || text.contains('%') {
+    for path in dirs.into_iter().chain([&paths.exe, &paths.config_file]) {
+        if path.to_string_lossy().contains(['"', '%']) {
             return Err(InstallError::UnsafePath(path.clone()));
         }
     }
@@ -399,8 +390,7 @@ pub fn uninstall(paths: &InstallPaths, purge: bool) -> Result<(), InstallError> 
         let script = cleanup_script(paths, purge)?;
         win::unregister().map_err(io_err("remove autostart"))?;
         win::signal_quit();
-        win::spawn_cleanup(&script).map_err(io_err("schedule cleanup"))?;
-        Ok(())
+        win::spawn_cleanup(&script).map_err(io_err("schedule cleanup"))
     }
     #[cfg(not(windows))]
     {
@@ -828,52 +818,33 @@ mod tests {
     fn decision_table() {
         let p = paths();
         let outside = Path::new("/dl/tze_hud.exe");
-        let args = |any_args, install, uninstall, purge| Request {
-            any_args,
-            install,
-            uninstall,
-            purge,
+        let bare = Request::default();
+        let args = Request {
+            any_args: true,
+            ..bare
+        };
+        let install = Request {
+            install: true,
+            ..args
+        };
+        let uninstall = Request {
+            uninstall: true,
+            ..args
+        };
+        let purge = Request {
+            purge: true,
+            ..uninstall
         };
         let cases = [
             // (request, current exe, self-install enabled, expected)
-            (
-                args(false, false, false, false),
-                outside,
-                true,
-                Action::Install,
-            ),
-            (args(false, false, false, false), &p.exe, true, Action::Run),
-            (
-                args(false, false, false, false),
-                outside,
-                false,
-                Action::Run,
-            ),
-            (args(true, false, false, false), outside, true, Action::Run),
-            (
-                args(true, true, false, false),
-                outside,
-                true,
-                Action::Install,
-            ),
-            (
-                args(true, true, false, false),
-                &p.exe,
-                false,
-                Action::Install,
-            ),
-            (
-                args(true, false, true, false),
-                &p.exe,
-                true,
-                Action::Uninstall { purge: false },
-            ),
-            (
-                args(true, false, true, true),
-                outside,
-                true,
-                Action::Uninstall { purge: true },
-            ),
+            (bare, outside, true, Action::Install),
+            (bare, &p.exe, true, Action::Run),
+            (bare, outside, false, Action::Run),
+            (args, outside, true, Action::Run),
+            (install, outside, true, Action::Install),
+            (install, &p.exe, false, Action::Install),
+            (uninstall, &p.exe, true, Action::Uninstall { purge: false }),
+            (purge, outside, true, Action::Uninstall { purge: true }),
         ];
         for (req, exe, enabled, want) in cases {
             assert_eq!(decide(req, exe, &p, enabled), want, "{req:?} from {exe:?}");
@@ -931,27 +902,18 @@ mod tests {
         let src = dir.join("download.exe");
         fs::write(&src, "v1").unwrap();
 
-        let first = stage_files(&src, &p, "cfg").unwrap();
-        assert_eq!(
-            first,
-            Staged {
-                exe_copied: true,
-                config_written: true
-            }
-        );
+        let stage_download = || stage_files(&src, &p, "cfg").unwrap();
+        let first = stage_download();
+        assert!(first.exe_copied);
+        assert!(first.config_written);
         assert_eq!(fs::read_to_string(&p.exe).unwrap(), "v1");
 
         // Upgrade: previous exe is parked, user config is kept.
         fs::write(&src, "v2").unwrap();
         fs::write(&p.config_file, "edited").unwrap();
-        let second = stage_files(&src, &p, "cfg").unwrap();
-        assert_eq!(
-            second,
-            Staged {
-                exe_copied: true,
-                config_written: false
-            }
-        );
+        let second = stage_download();
+        assert!(second.exe_copied);
+        assert!(!second.config_written);
         assert_eq!(fs::read_to_string(&p.exe).unwrap(), "v2");
         assert_eq!(fs::read_to_string(&p.old_exe).unwrap(), "v1");
         assert_eq!(fs::read_to_string(&p.config_file).unwrap(), "edited");

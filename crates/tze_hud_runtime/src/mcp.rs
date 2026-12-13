@@ -247,6 +247,7 @@ async fn start_mcp_http_server_inner(
     let server = Arc::new(server_builder);
     if let (Some(restart), Some(hub)) = (&config.restart, &portals) {
         let live = crate::operator::handoff::Live {
+            update: crate::operator::update::UpdateHandle::record(config.update.as_ref()),
             server: server.clone(),
             portals: hub.clone(),
             agents: config.agents.clone(),

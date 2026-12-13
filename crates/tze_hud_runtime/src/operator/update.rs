@@ -12,8 +12,7 @@
 //! validly signed older build cannot be replayed as another channel's
 //! latest, and an identical sha is reported as already up to date.
 //!
-//! Failure modes are deliberately constant on the wire (`UPDATE_FAILED`, one
-//! hint): which check rejected a download is logged, not returned.
+//! POST failures stay generic. Status and the panel expose only fixed recovery hints.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -42,11 +41,7 @@ const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SIG_BYTES: u64 = 4096;
 const STAGED_EXE: &str = "tze_hud.update.exe";
 const STAGED_SIG: &str = "tze_hud.update.minisig";
-/// Constant failure text for the wire and `last_update.error`.
-/// `last_update.error` when the rollback itself failed (the wire answer stays
-/// the constant `UPDATE_FAILED`).
-const ROLLBACK_FAILED_HINT: &str =
-    "update failed and the previous exe could not be restored; reinstall from the release";
+/// Keep direct POST failures generic.
 const FAILED_HINT: &str = "update failed; the running version is unchanged (see the runtime log)";
 
 // ── Channel ──────────────────────────────────────────────────────────────────
@@ -146,28 +141,18 @@ fn system_curl() -> PathBuf {
 /// redirects when it is https.
 fn curl_args(url: &str, out: &Path, timeout: Duration, max_bytes: u64) -> Vec<std::ffi::OsString> {
     let https = url.starts_with("https://");
-    let mut args: Vec<std::ffi::OsString> = vec![
-        // First: ignore any .curlrc, which could inject options.
-        "-q".into(),
-        "-fsSL".into(),
-        "--max-redirs".into(),
-        "5".into(),
-        "--max-time".into(),
-        timeout.as_secs().max(1).to_string().into(),
-        "--max-filesize".into(),
-        max_bytes.to_string().into(),
-        "--proto".into(),
-        if https { "=https" } else { "=http" }.into(),
-    ];
+    // -q must be first so .curlrc cannot inject options.
+    let mut args = Vec::<std::ffi::OsString>::from_iter(
+        ["-q", "-fsSL", "--max-redirs", "5", "--max-time"].map(Into::into),
+    );
+    args.push(timeout.as_secs().max(1).to_string().into());
+    args.extend(["--max-filesize".into(), max_bytes.to_string().into()]);
+    let scheme = if https { "=https" } else { "=http" };
+    args.extend(["--proto".into(), scheme.into()]);
     if https {
         args.extend(["--proto-redir".into(), "=https".into()]);
     }
-    args.extend([
-        "-o".into(),
-        out.as_os_str().to_owned(),
-        "--url".into(),
-        url.into(),
-    ]);
+    args.extend(["-o".into(), out.into(), "--url".into(), url.into()]);
     args
 }
 
@@ -222,6 +207,32 @@ pub enum Failure {
     /// The new exe failed and the previous one could not be put back.
     RestoreFailed,
 }
+
+/// Only these categories cross the private pipe. Never retain raw worker errors.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Step {
+    Download,
+    Signature,
+    Channel,
+    Files,
+    Handoff,
+    Rollback,
+}
+
+impl Step {
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Download => "Download failed. Check connectivity and retry.",
+            Self::Signature => "Signature check failed. Verify the release before retrying.",
+            Self::Channel => "Release channel mismatch. Check the selected channel.",
+            Self::Files => "Update file operation failed. Check disk space and access.",
+            Self::Handoff => "Startup failed. Previous build restored. Check the startup log.",
+            Self::Rollback => "Rollback failed. Reinstall from a verified release.",
+        }
+    }
+}
+
+pub(crate) type LastUpdate = Arc<Mutex<Option<Result<String, Step>>>>;
 
 /// Check `exe` against `sig_text` with `public_key`, then the trusted comment
 /// against `channel`. The exe is hashed from disk in chunks.
@@ -441,8 +452,7 @@ struct Inner {
     timeout: Duration,
     notify: Box<Notify>,
     busy: Busy,
-    /// `Ok(sha)` or the error text shown in `last_update`.
-    last: Mutex<Option<Result<String, &'static str>>>,
+    last: LastUpdate,
 }
 
 /// Self-update for the installed exe. One update at a time; cheap to clone.
@@ -518,7 +528,7 @@ impl UpdateHandle {
             timeout,
             notify,
             busy,
-            last: Mutex::new(None),
+            last: LastUpdate::default(),
         }))
     }
 
@@ -566,12 +576,27 @@ impl UpdateHandle {
         Ok(Outcome::Started { sha })
     }
 
+    // The worker can finish before the panel stores its "Installing" note.
+    pub(crate) fn panel_detail(&self, note: Option<&str>, channel: &str) -> String {
+        match &*self.0.last.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(Err(step)) => step.hint().into(),
+            _ => note.map_or_else(
+                || format!("{channel} channel · signed builds only"),
+                str::to_owned,
+            ),
+        }
+    }
+
+    pub(crate) fn record(handle: Option<&Self>) -> LastUpdate {
+        handle.map(|h| h.0.last.clone()).unwrap_or_default()
+    }
+
     /// Latest update outcome, including a successful replacement launch.
     pub fn last_json(&self) -> Value {
         match &*self.0.last.lock().unwrap_or_else(|e| e.into_inner()) {
             None => Value::Null,
             Some(Ok(sha)) => json!({"ok": true, "sha": sha, "error": Value::Null}),
-            Some(Err(why)) => json!({"ok": false, "sha": Value::Null, "error": why}),
+            Some(Err(why)) => json!({"ok": false, "sha": Value::Null, "error": why.hint()}),
         }
     }
 }
@@ -579,12 +604,19 @@ impl UpdateHandle {
 impl Inner {
     fn record_failure(&self, why: &Failure) {
         tracing::error!(cause = ?why, "update failed");
-        let (error, action) = if *why == Failure::RestoreFailed {
-            (ROLLBACK_FAILED_HINT, "reinstall tze_hud".to_owned())
-        } else {
-            (FAILED_HINT, format!("still on {}", self.current_label))
+        let step = match why {
+            Failure::Fetch => Step::Download,
+            Failure::Signature => Step::Signature,
+            Failure::Channel => Step::Channel,
+            Failure::Io(_) => Step::Files,
+            Failure::Handoff(_) => Step::Handoff,
+            Failure::RestoreFailed => Step::Rollback,
         };
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(error));
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(step));
+        let action = match step {
+            Step::Rollback => "reinstall tze_hud".into(),
+            _ => format!("still on {}", self.current_label),
+        };
         (self.notify)(format!("Update failed; {action}"));
     }
 }
@@ -764,19 +796,15 @@ mod tests {
         let mut flipped = PAYLOAD.to_vec();
         flipped[3] ^= 1;
         let forged_comment = SIG_DEV_A.replace("tze_hud dev aaaa", "tze_hud dev bbbb");
-        let cases = [
-            (SIG_DEV_A, flipped, "one exe byte flipped"),
-            (SIG_DEV_A, b"MZ".to_vec(), "truncated exe"),
-            (
-                &forged_comment[..],
-                PAYLOAD.to_vec(),
-                "trusted comment edited",
-            ),
-            (SIG_OTHER_KEY, PAYLOAD.to_vec(), "signed by another key"),
-            ("not a signature", PAYLOAD.to_vec(), "garbage signature"),
+        let cases: [(&str, &[u8], &str); 5] = [
+            (SIG_DEV_A, &flipped, "one exe byte flipped"),
+            (SIG_DEV_A, b"MZ", "truncated exe"),
+            (&forged_comment, PAYLOAD, "trusted comment edited"),
+            (SIG_OTHER_KEY, PAYLOAD, "signed by another key"),
+            ("not a signature", PAYLOAD, "garbage signature"),
         ];
         for (sig, exe, what) in cases {
-            let (r, paths) = stage_dev(sig, &exe, "old");
+            let (r, paths) = stage_dev(sig, exe, "old");
             assert_eq!(r, Err(Failure::Signature), "{what}");
             assert_eq!(dir_listing(&paths), ["tze_hud.exe"], "{what}");
             assert_eq!(fs::read(&paths.exe).unwrap(), OLD_EXE, "{what}");
@@ -891,26 +919,11 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()
         };
+        let expected = "-q -fsSL --max-redirs 5 --max-time 120 --max-filesize 99 \
+                        --proto =https --proto-redir =https -o /i/out --url https://h/x";
         assert_eq!(
             args("https://h/x"),
-            [
-                "-q",
-                "-fsSL",
-                "--max-redirs",
-                "5",
-                "--max-time",
-                "120",
-                "--max-filesize",
-                "99",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "-o",
-                "/i/out",
-                "--url",
-                "https://h/x"
-            ]
+            expected.split_ascii_whitespace().collect::<Vec<_>>()
         );
         assert!(
             args("http://127.0.0.1:1/x")
@@ -1004,7 +1017,7 @@ mod tests {
             *toasts.lock().unwrap(),
             ["Update failed; reinstall tze_hud"]
         );
-        assert_eq!(handle.last_json()["error"], ROLLBACK_FAILED_HINT);
+        assert_eq!(handle.last_json()["error"], Step::Rollback.hint());
     }
 
     #[test]
@@ -1114,6 +1127,12 @@ mod tests {
         let rig = rig("locked", Box::new(|_| unreachable!()));
         fs::create_dir(&rig.paths.old_exe).unwrap();
         rig.handle.request("dev").unwrap();
+        for stale in ["Installing abc1234…", "Already up to date"] {
+            assert_eq!(
+                rig.handle.panel_detail(Some(stale), "dev"),
+                Step::Handoff.hint()
+            );
+        }
         wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
         assert_eq!(rig.handle.last_json()["ok"], false);
         assert!(!staged_paths(&rig.paths).0.exists());
@@ -1138,7 +1157,7 @@ mod tests {
         );
         assert_eq!(fs::read(&rig.paths.exe).unwrap(), OLD_EXE);
         assert_eq!(rig.handle.last_json()["ok"], false);
-        assert_eq!(rig.handle.last_json()["error"], FAILED_HINT);
+        assert_eq!(rig.handle.last_json()["error"], Step::Handoff.hint());
         wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
         // Not wedged: another attempt is admitted (and fails the same way).
         assert_ne!(rig.handle.request("dev"), Err(UpdateError::Busy));
@@ -1171,6 +1190,36 @@ mod tests {
         assert_eq!(fs::read(&paths.old_exe).unwrap(), OLD_EXE);
         // The old instance is exiting: no second update may start.
         assert_eq!(handle.request("dev"), Err(UpdateError::Busy));
+    }
+
+    #[test]
+    fn failures_expose_only_the_latest_fixed_guidance_until_install() {
+        use Failure::*;
+        let mut rig = rig("reasons", Box::new(|_| unreachable!()));
+        let handle = &mut rig.handle;
+        Arc::get_mut(&mut handle.0).unwrap().current_sha = SHA_A.into();
+        for (why, step) in [
+            (Fetch, Step::Download),
+            (Signature, Step::Signature),
+            (Channel, Step::Channel),
+            (Io("private"), Step::Files),
+            (Handoff("private".into()), Step::Handoff),
+            (RestoreFailed, Step::Rollback),
+        ] {
+            handle.0.record_failure(&why);
+            let text = step.hint();
+            assert!(text.len() <= 80 && !text.contains("private"));
+            assert_eq!(
+                handle.last_json(),
+                json!({"ok":false,"sha":null,"error":text})
+            );
+        }
+        let last = handle.last_json();
+        assert_eq!(handle.request("bad"), Err(UpdateError::BadChannel));
+        assert_eq!(handle.request("dev"), Ok(Outcome::UpToDate));
+        assert_eq!(handle.last_json(), last);
+        handle.record_launch(true, Some("old"));
+        assert_eq!(handle.last_json()["ok"], true);
     }
 
     #[test]
