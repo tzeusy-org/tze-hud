@@ -158,3 +158,77 @@ async fn newer(running: &str, mut get: impl AsyncFnMut(String) -> Option<Value>)
     }
     (first == release(get(RELEASE.into()).await?)?).then_some(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn responses(target: &str) -> [Value; 4] {
+        let published = json!({"id":1,"tag_name":"dev","draft":false,"published_at":"2026-12-14","target_commitish":target,
+            "assets":[{"name":"tze_hud.exe","id":2,"size":100,"state":"uploaded"},
+                      {"name":"tze_hud.exe.minisig","id":3,"size":20,"state":"uploaded"}]});
+        let tag = json!({"object":{"type":"commit","sha":target}});
+        let compare = json!({"status":"ahead","ahead_by":2,"behind_by":0,
+            "base_commit":{"sha":BASE},"merge_base_commit":{"sha":BASE}});
+        [published.clone(), tag, compare, published]
+    }
+
+    async fn check(data: [Value; 4]) -> Option<bool> {
+        let mut replies = data.into_iter();
+        newer(BASE, async |_| replies.next()).await
+    }
+
+    #[tokio::test]
+    async fn requires_a_consistent_published_descendant() {
+        let data = responses(&"b".repeat(40));
+        assert_eq!(check(data.clone()).await, Some(true));
+        assert_eq!(check(responses(BASE)).await, Some(false));
+        for (index, path, value) in [
+            (0, "/draft", json!(true)),
+            (0, "/assets/1/state", json!("new")),
+            (0, "/target_commitish", json!("main")),
+            (1, "/object/sha", json!(BASE)),
+            (2, "/status", json!("behind")),
+            (2, "/status", json!("diverged")),
+            (2, "/merge_base_commit/sha", Value::Null),
+            (3, "/id", json!(4)),
+            (3, "/assets/0/id", json!(5)),
+        ] {
+            let mut invalid = data.clone();
+            *invalid[index].pointer_mut(path).unwrap() = value;
+            assert_ne!(check(invalid).await, Some(true), "{path}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rolling_targets_timeout_and_no_catch_up() {
+        let signal = watch::Sender::new(false);
+        let mut samples = ['b', 'c', '?', 'd', 'e', 'a'].into_iter();
+        let worker = monitor(&signal, async || {
+            let next = samples.next().unwrap();
+            if next == '?' {
+                std::future::pending::<()>().await;
+            }
+            check(responses(&next.to_string().repeat(40))).await
+        });
+        let observe = async {
+            for (seconds, expected) in [
+                (21599, false),
+                (1, true),
+                (86400, true),
+                (21, false),
+                (21600, false),
+                (21600, true),
+                (21600, false),
+            ] {
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                tokio::task::yield_now().await;
+                assert_eq!(*signal.borrow(), expected, "after advancing {seconds}s");
+            }
+        };
+        tokio::select! { biased; _ = worker => unreachable!(), _ = observe => {} }
+    }
+}

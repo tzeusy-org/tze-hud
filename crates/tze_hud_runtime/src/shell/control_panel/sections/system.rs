@@ -63,19 +63,18 @@ fn launch_rows(control: &RuntimeControl) -> Vec<Row> {
         pinned.join(" · ")
     };
     let window = read_only(&control.window, false);
-    const TERMS: &[&str] = &[
-        "window",
-        "mode",
-        "overlay",
-        "fullscreen",
-        "size",
-        "width",
-        "height",
-    ];
     rows.push(
         Row::new(SystemSection::WINDOW, "Window", window)
             .detail(source)
-            .keywords(TERMS),
+            .keywords(&[
+                "window",
+                "mode",
+                "overlay",
+                "fullscreen",
+                "size",
+                "width",
+                "height",
+            ]),
     );
     rows
 }

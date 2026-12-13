@@ -3297,7 +3297,7 @@ impl WindowedRuntime {
                     capture: Some(capture_endpoint),
                     restart: restart.clone(),
                     update: update.clone(),
-                    bind_gate,
+                    bind_gate: bind_gate.clone(),
                     pairing: pairing.clone(),
                 };
                 let mcp_shutdown = shutdown.clone();
@@ -3387,6 +3387,20 @@ impl WindowedRuntime {
         #[cfg(target_os = "windows")]
         let mut tray_deps = None;
         let control_panel = network_rt.as_ref().map(|rt| {
+            let control = crate::shell::control_panel::RuntimeControl::system(
+                &cfg,
+                Arc::clone(&live),
+                restart.clone(),
+                update.clone(),
+                pairing.as_ref().map(|p| p.firewall()),
+            );
+            #[cfg(windows)]
+            if control.update.is_some()
+                && control.channel == "dev"
+                && let Some(app) = &cfg.relaunch
+            {
+                (app.monitor_dev)(rt.rt.handle(), bind_gate);
+            }
             let deps = crate::shell::control_panel::ControlPanelDeps {
                 clipboard: Default::default(),
                 display_probe: Arc::clone(&display_probe),
@@ -3422,30 +3436,13 @@ impl WindowedRuntime {
                     render_wake: render_wake.clone(),
                     main_wake: wake.main_work_notifier(),
                 }),
-                runtime: Some(crate::shell::control_panel::RuntimeControl::system(
-                    &cfg,
-                    Arc::clone(&live),
-                    restart.clone(),
-                    update.clone(),
-                    pairing.as_ref().map(|p| p.firewall()),
-                )),
+                runtime: Some(control),
                 appearance: Some(Arc::clone(&appearance)),
                 render_wake: render_wake.clone(),
                 main_wake: wake.main_work_notifier(),
             };
             #[cfg(target_os = "windows")]
             {
-                if let Some(app) = &cfg.relaunch
-                    && deps
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|c| c.update.is_some() && c.channel == "dev")
-                {
-                    (app.monitor_dev)(
-                        rt.rt.handle(),
-                        cfg.handoff.as_ref().map(|h| h.gate().clone()),
-                    );
-                }
                 tray_deps = Some(deps.clone());
             }
             let sections = crate::shell::control_panel::default_sections(&deps);
