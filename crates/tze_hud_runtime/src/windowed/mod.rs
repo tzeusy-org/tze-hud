@@ -3435,6 +3435,17 @@ impl WindowedRuntime {
             };
             #[cfg(target_os = "windows")]
             {
+                if let Some(app) = &cfg.relaunch
+                    && deps
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|c| c.update.is_some() && c.channel == "dev")
+                {
+                    (app.monitor_dev)(
+                        rt.rt.handle(),
+                        cfg.handoff.as_ref().map(|h| h.gate().clone()),
+                    );
+                }
                 tray_deps = Some(deps.clone());
             }
             let sections = crate::shell::control_panel::default_sections(&deps);

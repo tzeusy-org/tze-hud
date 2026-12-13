@@ -359,6 +359,10 @@ pub(crate) fn hotkey(role: ChordRole) -> HotkeyStatus {
     HOTKEYS.lock().unwrap_or_else(|e| e.into_inner())[slot(role)].clone()
 }
 
+/// Set by the installed dev app after two confirmed observations.
+pub static DEV_LAG: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
 static BUILD_INFO: OnceLock<BuildInfo> = OnceLock::new();
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 

@@ -1,0 +1,160 @@
+//! Advisory public metadata only. The updater independently verifies every install.
+use serde_json::Value;
+use std::time::Duration;
+use tokio::sync::watch;
+
+const INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const RELEASE: &str = "releases/tags/dev";
+
+#[cfg(windows)]
+pub(super) fn start(
+    rt: &tokio::runtime::Handle,
+    gate: Option<tze_hud_runtime::operator::handoff::BindGate>,
+) {
+    use tze_hud_runtime::operator::{status::DEV_LAG, update::UpdateConfig};
+    let running = env!("TZE_HUD_GIT_SHA_FULL");
+    if std::env::var_os("TZE_HUD_RELEASES_URL").is_some() || !valid_sha(running) {
+        return;
+    }
+    let curl = UpdateConfig::from_env().curl;
+    rt.spawn(async move {
+        if let Some(gate) = gate
+            && !gate.wait().await
+        {
+            return;
+        }
+        monitor(&DEV_LAG, async || {
+            newer(running, async |path| get(&curl, path).await).await
+        })
+        .await;
+    });
+}
+
+async fn monitor(signal: &watch::Sender<bool>, mut sample: impl AsyncFnMut() -> Option<bool>) {
+    let mut previous = false;
+    loop {
+        let ahead = tokio::time::timeout(Duration::from_secs(20), sample())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        let lag = previous && ahead;
+        if *signal.borrow() != lag {
+            signal.send_replace(lag);
+        }
+        previous = ahead;
+        // Measure from completion. Suspend or slow requests cannot cause catch-up bursts.
+        tokio::time::sleep(INTERVAL).await;
+    }
+}
+
+#[cfg(windows)]
+async fn get(curl: &std::path::Path, path: String) -> Option<Value> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    const MAX: usize = 128 * 1024;
+    let mut child = tokio::process::Command::new(curl)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .args([
+            "-q",
+            "-fs",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https",
+            "--max-time",
+            "5",
+            "--user-agent",
+            "tze-hud-dev",
+            "--max-filesize",
+        ])
+        .arg(MAX.to_string())
+        .arg(format!(
+            "https://api.github.com/repos/tzeusy-org/tze-hud/{path}"
+        ))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut body = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(MAX as u64 + 1)
+        .read_to_end(&mut body)
+        .await
+        .ok()?;
+    if body.len() > MAX || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    serde_json::from_slice(&body).ok()
+}
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[derive(PartialEq)]
+struct Release {
+    id: u64,
+    target: String,
+    assets: [u64; 2],
+}
+
+fn release(data: Value) -> Option<Release> {
+    let target = data["target_commitish"].as_str()?;
+    if !valid_sha(target)
+        || data["draft"] != false
+        || data["tag_name"] != "dev"
+        || data["published_at"].as_str()?.is_empty()
+    {
+        return None;
+    }
+    let asset = |name: &str| {
+        let a = data["assets"]
+            .as_array()?
+            .iter()
+            .find(|a| a["name"] == name)?;
+        if a["state"] != "uploaded" || a["size"].as_u64()? == 0 {
+            return None;
+        }
+        a["id"].as_u64()
+    };
+    Some(Release {
+        id: data["id"].as_u64()?,
+        target: target.into(),
+        assets: [asset("tze_hud.exe")?, asset("tze_hud.exe.minisig")?],
+    })
+}
+
+async fn newer(running: &str, mut get: impl AsyncFnMut(String) -> Option<Value>) -> Option<bool> {
+    let first = release(get(RELEASE.into()).await?)?;
+    if first.target == running {
+        return Some(false);
+    }
+    // windows.yml recreates the lightweight tag and release on each publish.
+    let tag = get("git/ref/tags/dev".into()).await?;
+    if tag["object"]["type"] != "commit" || tag["object"]["sha"] != first.target {
+        return None;
+    }
+    // Skip page one's potentially large file diff. Only ancestry matters.
+    let cmp = get(format!(
+        "compare/{running}...{}?per_page=1&page=2",
+        first.target
+    ))
+    .await?;
+    if cmp["status"] != "ahead"
+        || cmp["base_commit"]["sha"] != running
+        || cmp["merge_base_commit"]["sha"] != running
+        || cmp["behind_by"] != 0
+        || cmp["ahead_by"].as_u64()? == 0
+    {
+        return Some(false);
+    }
+    (first == release(get(RELEASE.into()).await?)?).then_some(true)
+}

@@ -21,6 +21,8 @@ pub struct WindowedQuiescentEfficiencyConfig {
 /// argv it was started with. Taken from the process itself, never from a request.
 #[derive(Debug, Clone)]
 pub struct Relaunch {
+    #[cfg(windows)]
+    pub monitor_dev: fn(&tokio::runtime::Handle, Option<crate::operator::handoff::BindGate>),
     pub exe: PathBuf,
     pub args: Vec<String>,
 }

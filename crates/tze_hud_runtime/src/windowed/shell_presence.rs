@@ -39,6 +39,7 @@ pub(crate) enum GlyphState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Inputs {
     pub paused: bool,
+    pub dev_lag: bool,
     pub hidden: SurfaceClasses,
     pub visible_questions: usize,
     /// Unanswered questions held unpresented while the owner is away.
@@ -57,12 +58,6 @@ fn question_count(scene: &SceneGraph) -> usize {
         .flatten()
         .filter(|record| scene.is_unanswered_question(record))
         .count()
-}
-
-/// Count unanswered questions currently held unpresented while away.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn held_question_count(scene: &SceneGraph) -> usize {
-    scene.away_held_question_count()
 }
 
 /// What a left click on the icon does now (`/admin/status` `tray.click`).
@@ -119,16 +114,18 @@ impl From<&Inputs> for Presentation {
                 TrayClick::Panel => count,
             }
         };
-        let agents = if input.agents.is_empty() {
+        let mut agents = if input.agents.is_empty() {
             "No agents".to_owned()
         } else {
             // A namespace cannot introduce a third tooltip line or a NUL.
             input.agents.join(", ").replace(['\r', '\n', '\0'], " ")
         };
-        let remaining = 127 - state.encode_utf16().count() - 1;
+        if input.dev_lag {
+            agents.insert_str(0, "Dev update available · ");
+        }
         Self {
             glyph,
-            tooltip: format!("{state}\n{}", ellipsize(&agents, remaining)),
+            tooltip: ellipsize(format!("{state}\n{agents}"), 127),
             all_hidden,
             click,
         }
@@ -137,9 +134,9 @@ impl From<&Inputs> for Presentation {
 
 /// Preserve complete Unicode scalars at the shell's UTF-16 limit, reserving
 /// space for the ellipsis itself. szTip's final NUL is the 128th unit.
-fn ellipsize(text: &str, units: usize) -> String {
+fn ellipsize(text: String, units: usize) -> String {
     if text.encode_utf16().count() <= units {
-        return text.to_owned();
+        return text;
     }
     let mut remaining = units.saturating_sub(1);
     let mut result = String::new();
@@ -619,11 +616,9 @@ mod tests {
         );
 
         let mut input = Inputs::default();
-        assert_eq!(Presentation::from(&input).glyph, GlyphState::Normal);
-        assert_eq!(
-            Presentation::from(&input).tooltip,
-            "No questions\nNo agents"
-        );
+        let idle = Presentation::from(&input);
+        assert_eq!(idle.glyph, GlyphState::Normal);
+        assert_eq!(idle.tooltip, "No questions\nNo agents");
         input.visible_questions = 1;
         input.held_questions = 1;
         input.agents = vec!["connected".into(), "showing".into()];
@@ -785,16 +780,19 @@ mod tests {
         // The suffix counts toward the 127-unit limit; names give way.
         let long = Inputs {
             visible_questions: 12,
+            dev_lag: true,
             agents: vec!["🦀".repeat(100)],
             ..Default::default()
         };
         let view = Presentation::from(&long);
+        assert_eq!(view.click, TrayClick::Answer);
+        assert_eq!(view.glyph, GlyphState::Waiting);
         let units: Vec<_> = view.tooltip.encode_utf16().collect();
         assert!(units.len() <= 127, "{} units", units.len());
         assert!(String::from_utf16(&units).is_ok());
         assert!(
             view.tooltip
-                .starts_with("12 questions waiting · click to answer\n")
+                .starts_with("12 questions waiting · click to answer\nDev update available · 🦀")
         );
         assert!(view.tooltip.ends_with('…'));
         // Nothing changes, nothing differs: the bridge posts no refresh.
@@ -1279,7 +1277,7 @@ mod tests {
                 2,
                 "{label}"
             );
-            assert_eq!(held_question_count(&scene), 1, "{label}");
+            assert_eq!(scene.away_held_question_count(), 1, "{label}");
 
             clock.advance(away_ms);
             // Explicit-8s expires while away; visible stays frozen; held stays held.
@@ -1314,7 +1312,7 @@ mod tests {
             let due = scene.apply_due_publications();
             assert_eq!(due.len(), 1, "{label}");
             assert!(due[0].result.is_ok(), "{label}");
-            assert_eq!(held_question_count(&scene), 0, "{label}");
+            assert_eq!(scene.away_held_question_count(), 0, "{label}");
             let active = scene.zone_registry.active_for_zone("notification-area");
             assert_eq!(active.len(), 2, "{label}");
             assert_eq!(

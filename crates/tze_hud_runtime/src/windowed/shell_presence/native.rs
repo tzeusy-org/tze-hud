@@ -78,7 +78,7 @@ pub(crate) fn status() -> Value {
     let Some(bridge) = BRIDGE.get() else {
         return json!({"registered": false, "glyph": "normal", "tooltip": "No questions\nNo agents", "click": "panel"});
     };
-    let latest = bridge.latest.read().unwrap_or_else(|e| e.into_inner());
+    let latest = bridge.latest();
     json!({
         "registered": bridge.registered.load(Ordering::Acquire),
         "glyph": latest.view.glyph,
@@ -143,6 +143,10 @@ pub(in crate::windowed) fn refresh_owner_away_on_blur() -> bool {
 }
 
 impl Bridge {
+    fn latest(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
+        self.latest.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(in crate::windowed) fn install(
         panel: Option<ControlPanelHandle>,
         colors: GlyphColors,
@@ -223,6 +227,7 @@ impl Bridge {
         let bridge = Arc::clone(self);
         runtime.spawn(async move {
             let mut shutdown_rx = shutdown.subscribe();
+            let mut dev_lag = crate::operator::status::DEV_LAG.subscribe();
             // Subscribe before the first roster read, including connections
             // that publish nothing and removals owned by cancellation guards.
             let mut session_changes = match &deps.agents {
@@ -243,24 +248,18 @@ impl Bridge {
                     (
                         scene.owner_hidden(),
                         super::question_count(&scene),
-                        super::held_question_count(&scene),
+                        scene.away_held_question_count(),
                     )
                 };
                 let colors = deps
                     .appearance
                     .as_ref()
                     .map(|appearance| GlyphColors::from_tokens(&appearance.live.resolved()))
-                    .unwrap_or_else(|| {
-                        bridge
-                            .latest
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .colors
-                            .clone()
-                    });
+                    .unwrap_or_else(|| bridge.latest().colors.clone());
                 bridge.publish(
                     Inputs {
                         paused: deps.pause.is_paused(),
+                        dev_lag: *dev_lag.borrow_and_update(),
                         hidden,
                         visible_questions,
                         held_questions,
@@ -270,6 +269,7 @@ impl Bridge {
                 );
                 tokio::select! {
                     _ = changes.notified() => {},
+                    _ = dev_lag.changed() => {},
                     changed = async {
                         match &mut session_changes {
                             Some(changes) => changes.changed().await,
@@ -396,12 +396,7 @@ impl Host {
         if self.stopped.get() {
             return;
         }
-        let next = self
-            .bridge
-            .latest
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let next = self.bridge.latest().clone();
         let light = light_taskbar();
         // The watcher is a primary-taskbar window. Windows reports the actual
         // small-icon metric rather than a HUD zoom or a hardcoded pixel size.
@@ -527,12 +522,7 @@ impl Host {
     }
 
     fn view(&self) -> Presentation {
-        self.bridge
-            .latest
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .view
-            .clone()
+        self.bridge.latest().view.clone()
     }
 
     /// Left click or Win+B Enter: answer while a click would, else the panel.

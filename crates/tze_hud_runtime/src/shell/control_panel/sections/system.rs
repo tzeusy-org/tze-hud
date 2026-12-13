@@ -125,10 +125,18 @@ impl SystemSection {
         if let Some(update) = &control.update {
             let note = self.note.lock().unwrap_or_else(|e| e.into_inner());
             let channel = &control.channel;
+            let lag = *crate::operator::status::DEV_LAG.borrow();
+            let note = note
+                .as_deref()
+                .filter(|s| !lag || *s != "Already up to date");
             let prompt = format!("Install the latest signed {channel} build? The HUD restarts.");
             rows.push(
                 action(Self::UPDATE, "Install update", Some(prompt))
-                    .detail(update.panel_detail(note.as_deref(), channel))
+                    .badge(lag.then(|| PanelBadge {
+                        text: "Dev update available".into(),
+                        tone: PanelTone::Caution,
+                    }))
+                    .detail(update.panel_detail(note, channel))
                     .keywords(&["update", "upgrade", "release", "channel"]),
             );
         }

@@ -1060,6 +1060,9 @@ fn run_pair() -> ! {
     std::process::exit(1);
 }
 
+#[cfg(any(windows, test))]
+mod dev_release;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Bind the standard handles to the launching terminal ONCE, before any
     // output is produced. A single GUI-subsystem console attachment also
@@ -1409,6 +1412,8 @@ set {DEV_ALLOW_INSECURE_STARTUP_ENV}=1 only in debug/dev runs if you need fallba
         quiescent_efficiency,
         relaunch: Some(Relaunch {
             exe: current_exe,
+            #[cfg(windows)]
+            monitor_dev: dev_release::start,
             args: args.clone(),
         }),
         handoff: opts.handoff_child.take().map(HandoffChild::new),
@@ -1508,92 +1513,43 @@ mod tests {
 
         let scratch = std::env::temp_dir().join(format!("tze_hud_file_log_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
-        // name, installed, explicit, resolved config, log override, diag override, expected dir
+        // Launch settings are (installed, explicit, resolved config).
         let config = Some("selected/config.toml");
+        let installed = (true, true, config);
+        let explicit = (false, true, config);
+        let auto = (false, false, config);
+        let relative = (false, true, Some("./selected/config.toml"));
+        let relative_auto = (false, false, Some("tze_hud.toml"));
+        let missing = (false, false, None);
+        let bare_install = (true, false, None);
+
+        // Overrides are (log directory, diagnostic file).
+        let defaults = (None, None);
         let directory = Some("override");
         let diagnostic = Some("diagnostic-only.log");
-        let empty = Some("");
+        let logs_only = (directory, None);
+        let diag_only = (None, diagnostic);
+        let both = (directory, diagnostic);
+        let empty = (Some(""), Some(""));
+        let platform = "platform/logs";
+        let selected = "selected/logs";
         let cases = [
-            ("installed", true, true, config, None, None, "platform/logs"),
-            ("explicit", false, true, config, None, None, "selected/logs"),
-            ("auto", false, false, config, None, None, "selected/logs"),
-            (
-                "relative explicit",
-                false,
-                true,
-                Some("./selected/config.toml"),
-                None,
-                None,
-                "selected/logs",
-            ),
-            (
-                "relative auto",
-                false,
-                false,
-                Some("tze_hud.toml"),
-                None,
-                None,
-                "logs",
-            ),
-            (
-                "in-place override",
-                false,
-                true,
-                config,
-                directory,
-                None,
-                "override",
-            ),
-            (
-                "installed override",
-                true,
-                true,
-                config,
-                directory,
-                None,
-                "override",
-            ),
-            (
-                "diag override",
-                false,
-                true,
-                config,
-                None,
-                diagnostic,
-                "selected/logs",
-            ),
-            (
-                "both overrides",
-                false,
-                true,
-                config,
-                directory,
-                diagnostic,
-                "override",
-            ),
-            (
-                "empty overrides",
-                false,
-                true,
-                config,
-                empty,
-                empty,
-                "selected/logs",
-            ),
-            ("no config", false, false, None, None, None, "platform/logs"),
-            (
-                "installed empty overrides",
-                true,
-                false,
-                None,
-                empty,
-                empty,
-                "platform/logs",
-            ),
+            ("installed", installed, defaults, platform),
+            ("explicit", explicit, defaults, selected),
+            ("auto", auto, defaults, selected),
+            ("relative explicit", relative, defaults, selected),
+            ("relative auto", relative_auto, defaults, "logs"),
+            ("in-place override", explicit, logs_only, "override"),
+            ("installed override", installed, logs_only, "override"),
+            ("diag override", explicit, diag_only, selected),
+            ("both overrides", explicit, both, "override"),
+            ("empty overrides", explicit, empty, selected),
+            ("no config", missing, defaults, platform),
+            ("installed empty overrides", bare_install, empty, platform),
         ];
-        for (index, (name, installed, explicit, resolved, log_override, diag_override, expected)) in
-            cases.into_iter().enumerate()
-        {
+        for (index, (name, launch, overrides, expected)) in cases.into_iter().enumerate() {
+            let (installed, explicit, resolved) = launch;
+            let (log_override, diag_override) = overrides;
             let root = scratch.join(index.to_string());
             let resolved = resolved.map(|path| {
                 if path.starts_with("./") || path == "tze_hud.toml" {
@@ -2193,18 +2149,6 @@ mod tests {
                 &["windowed"],
             ),
             (
-                "window-mode missing",
-                &[],
-                &["--window-mode"],
-                &["--window-mode"],
-            ),
-            ("config missing", &[], &["--config"], &["--config"]),
-            ("width missing", &[], &["--width"], &["--width"]),
-            ("height missing", &[], &["--height"], &["--height"]),
-            ("grpc-port missing", &[], &["--grpc-port"], &["--grpc-port"]),
-            ("mcp-port missing", &[], &["--mcp-port"], &["--mcp-port"]),
-            ("fps missing", &[], &["--fps"], &["--fps"]),
-            (
                 "removed benchmark-emit",
                 &[],
                 &["--benchmark-emit", "removed.json"],
@@ -2222,32 +2166,6 @@ mod tests {
                 &["--benchmark-warmup-frames", "120"],
                 &["unknown flag", "--benchmark-warmup-frames"],
             ),
-            (
-                "quiescent-efficiency-emit missing",
-                &[],
-                &["--quiescent-efficiency-emit"],
-                &["--quiescent-efficiency-emit"],
-            ),
-            ("width non-integer", &[], &["--width", "bad"], &["--width"]),
-            (
-                "height non-integer",
-                &[],
-                &["--height", "bad"],
-                &["--height"],
-            ),
-            (
-                "grpc-port out of range",
-                &[],
-                &["--grpc-port", "70000"],
-                &["--grpc-port"],
-            ),
-            (
-                "mcp-port non-integer",
-                &[],
-                &["--mcp-port", "x"],
-                &["--mcp-port"],
-            ),
-            ("fps non-integer", &[], &["--fps", "x"], &["--fps"]),
             (
                 "empty quiescent env path",
                 &[("TZE_HUD_QUIESCENT_EFFICIENCY_EMIT", "")],
@@ -2267,13 +2185,37 @@ mod tests {
                 &["TZE_HUD_WINDOW_WIDTH"],
             ),
         ];
-        for (name, env, args, hints) in cases {
+        fn rejects(name: &str, env: Env, args: &[&str], hints: &[&str]) {
             let err = parse_with_env(env, args)
                 .err()
                 .unwrap_or_else(|| panic!("case {name:?} should be rejected"));
-            for hint in *hints {
+            for hint in hints {
                 assert!(err.contains(hint), "case {name:?}: {err:?} lacks {hint:?}");
             }
+        }
+        for &(name, env, args, hints) in cases {
+            rejects(name, env, args, hints);
+        }
+        for flag in [
+            "--window-mode",
+            "--config",
+            "--width",
+            "--height",
+            "--grpc-port",
+            "--mcp-port",
+            "--fps",
+            "--quiescent-efficiency-emit",
+        ] {
+            rejects(&format!("{flag} missing"), &[], &[flag], &[flag]);
+        }
+        for (flag, value) in [
+            ("--width", "bad"),
+            ("--height", "bad"),
+            ("--grpc-port", "70000"),
+            ("--mcp-port", "x"),
+            ("--fps", "x"),
+        ] {
+            rejects(&format!("{flag} {value}"), &[], &[flag, value], &[flag]);
         }
     }
 
@@ -2296,70 +2238,55 @@ mod tests {
             config: Option<&'a str>,
             action: Action,
         }
+        let fullscreen = LaunchCase {
+            name: "explicit fullscreen",
+            exe: &paths.exe,
+            windows: true,
+            raw: &["--window-mode", "fullscreen"],
+            mode: WindowMode::Fullscreen,
+            config: None,
+            action: Action::Run,
+        };
+        let installed = LaunchCase {
+            name: "installed",
+            raw: &[],
+            mode: WindowMode::Overlay,
+            config: Some(&installed_config),
+            ..fullscreen
+        };
         let cases = [
-            LaunchCase {
-                name: "installed",
-                exe: &paths.exe,
-                windows: true,
-                raw: &[],
-                mode: WindowMode::Overlay,
-                config: Some(&installed_config),
-                action: Action::Run,
-            },
             LaunchCase {
                 name: "installed path spelling",
                 exe: Path::new("c:/local appdata/programs/tze_hud/TZE_HUD.EXE"),
-                windows: true,
-                raw: &[],
-                mode: WindowMode::Overlay,
-                config: Some(&installed_config),
-                action: Action::Run,
+                ..installed
             },
+            installed,
             LaunchCase {
                 name: "downloaded",
                 exe: outside,
-                windows: true,
                 raw: &[],
-                mode: WindowMode::Fullscreen,
-                config: None,
                 action: Action::Install,
+                ..fullscreen
             },
             LaunchCase {
                 name: "non-Windows",
-                exe: &paths.exe,
                 windows: false,
                 raw: &[],
-                mode: WindowMode::Fullscreen,
-                config: None,
-                action: Action::Run,
-            },
-            LaunchCase {
-                name: "explicit fullscreen",
-                exe: &paths.exe,
-                windows: true,
-                raw: &["--window-mode", "fullscreen"],
-                mode: WindowMode::Fullscreen,
-                config: None,
-                action: Action::Run,
+                ..fullscreen
             },
             LaunchCase {
                 name: "explicit config",
-                exe: &paths.exe,
-                windows: true,
                 raw: &["--config", "custom.toml"],
-                mode: WindowMode::Fullscreen,
                 config: Some("custom.toml"),
-                action: Action::Run,
+                ..fullscreen
             },
             LaunchCase {
                 name: "explicit quiescent measurement",
                 exe: outside,
-                windows: true,
                 raw: &["--quiescent-efficiency-emit", "report.json"],
-                mode: WindowMode::Fullscreen,
-                config: None,
-                action: Action::Run,
+                ..fullscreen
             },
+            fullscreen,
         ];
         for LaunchCase {
             name,
