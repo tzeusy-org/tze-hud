@@ -130,7 +130,8 @@ fn release(data: Value) -> Option<Release> {
         }
         a["id"].as_u64().filter(|id| *id != 0)
     };
-    Some(Release {
+    let assets = [asset("tze_hud.exe")?, asset("tze_hud.exe.minisig")?];
+    (assets[0] != assets[1]).then_some(Release {
         id: data["id"].as_u64().filter(|id| *id != 0)?,
         target: target.into(),
         assets,
