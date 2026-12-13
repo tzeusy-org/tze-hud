@@ -518,7 +518,7 @@ impl McpServer {
         };
         if let Some(id) = ctx.session_id.as_deref()
             && self
-                .release_session_inner(self.scopes.close(&identity.agent_id, id), "ended", false)
+                .release_session_inner(|| self.scopes.close(&identity.agent_id, id), "ended", false)
                 .await
         {
             SessionEnd::Released
@@ -529,20 +529,26 @@ impl McpServer {
 
     /// End a scope selected by a trusted runtime caller (`×`) and release its sibling.
     pub async fn release_session(&self, agent: &str, id: &str) -> bool {
-        self.release_session_inner(self.scopes.close(agent, id), "closed", true)
+        self.release_session_inner(|| self.scopes.close(agent, id), "closed", true)
             .await
     }
 
     async fn release_session_inner(
         &self,
-        closed: Vec<Arc<crate::scopes::Scope>>,
+        close: impl FnOnce() -> Vec<Arc<crate::scopes::Scope>>,
         reason: &'static str,
         reclaim_portals: bool,
     ) -> bool {
-        for scope in &closed {
-            self.release_scope(self.scene.lock().await, scope, reason, reclaim_portals);
+        let scene = self.scene.lock().await;
+        let mut closed = close().into_iter();
+        let Some(primary) = closed.next() else {
+            return false;
+        };
+        self.release_scope(scene, &primary, reason, reclaim_portals);
+        for scope in closed {
+            self.release_scope(self.scene.lock().await, &scope, reason, reclaim_portals);
         }
-        !closed.is_empty()
+        true
     }
 
     /// Clear everything a closed scope owns: zone and widget content,
@@ -638,6 +644,9 @@ impl McpServer {
                 !held.contains(&s.namespace)
             })
             .ok_or_else(|| JsonRpcError::invalid_params("Invalid MCP parent session"))?;
+        if let Some(binding) = self.config.agents.load().handoff_binding(agent) {
+            let _ = scope.binding.set(binding);
+        }
         // Its cards carry its label as a caption, and the dock roster tracks live scopes.
         let parent_namespace = scope
             .parent
@@ -782,9 +791,12 @@ impl McpServer {
                     && let Some(primary) = scope
                     && let Some(nonce) = request.params["adapter"].as_u64()
                 {
-                    let closed = self.scopes.close_adapter(primary, nonce);
-                    self.release_session_inner(closed, "adapter died", true)
-                        .await;
+                    self.release_session_inner(
+                        || self.scopes.close_adapter(primary, nonce),
+                        "adapter died",
+                        true,
+                    )
+                    .await;
                 }
                 String::new()
             }

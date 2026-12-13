@@ -299,6 +299,13 @@ Local portal attachments and internal lease owners keep orphan grace and restora
 disconnected lease holds content through grace and expiry reclaims it without agent help, clearing
 only publications under that lease, never the agent's whole namespace.
 
+An orderly MCP handoff keeps only live primaries with unchanged pairing and
+grants. Session IDs and input IDs retain their owners. Restoration cannot
+extend content lifetimes, convert a hook approval to a primary question or
+answer a card. A pending wait belongs to its original connection. See
+[scope transfer tests](../crates/tze_hud_mcp/src/server/tests/scopes.rs)
+and the `restart` gesture.
+
 A resident stream ends on transport termination, explicit close, receive timeout, or unpair.
 Cleanup clears only active and scheduled zone/widget publications still owned by that origin,
 aborts pending uploads, and returns admission capacity, so a crashing or reconnecting client

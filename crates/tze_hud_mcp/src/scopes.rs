@@ -8,13 +8,20 @@
 //! unscoped namespace. The table is bounded per agent; nothing expires by
 //! time, so an idle session keeps its scope.
 
-use std::collections::HashMap;
+use crate::{
+    McpServer,
+    tools::{AgentState, NEXT_ACTION_ID},
+};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tze_hud_scene::dock::{DockBlockedReason, DockReportedState};
 use tze_hud_scene::scope::SessionLabel;
-use tze_hud_scene::{Clock, SystemClock};
+use tze_hud_scene::{
+    Clock, SceneGraph, SystemClock, config::AgentDirectory, scope::scoped_namespace,
+};
 
 /// Live scopes one agent may hold; opening one more releases the
 /// least-recently-called, preferring one with nothing on screen.
@@ -36,6 +43,7 @@ pub struct Scope {
     pub(crate) project: Option<String>,
     // Under the live table lock. Zero permits legacy links until the first resume.
     adapter_nonce: AtomicU64,
+    pub(crate) binding: std::sync::OnceLock<[u8; 32]>,
     label: Mutex<Option<SessionLabel>>,
     last_call: AtomicU64,
     last_call_ms: Arc<AtomicU64>,
@@ -58,11 +66,7 @@ pub struct ScopePresence {
 impl Scope {
     /// The caption for this session's content, if it has one.
     pub fn label(&self) -> Option<String> {
-        self.label
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|label| label.caption.clone())
+        self.session_label().map(|label| label.caption)
     }
 
     pub(crate) fn session_label(&self) -> Option<SessionLabel> {
@@ -288,6 +292,7 @@ impl Scopes {
             },
             parent: parent.map(|p| p.id.clone()),
             adapter_nonce: AtomicU64::new(0),
+            binding: Default::default(),
             label: Mutex::new(label),
             last_call: AtomicU64::new(self.tick()),
             last_call_ms: Arc::new(AtomicU64::new(self.clock.now_millis())),
@@ -393,6 +398,118 @@ impl Scopes {
             (&a.agent, &a.label, &a.namespace).cmp(&(&b.agent, &b.label, &b.namespace))
         });
         all
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Primary {
+    id: String,
+    agent: String,
+    binding: [u8; 32],
+    label: Option<(String, Option<String>)>,
+    project: Option<String>,
+    nonce: u64,
+    last_ms: u64,
+    state: Option<AgentState>,
+}
+
+impl McpServer {
+    /// Called with the old scene locked. Never resume hook siblings or active waits.
+    pub fn handoff(&self, agents: &AgentDirectory) -> (Value, HashSet<String>) {
+        let live = self.scopes().live();
+        let states = self.state().agents();
+        let mut keep = HashSet::new();
+        let mut rows = Vec::new();
+        for s in live.values().filter(|s| s.parent.is_none()) {
+            let Some(binding) = s.binding.get() else {
+                continue;
+            };
+            if agents.handoff_binding(&s.agent).as_ref() != Some(binding) {
+                continue;
+            }
+            keep.insert(s.namespace.clone());
+            let label = s.session_label().map(|l| (l.caption, l.window_token));
+            rows.push(Primary {
+                id: s.id.clone(),
+                agent: s.agent.clone(),
+                binding: *binding,
+                label,
+                project: s.project.clone(),
+                nonce: s.adapter_nonce.load(Ordering::Relaxed),
+                last_ms: s.last_call_ms.load(Ordering::Relaxed),
+                state: states.get(&s.namespace).cloned(),
+            });
+        }
+        rows.sort_by_key(|s| s.last_ms);
+        (
+            serde_json::json!((NEXT_ACTION_ID.load(Ordering::Relaxed), rows)),
+            keep,
+        )
+    }
+
+    /// Rebuild authenticated namespaces before exposing the replacement listener.
+    pub fn restore(
+        &self,
+        agents: &AgentDirectory,
+        scene: &mut SceneGraph,
+        data: Value,
+    ) -> Option<HashSet<String>> {
+        let mut keep = HashSet::new();
+        let (next, rows) = serde_json::from_value::<(u64, Vec<Primary>)>(data).ok()?;
+        let scopes = self.scopes();
+        let mut live = scopes.live();
+        let mut ids = HashSet::new();
+        let mut counts = HashMap::new();
+        if !live.is_empty()
+            || next == 0
+            || rows.iter().any(|r| {
+                let n = counts.entry(&r.agent).or_insert(0);
+                *n += 1;
+                *n > MAX_SCOPES_PER_AGENT
+                    || !ids.insert(&r.id)
+                    || r.id.len() != 32
+                    || !r.id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return None;
+        }
+        NEXT_ACTION_ID.fetch_max(next, Ordering::Relaxed);
+        for row in rows {
+            if agents.handoff_binding(&row.agent) != Some(row.binding) {
+                continue;
+            }
+            let namespace = scoped_namespace(&row.agent, &row.id);
+            let label = row.label.map(|(caption, window_token)| SessionLabel {
+                caption,
+                window_token,
+            });
+            if let Some(state) = row.state {
+                self.state().agents().insert(namespace.clone(), state);
+            }
+            keep.insert(namespace.clone());
+            let scope = Arc::new(Scope {
+                id: row.id,
+                agent: row.agent,
+                namespace,
+                project: row.project,
+                parent: None,
+                label: Mutex::new(label),
+                adapter_nonce: row.nonce.into(),
+                binding: row.binding.into(),
+                last_call: scopes.tick().into(),
+                last_call_ms: Arc::new(row.last_ms.into()),
+                presence: Mutex::new(None),
+                released: false.into(),
+            });
+            scene.register_scope(
+                &scope.namespace,
+                None,
+                scope.session_label(),
+                Some(scope.last_call_ms_handle()),
+            );
+            live.insert(scope.id.clone(), scope);
+        }
+        Some(keep)
     }
 }
 

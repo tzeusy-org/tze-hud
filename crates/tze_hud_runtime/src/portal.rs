@@ -15,7 +15,7 @@ pub use tze_hud_portal::hub::{PortalHub, PortalKey};
 use tze_hud_portal::{
     ComposerStatus, InputDeliveryState, OutputKind, PortalInputFeedback, PortalInputFeedbackState,
     PortalView, ProjectedPortalPresentation, ProjectionLifecycleState, TranscriptUnit,
-    hub::{DeadlineKind, Due, Portal, PortalStatus, Transition, Unit},
+    hub::{DeadlineKind, DrawerPlacement, Due, Portal, PortalStatus, Transition, Unit},
     render::{DEFAULT_PORTAL_SIZE, PortalRender, Size, render},
     tokens::{PortalVisualTokens, portal_visual_tokens_from_part_tokens},
 };
@@ -117,6 +117,11 @@ struct Binding {
 }
 
 impl Binding {
+    fn lost(&self, scene: &SceneGraph) -> bool {
+        self.scene_lease_id
+            .is_some_and(|id| scene.leases.get(&id).is_none_or(|l| l.state.is_terminal()))
+    }
+
     fn new(tokens: PortalVisualTokens) -> Self {
         Self {
             incarnation: None,
@@ -393,14 +398,7 @@ impl PortalDriver {
             self.entries
                 .iter()
                 .any(|(key, entry)| hub.incarnation(key) != entry.incarnation)
-        }) || self.entries.values().any(|entry| {
-            entry.scene_lease_id.is_some_and(|lease_id| {
-                scene
-                    .leases
-                    .get(&lease_id)
-                    .is_none_or(|lease| lease.state.is_terminal())
-            })
-        })
+        }) || self.entries.values().any(|e| e.lost(scene))
     }
 
     /// Human close reclaims the portal and scene lease immediately. A later
@@ -547,7 +545,7 @@ impl PortalDriver {
         now_us: u64,
     ) {
         self.drawer.remember(scene);
-        let (stale, transitions, due) = {
+        let (stale, transitions, due, placement) = {
             let Some(mut hub) = self.lock_hub() else {
                 return;
             };
@@ -577,7 +575,8 @@ impl PortalDriver {
                     (due, incarnation)
                 })
                 .collect();
-            (stale, transitions, due)
+            let placement = self.drawer.handoff(&mut hub, !due.is_empty());
+            (stale, transitions, due, placement)
         };
         for key in stale {
             self.detach(&key, scene);
@@ -595,17 +594,20 @@ impl PortalDriver {
         }
         // A returning agent's orphaned lease must be Active again before
         // rendering: a render under an orphaned lease is rejected.
-        self.reconnect_recovered_leases(scene);
+        self.sync_degradation(scene, false);
 
         for due in due {
             self.apply_due(due, scene, tab_id, now_us);
         }
 
+        if let Some(saved) = placement {
+            self.restore_drawer(saved);
+        }
         self.sync_drawer(scene, now_us);
         input_processor.reconcile_portal_document_layouts(scene);
 
         // Orphan after rendering, so the degraded repaint lands first.
-        self.orphan_degraded_leases(scene);
+        self.sync_degradation(scene, true);
         self.forget_lost_surfaces(scene);
     }
 
@@ -639,49 +641,24 @@ impl PortalDriver {
         }
     }
 
-    /// Paint a current snapshot, creating its tile on first render.
+    /// Snapshot the binding and its matching attachment under a single hub lock.
     fn render(&mut self, key: &PortalKey, scene: &mut SceneGraph, now_us: u64) {
-        let incarnation = {
-            let Some(hub) = self.lock_hub() else {
-                return;
-            };
-            let Some(incarnation) = hub.incarnation(key) else {
-                return;
-            };
-            incarnation
-        };
-        if self
-            .entries
-            .get(key)
-            .is_some_and(|entry| entry.incarnation != Some(incarnation))
-        {
-            self.detach(key, scene);
+        let Some(entry) = self.entries.get(key) else {
             return;
-        }
-        self.entry(key).incarnation = Some(incarnation);
-        let Some(tile_id) = self.entries[key].tile_scene_id else {
+        };
+        let (Some(tile_id), Some(incarnation)) = (entry.tile_scene_id, entry.incarnation) else {
             return;
         };
         let (state, published_outputs) = {
-            let Some(hub) = self.lock_hub() else {
-                return;
-            };
-            // A direct clear or replacement may race tile creation. Leave its
-            // stale lease as immediate work rather than render an old snapshot.
+            let Some(hub) = self.lock_hub() else { return };
             if hub.incarnation(key) != Some(incarnation) {
+                drop(hub);
+                self.detach(key, scene);
                 return;
             }
             let portal = hub.get(key).expect("incarnation checked above");
-            (
-                portal_state(
-                    key,
-                    tile_id,
-                    portal,
-                    &self.entries[key],
-                    hub.limits().visible_bytes,
-                ),
-                portal.published_outputs,
-            )
+            let state = portal_state(key, tile_id, portal, entry, hub.limits().visible_bytes);
+            (state, portal.published_outputs)
         };
         let entry = self.entries.get_mut(key).expect("entry ensured above");
         let Some(tile) = scene.tiles.get(&tile_id) else {
@@ -799,71 +776,39 @@ impl PortalDriver {
             .is_some_and(|hub| hub.get(key).is_some_and(|p| p.degraded_since_us.is_some()))
     }
 
-    /// Resume within grace (invariant 4): a portal whose agent came back gets
-    /// its orphaned lease reconnected, keeping the same tile.
-    fn reconnect_recovered_leases(&mut self, scene: &mut SceneGraph) {
-        let recovered = {
-            let Some(hub) = self.lock_hub() else {
-                return;
-            };
-            if hub.liveness_suspended() {
-                return;
-            }
-            self.entries
-                .iter()
-                .filter_map(|(key, entry)| {
-                    let portal = hub.get(key)?;
-                    if hub.incarnation(key) == entry.incarnation
-                        && portal.degraded_since_us.is_none()
-                    {
-                        Some((key.clone(), entry.scene_lease_id?))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        let now_ms = scene.now_millis();
-        for (key, lease_id) in recovered {
-            if !scene.lease_is_orphaned(&lease_id) {
-                continue;
-            }
-            match scene.reconnect_lease(&lease_id, now_ms) {
-                Ok(()) => tracing::info!(portal = %key.id, "portal: lease reconnected — resumed"),
-                Err(error) => {
-                    tracing::warn!(portal = %key.id, ?error, "portal: lease reconnect failed")
-                }
-            }
+    /// Reconnect before painting a healthy portal, orphan after its degraded repaint.
+    fn sync_degradation(&self, scene: &mut SceneGraph, degraded: bool) {
+        let Some(hub) = self.lock_hub() else { return };
+        if !degraded && hub.liveness_suspended() {
+            return;
         }
-    }
-
-    /// A degraded portal's lease keeps its content until reconnect or reclaim.
-    fn orphan_degraded_leases(&mut self, scene: &mut SceneGraph) {
-        let degraded = {
-            let Some(hub) = self.lock_hub() else {
-                return;
-            };
-            self.entries
-                .iter()
-                .filter_map(|(key, entry)| {
-                    let portal = hub.get(key)?;
-                    if hub.incarnation(key) == entry.incarnation
-                        && portal.degraded_since_us.is_some()
-                    {
-                        Some((key.clone(), entry.scene_lease_id?))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
+        let changes: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                let lease = entry.scene_lease_id?;
+                let portal = hub.get(key)?;
+                (hub.incarnation(key) == entry.incarnation
+                    && portal.degraded_since_us.is_some() == degraded)
+                    .then_some((key, lease))
+            })
+            .collect();
+        drop(hub);
         let now_ms = scene.now_millis();
-        for (key, lease_id) in degraded {
-            if !scene.lease_is_active(&lease_id) {
-                continue;
-            }
-            if let Err(error) = scene.disconnect_lease(&lease_id, now_ms) {
-                tracing::warn!(portal = %key.id, ?error, "portal: lease orphan failed");
+        for (key, lease) in changes {
+            if degraded && scene.lease_is_active(&lease) {
+                if let Err(error) = scene.disconnect_lease(&lease, now_ms) {
+                    tracing::warn!(portal = %key.id, ?error, "portal: lease orphan failed");
+                }
+            } else if !degraded && scene.lease_is_orphaned(&lease) {
+                match scene.reconnect_lease(&lease, now_ms) {
+                    Ok(()) => {
+                        tracing::info!(portal = %key.id, "portal: lease reconnected — resumed")
+                    }
+                    Err(error) => {
+                        tracing::warn!(portal = %key.id, ?error, "portal: lease reconnect failed")
+                    }
+                }
             }
         }
     }
@@ -874,14 +819,7 @@ impl PortalDriver {
         let lost: Vec<PortalKey> = self
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                entry.scene_lease_id.is_some_and(|lease_id| {
-                    scene
-                        .leases
-                        .get(&lease_id)
-                        .is_none_or(|lease| lease.state.is_terminal())
-                })
-            })
+            .filter(|(_, entry)| entry.lost(scene))
             .map(|(key, _)| key.clone())
             .collect();
         for key in lost {
@@ -925,19 +863,13 @@ pub(crate) mod tests {
     }
 
     fn publish_for(driver: &PortalDriver, key: &PortalKey, text: &str, now_us: u64) {
+        let unit = Publish {
+            text: Some(text.into()),
+            ..Publish::default()
+        };
         driver
             .hub_mut()
-            .publish(
-                key,
-                tze_hud_portal::hub::Publish {
-                    display_name: None,
-                    text: Some(text.into()),
-                    key: None,
-                    expects_reply: false,
-                    status: None,
-                },
-                now_us,
-            )
+            .publish(key, unit, now_us)
             .expect("publish accepted");
     }
 
@@ -953,10 +885,15 @@ pub(crate) mod tests {
             .hold(&PortalKey::new(agent, id), ttl_ms, now_us)
     }
 
-    fn scene() -> (SceneGraph, SceneId, InputProcessor) {
+    fn scene() -> (PortalDriver, SceneGraph, SceneId, InputProcessor) {
         let mut scene = SceneGraph::new(1920.0, 1080.0);
         let tab = scene.create_tab("Main", 0).unwrap();
-        (scene, tab, InputProcessor::new())
+        (
+            PortalDriver::new(PortalHandle::default()),
+            scene,
+            tab,
+            InputProcessor::new(),
+        )
     }
 
     /// Driver and scene sharing one `TestClock`, as the harnesses run them.
@@ -1020,8 +957,7 @@ pub(crate) mod tests {
 
     #[test]
     fn portal_composer_submission_enters_pending_input_queue_and_can_be_acknowledged() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "assistant is ready", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
         let tile_id = tile(&driver, "p");
@@ -1115,25 +1051,19 @@ pub(crate) mod tests {
             !content.contains(&too_large),
             "a refused reply has no success echo"
         );
-        assert_eq!(
+        let painted_at = || {
             handle
                 .hub
                 .lock()
                 .unwrap()
                 .get(&key("p"))
                 .unwrap()
-                .last_render_us,
-            Some(rejected_at)
-        );
+                .last_render_us
+        };
+        assert_eq!(painted_at(), Some(rejected_at));
         driver.drain_inner(&mut scene, &mut processor, Some(tab), rejected_at + 1);
         assert_eq!(
-            handle
-                .hub
-                .lock()
-                .unwrap()
-                .get(&key("p"))
-                .unwrap()
-                .last_render_us,
+            painted_at(),
             Some(rejected_at),
             "local feedback urgency is consumed once"
         );
@@ -1355,8 +1285,7 @@ pub(crate) mod tests {
     /// and repeated identical measurements must never move the reading position.
     #[test]
     fn drain_render_portal_notify_tile_content_appended_wiring() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "line-0", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
         let tile_id = tile(&driver, "p");
@@ -1431,8 +1360,7 @@ pub(crate) mod tests {
     /// INPUT history has its own range; typing reset cannot move OUTPUT.
     #[test]
     fn drain_render_portal_height_accounting_includes_input_history() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "output", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
         let tile_id = tile(&driver, "p");
@@ -1532,8 +1460,7 @@ pub(crate) mod tests {
             map.insert("portal.transcript.font_size".to_string(), size.to_string());
             map
         };
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         driver.apply_token_map(tokens("32"));
         publish(&mut driver, "pre", "x", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
@@ -1559,9 +1486,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn handoff_keeps_selection_geometry_transcript_and_unacked_reply_for_retained_owners() {
+        let (mut old, mut scene, tab, mut input) = scene();
+        publish(&mut old, "a", "background", 1);
+        publish(&mut old, "z", "selected", 2);
+        publish_for(&old, &PortalKey::new("revoked", "c"), "excluded", 3);
+        hold(&mut old, AGENT, "z", 90_000, 4).unwrap();
+        old.drain_inner(&mut scene, &mut input, Some(tab), 5);
+        let id = tile(&old, "z");
+        old.drawer_action(&mut scene, DrawerAction::Select(id));
+        let moved = Rect::new(23., 51., 930., 740.);
+        scene.tiles.get_mut(&id).unwrap().bounds = moved;
+        old.drain_inner(&mut scene, &mut input, Some(tab), 6);
+        let owners = [AGENT.to_owned(), "revoked".to_owned()].into();
+        let wire = {
+            let mut hub = old.hub_mut();
+            hub.submit_reply(&key("z"), "original".into(), 7).unwrap();
+            assert_eq!(hub.poll_input(AGENT, &[], None, 8).items.len(), 1);
+            serde_json::to_vec(&hub.handoff(&owners)).unwrap()
+        };
+        let (mut new, mut scene, tab, mut input) = self::scene();
+        let data = serde_json::from_slice(&wire).unwrap();
+        let owners = [AGENT.to_owned()].into();
+        new.hub_mut().restore_handoff(&owners, data, 9);
+        new.drain_inner(&mut scene, &mut input, Some(tab), 10);
+        let selected = tile(&new, "z");
+        assert_eq!(new.active_conversation(), Some(selected));
+        assert_eq!(scene.tiles[&selected].bounds, moved);
+        assert!(tile_markdown(&scene, selected).contains("selected"));
+        let mut hub = new.hub_mut();
+        assert!(hub.list("revoked").is_empty());
+        assert_eq!(hub.get(&key("z")).unwrap().hold_until_us, Some(90_000_004));
+        let reply = hub.poll_input(AGENT, &[], None, 11).items.remove(0);
+        assert_eq!(reply.text, "original");
+        let fresh = hub.submit_reply(&key("z"), "next".into(), 12).unwrap();
+        let remaining = hub.poll_input(AGENT, &[reply.id], None, 13);
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].id, fresh);
+    }
+
+    #[test]
     fn drain_paints_published_transcript_onto_tile() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "UNIQUE-TRANSCRIPT-MARKER-42", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
         let tile_id = tile(&driver, "p");
@@ -1605,8 +1571,7 @@ pub(crate) mod tests {
         ];
         let mut identities = std::collections::HashSet::new();
         for (portal_key, alias) in cases {
-            let mut driver = PortalDriver::new(PortalHandle::default());
-            let (mut scene, tab, mut processor) = scene();
+            let (mut driver, mut scene, tab, mut processor) = scene();
             publish_for(&driver, &portal_key, "hello surface", 100);
             driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
             let tile_id = driver.entries[&portal_key].tile_scene_id.unwrap();
@@ -1704,8 +1669,7 @@ pub(crate) mod tests {
     /// Unread survives local/degraded repaints until the viewer reads output.
     #[test]
     fn drain_then_render_surfaces_live_unread_count() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         for i in 0..3 {
             publish(&mut driver, "p", &format!("line-{i}"), 100 + i);
         }
@@ -1814,8 +1778,7 @@ pub(crate) mod tests {
     /// has unchanged byte length; raw newline counts are not layout authority.
     #[test]
     fn head_trim_fires_on_height_shrink_without_byte_shrink_runtime_path() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "retained", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
         let tile_id = tile(&driver, "p");
@@ -1841,8 +1804,7 @@ pub(crate) mod tests {
     /// immediate work even if a scene-lock miss deferred it.
     #[test]
     fn cleanup_work_remains_immediate_after_a_simulated_lock_miss() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "surface", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 100);
         let lease_id = lease(&driver, "p");
@@ -1916,8 +1878,8 @@ pub(crate) mod tests {
 
         // Collect old unread work, then clear and replace the key before its
         // first paint. Applying that old due batch must not paint the new one.
-        let mut first_paint_driver = PortalDriver::new(PortalHandle::default());
-        let (mut first_scene, first_tab, mut first_processor) = self::scene();
+        let (mut first_paint_driver, mut first_scene, first_tab, mut first_processor) =
+            self::scene();
         publish(&mut first_paint_driver, "p", "old first", 100);
         publish(&mut first_paint_driver, "p", "old second", 101);
         let pending = {
@@ -1974,8 +1936,7 @@ pub(crate) mod tests {
     /// `hud_hold` is then NOT_HELD and the next publish attaches fresh.
     #[test]
     fn viewer_dismiss_portal_detaches_and_next_publish_reattaches() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "live transcript", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 100);
         let old_lease = lease(&driver, "p");
@@ -2055,8 +2016,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parked_portal_repaints_pending_count_at_input_expiry() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "waiting", 0);
         hold(&mut driver, AGENT, "p", 0, 0).unwrap();
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 0);
@@ -2088,8 +2048,7 @@ pub(crate) mod tests {
     /// the unread count, and is not repainted again.
     #[test]
     fn activity_cue_quiesces_after_deadline_without_new_update() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "streaming line", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
         let tile_id = tile(&driver, "p");
@@ -2126,8 +2085,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fresh_append_extends_activity_cue_deadline() {
-        let mut driver = PortalDriver::new(PortalHandle::default());
-        let (mut scene, tab, mut processor) = scene();
+        let (mut driver, mut scene, tab, mut processor) = scene();
         publish(&mut driver, "p", "line one", 100);
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
         let tile_id = tile(&driver, "p");

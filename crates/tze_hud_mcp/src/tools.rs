@@ -65,7 +65,7 @@ fn invalid(hint: impl Into<String>) -> McpError {
 /// and not yet acked.
 /// Redelivered on every `hud_input` until acked. (Portal input is queued and
 /// redelivered by the portal hub.)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 struct ActionItem {
     id: String,
     zone: String,
@@ -73,8 +73,8 @@ struct ActionItem {
     key: Option<String>,
 }
 
-#[derive(Default, Debug)]
-struct AgentState {
+#[derive(Clone, Default, Debug, serde::Serialize, Deserialize)]
+pub(crate) struct AgentState {
     /// The agent's MCP lease (renewed by publish and hold).
     lease: Option<SceneId>,
     /// Delivered, unacked action presses, oldest first.
@@ -113,31 +113,25 @@ impl McpState {
         Ok(f(agents.entry(agent.to_string()).or_default()))
     }
 
+    pub(crate) fn agents(&self) -> std::sync::MutexGuard<'_, HashMap<String, AgentState>> {
+        self.agents.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn with<R>(&self, agent: &str, f: impl FnOnce(&mut AgentState) -> R) -> R {
-        let mut agents = self.agents.lock().unwrap_or_else(|p| p.into_inner());
-        f(agents.entry(agent.to_string()).or_default())
+        f(self.agents().entry(agent.to_string()).or_default())
     }
 
     fn lease(&self, owner: &str) -> Option<SceneId> {
-        self.agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(owner)?
-            .lease
+        self.agents().get(owner)?.lease
     }
 
     fn delivered_count(&self, owner: &str) -> usize {
-        self.agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(owner)
-            .map_or(0, |s| s.delivered.len())
+        self.agents().get(owner).map_or(0, |s| s.delivered.len())
     }
 
     /// Drop a released session's lease record and un-ACKed actions.
     pub(crate) fn forget(&self, owner: &str) {
-        let mut agents = self.agents.lock().unwrap_or_else(|p| p.into_inner());
-        agents.remove(owner);
+        self.agents().remove(owner);
     }
 
     pub(crate) fn mark_portal_reclaimed(
@@ -183,8 +177,7 @@ impl McpState {
 
     #[cfg(test)]
     pub(crate) fn knows(&self, owner: &str) -> bool {
-        let agents = self.agents.lock().unwrap_or_else(|p| p.into_inner());
-        agents.contains_key(owner)
+        self.agents().contains_key(owner)
     }
 }
 
@@ -305,24 +298,13 @@ pub fn not_allowed(agent_id: &str, allow_entry: &str) -> McpError {
     )
 }
 
-fn now_us(scene: &SceneGraph) -> u64 {
-    scene.now_wall_us()
-}
-
 /// How long until `ns`'s last publication on `widget` clears, counting the
 /// owner's auto-clear limit (which a hold cannot extend).
-fn widget_expires_in(
-    scene: &tze_hud_scene::graph::SceneGraph,
-    widget: &str,
-    ns: &str,
-    now: u64,
-) -> Option<u64> {
+fn widget_expires_in(scene: &SceneGraph, widget: &str, ns: &str, now: u64) -> Option<u64> {
     scene
         .widget_registry
-        .active_publishes
-        .get(widget)
-        .into_iter()
-        .flatten()
+        .active_for_widget(widget)
+        .iter()
         .filter(|r| r.publisher_namespace == ns)
         .map(|r| scene.widget_expiry(r))
         .chain(scene.scheduled_widget_publication_expiries(widget, ns))
@@ -334,10 +316,8 @@ fn dock_expiry(scene: &SceneGraph, kind: &str, owner: &str) -> Option<u64> {
     let instance = scene.dock_instance(owner, kind)?;
     scene
         .widget_registry
-        .active_publishes
-        .get(&instance.instance_name)
-        .into_iter()
-        .flatten()
+        .active_for_widget(&instance.instance_name)
+        .iter()
         .filter(|record| record.publisher_namespace == owner)
         .filter_map(|record| scene.widget_expiry(record))
         .max()
@@ -347,33 +327,19 @@ fn dock_expiry(scene: &SceneGraph, kind: &str, owner: &str) -> Option<u64> {
 /// clears, counting the owner's auto-clear limit. Other publications of
 /// `ns` there (other keys, a stack) keep their own expiry.
 fn published_expires_in(
-    scene: &tze_hud_scene::graph::SceneGraph,
+    scene: &SceneGraph,
     widget: &str,
     ns: &str,
     key: Option<&str>,
     now: u64,
 ) -> Option<u64> {
-    let mine: Vec<_> = scene
+    // Prefer the matching key, then newest, then last stored on a tie.
+    let record = scene
         .widget_registry
-        .active_publishes
-        .get(widget)
-        .into_iter()
-        .flatten()
-        .filter(|r| r.publisher_namespace == ns)
-        .collect();
-    let keyed: Vec<_> = mine
+        .active_for_widget(widget)
         .iter()
-        .filter(|r| r.merge_key.as_deref() == key)
-        .collect();
-    let candidates = if keyed.is_empty() {
-        mine.iter().collect()
-    } else {
-        keyed
-    };
-    // The newest; on a tie the last stored, which is the one just made.
-    let record = candidates
-        .into_iter()
-        .max_by_key(|r| r.published_at_wall_us)?;
+        .filter(|r| r.publisher_namespace == ns)
+        .max_by_key(|r| (r.merge_key.as_deref() == key, r.published_at_wall_us))?;
     remaining_ms(scene.widget_expiry(record), now)
 }
 
@@ -446,30 +412,29 @@ fn widget_params(definition: Option<&WidgetDefinition>) -> Value {
 
 // ─── hud_surfaces ────────────────────────────────────────────────────────────
 
+async fn measured_scene<'a>(
+    ctx: &ToolCtx<'a>,
+    operation: &'static str,
+) -> tokio::sync::MutexGuard<'a, SceneGraph> {
+    let started = tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
+    if started.is_some() {
+        tracing::debug!(target: "tze_hud_mcp_phases", phase = "scene_lock_wait", operation);
+    }
+    let scene = ctx.scene.lock().await;
+    if let Some(started) = started {
+        tracing::debug!(target: "tze_hud_mcp_phases", phase = "scene_lock_acquired", operation, elapsed_us = started.elapsed().as_micros());
+    }
+    scene
+}
+
 /// List the surfaces this agent may use and what it holds now.
 pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
     let ns = ctx.owner;
     let mut surfaces = Vec::new();
     {
-        let lock_started = tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG)
-            .then(std::time::Instant::now);
-        if lock_started.is_some() {
-            tracing::debug!(
-                target: "tze_hud_mcp_phases",
-                phase = "scene_lock_wait",
-                operation = "surfaces"
-            );
-        }
-        let scene = ctx.scene.lock().await;
-        if let Some(started) = &lock_started {
-            tracing::debug!(
-                target: "tze_hud_mcp_phases",
-                phase = "scene_lock_acquired",
-                operation = "surfaces",
-                elapsed_us = started.elapsed().as_micros()
-            );
-        }
-        let now = now_us(&scene);
+        let scene = measured_scene(ctx, "surfaces").await;
+        let now = scene.now_wall_us();
         let mut zones: Vec<_> = scene.zone_registry.zones.values().collect();
         zones.sort_by(|a, b| a.name.cmp(&b.name));
         for z in zones {
@@ -480,23 +445,17 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
             let mut o = Map::new();
             o.insert("s".into(), json!(format!("zone:{}", z.name)));
             o.insert("accepts".into(), json!(accepts(&z.accepted_media_types)));
+            let active = scene.zone_registry.active_for_zone(&z.name);
             match z.contention_policy {
                 tze_hud_scene::ContentionPolicy::LatestWins
                 | tze_hud_scene::ContentionPolicy::Replace => {
                     o.insert("one".into(), json!(true));
-                    if scene
-                        .zone_registry
-                        .active_publishes
-                        .get(&z.name)
-                        .is_some_and(|items| {
-                            items.iter().any(|item| {
-                                item.publisher_namespace != ns
-                                    && scene
-                                        .reported_zone_publication_expiry(item)
-                                        .is_none_or(|expiry| expiry > now)
-                            })
-                        })
-                    {
+                    if active.iter().any(|item| {
+                        item.publisher_namespace != ns
+                            && scene
+                                .reported_zone_publication_expiry(item)
+                                .is_none_or(|expiry| expiry > now)
+                    }) {
                         o.insert("busy".into(), json!(true));
                     }
                 }
@@ -505,12 +464,8 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
                 }
                 _ => {}
             }
-            let expiries: Vec<_> = scene
-                .zone_registry
-                .active_publishes
-                .get(&z.name)
-                .into_iter()
-                .flatten()
+            let expiries: Vec<_> = active
+                .iter()
                 .filter(|r| r.publisher_namespace == ns)
                 .map(|r| scene.reported_zone_publication_expiry(r))
                 .chain(scene.scheduled_zone_publication_expiries(&z.name, ns))
@@ -546,15 +501,8 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
                 "params".into(),
                 widget_params(named_widget_definition(&scene, &w)),
             );
-            let mine: Vec<_> = scene
-                .widget_registry
-                .active_publishes
-                .get(&w)
-                .into_iter()
-                .flatten()
-                .filter(|r| r.publisher_namespace == ns)
-                .collect();
-            if !mine.is_empty() {
+            let active = scene.widget_registry.active_for_widget(&w);
+            if active.iter().any(|r| r.publisher_namespace == ns) {
                 o.insert("held".into(), json!(true));
                 if let Some(ms) = widget_expires_in(&scene, &w, ns, now) {
                     o.insert("expires_in_ms".into(), json!(ms));
@@ -603,23 +551,14 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
 #[serde(deny_unknown_fields)]
 pub struct PublishParams {
     pub surface: String,
-    #[serde(default)]
     pub content: Option<Value>,
-    #[serde(default)]
     pub params: Option<Map<String, Value>>,
-    #[serde(default)]
     pub ttl_ms: Option<u64>,
-    #[serde(default)]
     pub delay_ms: Option<u64>,
-    #[serde(default)]
     pub wait_ms: Option<u64>,
-    #[serde(default)]
     pub key: Option<String>,
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
     pub expects_reply: Option<bool>,
-    #[serde(default)]
     pub display_name: Option<String>,
 }
 
@@ -665,39 +604,29 @@ pub(crate) async fn hud_publish<'a>(
 /// fails loudly instead of silently dropping intent.
 /// A session (`scoped`) may name its zone cards with `display_name`.
 fn check_fields(surface: &Surface, p: &PublishParams, scoped: bool) -> McpResult<()> {
-    let misplaced = match surface {
-        Surface::Zone(_) => [
-            ("params", p.params.is_some()),
-            ("status", p.status.is_some()),
-            ("expects_reply", p.expects_reply.is_some()),
-            ("display_name", p.display_name.is_some() && !scoped),
-        ]
-        .into_iter()
-        .find(|(_, set)| *set),
-        Surface::Widget(_) | Surface::Dock(_) => [
-            ("wait_ms", p.wait_ms.is_some()),
-            ("content", p.content.is_some()),
-            ("status", p.status.is_some()),
-            ("expects_reply", p.expects_reply.is_some()),
-            ("display_name", p.display_name.is_some()),
-        ]
-        .into_iter()
-        .find(|(_, set)| *set),
-        Surface::Portal(_) => [
-            ("wait_ms", p.wait_ms.is_some()),
-            ("params", p.params.is_some()),
-            ("delay_ms", p.delay_ms.is_some()),
-        ]
-        .into_iter()
-        .find(|(_, set)| *set),
+    let zone = matches!(surface, Surface::Zone(_));
+    let portal = matches!(surface, Surface::Portal(_));
+    let fields = [
+        ("wait_ms", !zone && p.wait_ms.is_some()),
+        ("content", !zone && !portal && p.content.is_some()),
+        ("params", (zone || portal) && p.params.is_some()),
+        ("delay_ms", portal && p.delay_ms.is_some()),
+        ("status", !portal && p.status.is_some()),
+        ("expects_reply", !portal && p.expects_reply.is_some()),
+        (
+            "display_name",
+            !(portal || zone && scoped) && p.display_name.is_some(),
+        ),
+    ];
+    let target = if matches!(surface, Surface::Dock(_)) {
+        "dock widgets"
+    } else {
+        &p.surface
     };
-    match misplaced {
-        Some((field, _)) if matches!(surface, Surface::Dock(_)) => {
-            Err(invalid(format!("{field} doesn't apply to dock widgets")))
-        }
-        Some((field, _)) => Err(invalid(format!("{field} doesn't apply to {}", p.surface))),
-        None => Ok(()),
+    if let Some((field, _)) = fields.into_iter().find(|(_, set)| *set) {
+        return Err(invalid(format!("{field} doesn't apply to {target}")));
     }
+    Ok(())
 }
 
 /// Check the current lease without renewing or granting one. Hold must refuse
@@ -717,14 +646,11 @@ fn existing_lease(ctx: &ToolCtx<'_>, scene: &SceneGraph) -> McpResult<Option<Sce
 /// A Suspended lease means safe mode: never grant around it.
 fn ensure_lease(ctx: &ToolCtx<'_>, scene: &mut SceneGraph) -> McpResult<SceneId> {
     let ns = ctx.owner;
-    let existing = existing_lease(ctx, scene)?;
-    if let Some(id) = existing {
-        match scene.leases.get(&id).map(|l| l.state) {
-            Some(LeaseState::Active) if scene.renew_lease(id, MCP_LEASE_TTL_MS).is_ok() => {
-                return Ok(id);
-            }
-            _ => {}
-        }
+    if let Some(id) = existing_lease(ctx, scene)?
+        && scene.lease_is_active(&id)
+        && scene.renew_lease(id, MCP_LEASE_TTL_MS).is_ok()
+    {
+        return Ok(id);
     }
     let id = scene.grant_lease(ns, MCP_LEASE_TTL_MS);
     ctx.state.with(ns, |s| s.lease = Some(id));
@@ -885,24 +811,7 @@ async fn publish_zone<'a>(
         )),
         _ => None,
     };
-    let lock_started = tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG)
-        .then(std::time::Instant::now);
-    if lock_started.is_some() {
-        tracing::debug!(
-            target: "tze_hud_mcp_phases",
-            phase = "scene_lock_wait",
-            operation = "publish_zone"
-        );
-    }
-    let mut scene = ctx.scene.lock().await;
-    if let Some(started) = &lock_started {
-        tracing::debug!(
-            target: "tze_hud_mcp_phases",
-            phase = "scene_lock_acquired",
-            operation = "publish_zone",
-            elapsed_us = started.elapsed().as_micros()
-        );
-    }
+    let mut scene = measured_scene(ctx, "publish_zone").await;
     check_scope_live(ctx)?;
     let Some(def) = scene.zone_registry.zones.get(zone) else {
         return Err(tool_err(
@@ -1000,7 +909,7 @@ async fn publish_zone<'a>(
     };
     let ttl_us = (ttl_ms > 0).then(|| ttl_ms.saturating_mul(1_000));
     let (now, expires_at) = if delay_ms > 0 {
-        let now = now_us(&scene);
+        let now = scene.now_wall_us();
         let present_at = now.saturating_add(delay_ms.saturating_mul(1_000));
         let expires_at = ttl_us.map(|ttl| present_at.saturating_add(ttl));
         let publisher = Publisher {
@@ -1084,8 +993,9 @@ async fn publish_zone<'a>(
                 let action = scene
                     .notification_wait_answer(claim.id, &ns)
                     .expect("accepted claimed answer stays in FIFO");
-                let mut reply =
-                    ok_with_expiry(expires_at.map(|at| at.saturating_sub(now_us(&scene)) / 1_000));
+                let mut reply = ok_with_expiry(
+                    expires_at.map(|at| at.saturating_sub(scene.now_wall_us()) / 1_000),
+                );
                 match &action.kind {
                     PendingActionKind::Callback(callback) => {
                         reply["action"] = json!(callback);
@@ -1134,7 +1044,7 @@ async fn publish_zone<'a>(
                 .unwrap_or(expires_at);
             scene.release_notification_wait(claim.id);
             let reply = with_clipped(
-                ok_with_expiry(expiry.map(|at| at.saturating_sub(now_us(&scene)) / 1_000)),
+                ok_with_expiry(expiry.map(|at| at.saturating_sub(scene.now_wall_us()) / 1_000)),
                 &clipped,
             );
             drop(scene);
@@ -1205,7 +1115,7 @@ async fn publish_widget(ctx: &ToolCtx<'_>, widget: &str, p: PublishParams) -> Mc
         .unwrap_or_default();
     let lease_id = ensure_lease(ctx, &mut scene)?;
     let ttl_ms = p.ttl_ms.unwrap_or(0);
-    let now = now_us(&scene);
+    let now = scene.now_wall_us();
     let ttl_us = (ttl_ms > 0).then(|| ttl_ms.saturating_mul(1_000));
     if delay_ms > 0 {
         let present_at = now.saturating_add(delay_ms.saturating_mul(1_000));
@@ -1258,7 +1168,7 @@ async fn publish_widget(ctx: &ToolCtx<'_>, widget: &str, p: PublishParams) -> Mc
             Some(lease_id),
         )
         .map_err(|e| scene_error(&e))?;
-    let now = now_us(&scene);
+    let now = scene.now_wall_us();
     Ok(with_clipped(
         ok_with_expiry(published_expires_in(
             &scene,
@@ -1349,7 +1259,7 @@ async fn publish_dock(ctx: &ToolCtx<'_>, kind: &str, p: PublishParams) -> McpRes
         .text_fit
         .filter(|_| !params.is_empty() && scene.widget_visible(instance))
         .map(|fit| {
-            let drawn = widget_params_at(&instance.current_params, now_us(&scene));
+            let drawn = widget_params_at(&instance.current_params, scene.now_wall_us());
             fit.widget(&scene, &instance.instance_name, &drawn)
                 .into_iter()
                 .filter(|(param, _)| params.contains_key(param))
@@ -1361,7 +1271,7 @@ async fn publish_dock(ctx: &ToolCtx<'_>, kind: &str, p: PublishParams) -> McpRes
         &instance.instance_name,
         ctx.owner,
         None,
-        now_us(&scene),
+        scene.now_wall_us(),
     );
     Ok(with_clipped(ok_with_expiry(expires), &clipped))
 }
@@ -1380,13 +1290,12 @@ fn with_portals<T>(
     ctx: &ToolCtx<'_>,
     apply: impl FnOnce(&mut PortalHub, u64) -> (McpResult<T>, bool),
 ) -> McpResult<T> {
-    let unavailable = || {
+    let portals = ctx.portals.ok_or_else(|| {
         tool_err(
             "UNAVAILABLE",
             "the portal service isn't running; retry later",
         )
-    };
-    let portals = ctx.portals.ok_or_else(unavailable)?;
+    })?;
     let portal_started = tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG)
         .then(std::time::Instant::now);
     if portal_started.is_some() {
@@ -1395,12 +1304,8 @@ fn with_portals<T>(
     let (result, changed) = {
         let mut hub = portals.hub.lock().map_err(|_| {
             if let Some(started) = &portal_started {
-                tracing::debug!(
-                    target: "tze_hud_mcp_phases",
-                    phase = "portal_lock_error",
-                    code = "INTERNAL",
-                    elapsed_us = started.elapsed().as_micros()
-                );
+                tracing::debug!(target: "tze_hud_mcp_phases", phase = "portal_lock_error",
+                    code = "INTERNAL", elapsed_us = started.elapsed().as_micros());
             }
             tool_err(
                 "INTERNAL",
@@ -1408,11 +1313,8 @@ fn with_portals<T>(
             )
         })?;
         if let Some(started) = &portal_started {
-            tracing::debug!(
-                target: "tze_hud_mcp_phases",
-                phase = "portal_lock_acquired",
-                elapsed_us = started.elapsed().as_micros()
-            );
+            tracing::debug!(target: "tze_hud_mcp_phases", phase = "portal_lock_acquired",
+                elapsed_us = started.elapsed().as_micros());
         }
         apply(&mut hub, portals.clock.now_us())
     };
@@ -1604,44 +1506,35 @@ pub async fn hud_hold(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
     check_allowed(ctx, &surface)?;
     check_not_safe_mode(ctx)?;
     let ns = ctx.owner.to_owned();
-    let expiry =
-        |now: u64| (p.ttl_ms > 0).then(|| now.saturating_add(p.ttl_ms.saturating_mul(1_000)));
-    let mut result = ok_with_expiry((p.ttl_ms > 0).then_some(p.ttl_ms));
-    match surface {
-        Surface::Zone(zone) => {
-            let mut scene = ctx.scene.lock().await;
-            check_not_safe_mode(ctx)?;
-            check_scope_live(ctx)?;
-            existing_lease(ctx, &scene)?;
-            let ttl_us = (p.ttl_ms > 0).then(|| p.ttl_ms.saturating_mul(1_000));
-            if !scene.hold_zone_publications(&zone, &ns, ttl_us) {
-                return Err(not_held(&p.surface));
-            }
-            ensure_lease(ctx, &mut scene)?;
-        }
-        Surface::Widget(widget) => {
-            let mut scene = ctx.scene.lock().await;
-            check_not_safe_mode(ctx)?;
-            check_scope_live(ctx)?;
-            existing_lease(ctx, &scene)?;
-            let expires = expiry(now_us(&scene));
-            if !scene.hold_widget_publications(&widget, &ns, expires) {
-                return Err(not_held(&p.surface));
-            }
-            ensure_lease(ctx, &mut scene)?;
-            // The owner's auto-clear limit may end it sooner.
-            let now = now_us(&scene);
-            result = ok_with_expiry(widget_expires_in(&scene, &widget, &ns, now));
+    let ttl = (p.ttl_ms > 0).then_some(p.ttl_ms);
+    if let Surface::Portal(pid) = surface {
+        with_portals(ctx, |hub, now| {
+            let result = check_not_safe_mode(ctx)
+                .and_then(|()| check_scope_live(ctx))
+                .and_then(|()| {
+                    hub.hold(&PortalKey::new(ns, pid), p.ttl_ms, now)
+                        .map_err(|e| portal_err(e, &p.surface))
+                });
+            (result, true)
+        })?;
+        return Ok(ok_with_expiry(ttl));
+    }
+    let mut scene = ctx.scene.lock().await;
+    check_not_safe_mode(ctx)?;
+    check_scope_live(ctx)?;
+    existing_lease(ctx, &scene)?;
+    let now = scene.now_wall_us();
+    let ttl_us = ttl.map(|ms| ms.saturating_mul(1_000));
+    let expires = ttl_us.map(|t| now.saturating_add(t));
+    let expiry = match surface {
+        Surface::Zone(zone) if scene.hold_zone_publications(&zone, &ns, ttl_us) => ttl,
+        Surface::Widget(widget) if scene.hold_widget_publications(&widget, &ns, expires) => {
+            widget_expires_in(&scene, &widget, &ns, scene.now_wall_us())
         }
         Surface::Dock(kind) => {
-            let mut scene = ctx.scene.lock().await;
-            check_scope_live(ctx)?;
-            check_not_safe_mode(ctx)?;
-            existing_lease(ctx, &scene)?;
             scene
                 .dock_definition(&kind)
                 .ok_or_else(|| unknown_dock_type(&scene))?;
-            let now = now_us(&scene);
             if dock_expiry(&scene, &kind, &ns).is_none_or(|expiry| expiry <= now)
                 || !scene.hold_dock_widget(&ns, &kind, p.ttl_ms)
             {
@@ -1650,26 +1543,12 @@ pub async fn hud_hold(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
                     "you hold no such dock widget; hud_publish first",
                 ));
             }
-            ensure_lease(ctx, &mut scene)?;
-            let now = now_us(&scene);
-            result = ok_with_expiry(remaining_ms(dock_expiry(&scene, &kind, &ns), now));
+            remaining_ms(dock_expiry(&scene, &kind, &ns), scene.now_wall_us())
         }
-        Surface::Portal(pid) => {
-            // The runtime keeps a held portal (and its transcript) past the
-            // idle reclaim until the hold lapses or hud_clear.
-            with_portals(ctx, |hub, now| {
-                if let Err(error) = check_not_safe_mode(ctx).and_then(|()| check_scope_live(ctx)) {
-                    return (Err(error), false);
-                }
-                (
-                    hub.hold(&PortalKey::new(ns, pid), p.ttl_ms, now)
-                        .map_err(|e| portal_err(e, &p.surface)),
-                    true,
-                )
-            })?;
-        }
-    }
-    Ok(result)
+        _ => return Err(not_held(&p.surface)),
+    };
+    ensure_lease(ctx, &mut scene)?;
+    Ok(ok_with_expiry(expiry))
 }
 
 // ─── hud_clear ───────────────────────────────────────────────────────────────
@@ -1678,7 +1557,6 @@ pub async fn hud_hold(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
 #[serde(deny_unknown_fields)]
 pub struct ClearParams {
     pub surface: String,
-    #[serde(default)]
     pub key: Option<String>,
 }
 
@@ -1739,13 +1617,11 @@ pub async fn hud_clear(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
 pub struct InputParams {
     #[serde(default)]
     pub ack: Vec<String>,
-    #[serde(default)]
     pub wait_ms: Option<u64>,
-    #[serde(default)]
     pub max_items: Option<usize>,
 }
 
-static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
+pub(crate) static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How long one wait for the shared scene or portal Hub may outlast the
 /// call's input deadline. Their holders (a frame turn, the runtime's

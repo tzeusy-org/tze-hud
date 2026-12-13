@@ -111,20 +111,10 @@ impl SceneGraph {
                     ..crate::WidgetDeadline::relative(d.ends_in_ms)
                 }))
             }
-            (WidgetParamType::Deadline, _) => Err(ValidationError::WidgetParameterTypeMismatch {
-                widget: widget_name.to_string(),
-                param: param_name.to_string(),
-                expected: decl.value_hint(),
-            }),
             (WidgetParamType::F32, WidgetParameterValue::F32(v)) => {
                 Self::validate_widget_f32_value(widget_name, param_name, decl, f64::from(*v))
                     .map(WidgetParameterValue::F32)
             }
-            (WidgetParamType::F32, _) => Err(ValidationError::WidgetParameterTypeMismatch {
-                widget: widget_name.to_string(),
-                param: param_name.to_string(),
-                expected: decl.value_hint(),
-            }),
             (WidgetParamType::String, WidgetParameterValue::String(s)) => {
                 let mut max_bytes = constraints.string_max_bytes.unwrap_or(1024) as usize;
                 if max_bytes == 0 {
@@ -143,11 +133,6 @@ impl SceneGraph {
                 }
                 Ok(WidgetParameterValue::String(s.clone()))
             }
-            (WidgetParamType::String, _) => Err(ValidationError::WidgetParameterTypeMismatch {
-                widget: widget_name.to_string(),
-                param: param_name.to_string(),
-                expected: decl.value_hint(),
-            }),
             (WidgetParamType::Color, WidgetParameterValue::Color(c)) => {
                 for (channel, value) in [("r", c.r), ("g", c.g), ("b", c.b), ("a", c.a)] {
                     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
@@ -160,11 +145,6 @@ impl SceneGraph {
                 }
                 Ok(WidgetParameterValue::Color(*c))
             }
-            (WidgetParamType::Color, _) => Err(ValidationError::WidgetParameterTypeMismatch {
-                widget: widget_name.to_string(),
-                param: param_name.to_string(),
-                expected: decl.value_hint(),
-            }),
             (WidgetParamType::Enum, WidgetParameterValue::Enum(v)) => {
                 if !constraints.enum_allowed_values.is_empty()
                     && !constraints.enum_allowed_values.contains(v)
@@ -180,7 +160,7 @@ impl SceneGraph {
                 }
                 Ok(WidgetParameterValue::Enum(v.clone()))
             }
-            (WidgetParamType::Enum, _) => Err(ValidationError::WidgetParameterTypeMismatch {
+            _ => Err(ValidationError::WidgetParameterTypeMismatch {
                 widget: widget_name.to_string(),
                 param: param_name.to_string(),
                 expected: decl.value_hint(),
@@ -859,34 +839,8 @@ impl SceneGraph {
         )
     }
 
-    /// Publish parameter values to a named widget instance.
-    ///
-    /// This is the scene-level implementation for both gRPC WidgetPublish and the
-    /// MCP `hud_publish` tool (widget surfaces). It validates all parameters against the widget
-    /// type's schema and applies the contention policy.
-    ///
-    /// # Capability
-    ///
-    /// This method does NOT check the `publish_widget:<widget_name>` capability —
-    /// that check MUST be performed by the transport layer (gRPC session handler or
-    /// MCP server) before calling this method.  The session layer checks capability
-    /// strings directly against `session.capabilities` for gRPC, or grants a
-    /// `PublishWidget` lease capability for MCP calls.
-    ///
-    /// # Parameter validation
-    ///
-    /// - Unknown parameter names → `WidgetUnknownParameter`
-    /// - Type mismatch → `WidgetParameterTypeMismatch`
-    /// - NaN/infinity (f32) → `WidgetParameterInvalidValue`
-    /// - String exceeds max_length → `WidgetParameterInvalidValue`
-    /// - Enum value not in allowed_values → `WidgetParameterInvalidValue`
-    /// - f32 outside declared inclusive bounds, or color outside finite 0..1
-    ///   → `WidgetParameterInvalidValue` (no clamping)
-    ///
-    /// # Contention
-    ///
-    /// Follows the widget instance's contention policy (LatestWins, Replace,
-    /// Stack, MergeByKey), parallel to zone publishing.
+    /// Test shorthand for a named widget with no lease or resident origin.
+    /// Production transports check grants before scene validation and contention.
     #[cfg(any(test, feature = "test-support"))]
     pub fn publish_to_widget(
         &mut self,
@@ -908,9 +862,9 @@ impl SceneGraph {
         )
     }
 
-    /// Publish widget content, recording `lease_id` as the publishing
-    /// lease. A terminal lease clears exactly its own publications; `None`
-    /// belongs to no lease and survives every reap.
+    /// Publish admitted widget content after checking model-only parameters,
+    /// types, bounds and contention. A terminal lease clears exactly its own
+    /// publications. An unleased record survives lease reaping.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_to_widget_for_lease(
         &mut self,
@@ -1387,23 +1341,8 @@ impl SceneGraph {
         Ok(())
     }
 
-    /// Dismiss a single notification by its publication key.
-    ///
-    /// Removes the publication identified by `(zone_name, publication_id,
-    /// publisher_namespace)` from `zone_registry.active_publishes`.  This is the
-    /// primitive used by the zone interaction layer when the user clicks or
-    /// activates a notification's dismiss (×) button.
-    ///
-    /// Returns `true` if a matching publication was found and removed, `false` if
-    /// the zone does not exist or no matching publication was found.
-    ///
-    /// # Local feedback
-    ///
-    /// ("local feedback first"), this method immediately removes
-    /// matching hit regions from `zone_hit_regions` so that the stale dismiss
-    /// affordance is gone before the next rendered frame.  Empty zone entries
-    /// are pruned from `active_publishes` for consistency with other cleanup
-    /// helpers.
+    /// Remove the exact notification and its input regions immediately.
+    /// Return false for stale publication or publisher identities.
     pub fn dismiss_notification(
         &mut self,
         zone_name: &str,
@@ -1874,42 +1813,22 @@ impl SceneGraph {
             })
             .map(|r| r.interaction_id.clone())
             .collect();
+        let actionable = |id: &SceneId| live_ids.contains(id) && !keys.contains(id);
         self.overlay
             .notification_link_attempts
-            .retain(|(id, _), _| {
-                self.zone_registry
-                    .active_publishes
-                    .values()
-                    .flatten()
-                    .any(|r| r.publication_id == *id && live_ids.contains(id))
-                    && !keys.contains(id)
-            });
-        self.overlay.notification_go_to.retain(|id, _| {
-            !keys.contains(id)
-                && self
-                    .zone_registry
-                    .active_publishes
-                    .values()
-                    .flatten()
-                    .any(|record| record.publication_id == *id && live_ids.contains(id))
-        });
+            .retain(|(id, _), _| actionable(id));
+        self.overlay
+            .notification_go_to
+            .retain(|id, _| actionable(id));
         self.overlay
             .notification_choices
             .retain(|key, _| keys.contains(key));
         self.overlay
             .zone_hit_regions
             .retain(|r| valid.contains(&r.interaction_id));
-        self.overlay.notification_reveal_regions.retain(|region| {
-            let id = region.target.publication_id;
-            !hidden
-                && !keys.contains(&id)
-                && self
-                    .zone_registry
-                    .active_publishes
-                    .values()
-                    .flatten()
-                    .any(|record| record.publication_id == id && live_ids.contains(&id))
-        });
+        self.overlay
+            .notification_reveal_regions
+            .retain(|region| !hidden && actionable(&region.target.publication_id));
         if self.overlay.notification_reveal.is_some_and(|request| {
             !self
                 .overlay
@@ -1997,50 +1916,8 @@ impl SceneGraph {
     /// Independently leased content and newer replacement origins survive.
     /// Returns whether retained publications changed.
     pub fn clear_publications_for_origin(&mut self, origin: SceneId) -> bool {
-        if !self.has_publications_for_origin(origin) {
+        if !self.remove_publications(|_, lease, source| lease.is_none() && source == Some(origin)) {
             return false;
-        }
-        let active_waits: Vec<_> = self
-            .zone_registry
-            .active_publishes
-            .values()
-            .flatten()
-            .filter(|r| r.publication_origin == Some(origin) && r.lease_id.is_none())
-            .map(|r| r.publication_id)
-            .collect();
-        for publishes in self.zone_registry.active_publishes.values_mut() {
-            publishes.retain(|r| r.publication_origin != Some(origin) || r.lease_id.is_some());
-        }
-        self.zone_registry
-            .active_publishes
-            .retain(|_, v| !v.is_empty());
-        let mut touched = Vec::new();
-        for (name, publishes) in &mut self.widget_registry.active_publishes {
-            let before = publishes.len();
-            publishes.retain(|r| r.publication_origin != Some(origin) || r.lease_id.is_some());
-            if before != publishes.len() {
-                touched.push(name.clone());
-            }
-        }
-        self.widget_registry
-            .active_publishes
-            .retain(|_, v| !v.is_empty());
-        for name in touched {
-            self.refresh_widget_current_params(&name);
-        }
-        let pending_waits: Vec<_> = self
-            .scheduled_publications
-            .iter()
-            .filter(|s| s.has_origin(origin))
-            .filter_map(|s| s.notification_publication)
-            .collect();
-        self.scheduled_publications
-            .retain(|s| !s.has_origin(origin));
-        for id in active_waits.into_iter().chain(pending_waits) {
-            self.finish_notification_wait(
-                id,
-                super::NotificationOutcome::Gone(super::NotificationGone::Cleared),
-            );
         }
         self.publication_orphans.remove(&origin);
         self.prune_notification_waits();
@@ -2049,58 +1926,62 @@ impl SceneGraph {
         true
     }
 
-    /// Clear active and scheduled publications owned by `lease_id`.
-    ///
-    /// Called when a lease reaches a terminal state (expired after grace,
-    /// revoked). Publications by the same namespace under another lease
-    /// (e.g. an operator session's MCP notifications) are untouched.
+    /// Clear a terminal lease without affecting another lease of the same publisher.
     pub fn clear_publications_for_lease(&mut self, lease_id: SceneId) {
-        let pending_before = self.scheduled_publications.len();
-        let pending_waits: Vec<_> = self
-            .scheduled_publications
-            .iter()
-            .filter(|s| s.publisher.lease_id == Some(lease_id))
-            .filter_map(|s| s.notification_publication)
-            .collect();
-        self.scheduled_publications
-            .retain(|s| s.publisher.lease_id != Some(lease_id));
-        for id in pending_waits {
-            self.finish_notification_wait(
-                id,
-                super::NotificationOutcome::Gone(super::NotificationGone::Cleared),
-            );
-        }
-        let pending_changed = self.scheduled_publications.len() != pending_before;
-        let mut zone_changed = false;
-        for publishes in self.zone_registry.active_publishes.values_mut() {
-            let before = publishes.len();
-            publishes.retain(|r| r.lease_id != Some(lease_id));
-            zone_changed |= publishes.len() != before;
-        }
-        self.zone_registry
-            .active_publishes
-            .retain(|_, v| !v.is_empty());
-
-        let mut touched_widgets = Vec::new();
-        for (widget_name, publishes) in self.widget_registry.active_publishes.iter_mut() {
-            let before = publishes.len();
-            publishes.retain(|r| r.lease_id != Some(lease_id));
-            if publishes.len() != before {
-                touched_widgets.push(widget_name.clone());
-            }
-        }
-        self.widget_registry
-            .active_publishes
-            .retain(|_, v| !v.is_empty());
-        // Removed zone records can end a materialized question wait and
-        // leave stale placement/feedback entries; prune and re-render.
-        if pending_changed || zone_changed || !touched_widgets.is_empty() {
-            for widget_name in touched_widgets {
-                self.refresh_widget_current_params(&widget_name);
-            }
+        if self.remove_publications(|_, lease, _| lease == Some(lease_id)) {
             self.prune_publication_orphans();
             self.version += 1;
         }
+    }
+
+    /// Scope, lease and preclaim cleanup share the same lifetime rules.
+    /// End waits on both scheduled and displayed cards, then refresh any
+    /// changed widget from its surviving records, freeing empty dock rows.
+    pub(super) fn remove_publications(
+        &mut self,
+        owns: impl Fn(&str, Option<SceneId>, Option<SceneId>) -> bool,
+    ) -> bool {
+        let mut cleared = Vec::new();
+        let pending = self.scheduled_publications.len();
+        self.scheduled_publications.retain(|s| {
+            let p = &s.publisher;
+            let remove = owns(&p.namespace, p.lease_id, p.origin);
+            if remove {
+                cleared.extend(s.notification_publication);
+            }
+            !remove
+        });
+        self.zone_registry.active_publishes.retain(|_, records| {
+            records.retain(|r| {
+                let remove = owns(&r.publisher_namespace, r.lease_id, r.publication_origin);
+                if remove {
+                    cleared.push(r.publication_id);
+                }
+                !remove
+            });
+            !records.is_empty()
+        });
+        let mut touched = Vec::new();
+        self.widget_registry
+            .active_publishes
+            .retain(|name, records| {
+                let before = records.len();
+                records.retain(|r| !owns(&r.publisher_namespace, r.lease_id, r.publication_origin));
+                if records.len() != before {
+                    touched.push(name.clone());
+                }
+                !records.is_empty()
+            });
+        let changed = pending != self.scheduled_publications.len()
+            || !cleared.is_empty()
+            || !touched.is_empty();
+        for id in cleared {
+            self.finish_notification_wait(id, NotificationOutcome::Gone(NotificationGone::Cleared));
+        }
+        for name in touched {
+            self.refresh_widget_current_params(&name);
+        }
+        changed
     }
 
     /// "ClearWidget clears all publications by the agent in the specified widget."

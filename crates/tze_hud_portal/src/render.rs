@@ -93,6 +93,38 @@ pub fn render(
     }
 }
 
+pub fn solid_node(id: SceneId, color: Rgba, bounds: Rect, radius: Option<f32>) -> Node {
+    Node {
+        id,
+        children: vec![],
+        layout: Default::default(),
+        data: NodeData::SolidColor(SolidColorNode {
+            color,
+            bounds,
+            radius,
+        }),
+    }
+}
+
+pub fn chrome_text_node(content: String, bounds: Rect, color: Rgba, font_size_px: f32) -> Node {
+    Node {
+        id: SceneId::new(),
+        children: vec![],
+        layout: Default::default(),
+        data: NodeData::TextMarkdown(TextMarkdownNode {
+            content,
+            bounds,
+            font_size_px,
+            font_family: Default::default(),
+            alignment: Default::default(),
+            color,
+            background: None,
+            color_runs: Box::default(),
+            overflow: TextOverflow::Clip,
+        }),
+    }
+}
+
 struct Renderer<'a> {
     tokens: &'a PortalVisualTokens,
     viewport: Size,
@@ -158,36 +190,6 @@ impl Renderer<'_> {
                 ProjectedPortalPresentation::Collapsed => PortalDisplayState::Collapsed,
             },
             parts,
-        }
-    }
-    fn solid_node(id: SceneId, color: Rgba, bounds: Rect, radius: f32) -> Node {
-        Node {
-            id,
-            children: vec![],
-            layout: Default::default(),
-            data: NodeData::SolidColor(SolidColorNode {
-                color,
-                bounds,
-                radius: Some(radius),
-            }),
-        }
-    }
-    fn chrome_text_node(content: String, bounds: Rect, color: Rgba, font_size_px: f32) -> Node {
-        Node {
-            id: SceneId::new(),
-            children: vec![],
-            layout: Default::default(),
-            data: NodeData::TextMarkdown(TextMarkdownNode {
-                content,
-                bounds,
-                font_size_px,
-                font_family: Default::default(),
-                alignment: Default::default(),
-                color,
-                background: None,
-                color_runs: Box::default(),
-                overflow: TextOverflow::Clip,
-            }),
         }
     }
     fn geometry(&self) -> ExpandedPortalGeometry {
@@ -287,57 +289,35 @@ impl Renderer<'_> {
             header_title.push_str(PORTAL_DISCONNECT_MARKER_LINE);
         }
 
-        let mut root = Self::solid_node(
-            root_id,
-            frame_color,
-            geometry.full,
-            EXPANDED_PORTAL_CORNER_RADIUS_PX,
-        );
+        let radius = Some(EXPANDED_PORTAL_CORNER_RADIUS_PX);
+        let pane = |color, bounds| solid_node(SceneId::new(), color, bounds, radius);
+        let mut root = solid_node(root_id, frame_color, geometry.full, radius);
+        let t = self.tokens;
         let mut children = vec![
-            Self::solid_node(
-                SceneId::new(),
-                header_background,
-                geometry.header,
-                EXPANDED_PORTAL_CORNER_RADIUS_PX,
-            ),
-            Self::chrome_text_node(
+            pane(header_background, geometry.header),
+            chrome_text_node(
                 header_title,
                 geometry.header,
-                self.tokens.header_text_color,
-                self.tokens.header_font_size_px,
+                t.header_text_color,
+                t.header_font_size_px,
             ),
-            Self::solid_node(
-                SceneId::new(),
-                self.tokens.composer_background,
-                geometry.input_pane,
-                EXPANDED_PORTAL_CORNER_RADIUS_PX,
-            ),
-            Self::chrome_text_node(
+            pane(t.composer_background, geometry.input_pane),
+            chrome_text_node(
                 composer_line(state),
                 geometry.input_content,
-                self.tokens.composer_text_color,
-                self.tokens.composer_font_size_px,
+                t.composer_text_color,
+                t.composer_font_size_px,
             ),
-            Self::solid_node(
-                SceneId::new(),
-                output_background,
-                geometry.output_pane,
-                EXPANDED_PORTAL_CORNER_RADIUS_PX,
-            ),
+            pane(output_background, geometry.output_pane),
             transcript,
-            Self::solid_node(
-                SceneId::new(),
-                self.tokens.divider_color,
-                geometry.divider,
-                0.0,
-            ),
+            solid_node(SceneId::new(), t.divider_color, geometry.divider, Some(0.0)),
         ];
         if let Some(line) = preview {
-            children.push(Self::chrome_text_node(
+            children.push(chrome_text_node(
                 line,
                 geometry.preview,
-                self.tokens.header_text_color,
-                self.tokens.composer_font_size_px,
+                t.header_text_color,
+                t.composer_font_size_px,
             ));
         }
         root.children = children.iter().map(|node| node.id).collect();

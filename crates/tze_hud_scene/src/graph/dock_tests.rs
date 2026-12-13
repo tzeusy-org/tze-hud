@@ -999,17 +999,7 @@ fn dock_roster_rows_order_section_moves_compaction_and_killed_adapter() {
     );
 }
 
-#[test]
-fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
-    use crate::dock::DockRowSection;
-    use crate::scope::scoped_namespace;
-    use crate::types::{
-        ContentionPolicy, GeometryPolicy, LayerAttachment, NotificationAction, NotificationPayload,
-        PortalDisplayState, PortalIdentity, PortalLifecycleState, PortalPeerClass, PortalSurface,
-        RenderingPolicy, ZoneContent, ZoneDefinition, ZoneMediaType,
-    };
-
-    let (mut scene, clock) = setup(2);
+fn register_notifications(scene: &mut SceneGraph, max_depth: u8) {
     scene.register_zone(ZoneDefinition {
         id: crate::SceneId::new(),
         name: "notification-area".into(),
@@ -1022,12 +1012,127 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
         },
         accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
         rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 2 },
+        contention_policy: ContentionPolicy::Stack { max_depth },
         max_publishers: 8,
         auto_clear_ms: None,
         layer_attachment: LayerAttachment::Chrome,
         ephemeral: false,
     });
+}
+
+fn question() -> ZoneContent {
+    ZoneContent::Notification(NotificationPayload {
+        text: "Confirm?".into(),
+        actions: vec![NotificationAction {
+            label: "Yes".into(),
+            callback_id: Some("yes".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+fn show(scene: &mut SceneGraph, owner: &str, key: &str, card: ZoneContent) {
+    scene
+        .publish_to_zone(
+            "notification-area",
+            card,
+            owner,
+            Some(key.into()),
+            None,
+            None,
+        )
+        .unwrap();
+}
+
+#[test]
+fn handoff_filters_owners_choices_and_expiry_and_keeps_widget_time() {
+    let (mut scene, clock) = setup(4);
+    register_notifications(&mut scene, 5);
+    let zone = "notification-area";
+    let lease = scene.grant_lease("a", 10_000);
+    let other = scene.grant_lease("b", 10_000);
+    for (owner, id, key, expiry) in [
+        ("a", lease, "yes", None),
+        ("a", lease, "open", None),
+        ("a", lease, "late", Some(clock.now_us() + 500_000)),
+        ("b", other, "foreign", None),
+    ] {
+        scene
+            .publish_to_zone_until_with_lease(zone, question(), owner, id, Some(key.into()), expiry)
+            .unwrap();
+    }
+    let chosen = scene.zone_registry.active_for_zone(zone)[0].publication_id;
+    scene
+        .overlay
+        .notification_choices
+        .insert(chosen, "yes".into());
+    scene
+        .publish_to_dock(COUNTDOWN, level(0.4), "a", Some(lease), 0, 0)
+        .unwrap();
+    scene
+        .publish_to_widget_for_lease("gauge", level(0.6), "a", None, 0, None, Some(lease))
+        .unwrap();
+    scene.push_pending_action(PendingAction {
+        publication_id: Some(chosen),
+        publisher_namespace: "a".into(),
+        zone_name: zone.into(),
+        kind: PendingActionKind::Callback("yes".into()),
+        key: Some("yes".into()),
+    });
+    let deadline = clock.now_us() + 2_000_000;
+    scene
+        .publish_notification_until_with_id(
+            zone,
+            question(),
+            "a",
+            lease,
+            Some("away".into()),
+            Some(deadline),
+            SceneId::new(),
+            true,
+        )
+        .unwrap();
+    scene.set_owner_away(true);
+    clock.advance(300);
+    let owners = HashSet::from(["a".to_owned(), "b".to_owned()]);
+    let saved = scene.handoff(&owners);
+    let (mut next, later) = setup(4);
+    register_notifications(&mut next, 4);
+    later.advance(500);
+    assert!(next.restore_handoff(&HashSet::from(["a".to_owned()]), saved));
+    let cards = next.zone_registry.active_for_zone(zone);
+    assert_eq!(cards.len(), 2);
+    assert!(cards[1].answer_window);
+    assert_eq!(cards[1].expires_at_wall_us, Some(deadline + 300_000));
+    assert_eq!(cards[0].merge_key.as_deref(), Some("open"));
+    assert_eq!(cards[0].expires_at_wall_us, None);
+    assert_eq!(
+        next.take_pending_actions("a"),
+        scene.take_pending_actions("a")
+    );
+    assert!(next.take_pending_actions("a").is_empty());
+    assert_eq!(
+        record(&next, "a", COUNTDOWN).params,
+        record(&scene, "a", COUNTDOWN).params
+    );
+    assert_eq!(
+        next.widget_registry.active_for_widget("gauge"),
+        scene.widget_registry.active_for_widget("gauge")
+    );
+    later.advance(4500);
+    assert_eq!(next.drain_expired_widget_publications(), 1);
+    next.revoke_lease(lease).unwrap();
+    assert!(next.scope_holdings("a").is_empty());
+}
+
+#[test]
+fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
+    use crate::dock::DockRowSection;
+    use crate::scope::scoped_namespace;
+
+    let (mut scene, clock) = setup(2);
+    register_notifications(&mut scene, 2);
     let proj_1080 = named_projection(&scene, 1080.0);
     place(&mut scene, Some(proj_1080));
     assert!(scene.set_dock_roster_enabled(true));
@@ -1059,39 +1164,21 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
     let cb_action = NotificationAction {
         label: "Yes".into(),
         callback_id: Some("yes".into()),
-        url: None,
-        copy: None,
-        reply: None,
-        role: None,
+        ..Default::default()
     };
     let url_action = NotificationAction {
         label: "Open".into(),
-        callback_id: None,
         url: Some("https://example.invalid/pr".into()),
-        copy: None,
-        reply: None,
-        role: None,
+        ..Default::default()
     };
     let reply_action = NotificationAction {
         label: "Reply".into(),
-        callback_id: None,
-        url: None,
-        copy: None,
         reply: Some("Type...".into()),
-        role: None,
+        ..Default::default()
     };
 
     // Sibling callback card marks parent A waiting; clearing clears it.
-    scene
-        .publish_to_zone(
-            "notification-area",
-            card(vec![cb_action.clone()]),
-            &sib,
-            Some("sib-q".into()),
-            None,
-            None,
-        )
-        .unwrap();
+    show(&mut scene, &sib, "sib-q", card(vec![cb_action.clone()]));
     assert!(scene.scope_is_waiting(&a));
     scene
         .clear_zone_for_publisher("notification-area", &sib)
@@ -1099,40 +1186,13 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
     assert!(!scene.scope_is_waiting(&a));
 
     // R10.7 S2: URL-only card -> not waiting.
-    scene
-        .publish_to_zone(
-            "notification-area",
-            card(vec![url_action]),
-            &a,
-            Some("url".into()),
-            None,
-            None,
-        )
-        .unwrap();
+    show(&mut scene, &a, "url", card(vec![url_action]));
     assert!(!scene.scope_is_waiting(&a));
 
     // R10.7 S3: reply-field card (.11) -> waiting; replacing with action-less card clears it.
-    scene
-        .publish_to_zone(
-            "notification-area",
-            card(vec![reply_action]),
-            &a,
-            Some("q1".into()),
-            None,
-            None,
-        )
-        .unwrap();
+    show(&mut scene, &a, "q1", card(vec![reply_action]));
     assert!(scene.scope_is_waiting(&a));
-    scene
-        .publish_to_zone(
-            "notification-area",
-            card(vec![]),
-            &a,
-            Some("q1".into()),
-            None,
-            None,
-        )
-        .unwrap();
+    show(&mut scene, &a, "q1", card(vec![]));
     assert!(!scene.scope_is_waiting(&a));
 
     // R10.7 S1: callback card -> waiting; answered, expired, displaced all clear it.
@@ -1248,16 +1308,7 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
     let wait_a = scoped_namespace("claude", "s-4");
     let wait_b = scoped_namespace("claude", "s-7");
     for ns in [&wait_a, &wait_b] {
-        scene
-            .publish_to_zone(
-                "notification-area",
-                card(vec![cb_action.clone()]),
-                ns,
-                Some("w".into()),
-                None,
-                None,
-            )
-            .unwrap();
+        show(&mut scene, ns, "w", card(vec![cb_action.clone()]));
     }
     let short = named_projection(&scene, 270.0);
     assert_eq!(short.layout.roster_capacity_below(0.0), 4);
@@ -1276,31 +1327,9 @@ fn dock_roster_waiting_sibling_unread_capacity_and_overflow() {
 fn dock_roster_collapse_settle_summary_and_session_hue() {
     use crate::dock::{DockPointer, DockRosterMode, DockRowSection};
     use crate::scope::scoped_namespace;
-    use crate::types::{
-        ContentionPolicy, GeometryPolicy, LayerAttachment, NotificationAction, NotificationPayload,
-        PortalDisplayState, PortalIdentity, PortalLifecycleState, PortalPeerClass, PortalSurface,
-        RenderingPolicy, ZoneContent, ZoneDefinition, ZoneMediaType,
-    };
 
     let (mut scene, clock) = setup(4);
-    scene.register_zone(ZoneDefinition {
-        id: crate::SceneId::new(),
-        name: "notification-area".into(),
-        description: String::new(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.6,
-            y_pct: 0.0,
-            width_pct: 0.35,
-            height_pct: 0.3,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 4 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        layer_attachment: LayerAttachment::Chrome,
-        ephemeral: false,
-    });
+    register_notifications(&mut scene, 4);
     let proj = named_projection(&scene, 1080.0);
     place(&mut scene, Some(proj.clone()));
     assert!(scene.set_dock_roster_mode(DockRosterMode::Collapsed));
@@ -1384,46 +1413,13 @@ fn dock_roster_collapse_settle_summary_and_session_hue() {
         0
     );
 
-    let question = || {
-        ZoneContent::Notification(NotificationPayload {
-            text: "Confirm?".into(),
-            actions: vec![NotificationAction {
-                label: "Yes".into(),
-                callback_id: Some("yes".into()),
-                url: None,
-                copy: None,
-                reply: None,
-                role: None,
-            }],
-            ..Default::default()
-        })
-    };
-
     // R10.10 S2: widget row turning waiting must NOT expand the collapsed roster.
-    scene
-        .publish_to_zone(
-            "notification-area",
-            question(),
-            &w,
-            Some("wq".into()),
-            None,
-            None,
-        )
-        .unwrap();
+    show(&mut scene, &w, "wq", question());
     assert!(!scene.reconcile_dock_roster_collapse(true));
     assert!(!scene.dock_roster_view().unwrap().expanded);
 
     // R10.10 S2: caption-only row turning waiting expands in that frame; widget row stays put.
-    scene
-        .publish_to_zone(
-            "notification-area",
-            question(),
-            &folded[3],
-            Some("fq".into()),
-            None,
-            None,
-        )
-        .unwrap();
+    show(&mut scene, &folded[3], "fq", question());
     assert!(scene.reconcile_dock_roster_collapse(true));
     let expanded = scene.dock_roster_view().unwrap();
     assert!(expanded.expanded);
@@ -1449,16 +1445,7 @@ fn dock_roster_collapse_settle_summary_and_session_hue() {
     clock.advance(2_000);
     assert!(!scene.reconcile_dock_roster_collapse(true));
     assert!(scene.dock_roster_view().unwrap().expanded);
-    scene
-        .publish_to_zone(
-            "notification-area",
-            question(),
-            &folded[4],
-            Some("fq2".into()),
-            None,
-            None,
-        )
-        .unwrap();
+    show(&mut scene, &folded[4], "fq2", question());
     assert!(!scene.reconcile_dock_roster_collapse(true));
     assert!(scene.next_dock_roster_collapse_due_us().is_none());
     clock.advance(5_000);
@@ -1545,30 +1532,9 @@ fn dock_roster_hook_marks_precedence_blocked_expand_same_state_noop_and_done_exp
         ROSTER_DONE_EXPIRY_US,
     };
     use crate::scope::scoped_namespace;
-    use crate::types::{
-        ContentionPolicy, GeometryPolicy, LayerAttachment, NotificationAction, NotificationPayload,
-        RenderingPolicy, ZoneContent, ZoneDefinition, ZoneMediaType,
-    };
 
     let (mut scene, clock) = setup(4);
-    scene.register_zone(ZoneDefinition {
-        id: crate::SceneId::new(),
-        name: "notification-area".into(),
-        description: String::new(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.6,
-            y_pct: 0.0,
-            width_pct: 0.35,
-            height_pct: 0.3,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 4 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        layer_attachment: LayerAttachment::Chrome,
-        ephemeral: false,
-    });
+    register_notifications(&mut scene, 4);
     let proj = named_projection(&scene, 1080.0);
     let display = proj.layout.display;
     place(&mut scene, Some(proj));
@@ -1639,15 +1605,7 @@ fn dock_roster_hook_marks_precedence_blocked_expand_same_state_noop_and_done_exp
     assert!(mark_of(&scene, &a).unwrap().is_amber());
 
     // R10.11 S3: precedence — waiting overrides blocked in the mark slot; once card clears, blocked returns.
-    let card = ZoneContent::Notification(NotificationPayload {
-        text: "Approve?".into(),
-        actions: vec![NotificationAction {
-            label: "Yes".into(),
-            callback_id: Some("yes".into()),
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    let card = question();
     scene
         .publish_to_zone("notification-area", card, &a, Some("q".into()), None, None)
         .unwrap();

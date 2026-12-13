@@ -23,8 +23,8 @@ pid of the HUD this run launched, and only into the Xvfb this run started
 Artifacts land in `test_results/gestures/<sha>/<run>/` (gitignored): status
 JSON and runtime screenshots before/after each scenario, an X screen grab and
 the log tail on failure, and `timeline.json`. The Linux restart table measures
-visibility at reconnect, before republishing. It does not prove ownership,
-eventual lease expiry, widget parameter recovery or signed update behavior.
+visibility and scoped ownership at reconnect, before republishing. A click
+checks answer routing. Signed updates require a separate installed-build run.
 
 Stdlib only (plus `xdotool`, `Xvfb` and optional `ffmpeg` for tier L).
 """
@@ -3525,20 +3525,21 @@ def scoped_restart(run: Run, unscoped: str) -> None:
 
         return restart_observation(run.expect(f"{key} fixtures drawn", ready), key, widget)
 
-    def observe(tool, key, widget, before, *, replaced):
+    def observe(tool, key, widget, before):
         surfaces = tool("hud_surfaces", {})
-        status = run.status()
-        if not replaced:
-            check_adapter_scope(status, surfaces, recovered=True)
-        after = restart_observation(status, key, widget)
+        if key == "g-adapter":
+            check_adapter_scope(run.status(), surfaces, recovered=True)
+        elif (not entry_held(surfaces, widget) or not entry_held(surfaces, "zone:notification-area")
+              or not any(e["s"] == f"portal:{key}" for e in surfaces["surfaces"])):
+            raise ScenarioFailed("restored session owns all three holdings", {})
         inputs = tool("hud_input", {"wait_ms": 0})
-        if ("restarted" in surfaces) != replaced or (replaced and surfaces["restarted"] is not True):
-            raise ScenarioFailed("only a live adapter reports a replaced session", {})
-        if "restarted" in inputs:
-            raise ScenarioFailed("restart notice repeated", {})
-        if inputs["items"]:
-            raise ScenarioFailed("no answer fabricated on reconnect", {})
-        return restart_comparison(before, after)
+        if "restarted" in surfaces or "restarted" in inputs or inputs["items"]:
+            raise ScenarioFailed("no loss notice or fabricated answer on restored scope", {})
+        run.expect("recovered drawer is presented", on(f"portal:{key}", lambda p: bool(p["output"])))
+        measured = restart_comparison(before, restart_observation(run.status(), key, widget))
+        if any(measured[k] != "same" for k in ("first line", "portal rect", "keyed question", "widget drawn")):
+            raise ScenarioFailed("recovery preserves the original drawings", measured)
+        return measured
 
     gauge = "widget:main-gauge"
     dock = "dock:progress-bar"
@@ -3549,9 +3550,7 @@ def scoped_restart(run: Run, unscoped: str) -> None:
             proc.kill()  # SIGKILL skips the normal DELETE /mcp.
             proc.wait(timeout=5)
         with stdio_adapter(env) as (replacement, tool):
-            adapter = observe(tool, "g-adapter", gauge, before, replaced=False)
-            if any(adapter[k] != "same" for k in ("first line", "portal rect", "keyed question", "widget drawn")):
-                raise ScenarioFailed("adapter recovery preserves the original drawings", adapter)
+            adapter = observe(tool, "g-adapter", gauge, before)
         if replacement.returncode != 0:
             raise ScenarioFailed("recovered adapter exits cleanly", {"returncode": replacement.returncode})
         run.expect("clean exit releases recovered scope", lambda s: not adapter_scopes(s))
@@ -3560,7 +3559,13 @@ def scoped_restart(run: Run, unscoped: str) -> None:
             check_adapter_scope(run.status(), fresh, recovered=False)
             if "restarted" in fresh:
                 raise ScenarioFailed("clean exit is not a restart", {})
-            before = prepare(tool, "g-runtime", dock, {"progress": 0.45, "label": "Fixture"})
+            prepare(tool, "g-runtime", dock, {"progress": 0.45, "label": "Fixture"})
+            # A default-sized rectangle would also pass after a fresh attach.
+            shrink(run, "portal:g-runtime")
+            hx, hy = resolve_target(run.status(), "portal:g-runtime/header")
+            run.drag((hx, hy), (hx + 100, hy + 50))
+            before = restart_observation(run.settle(), "g-runtime", dock)
+            run.glide(1, 1)
             # The drawer renders only its selected conversation. Keep the
             # measured portal selected and verify the second attachment by scope.
             run.publish(unscoped, content=lines("x", 0, 5), ttl_ms=0)
@@ -3568,7 +3573,23 @@ def scoped_restart(run: Run, unscoped: str) -> None:
             if not any(e["s"] == unscoped and e.get("state") == "active" for e in surfaces):
                 raise ScenarioFailed("unscoped portal attached before restart", {})
             restart_owned(run)
-            runtime = observe(tool, "g-runtime", dock, before, replaced=True)
+            runtime = observe(tool, "g-runtime", dock, before)
+            run.click("zone:notification-area/g-runtime/0")
+            items = tool("hud_input", {"wait_ms": 3000})["items"]
+            if [i.get("action") for i in items] != ["g-runtime"] or run.inputs():
+                raise ScenarioFailed("only the restored session receives the callback", {})
+            if tool("hud_input", {"ack": [items[0]["id"]], "wait_ms": 0})["items"]:
+                raise ScenarioFailed("no duplicate answer after ACK", {})
+            # Exercise the fallback independently of successful takeover.
+            record = Path(env["HOME"]) / ".config/tze-hud/sessions" / f"{os.getpid()}.json"
+            release = urllib.request.Request(run.smoke.url, method="DELETE", headers={
+                "Authorization": f"Bearer {run.psk}", "Mcp-Session-Id": json.loads(record.read_text())["session"]})
+            with urllib.request.urlopen(release, timeout=5) as response:
+                if response.status != 202:
+                    raise ScenarioFailed("release restored session", {})
+            if tool("hud_surfaces", {}).get("restarted") is not True or "restarted" in tool("hud_input", {}):
+                raise ScenarioFailed("lost session reports restart exactly once", {})
+        run.expect("restored scope releases on EOF", lambda s: not adapter_scopes(s))
 
     rows = {k: [adapter[k], runtime[k], "unmeasured"] for k in before}
     columns = ["adapter kill", "HUD restart", "signed update"]
@@ -3579,13 +3600,24 @@ def scoped_restart(run: Run, unscoped: str) -> None:
 
 
 def scenario_restart(run: Run) -> None:
-    """14. Across a restart the client sees unavailable, rediscovers, and nothing replays."""
+    """14. Restart preserves scoped sessions and discards unscoped content."""
     s = "portal:g-restart"
     if run.injector == "xtest":
         scoped_restart(run, s)
     else:
         open_portal(run, s, "x", count=5)
-        restart_owned(run)
+        # Hosted Windows drives the same scoped HTTP session without a Linux adapter.
+        owner = SessionSmoke(run.smoke.url, run.psk, "gesture-restart")
+        retained = "portal:g-retained"
+        try:
+            owner.ok("hud_publish", {"surface": retained, "content": "held", "ttl_ms": 0})
+            restart_owned(run)
+            if not any(e["s"] == retained for e in owner.ok("hud_surfaces")["surfaces"]):
+                raise ScenarioFailed("original HTTP session retains its own portal", {})
+            run.expect("scoped transcript survives", on(retained, lambda p: p["output"]["first_visible_line"] == "held"))
+        finally:
+            owner.end()
+        run.expect("scoped portal released", lambda st: portal_entry(st, retained) is None)
     surfaces = run.smoke.ok("hud_surfaces")["surfaces"]
     if any(e["s"] == s and e.get("state") not in {None, "detached"} for e in surfaces):
         raise ScenarioFailed("the restarted HUD holds no portal until republished", {"surfaces": surfaces})

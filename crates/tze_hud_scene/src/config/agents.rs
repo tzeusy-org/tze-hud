@@ -46,9 +46,7 @@ impl AgentIdentity {
             .iter()
             .any(|p| p == "*" || p == permission || wildcard_match(p, permission))
     }
-}
 
-impl AgentIdentity {
     /// True only when the `admin` allow entry was granted explicitly; `*` and
     /// wildcards never grant it.
     pub fn is_operator_admin(&self) -> bool {
@@ -324,6 +322,17 @@ impl AgentDirectory {
             dev_authorizations: Arc::clone(&self.dev_authorizations),
             dev_generations: generations,
         }
+    }
+
+    /// Bind an in-memory HUD handoff to the same paired agent and grants.
+    /// No development credential, stored PSK digest or raster grants travel.
+    pub fn handoff_binding(&self, id: &str) -> Option<[u8; 32]> {
+        let agent = self.agents.get(id)?;
+        agent.authorization.with_live_grants(|_| ())?;
+        let mut hash = Sha256::new_with_prefix(b"hud-handoff-v1");
+        hash.update(agent.psk_sha256);
+        hash.update(serde_json::to_vec(&(id, &agent.permissions)).ok()?);
+        Some(hash.finalize().into())
     }
 
     /// Each paired agent's id and whether it holds `admin`, sorted by id.

@@ -354,8 +354,10 @@ agents until one is paired.
   is not exposed through MCP tools or gRPC.
   `POST /admin/restart` (POST only; 405 otherwise) relaunches the HUD with its
   own exe and arguments and answers 202 `{"restarting":true}`; the request body
-  is ignored. The new process takes over once its first frame is up and the old
-  one exits. If it does not report within 30 s, it is killed and the old
+  is ignored. After its first frame, a compatible replacement accepts
+  [live primary sessions](../api.md#mcp-tools) before the old process exits.
+  A changed or removed pairing or grant list invalidates the old scope.
+  The signed updater uses the same handoff. If it does not report within 30 s, it is killed and the old
   process keeps running (`/admin/status` `last_restart` says why). One at a
   time (429 `BUSY`).
   `POST /admin/update` `{"channel":"dev"|"stable"|"v1.2.3"}` (POST only) pulls
