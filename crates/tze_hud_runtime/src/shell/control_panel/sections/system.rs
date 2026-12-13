@@ -63,18 +63,19 @@ fn launch_rows(control: &RuntimeControl) -> Vec<Row> {
         pinned.join(" · ")
     };
     let window = read_only(&control.window, false);
+    const TERMS: &[&str] = &[
+        "window",
+        "mode",
+        "overlay",
+        "fullscreen",
+        "size",
+        "width",
+        "height",
+    ];
     rows.push(
         Row::new(SystemSection::WINDOW, "Window", window)
             .detail(source)
-            .keywords(&[
-                "window",
-                "mode",
-                "overlay",
-                "fullscreen",
-                "size",
-                "width",
-                "height",
-            ]),
+            .keywords(TERMS),
     );
     rows
 }
@@ -125,9 +126,6 @@ impl SystemSection {
             let note = self.note.lock().unwrap_or_else(|e| e.into_inner());
             let channel = &control.channel;
             let lag = *crate::operator::status::DEV_LAG.borrow();
-            let note = note
-                .as_deref()
-                .filter(|s| !lag || *s != "Already up to date");
             let prompt = format!("Install the latest signed {channel} build? The HUD restarts.");
             rows.push(
                 action(Self::UPDATE, "Install update", Some(prompt))
@@ -135,7 +133,7 @@ impl SystemSection {
                         text: "Dev update available".into(),
                         tone: PanelTone::Caution,
                     }))
-                    .detail(update.panel_detail(note, channel))
+                    .detail(update.panel_detail(note.as_deref(), channel))
                     .keywords(&["update", "upgrade", "release", "channel"]),
             );
         }
@@ -188,7 +186,7 @@ impl SystemSection {
             .await
             .map_err(|e| e.to_string())??;
         let note = match outcome {
-            Outcome::UpToDate => "Already up to date".to_owned(),
+            Outcome::UpToDate => "Last manual check matched this build".to_owned(),
             Outcome::Started { sha } => {
                 format!("Installing {}…", sha.get(..7).unwrap_or(&sha))
             }
