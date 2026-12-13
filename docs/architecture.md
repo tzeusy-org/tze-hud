@@ -181,6 +181,12 @@ admin-authorized `/admin/*` outside the five MCP tools. Installation, firewall,
 restart and signed-update semantics belong in the
 [Windows runbook](operations/windows-install.md), not in agent payloads.
 
+**Release awareness.** The [app monitor](../app/tze_hud_app/src/dev_release.rs)
+runs on the network runtime for installed Windows dev builds. It waits on
+the same handoff gate as the listeners, compares public release metadata
+and shares one in-memory flag with System and the tray. It cannot initiate
+an update. See the [check cadence and evidence](operations/windows-install.md#update).
+
 **Orderly replacement.** Restart and verified self-update share the
 [handoff](../crates/tze_hud_runtime/src/operator/handoff.rs). When both
 builds support transfer, the parent locks the scene and portal hub after

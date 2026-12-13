@@ -43,7 +43,10 @@ The glyph shows paused, hidden, questions waiting, or normal, in that priority.
 Its contrast follows the Windows taskbar's light/dark setting rather than the
 HUD theme. The two-line tooltip reports question count (or Paused / Everything
 hidden), followed by " · click to answer" while a left click would answer, and the names of agents connected or showing something, as in the
-panel header. Long names are ellipsized within the shell's UTF-16 limit.
+panel header. On installed Windows dev builds, [confirmed release lag](../operations/windows-install.md#update)
+adds **Dev update available** before the agent names and a matching badge
+on **System → Install update**. It leaves the glyph and click action unchanged.
+Long names are ellipsized within the shell's UTF-16 limit.
 Windows 11 initially places new icons in overflow; pin this one through
 **Settings > Personalization > Taskbar > Other system tray icons**.
 

@@ -347,6 +347,25 @@ to do.
 
 ## Update
 
+The installed Windows `dev` HUD checks public GitHub release metadata at
+startup and six hours after each check finishes. A replacement waits for
+handoff. Other channels, unpacked copies and custom release sources skip
+these checks. The system curl contacts `api.github.com` directly without
+credentials. GitHub sees the running commit SHA when comparing versions.
+The requests include no local identifiers or HUD content. Each check uses
+at most four requests, 128 KiB per response and 20 seconds overall.
+
+After two consecutive checks confirm a newer build, **System → Install
+update** and the tray tooltip show **Dev update available**. Each check
+requires the published `dev` release and tag to agree on a descendant of
+the running commit, with both the executable and signature uploaded.
+The target may advance between checks. A failed, ambiguous or non-newer
+result clears the notice and starts the count over. Restarting also resets
+the count. Silence tells you nothing about whether the HUD is current.
+
+Background checks never download or install a build. To install, confirm
+**Install update** or request the signed update through the admin API.
+
 `POST /admin/update` is pull-only: the HUD fetches `tze_hud.exe` and
 `tze_hud.exe.minisig` for the channel from
 `https://github.com/tzeusy-org/tze-hud/releases` with the system `curl.exe`

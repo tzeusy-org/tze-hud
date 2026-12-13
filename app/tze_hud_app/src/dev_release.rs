@@ -11,26 +11,30 @@ pub(super) fn start(
     rt: &tokio::runtime::Handle,
     gate: Option<tze_hud_runtime::operator::handoff::BindGate>,
 ) {
-    use tze_hud_runtime::operator::{status::DEV_LAG, update::UpdateConfig};
+    use tze_hud_runtime::operator::{
+        status::DEV_LAG,
+        update::{DEFAULT_RELEASES_URL, UpdateConfig},
+    };
     let running = env!("TZE_HUD_GIT_SHA_FULL");
-    if std::env::var_os("TZE_HUD_RELEASES_URL").is_some() || !valid_sha(running) {
+    let config = UpdateConfig::from_env();
+    if config.base_url != DEFAULT_RELEASES_URL || !valid_sha(running) {
         return;
     }
-    let curl = UpdateConfig::from_env().curl;
+    let curl = config.curl;
     rt.spawn(async move {
         if let Some(gate) = gate
             && !gate.wait().await
         {
             return;
         }
-        monitor(&DEV_LAG, async || {
-            newer(running, async |path| get(&curl, path).await).await
-        })
-        .await;
+        monitor(&DEV_LAG, || newer(running, |path| get(&curl, path))).await;
     });
 }
 
-async fn monitor(signal: &watch::Sender<bool>, mut sample: impl AsyncFnMut() -> Option<bool>) {
+async fn monitor<F: Future<Output = Option<bool>>>(
+    signal: &watch::Sender<bool>,
+    mut sample: impl FnMut() -> F,
+) {
     let mut previous = false;
     loop {
         let ahead = tokio::time::timeout(Duration::from_secs(20), sample())
@@ -116,23 +120,27 @@ fn release(data: Value) -> Option<Release> {
         return None;
     }
     let asset = |name: &str| {
-        let a = data["assets"]
+        let mut matches = data["assets"]
             .as_array()?
             .iter()
-            .find(|a| a["name"] == name)?;
-        if a["state"] != "uploaded" || a["size"].as_u64()? == 0 {
+            .filter(|a| a["name"] == name);
+        let a = matches.next()?;
+        if matches.next().is_some() || a["state"] != "uploaded" || a["size"].as_u64()? == 0 {
             return None;
         }
-        a["id"].as_u64()
+        a["id"].as_u64().filter(|id| *id != 0)
     };
     Some(Release {
-        id: data["id"].as_u64()?,
+        id: data["id"].as_u64().filter(|id| *id != 0)?,
         target: target.into(),
-        assets: [asset("tze_hud.exe")?, asset("tze_hud.exe.minisig")?],
+        assets,
     })
 }
 
-async fn newer(running: &str, mut get: impl AsyncFnMut(String) -> Option<Value>) -> Option<bool> {
+async fn newer<F: Future<Output = Option<Value>>>(
+    running: &str,
+    mut get: impl FnMut(String) -> F,
+) -> Option<bool> {
     let first = release(get(RELEASE.into()).await?)?;
     if first.target == running {
         return Some(false);
@@ -178,7 +186,7 @@ mod tests {
 
     async fn check(data: [Value; 4]) -> Option<bool> {
         let mut replies = data.into_iter();
-        newer(BASE, async |_| replies.next()).await
+        newer(BASE, |_| std::future::ready(replies.next())).await
     }
 
     #[tokio::test]
@@ -187,6 +195,7 @@ mod tests {
         assert_eq!(check(data.clone()).await, Some(true));
         assert_eq!(check(responses(BASE)).await, Some(false));
         for (index, path, value) in [
+            (0, "/assets/1/id", json!(2)),
             (0, "/draft", json!(true)),
             (0, "/assets/1/state", json!("new")),
             (0, "/target_commitish", json!("main")),
@@ -207,12 +216,14 @@ mod tests {
     async fn rolling_targets_timeout_and_no_catch_up() {
         let signal = watch::Sender::new(false);
         let mut samples = ['b', 'c', '?', 'd', 'e', 'a'].into_iter();
-        let worker = monitor(&signal, async || {
+        let worker = monitor(&signal, || {
             let next = samples.next().unwrap();
-            if next == '?' {
-                std::future::pending::<()>().await;
+            async move {
+                if next == '?' {
+                    std::future::pending::<()>().await;
+                }
+                check(responses(&next.to_string().repeat(40))).await
             }
-            check(responses(&next.to_string().repeat(40))).await
         });
         let observe = async {
             for (seconds, expected) in [
