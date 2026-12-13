@@ -227,6 +227,7 @@ pub mod tabs;
 pub mod tiles;
 pub mod timed;
 pub use tiles::validate_text_markdown_node_data;
+mod handoff;
 pub mod notification_wait;
 pub mod visibility;
 pub mod zone_ops;
@@ -235,7 +236,7 @@ pub use visibility::SurfaceClasses;
 
 /// A publisher callback, a runtime-authored human close, and a stack trim
 /// that removed the card unanswered are distinct.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PendingActionKind {
     Callback(String),
     Reply { callback_id: String, text: String },
@@ -244,7 +245,7 @@ pub enum PendingActionKind {
 }
 
 /// A transactional notification event addressed to its publishing agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAction {
     /// Exact publication identity; synthetic/non-card input may omit it.
     pub publication_id: Option<SceneId>,

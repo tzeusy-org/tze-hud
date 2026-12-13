@@ -181,6 +181,16 @@ admin-authorized `/admin/*` outside the five MCP tools. Installation, firewall,
 restart and signed-update semantics belong in the
 [Windows runbook](operations/windows-install.md), not in agent payloads.
 
+**Orderly replacement.** Restart and verified self-update share the
+[handoff](../crates/tze_hud_runtime/src/operator/handoff.rs). When both
+builds support transfer, the parent locks the scene and portal hub after
+the child's first frame. It passes a bounded snapshot through inherited
+stdin. The child revalidates each primary against its own agent directory,
+rebuilds leases and content against its own configuration, then returns a
+one-time receipt on the readiness connection. The parent signals shutdown
+before unlocking. A failed transfer leaves the old instance serving.
+The child still waits for the single-instance mutex before binding ports.
+
 **Operator diagnostics.** [`graph/holdings`](../crates/tze_hud_scene/src/graph/holdings.rs)
 visits borrowed ownership metadata beside the scene's real publication, lease,
 scheduled publication and orphan owners. `PortalHub::visit_holdings` exposes

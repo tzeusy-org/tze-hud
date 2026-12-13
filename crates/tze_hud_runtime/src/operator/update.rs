@@ -608,9 +608,14 @@ impl UpdateJob {
     fn run(mut self, release: Release) {
         let inner = &self.inner;
         let result = swap_in(&inner.paths, || {
-            handoff::handoff(&inner.spawn, inner.timeout, || (inner.quit)())
-                .map(|ready| tracing::info!(pid = ready.pid, "update: replacement ready"))
-                .map_err(|e| e.to_string())
+            handoff::replace(
+                &inner.spawn,
+                inner.timeout,
+                || (inner.quit)(),
+                inner.busy.live.get(),
+            )
+            .map(|ready| tracing::info!(pid = ready.pid, "update: replacement ready"))
+            .map_err(|e| e.to_string())
         });
         match result {
             Ok(()) => {

@@ -5,7 +5,7 @@
 //! operations take `now_us`; this module does no clock reads, rendering or I/O.
 //! MCP and the runtime driver share this Hub; distinct agents own distinct keys.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -114,7 +114,7 @@ pub struct PortalView {
 }
 
 /// A portal's identity: the owning agent and the id after `portal:`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PortalKey {
     pub agent: String,
     pub id: String,
@@ -185,8 +185,9 @@ pub enum PortalError {
 }
 
 /// Lifecycle shown on the portal and returned by `hud_surfaces`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PortalStatus {
+    #[default]
     Attached,
     Active,
     Degraded,
@@ -215,7 +216,7 @@ impl PortalStatus {
 }
 
 /// One transcript unit (agent output) or viewer reply echo.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
     pub seq: u64,
     pub text: String,
@@ -225,7 +226,7 @@ pub struct Unit {
 }
 
 /// One viewer reply waiting for the agent's `hud_input`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Input {
     pub id: String,
     pub text: String,
@@ -236,13 +237,13 @@ pub struct Input {
 }
 
 /// Remaining healthy time belongs to this attachment, never to its key's replacement.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PausedLiveness {
     idle_remaining_us: u64,
     hold_remaining_us: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Portal {
     incarnation: u64,
     /// Stable tab caption. Ownership and reply routing use PortalKey exclusively.
@@ -281,28 +282,12 @@ pub struct Portal {
 impl Portal {
     fn new(display_name: String, project: String, now_us: u64) -> Self {
         Self {
-            incarnation: 0,
             project,
             display_name,
-            status: PortalStatus::Attached,
-            transcript: VecDeque::new(),
-            transcript_bytes: 0,
-            replies: VecDeque::new(),
-            inputs: VecDeque::new(),
-            unread: 0,
-            published_outputs: 0,
-            read_outputs: 0,
-            activity_cue_due_us: None,
             last_seen_us: now_us,
-            hold_until_us: None,
-            degraded_since_us: None,
             dirty: true,
-            last_render_us: None,
-            local_feedback_pending: false,
-            reclaimed_by_runtime: false,
             next_seq: 1,
-            idle_deadline_us: None,
-            paused_liveness: None,
+            ..Self::default()
         }
     }
 
@@ -313,11 +298,11 @@ impl Portal {
     }
 
     fn tombstone() -> Self {
-        let mut portal = Self::new(String::new(), String::new(), 0);
-        portal.status = PortalStatus::Detached;
-        portal.reclaimed_by_runtime = true;
-        portal.dirty = false;
-        portal
+        Self {
+            status: PortalStatus::Detached,
+            reclaimed_by_runtime: true,
+            ..Self::default()
+        }
     }
 
     fn live(&self) -> bool {
@@ -366,6 +351,16 @@ impl Portal {
                     .max(hold.unwrap_or(0)),
             ),
         }
+    }
+
+    fn paused_hold(&self, now_us: u64) -> Option<u64> {
+        self.hold_until_us.map(|at| {
+            if at == u64::MAX {
+                at
+            } else {
+                at.saturating_sub(now_us)
+            }
+        })
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -468,8 +463,37 @@ struct ActiveInputPoll {
     active: Arc<AtomicBool>,
 }
 
+fn poll_until(polls: Option<&BTreeMap<u64, ActiveInputPoll>>) -> u64 {
+    polls
+        .into_iter()
+        .flat_map(BTreeMap::values)
+        .filter(|p| p.active.load(Ordering::Acquire))
+        .map(|p| p.expires_us)
+        .max()
+        .unwrap_or_default()
+}
+
+/// Drawer selection is an attachment incarnation, never a process-local tile id.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DrawerPlacement {
+    pub selected: u64,
+    pub bounds: tze_hud_scene::Rect,
+    pub closed: bool,
+    pub minimized: bool,
+}
+
+/// Only the private handoff pipe carries this data. In-flight polls stay local.
+#[derive(Serialize, Deserialize)]
+pub struct PortalTransfer {
+    portals: Vec<(PortalKey, Portal)>,
+    next_input: u64,
+    next_incarnation: u64,
+    drawer: Option<DrawerPlacement>,
+}
+
 #[derive(Debug, Default)]
 pub struct PortalHub {
+    pub drawer: Option<DrawerPlacement>,
     portals: BTreeMap<PortalKey, Portal>,
     next_incarnation: u64,
     next_input: u64,
@@ -491,14 +515,47 @@ fn hold_deadline(ttl_ms: u64, now_us: u64) -> u64 {
 impl PortalHub {
     pub fn new(limits: PortalLimits) -> Self {
         Self {
-            portals: BTreeMap::new(),
-            next_incarnation: 0,
-            next_input: 0,
-            active_input_polls: BTreeMap::new(),
-            next_input_poll: 0,
             limits,
-            liveness_suspended: false,
+            ..Self::default()
         }
+    }
+
+    pub fn handoff(&self, owners: &HashSet<String>) -> PortalTransfer {
+        let portals = self
+            .portals
+            .iter()
+            .filter(|(k, p)| p.live() && owners.contains(&k.agent))
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect();
+        PortalTransfer {
+            portals,
+            next_input: self.next_input,
+            next_incarnation: self.next_incarnation,
+            drawer: self.drawer,
+        }
+    }
+
+    /// Restore before accepting calls. Keep wall deadlines and input identities,
+    /// then sweep expired items before the first frame or poll can see them.
+    pub fn restore_handoff(&mut self, owners: &HashSet<String>, data: PortalTransfer, now_us: u64) {
+        self.next_input = data.next_input;
+        self.next_incarnation = data.next_incarnation;
+        let paused = self.liveness_suspended;
+        for (key, portal) in data.portals {
+            if owners.contains(&key.agent) && portal.live() {
+                self.portals.insert(key, portal);
+            }
+        }
+        self.liveness_suspended = true;
+        self.resume_liveness(now_us);
+        if paused {
+            self.suspend_liveness(now_us);
+        }
+        self.sweep(now_us);
+        self.restyle_all();
+        self.drawer = data
+            .drawer
+            .filter(|_| self.portals.values().any(Portal::live));
     }
 
     /// Pause only healthy idle and hold allowances. Expiry, grace and pacing
@@ -522,13 +579,7 @@ impl PortalHub {
                             .saturating_add(self.limits.degrade_after_us)
                     })
                     .saturating_sub(now_us),
-                hold_remaining_us: portal.hold_until_us.map(|at| {
-                    if at == u64::MAX {
-                        at
-                    } else {
-                        at.saturating_sub(now_us)
-                    }
-                }),
+                hold_remaining_us: portal.paused_hold(now_us),
             });
         }
     }
@@ -770,18 +821,11 @@ impl PortalHub {
             let was_dirty = portal.dirty;
             portal.touch(now_us);
             if self.liveness_suspended {
-                let saved = portal
-                    .paused_liveness
-                    .get_or_insert_with(|| PausedLiveness {
-                        idle_remaining_us: 0,
-                        hold_remaining_us: portal.hold_until_us.map(|at| {
-                            if at == u64::MAX {
-                                at
-                            } else {
-                                at.saturating_sub(now_us)
-                            }
-                        }),
-                    });
+                let hold_remaining_us = portal.paused_hold(now_us);
+                let saved = portal.paused_liveness.get_or_insert(PausedLiveness {
+                    idle_remaining_us: 0,
+                    hold_remaining_us,
+                });
                 saved.idle_remaining_us = self.limits.degrade_after_us;
             }
             let before = portal.inputs.len();
@@ -997,19 +1041,10 @@ impl PortalHub {
             }
             match portal.degraded_since_us {
                 None if !self.liveness_suspended
-                    && !self
-                        .active_input_polls
-                        .get(&key.agent)
-                        .is_some_and(|polls| {
-                            polls.values().any(|poll| {
-                                poll.active.load(Ordering::Acquire) && poll.expires_us > now_us
-                            })
-                        })
+                    && poll_until(self.active_input_polls.get(&key.agent)) <= now_us
                     && portal.degrade_at(limits).is_some_and(|at| now_us >= at) =>
                 {
-                    portal.degraded_since_us = Some(now_us);
-                    portal.status = PortalStatus::Degraded;
-                    portal.dirty = true;
+                    portal.degrade(now_us);
                     transitions.push(Transition::Degraded(key.clone()));
                 }
                 Some(since) if now_us >= since.saturating_add(limits.reclaim_after_us) => {
@@ -1102,18 +1137,9 @@ impl PortalHub {
                 let liveness = match p.degraded_since_us {
                     Some(since) => Some(since.saturating_add(self.limits.reclaim_after_us)),
                     None if self.liveness_suspended => None,
-                    None => p.degrade_at(&self.limits).map(|at| {
-                        self.active_input_polls
-                            .get(&key.agent)
-                            .and_then(|polls| {
-                                polls
-                                    .values()
-                                    .filter(|poll| poll.active.load(Ordering::Acquire))
-                                    .map(|poll| poll.expires_us)
-                                    .max()
-                            })
-                            .map_or(at, |expires_us| at.max(expires_us))
-                    }),
+                    None => p
+                        .degrade_at(&self.limits)
+                        .map(|at| at.max(poll_until(self.active_input_polls.get(&key.agent)))),
                 }
                 .map(|at_us| Deadline {
                     at_us,
@@ -1147,6 +1173,11 @@ mod tests {
     use super::*;
 
     const S: u64 = 1_000_000;
+
+    #[track_caller]
+    fn assert_deadline(hub: &PortalHub, at_us: u64, kind: DeadlineKind) {
+        assert_eq!(hub.next_deadline(), Some(Deadline { at_us, kind }));
+    }
 
     fn key(agent: &str, id: &str) -> PortalKey {
         PortalKey::new(agent, id)
@@ -1369,21 +1400,9 @@ mod tests {
         hub.hold(&k, 0, 0).unwrap();
         hub.submit_reply(&k, "late".into(), 1).unwrap();
         let ttl = 10 * 60 * S;
-        assert_eq!(
-            hub.next_deadline(),
-            Some(Deadline {
-                at_us: 0,
-                kind: DeadlineKind::Render
-            })
-        );
+        assert_deadline(&hub, 0, DeadlineKind::Render);
         hub.take_due(1);
-        assert_eq!(
-            hub.next_deadline(),
-            Some(Deadline {
-                at_us: 1 + ttl,
-                kind: DeadlineKind::InputExpiry
-            })
-        );
+        assert_deadline(&hub, 1 + ttl, DeadlineKind::InputExpiry);
         hub.sweep(ttl);
         assert_eq!(hub.get(&k).unwrap().inputs.len(), 1);
         hub.sweep(ttl + 1);
@@ -1435,13 +1454,7 @@ mod tests {
             Some((0, DeadlineKind::Render))
         );
         hub.take_due(S);
-        assert_eq!(
-            hub.next_deadline(),
-            Some(Deadline {
-                at_us: 31 * S,
-                kind: DeadlineKind::Liveness
-            })
-        );
+        assert_deadline(&hub, 31 * S, DeadlineKind::Liveness);
         assert_eq!(hub.sweep(31 * S), [Transition::Degraded(k.clone())]);
         assert_eq!(hub.get(&k).unwrap().status, PortalStatus::Degraded);
         assert_eq!(hub.list("a")[0].status, PortalStatus::Degraded);
@@ -1493,13 +1506,7 @@ mod tests {
                 hub.hold(&k, 300_000, 0).unwrap();
             }
             hub.take_due(0);
-            assert_eq!(
-                hub.next_deadline(),
-                Some(Deadline {
-                    at_us: 300 * S,
-                    kind: DeadlineKind::Liveness
-                })
-            );
+            assert_deadline(&hub, 300 * S, DeadlineKind::Liveness);
             assert_eq!(
                 hub.sweep(120 * S),
                 [],
@@ -1592,13 +1599,7 @@ mod tests {
         hub.publish(&k, text("2"), 10).unwrap();
         hub.publish(&k, text("3"), 20).unwrap();
         assert_eq!(hub.take_due(99_999), [], "inside the 100 ms interval");
-        assert_eq!(
-            hub.next_deadline(),
-            Some(Deadline {
-                at_us: 100_000,
-                kind: DeadlineKind::Render
-            })
-        );
+        assert_deadline(&hub, 100_000, DeadlineKind::Render);
         assert_eq!(
             hub.take_due(100_000),
             [Due {
@@ -1681,13 +1682,7 @@ mod tests {
         hub.publish(&k, text("later output"), 2).unwrap();
         assert_eq!(hub.take_due(2), [], "output alone does not become urgent");
         assert_eq!(hub.take_due(100_000), [], "output keeps the 100 ms pace");
-        assert_eq!(
-            hub.next_deadline(),
-            Some(Deadline {
-                at_us: 100_001,
-                kind: DeadlineKind::Render
-            })
-        );
+        assert_deadline(&hub, 100_001, DeadlineKind::Render);
         assert_eq!(hub.take_due(100_001), [Due { key: k, unread: 1 }]);
         assert_eq!(hub.take_due(300_001), [], "no idle feedback frame");
     }

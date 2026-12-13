@@ -1,27 +1,5 @@
-//! # mcp
-//!
-//! MCP HTTP server lifecycle integration for the windowed runtime.
-//!
-//! This module wires [`tze_hud_mcp::McpServer`] into the runtime's
-//! [`NetworkRuntime`] (Tokio multi-thread pool) and connects it to the shared
-//! scene state produced at startup.
-//!
-//! ## Architecture note — scene coherence
-//!
-//! The MCP server and gRPC session server share a single canonical
-//! [`Arc<Mutex<SceneGraph>>`].  Mutations applied over gRPC are immediately
-//! visible to MCP queries and vice versa.  The `Arc` originates in
-//! `windowed.rs` where `shared_scene` is created, stored in
-//! [`SharedState::scene`], and also passed directly to
-//! [`start_mcp_http_server`].
-//!
-//! ## Shutdown
-//!
-//! The HTTP task listens on a [`ShutdownToken`] receiver.  When the token is
-//! triggered (e.g. by `WindowEvent::CloseRequested`), the task exits its
-//! accept loop and returns, allowing the [`NetworkRuntime`]'s Tokio runtime
-//! to drain and drop cleanly.  Dropping the [`tokio::runtime::Runtime`] waits
-//! for all spawned tasks to complete before returning.
+//! MCP HTTP listeners share the canonical scene with gRPC, and the portal
+//! hub with the window driver. Shutdown stops listeners and in-flight requests.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -132,31 +110,7 @@ pub struct McpServerConfig {
     pub appearance: Option<Arc<crate::Appearance>>,
 }
 
-/// Start the MCP HTTP server on the calling Tokio runtime.
-///
-/// Binds the loopback listener and attempts each Tailscale listener, logs the
-/// effective addresses, and spawns one accept loop per listener over a shared
-/// server. Returns the join handle so the caller can await it during shutdown.
-///
-/// # Parameters
-///
-/// * `scene`           — shared scene graph for MCP tool dispatch.
-/// * `config`          — MCP server configuration (bind addresses, agents).
-/// * `shutdown`        — token that stops the accept loops when triggered.
-/// * `portals` — optional shared portal hub and clock.
-///   When `Some`, MCP calls this hub directly; the winit driver shares the
-///   same state and clock.
-///
-/// # Returns
-///
-/// On success, returns `(join_handle, local_addrs)` where `local_addrs` are the
-/// *actually bound* socket addresses (an ephemeral `:0` port is resolved to the
-/// real one), in `bind_addrs` order. Callers use them for user-facing discovery
-/// (e.g. the startup banner) so the report reflects listeners that are up.
-///
-/// # Errors
-///
-/// Returns an error if the first (loopback) listener cannot bind.
+/// Return the bound addresses in configuration order. The loopback bind is mandatory.
 pub async fn start_mcp_http_server(
     scene: Arc<Mutex<SceneGraph>>,
     config: McpServerConfig,
@@ -282,7 +236,7 @@ async fn start_mcp_http_server_inner(
             publication_defaults: config.publication_defaults.clone(),
         })
         .with_render_wake_notifier(render_wake)
-        .with_portal_ingress_wake_notifier(portal_ingress_wake)
+        .with_portal_ingress_wake_notifier(portal_ingress_wake.clone())
         .with_safe_mode(Arc::clone(&safe_mode));
     if let Some(tx) = portals.clone() {
         server_builder = server_builder.with_portals(tx);
@@ -291,6 +245,16 @@ async fn start_mcp_http_server_inner(
         server_builder = server_builder.with_text_fit(fit);
     }
     let server = Arc::new(server_builder);
+    if let (Some(restart), Some(hub)) = (&config.restart, &portals) {
+        let live = crate::operator::handoff::Live {
+            server: server.clone(),
+            portals: hub.clone(),
+            agents: config.agents.clone(),
+            wake: portal_ingress_wake,
+            paused: safe_mode.clone(),
+        };
+        restart.install(live, config.bind_gate.as_ref());
+    }
     if let Some(closer) = scope_closer {
         let mcp = Arc::clone(&server);
         let handle = tokio::runtime::Handle::current();
@@ -550,40 +514,20 @@ async fn run_accept_loop(
     local_addr: SocketAddr,
     cut: Option<Cut>,
 ) {
-    let mut shutdown_rx = shutdown.subscribe();
     let ended = cut_off(cut.clone());
-    tokio::pin!(ended);
-
-    tracing::info!(addr = %local_addr, "MCP HTTP accept loop started");
-
+    let stop = wait_shutdown(&shutdown);
+    tokio::pin!(ended, stop);
     loop {
         tokio::select! {
-            // Shutdown signal received — stop accepting new connections.
-            _ = shutdown_rx.recv() => {
-                tracing::info!(addr = %local_addr, "MCP HTTP server: shutdown signal received, stopping accept loop");
-                break;
-            }
-
-            // Also check the atomic flag for the case where the broadcast was
-            // sent before we subscribed (racing startup).
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)),
-                if shutdown.is_triggered() => {
-                tracing::info!(addr = %local_addr, "MCP HTTP server: shutdown flag detected, stopping accept loop");
-                break;
-            }
-
-            _ = &mut ended => {
-                tracing::info!(addr = %local_addr, "MCP HTTP: tailnet listener closed");
-                break;
-            }
-
-            // Accept a new connection.
+            biased;
+            _ = &mut stop => break,
+            _ = &mut ended => break,
             accept_result = listener.accept() => {
                 match accept_result {
                     Ok((stream, peer)) => {
                         let srv = Arc::clone(&server);
                         let admin = Arc::clone(&admin);
-                        let connection = handle_connection(stream, peer, srv, admin, cut.clone());
+                        let connection = handle_connection(stream, peer, srv, admin, cut.clone(), shutdown.clone());
                         if tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG) {
                             // One HTTP request per connection. The subscriber owns
                             // this process-local ID; it is not a JSON-RPC or agent ID.
@@ -624,10 +568,12 @@ async fn handle_connection(
     server: Arc<McpServer>,
     admin: Arc<StatusSource>,
     cut: Option<Cut>,
+    shutdown: ShutdownToken,
 ) {
-    // A tailnet connection, waiting or not, ends with Remote agents.
     tokio::select! {
-        _ = serve_connection(stream, peer, server, admin) => {}
+        biased;
+        _ = wait_shutdown(&shutdown) => {}
+        _ = serve_connection(stream, peer, server, admin, &shutdown) => {}
         _ = cut_off(cut) => tracing::debug!(peer = %peer, "MCP: Remote agents off, connection closed"),
     }
 }
@@ -637,23 +583,23 @@ async fn serve_connection(
     peer: SocketAddr,
     server: Arc<McpServer>,
     admin: Arc<StatusSource>,
+    shutdown: &ShutdownToken,
 ) {
     use crate::http::{self, OperatorCode, OperatorError, ReadError, Response, Route};
     use tokio::io::AsyncWriteExt;
 
     let phase_started = tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG)
         .then(std::time::Instant::now);
-    if phase_started.is_some() {
-        tracing::debug!(target: "tze_hud_mcp_phases", phase = "request_read_begin");
-    }
+    let phase = |phase: &'static str| {
+        if let Some(start) = phase_started {
+            tracing::debug!(target: "tze_hud_mcp_phases", phase, elapsed_us = start.elapsed().as_micros());
+        }
+    };
+    phase("request_read_begin");
     let request = http::read_request(&mut stream, http::READ_TIMEOUT).await;
     if let Some(started) = &phase_started {
         match &request {
-            Ok(_) => tracing::debug!(
-                target: "tze_hud_mcp_phases",
-                phase = "request_received",
-                elapsed_us = started.elapsed().as_micros()
-            ),
+            Ok(_) => phase("request_received"),
             Err(error) => tracing::debug!(
                 target: "tze_hud_mcp_phases",
                 phase = "request_read_error",
@@ -676,21 +622,9 @@ async fn serve_connection(
                 let mut ctx = server.caller_context(req.bearer);
                 ctx.session_id = req.session_id;
                 let body = std::str::from_utf8(&req.body).unwrap_or("");
-                if let Some(started) = &phase_started {
-                    tracing::debug!(
-                        target: "tze_hud_mcp_phases",
-                        phase = "dispatch_begin",
-                        elapsed_us = started.elapsed().as_micros()
-                    );
-                }
+                phase("dispatch_begin");
                 let result = server.dispatch_session(body, &ctx).await;
-                if let Some(started) = &phase_started {
-                    tracing::debug!(
-                        target: "tze_hud_mcp_phases",
-                        phase = "dispatch_complete",
-                        elapsed_us = started.elapsed().as_micros()
-                    );
-                }
+                phase("dispatch_complete");
                 match result {
                     // MCP: an unknown session is 404, and nothing ran.
                     tze_hud_mcp::server::SessionReply::UnknownSession => Response::not_found(),
@@ -737,20 +671,16 @@ async fn serve_connection(
             bytes = bytes.len(),
             elapsed_us = started.elapsed().as_micros()
         );
-        tracing::debug!(
-            target: "tze_hud_mcp_phases",
-            phase = "response_write_begin",
-            elapsed_us = started.elapsed().as_micros()
-        );
+        phase("response_write_begin");
+    }
+    // A synchronous portal lock may have blocked this poll through takeover.
+    if shutdown.is_triggered() {
+        return;
     }
     let written = stream.write_all(&bytes).await;
     if let Some(started) = &phase_started {
         match &written {
-            Ok(()) => tracing::debug!(
-                target: "tze_hud_mcp_phases",
-                phase = "response_write_complete",
-                elapsed_us = started.elapsed().as_micros()
-            ),
+            Ok(()) => phase("response_write_complete"),
             Err(error) => tracing::debug!(
                 target: "tze_hud_mcp_phases",
                 phase = "response_write_error",

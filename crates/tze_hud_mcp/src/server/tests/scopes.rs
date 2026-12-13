@@ -50,6 +50,14 @@ fn question(title: &str) -> Value {
     }})
 }
 
+fn notifications(scene: &mut SceneGraph) -> &mut tze_hud_scene::types::ZoneDefinition {
+    scene
+        .zone_registry
+        .zones
+        .get_mut("notification-area")
+        .unwrap()
+}
+
 fn cards(scene: &SceneGraph) -> &[tze_hud_scene::types::ZonePublishRecord] {
     scene.zone_registry.active_for_zone("notification-area")
 }
@@ -182,6 +190,62 @@ async fn invalid_resume_opens_a_fresh_scope_without_releasing_the_target() {
     }
     assert!(!foreign.is_released());
     assert!(scope_of(&s, &hook).parent.is_some());
+}
+
+#[tokio::test]
+async fn handoff_keeps_primary_input_and_epoch_only_for_an_unchanged_pairing() {
+    let directory = |digest, grant: &str| {
+        let mut d = AgentDirectory::default();
+        d.insert(psk_agent(), digest, vec![grant.into()]);
+        d
+    };
+    let agents = directory(hash_psk(&psk()), "*");
+    let config = McpConfig::with_agents(agents.clone().shared());
+    let start = || server().0.with_config(config.clone());
+    let old = start();
+    let meta = json!({LABEL_META_KEY:"a", PROJECT_META_KEY:"project"});
+    let a = open(&old, meta).await;
+    let ns = scope_of(&old, &a).namespace.clone();
+    let meta = json!({RESUME_META_KEY:a.session_id,ADAPTER_META_KEY:7});
+    assert_eq!(open(&old, meta).await.session_id, a.session_id);
+    let meta = json!({PARENT_META_KEY:a.session_id, ADAPTER_META_KEY:7});
+    let hook = open(&old, meta).await;
+    ok(&old, &a, "hud_publish", question("keep")).await;
+    activate(&old, card_of(&old, &ns).await, Some(0)).await;
+    let delivered = ok(&old, &a, "hud_input", json!({})).await;
+    assert_eq!(delivered["items"][0]["action"], "yes");
+    let (data, keep) = old.handoff(&agents);
+    assert_eq!(keep, std::collections::HashSet::from([ns]));
+    let new = start();
+    {
+        let mut scene = new.scene.lock().await;
+        assert!(new.restore(&agents, &mut scene, Value::Null).is_none());
+        for invalid in [
+            directory(hash_psk("rotated"), "*"),
+            directory(hash_psk(&psk()), "resident_mcp"),
+            AgentDirectory::default(),
+        ] {
+            let restored = new.restore(&invalid, &mut scene, data.clone()).unwrap();
+            assert!(restored.is_empty());
+        }
+        let restored = new.restore(&agents, &mut scene, data.clone()).unwrap();
+        assert_eq!(restored, keep);
+        assert!(new.restore(&agents, &mut scene, data).is_none());
+    }
+    assert!(!session_live(&new, &hook).await);
+    new.dispatch(&adapter_dead(0), &a).await;
+    assert_eq!(scope_of(&new, &a).project.as_deref(), Some("project"));
+    assert_eq!(scope_of(&new, &a).label().as_deref(), Some("a"));
+    assert_eq!(ok(&new, &a, "hud_input", json!({})).await, delivered);
+    let acked = ack_all(&new, &a, &delivered).await;
+    assert_eq!(acked, json!({"items":[], "remaining":0}));
+    new.dispatch(&adapter_dead(7), &a).await;
+    assert!(!session_live(&new, &a).await);
+    let changed = directory(hash_psk(&psk()), "resident_mcp");
+    config.agents.store(Arc::new(changed));
+    old.dispatch(&adapter_dead(0), &a).await;
+    config.agents.store(Arc::new(agents.clone()));
+    assert!(old.handoff(&agents).1.is_empty());
 }
 
 /// R4.1: answers, ACKs and the backlog are per session; unscoped calls are
@@ -379,13 +443,8 @@ async fn sessions_clear_and_hold_only_their_own_content() {
     for who in [&a, &b, &unscoped] {
         ok(&server, who, "hud_publish", question("q")).await;
     }
-    ok(
-        &server,
-        &a,
-        "hud_clear",
-        json!({"surface": "zone:notification-area"}),
-    )
-    .await;
+    let args = json!({"surface": "zone:notification-area"});
+    ok(&server, &a, "hud_clear", args).await;
     let b_ns = scope_of(&server, &b).namespace.clone();
     let left: Vec<_> = cards(&*server.scene.lock().await)
         .iter()
@@ -394,13 +453,8 @@ async fn sessions_clear_and_hold_only_their_own_content() {
     let agent = owner_agent_of(&b_ns);
     assert_eq!(left, [b_ns.clone(), agent.to_owned()]);
 
-    ok(
-        &server,
-        &b,
-        "hud_publish",
-        json!({"surface": "zone:subtitle", "content": "b"}),
-    )
-    .await;
+    let args = json!({"surface": "zone:subtitle", "content": "b"});
+    ok(&server, &b, "hud_publish", args).await;
 
     let seen_by_a = ok(&server, &a, "hud_surfaces", json!({})).await;
     let subtitle = entry(&seen_by_a, "zone:subtitle");
@@ -667,11 +721,7 @@ async fn the_65th_session_reclaims_the_least_recently_called_dock_row_when_all_h
     configure_dock_fixture(&server, 240.0, 3).await;
     {
         let mut scene = server.scene.lock().await;
-        let zone = scene
-            .zone_registry
-            .zones
-            .get_mut("notification-area")
-            .unwrap();
+        let zone = notifications(&mut scene);
         zone.contention_policy = ContentionPolicy::Stack {
             max_depth: u8::try_from(MAX_SCOPES_PER_AGENT).unwrap(),
         };
@@ -791,12 +841,7 @@ async fn a_refused_relabel_leaves_the_caption_alone() {
     ok(&server, &a, "hud_publish", question("first")).await;
     let (instance, expiry) = {
         let mut scene = server.scene.lock().await;
-        scene
-            .zone_registry
-            .zones
-            .get_mut("notification-area")
-            .unwrap()
-            .max_publishers = 1;
+        notifications(&mut scene).max_publishers = 1;
         scene.set_dock_projection(
             &["gauge".into()],
             Some(projection("main", 1080.0, 4, vec![("gauge".into(), 2.0)])),
@@ -850,12 +895,7 @@ async fn a_refused_relabel_leaves_the_caption_alone() {
     // With room again, an ordinary card carries the previous label.
     {
         let mut scene = server.scene.lock().await;
-        scene
-            .zone_registry
-            .zones
-            .get_mut("notification-area")
-            .unwrap()
-            .max_publishers = 8;
+        notifications(&mut scene).max_publishers = 8;
     }
     ok(&server, &a, "hud_publish", question("plain")).await;
     let (version, geometry) = {
@@ -1148,13 +1188,8 @@ async fn dock_tools_isolate_scope_and_hold_only_live_publications() {
         assert_eq!(scene.widget_registry.active_for_widget(&private), [expired]);
         assert_eq!(wakes.load(Ordering::Relaxed), wakes_before_expired_refusal);
     }
-    ok(
-        &server,
-        &a,
-        "hud_clear",
-        json!({"surface":"dock:progress-bar"}),
-    )
-    .await;
+    let args = json!({"surface":"dock:progress-bar"});
+    ok(&server, &a, "hud_clear", args).await;
     assert_eq!(
         dock_entry(&discovery(&server, &a).await, "progress-bar"),
         initial
@@ -1210,13 +1245,8 @@ async fn dock_refusal_preserves_sparse_rows_and_mcp_leases() {
             .unwrap()
             .observe(DockPointer::Inside);
     }
-    ok(
-        &server,
-        &a,
-        "hud_clear",
-        json!({"surface":"dock:progress-bar"}),
-    )
-    .await;
+    let clear_args = json!({"surface":"dock:progress-bar"});
+    ok(&server, &a, "hud_clear", clear_args).await;
     let pose = |scene: &SceneGraph| {
         let widget = scene.dock_instance(&b_ns, "progress-bar").unwrap();
         let DockWidgetSlot::Placed(bounds) = scene.dock_widget_slot(&widget.instance_name) else {
@@ -1227,15 +1257,8 @@ async fn dock_refusal_preserves_sparse_rows_and_mcp_leases() {
     let held_pose = pose(&*server.scene.lock().await);
     for existing in [false, true] {
         if existing {
-            let ordinary = ok(
-                &server,
-                &d,
-                "hud_publish",
-                json!({
-                    "surface":"widget:gauge","params":{"level":0.8},"delay_ms":5_000
-                }),
-            )
-            .await;
+            let args = json!({"surface":"widget:gauge","params":{"level":0.8},"delay_ms":5_000});
+            let ordinary = ok(&server, &d, "hud_publish", args).await;
             assert_eq!(ordinary, json!({"ok":true}));
         }
         assert_eq!(server.state.knows(&d_ns), existing);
@@ -1322,20 +1345,10 @@ async fn dock_refusal_preserves_sparse_rows_and_mcp_leases() {
     assert_eq!(server.scene.lock().await.version, version);
     assert_eq!(wakes.load(Ordering::Relaxed), wakes_before);
 
-    ok(
-        &server,
-        &b,
-        "hud_publish",
-        json!({"surface":"dock:progress-bar","params":{"level":0.75}}),
-    )
-    .await;
-    ok(
-        &server,
-        &b,
-        "hud_publish",
-        json!({"surface":"dock:countdown","params":{"level":0.5}}),
-    )
-    .await;
+    let args = json!({"surface":"dock:progress-bar","params":{"level":0.75}});
+    ok(&server, &b, "hud_publish", args).await;
+    let args = json!({"surface":"dock:countdown","params":{"level":0.5}});
+    ok(&server, &b, "hud_publish", args).await;
     let scene = server.scene.lock().await;
     assert_eq!(scene.dock_rows().len(), 2);
     assert_eq!(pose(&scene), held_pose);
@@ -1493,25 +1506,11 @@ async fn dock_roster_tracks_mcp_scopes_pr_scopes_and_sibling_waiting() {
     }
 
     assert_eq!(server.end_session(&pr).await, SessionEnd::Released);
-    ok(
-        &server,
-        &primary,
-        "hud_publish",
-        json!({
-            "surface": "zone:notification-area",
-            "key": "note",
-            "display_name": "release bot",
-            "content": {"type": "notification", "body": "info"}
-        }),
-    )
-    .await;
-    ok(
-        &server,
-        &sibling,
-        "hud_clear",
-        json!({"surface": "zone:notification-area", "key": "build"}),
-    )
-    .await;
+    let args = json!({"surface":"zone:notification-area", "key":"note", "display_name":"release bot",
+        "content":{"type":"notification","body":"info"}});
+    ok(&server, &primary, "hud_publish", args).await;
+    let args = json!({"surface": "zone:notification-area", "key": "build"});
+    ok(&server, &sibling, "hud_clear", args).await;
     {
         let scene = server.scene.lock().await;
         let view = scene.dock_roster_view().unwrap();

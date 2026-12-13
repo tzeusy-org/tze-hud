@@ -1,26 +1,12 @@
 //! Health handoff: replace the running process with a new one and keep the old
 //! one if the new one is not healthy (T6 step 5).
 //!
-//! Protocol. The old instance binds a one-shot loopback listener, starts the
-//! new exe with `--handoff 127.0.0.1:<port>:<nonce>`, and waits up to
-//! [`HANDOFF_TIMEOUT`] for one `READY {json}` line carrying the same nonce. The
-//! new instance sends it once its first frame is submitted (window up, GPU
-//! working), then takes over: it waits for the single-instance mutex, and only
-//! after that binds the service ports (retrying for [`BIND_RETRY`]).
-//!
-//! * READY with the right nonce: the old instance shuts down (releasing its
-//!   ports and the mutex) and exits 0.
-//! * CONFIG with the right nonce reports only an optional line and column.
-//!   The old instance stays up and shows the owner where to fix the file.
-//! * Wrong nonce, silence until the timeout, or the child exiting first: the
-//!   child is killed and the old instance stays up, untouched.
-//!
-//! Orchestration is generic over how the child is started ([`ChildProc`]) and
-//! every timeout is a parameter, so it is tested on any host with a fake child.
-//! Nothing here accepts arguments from a request: the relaunch is the current
-//! exe with its own validated argv (see [`child_args`]).
+//! After first present, READY authenticates the replacement. Compatible
+//! instances pass the last live snapshot through the child's private stdin.
+//! Only a receipt travels back over loopback. Failure before that receipt
+//! keeps the parent running. The child takes the mutex before binding ports.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,6 +115,8 @@ fn random_nonce() -> String {
 /// The new instance's ready report: `READY {json}\n`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ready {
+    #[serde(default)]
+    pub transfer: bool,
     pub version: String,
     pub sha: String,
     pub pid: u32,
@@ -197,11 +185,18 @@ pub fn child_args(original: &[String]) -> Vec<String> {
 pub trait ChildProc: Send {
     /// `Some(description)` once the child has exited.
     fn try_wait(&mut self) -> io::Result<Option<String>>;
+    fn pipe(&mut self) -> Option<Box<dyn Write + Send>> {
+        None
+    }
     /// Stop the child and reap it. Best effort.
     fn kill(&mut self);
 }
 
 impl ChildProc for std::process::Child {
+    fn pipe(&mut self) -> Option<Box<dyn Write + Send>> {
+        Some(Box::new(self.stdin.take()?))
+    }
+
     fn try_wait(&mut self) -> io::Result<Option<String>> {
         std::process::Child::try_wait(self).map(|s| s.map(|s| s.to_string()))
     }
@@ -235,7 +230,8 @@ pub fn spawn_child_with(
         .args(extra)
         .arg("--handoff")
         .arg(spec.arg_value())
-        .stdin(std::process::Stdio::null())
+        .env(PIPE, &spec.nonce)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -256,6 +252,15 @@ pub fn handoff(
     timeout: Duration,
     on_ready: impl FnOnce(),
 ) -> Result<Ready, HandoffError> {
+    replace(spawn, timeout, on_ready, None)
+}
+
+pub(super) fn replace(
+    spawn: impl FnOnce(&ChildSpec) -> io::Result<Box<dyn ChildProc>>,
+    timeout: Duration,
+    on_ready: impl FnOnce(),
+    live: Option<&Live>,
+) -> Result<Ready, HandoffError> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(HandoffError::Listen)?;
     listener
         .set_nonblocking(true)
@@ -263,17 +268,21 @@ pub fn handoff(
     let spec = ChildSpec::fresh(listener.local_addr().map_err(HandoffError::Listen)?);
     let deadline = Instant::now() + timeout;
     let mut child = spawn(&spec).map_err(HandoffError::Spawn)?;
-    let result = wait_ready(&listener, &spec, child.as_mut(), deadline, timeout);
-    match result {
-        Ok(ready) if Instant::now() < deadline => {
-            on_ready();
+    let result = wait_ready(&listener, &spec, child.as_mut(), deadline, timeout).and_then(
+        |(ready, stream)| {
+            if ready.transfer {
+                let pipe = child.pipe().ok_or(HandoffError::BadReady("missing pipe"))?;
+                transfer(live, pipe, stream, deadline, on_ready).map_err(HandoffError::Wait)?;
+            } else {
+                on_ready();
+            }
             Ok(ready)
-        }
-        other => {
-            child.kill();
-            other.and(Err(HandoffError::Timeout(timeout)))
-        }
+        },
+    );
+    if result.is_err() {
+        child.kill();
     }
+    result
 }
 
 fn wait_ready(
@@ -282,7 +291,7 @@ fn wait_ready(
     child: &mut dyn ChildProc,
     deadline: Instant,
     timeout: Duration,
-) -> Result<Ready, HandoffError> {
+) -> Result<(Ready, TcpStream), HandoffError> {
     loop {
         if Instant::now() >= deadline {
             return Err(HandoffError::Timeout(timeout));
@@ -294,10 +303,9 @@ fn wait_ready(
             // Anything else that connects (wrong nonce, junk, silence) is
             // dropped and the wait goes on, so a stray local connection cannot
             // burn the attempt.
-            Ok((stream, _)) => match read_ready(stream, spec, deadline, timeout) {
-                report @ (Ok(_) | Err(HandoffError::Config | HandoffError::ConfigAt(..))) => {
-                    return report;
-                }
+            Ok((mut stream, _)) => match read_ready(&mut stream, spec, deadline, timeout) {
+                Ok(report) => return Ok((report, stream)),
+                Err(e @ (HandoffError::Config | HandoffError::ConfigAt(..))) => return Err(e),
                 _ => continue,
             },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -308,7 +316,7 @@ fn wait_ready(
 }
 
 fn read_ready(
-    mut stream: TcpStream,
+    stream: &mut TcpStream,
     spec: &ChildSpec,
     deadline: Instant,
     timeout: Duration,
@@ -388,7 +396,10 @@ type Spawner = dyn Fn(&ChildSpec) -> io::Result<Box<dyn ChildProc>> + Send + Syn
 /// (restart and update): either endpoint answers BUSY while the other runs.
 /// Cheap to clone; share one between the handles.
 #[derive(Clone, Default)]
-pub struct Busy(Arc<AtomicBool>);
+pub struct Busy {
+    active: Arc<AtomicBool>,
+    pub(super) live: Arc<OnceLock<Live>>,
+}
 
 /// Holds [`Busy`] until dropped, so an early return or a panic cannot wedge
 /// it. [`Self::keep`] is for the one case where this instance is about to exit.
@@ -399,11 +410,11 @@ pub struct BusyGuard {
 
 impl Busy {
     pub fn try_acquire(&self) -> Option<BusyGuard> {
-        if self.0.swap(true, Ordering::AcqRel) {
+        if self.active.swap(true, Ordering::AcqRel) {
             return None;
         }
         Some(BusyGuard {
-            flag: Arc::clone(&self.0),
+            flag: Arc::clone(&self.active),
             keep: false,
         })
     }
@@ -444,6 +455,13 @@ impl std::fmt::Debug for RestartHandle {
 }
 
 impl RestartHandle {
+    pub(crate) fn install(&self, live: Live, gate: Option<&BindGate>) {
+        if let Some(gate) = gate {
+            let _ = gate.live.set(live.clone());
+        }
+        let _ = self.0.busy.live.set(live);
+    }
+
     /// Restart `exe` with `original_args` (this process's own argv).
     pub fn new(exe: PathBuf, original_args: Vec<String>, quit: Quit, busy: Busy) -> Self {
         Self::with_spawner(
@@ -472,7 +490,12 @@ impl RestartHandle {
         std::thread::Builder::new()
             .name("restart".into())
             .spawn(move || {
-                let result = handoff(&inner.spawn, inner.timeout, || (inner.quit)());
+                let result = replace(
+                    &inner.spawn,
+                    inner.timeout,
+                    || (inner.quit)(),
+                    inner.busy.live.get(),
+                );
                 // Serialize publication with a fast retry before freeing Busy.
                 let mut last = inner.last.lock().unwrap_or_else(|e| e.into_inner());
                 match &result {
@@ -521,6 +544,7 @@ enum GateState {
 pub struct BindGate {
     tx: Arc<tokio::sync::watch::Sender<GateState>>,
     quit: Arc<OnceLock<Quit>>,
+    live: Arc<OnceLock<Live>>,
 }
 
 impl std::fmt::Debug for BindGate {
@@ -534,6 +558,7 @@ impl BindGate {
         Self {
             tx: Arc::new(tokio::sync::watch::channel(GateState::Closed).0),
             quit: Arc::new(OnceLock::new()),
+            live: Arc::default(),
         }
     }
 
@@ -635,7 +660,7 @@ impl HandoffChild {
         let spawned = std::thread::Builder::new()
             .name("handoff-ready".into())
             .spawn(move || {
-                if let Err(e) = report_ready(&spec) {
+                if let Err(e) = receive(&spec, gate.live.get()) {
                     return gate.fail(&format!("could not report ready: {e}"));
                 }
                 match acquire(super::install::HANDOFF_WAIT) {
@@ -665,10 +690,95 @@ impl HandoffChild {
     }
 }
 
+const PIPE: &str = "TZE_HUD_HANDOFF_PIPE_V1";
+const LIMIT: u64 = 16 * 1024 * 1024;
+type Snapshot = (Value, Value, tze_hud_portal::hub::PortalTransfer);
+
+#[derive(Clone)]
+pub(crate) struct Live {
+    pub server: Arc<tze_hud_mcp::McpServer>,
+    pub portals: tze_hud_mcp::PortalHandle,
+    pub agents: tze_hud_scene::config::SharedAgents,
+    pub wake: tze_hud_scene::render_wake::RenderWakeNotifier,
+    pub paused: Arc<AtomicBool>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::other("incompatible session transfer")
+}
+
+fn transfer(
+    live: Option<&Live>,
+    mut pipe: Box<dyn Write + Send>,
+    mut stream: TcpStream,
+    deadline: Instant,
+    quit: impl FnOnce(),
+) -> io::Result<()> {
+    // Keep both stores locked until shutdown or rollback. Only the launched
+    // child can read the receipt. Never write session data to a TCP peer.
+    let policy = |l: &Live| (l.agents.load_full(), l.paused.load(Ordering::Acquire));
+    let initial = live.map(policy);
+    let send = |snapshot: Option<Snapshot>| {
+        let receipt = random_nonce();
+        let mut bytes = vec![0; LIMIT as usize];
+        let mut output = io::Cursor::new(bytes.as_mut_slice());
+        serde_json::to_writer(&mut output, &(&receipt, snapshot)).map_err(|_| invalid())?;
+        let len = output.position() as usize;
+        bytes.truncate(len);
+        // A blocked pipe cannot extend the takeover deadline. Killing a
+        // stalled child closes the read end and releases the writer.
+        std::thread::Builder::new().spawn(move || pipe.write_all(&bytes))?;
+        let mut reply = [0; 32];
+        let cutoff = deadline.min(Instant::now() + Duration::from_secs(2));
+        let mut rest = &mut reply[..];
+        while !rest.is_empty() {
+            stream.set_read_timeout(Some(cutoff.saturating_duration_since(Instant::now())))?;
+            let n = stream.read(rest)?;
+            if n == 0 {
+                return Err(invalid());
+            }
+            rest = &mut rest[n..];
+        }
+        if reply != receipt.as_bytes() || Instant::now() >= cutoff {
+            return Err(invalid());
+        }
+        if let (Some((before, paused)), Some((after, now))) = (&initial, live.map(policy))
+            && (!Arc::ptr_eq(before, &after) || *paused != now)
+        {
+            return Err(invalid());
+        }
+        quit();
+        Ok(())
+    };
+    let Some(live) = live else { return send(None) };
+    let scene = live.server.scene_handle();
+    let (scene, hub) = loop {
+        if Instant::now() >= deadline {
+            return Err(invalid());
+        }
+        if let Ok(scene) = scene.try_lock()
+            && let Ok(hub) = live.portals.hub.try_lock()
+        {
+            break (scene, hub);
+        }
+        std::thread::sleep(POLL_STEP);
+    };
+    let (agents, paused) = initial.as_ref().unwrap();
+    if *paused {
+        return send(None);
+    }
+    let (scopes, owners) = live.server.handoff(agents);
+    send(Some((scopes, scene.handoff(&owners), hub.handoff(&owners))))
+}
+
 /// Send the READY line to the old instance.
 pub fn report_ready(spec: &ChildSpec) -> io::Result<()> {
-    use std::io::Write;
+    receive(spec, None)
+}
+
+fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
     let ready = Ready {
+        transfer: live.is_some() && std::env::var(PIPE).as_ref() == Ok(&spec.nonce),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         sha: super::status::build_sha(),
         pid: std::process::id(),
@@ -676,7 +786,31 @@ pub fn report_ready(spec: &ChildSpec) -> io::Result<()> {
     };
     let mut stream = TcpStream::connect_timeout(&spec.addr, Duration::from_secs(5))?;
     stream.write_all(ready_line(&ready).as_bytes())?;
-    stream.flush()
+    if ready.transfer {
+        let (receipt, state): (String, Option<Snapshot>) =
+            serde_json::from_reader(io::stdin().lock().take(LIMIT + 1)).map_err(|_| invalid())?;
+        if let Some((scopes, content, portals)) = state {
+            let live = live.ok_or_else(invalid)?;
+            let scene = live.server.scene_handle();
+            let mut scene = scene.blocking_lock();
+            let owners = live
+                .server
+                .restore(&live.agents.load(), &mut scene, scopes)
+                .ok_or_else(invalid)?;
+            if !scene.restore_handoff(&owners, content) {
+                return Err(invalid());
+            }
+            let hub = &live.portals;
+            hub.hub
+                .lock()
+                .unwrap()
+                .restore_handoff(&owners, portals, hub.clock.now_us());
+            drop(scene);
+            live.wake.notify();
+        }
+        stream.write_all(receipt.as_bytes())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -695,6 +829,9 @@ mod tests {
     }
 
     impl ChildProc for Fake {
+        fn pipe(&mut self) -> Option<Box<dyn Write + Send>> {
+            Some(Box::new(io::sink()))
+        }
         fn try_wait(&mut self) -> io::Result<Option<String>> {
             Ok(self.exited.lock().unwrap().clone())
         }
@@ -709,6 +846,7 @@ mod tests {
         Ready,
         WrongNonce,
         Silent,
+        LostReceipt,
         InvalidConfig,
         ExitEarly,
     }
@@ -729,7 +867,6 @@ mod tests {
                         let stray = matches!(behaviour, Behaviour::StrayThenReady);
                         std::thread::spawn(move || {
                             if stray {
-                                use std::io::Write;
                                 let _ = TcpStream::connect(spec.addr);
                                 if let Ok(mut c) = TcpStream::connect(spec.addr) {
                                     let _ = c.write_all(b"GET / HTTP/1.1\r\n\r\n");
@@ -738,8 +875,12 @@ mod tests {
                             report_ready(&spec).unwrap()
                         });
                     }
+                    Behaviour::LostReceipt => {
+                        let mut stream = TcpStream::connect(spec.addr)?;
+                        let ready = json!({"version":"v","sha":"s","pid":1,"nonce":spec.nonce,"transfer":true});
+                        writeln!(stream, "READY {ready}")?;
+                    }
                     Behaviour::InvalidConfig => {
-                        use std::io::Write;
                         let mut stream = TcpStream::connect(spec.addr)?;
                         writeln!(stream, "CONFIG {} [67,19]", spec.nonce)?;
                     }
@@ -774,8 +915,11 @@ mod tests {
             ));
         }
         let failure = |b| run(b, Duration::from_secs(5));
+        let lost = failure(Behaviour::LostReceipt);
+        assert!(matches!(lost, (Err(HandoffError::Wait(_)), true, 0)));
+        let exited = failure(Behaviour::ExitEarly);
         assert!(matches!(
-            failure(Behaviour::ExitEarly),
+            exited,
             (Err(HandoffError::ChildExited(_)), true, 0)
         ));
         assert!(matches!(
@@ -858,6 +1002,7 @@ mod tests {
 
             // Even a complete, correct READY received at the cutoff is late.
             let line = ready_line(&Ready {
+                transfer: false,
                 version: "test".into(),
                 sha: "test".into(),
                 pid: 42,

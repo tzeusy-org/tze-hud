@@ -395,8 +395,15 @@ user, who could already replace the installed exe directly.
 internal `--handoff 127.0.0.1:<port>:<nonce>`; nothing from the request is
 used. The old instance keeps serving while the new one starts its window and
 GPU. When the new one has submitted its first frame it reports `READY` over the
-loopback socket (the nonce proves it is the child that was started), and the
-old instance shuts down cleanly (exit 0), releasing its ports and the
+loopback socket. Compatible builds then transfer [live MCP sessions](../api.md#mcp-tools)
+through a private pipe. The snapshot is limited to 16 MiB. If the limit is
+exceeded or the child cannot confirm restoration within the receipt window
+(up to 2 s within the 30 s startup budget), the old HUD stays up. A failed
+update also rolls the executable back. Older builds can still hand over
+without transferring sessions. The first upgrade from an older HUD therefore
+starts fresh.
+
+After success the old instance shuts down cleanly (exit 0), releasing its ports and the
 single-instance mutex, normally within half a second. Once its threads have
 stopped, the old instance gives window, GPU and process teardown 5 s, then
 terminates itself (exit 1, logged as "process teardown exceeded") so a stuck
@@ -411,8 +418,8 @@ and the old instance keeps running untouched; `/admin/status` shows
 `last_restart` `{ok:false, error}`. Other local connections to the one-shot
 handoff port (wrong nonce, junk) are ignored. The nonce is 16 random bytes.
 
-Residual failure mode: the old instance exits as soon as the new one reports
-ready, before the new one has bound the ports (the two cannot hold the same
+The old instance exits after successful handoff, before the new one has
+bound the ports (the two cannot hold the same
 port). If the new instance then fails to bind within 10 s, it logs the error
 and exits, and no instance is running until the next autostart or a manual
 launch. The listening sockets are created non-inheritable so the child cannot

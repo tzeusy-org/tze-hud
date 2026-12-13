@@ -183,47 +183,7 @@ impl SceneGraph {
             .map(|id| self.reap_lease(id, LeaseState::Revoked))
             .collect();
 
-        for records in self.zone_registry.active_publishes.values_mut() {
-            records.retain(|r| !owns(&r.publisher_namespace));
-        }
-        self.zone_registry
-            .active_publishes
-            .retain(|_, records| !records.is_empty());
-
-        let mut touched_widgets = Vec::new();
-        for (name, records) in &mut self.widget_registry.active_publishes {
-            let before = records.len();
-            records.retain(|r| !owns(&r.publisher_namespace));
-            if records.len() != before {
-                touched_widgets.push(name.clone());
-            }
-        }
-        self.widget_registry
-            .active_publishes
-            .retain(|_, records| !records.is_empty());
-        for name in touched_widgets {
-            self.refresh_widget_current_params(&name);
-        }
-
-        let pending_waits: Vec<_> = self
-            .scheduled_publications
-            .iter()
-            .filter_map(|s| s.notification_publication)
-            .collect();
-        self.scheduled_publications
-            .retain(|s| !owns(&s.publisher.namespace));
-        for id in pending_waits {
-            if !self
-                .scheduled_publications
-                .iter()
-                .any(|s| s.notification_publication == Some(id))
-            {
-                self.finish_notification_wait(
-                    id,
-                    super::NotificationOutcome::Gone(super::NotificationGone::Cleared),
-                );
-            }
-        }
+        self.remove_publications(|ns, _, _| owns(ns));
         self.prune_publication_orphans();
         self.version += 1;
         AgentReclaim { cleared, expiries }

@@ -78,9 +78,22 @@ the watcher or HUD is unavailable. Clean shutdown releases immediately.
 On recovery the original portal, keyed questions, widgets and queued input
 keep their existing lifetimes and ownership. Nothing is republished. Pending
 hook approvals belong to the previous adapter's separate session and are
-discarded. A missing or unverifiable record,
-a live previous adapter, or an unavailable old scope leads to a fresh session.
-Recovery does not persist the scene across a HUD restart.
+discarded. A missing or unverifiable record, a live previous adapter, or an
+unavailable old scope leads to a fresh session.
+
+**Orderly HUD replacement.** Compatible builds transfer live primary MCP
+sessions directly during restart and signed self-update. With the same
+pairing and grants, keep using the same session ID. Retained portal history,
+drawer placement that still fits, unanswered keyed questions, eligible
+widgets and queued unacknowledged input keep their original owners and
+deadlines. Rediscover with `hud_surfaces` after reconnecting. A restored
+session receives no loss notice. An interrupted request can have run, so
+check holdings and input before retrying.
+
+Unscoped calls, hook approvals, unsent drafts, active waits, transient
+presence and scheduled publishes do not transfer. The handoff skips paused
+agents. Content must still fit the new configuration. No transcript is
+saved to disk for a cold start or a crash.
 
 When the paired stdio adapter replaces an established session after HTTP 404,
 the first successful tool result on the new scope includes `restarted:true`

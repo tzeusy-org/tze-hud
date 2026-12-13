@@ -1,10 +1,8 @@
 //! One local viewport over independent, session-owned portal leases.
 //! A tab label is presentation only. Every action carries the live tile id.
 use super::*;
-use tze_hud_scene::{
-    Node, NodeData, PortalPartKind, Rgba,
-    types::{SolidColorNode, TextMarkdownNode, TextOverflow},
-};
+use tze_hud_portal::render::{chrome_text_node as text, solid_node};
+use tze_hud_scene::{NodeData, PortalPartKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawerAction {
@@ -47,6 +45,18 @@ struct Conversation {
 }
 
 impl Drawer {
+    /// A drag can change position without dirtying any content. Mirror those
+    /// bounds too, or take the previous process's placement on first paint.
+    pub(super) fn handoff(&self, hub: &mut PortalHub, painting: bool) -> Option<DrawerPlacement> {
+        if self.active.is_none() && painting {
+            return hub.drawer.take();
+        }
+        if let (Some(view), Some(bounds)) = (&mut hub.drawer, self.expanded) {
+            view.bounds = bounds;
+        }
+        None
+    }
+
     pub(super) fn bounds(&self, scene: &SceneGraph) -> Option<Rect> {
         self.expanded.filter(|b| b.is_within(&scene.display_area))
     }
@@ -99,32 +109,7 @@ impl Drawer {
         let width = size.width;
         self.controls.clear();
         let mut nodes = Vec::new();
-        let text = |label: String, rect: Rect, color: Rgba, font_size_px: f32| Node {
-            id: SceneId::new(),
-            children: vec![],
-            layout: Default::default(),
-            data: NodeData::TextMarkdown(TextMarkdownNode {
-                content: label,
-                bounds: rect,
-                font_size_px,
-                font_family: Default::default(),
-                alignment: Default::default(),
-                color,
-                background: None,
-                color_runs: Box::default(),
-                overflow: TextOverflow::Clip,
-            }),
-        };
-        let line = |bounds: Rect, color| Node {
-            id: SceneId::new(),
-            children: vec![],
-            layout: Default::default(),
-            data: NodeData::SolidColor(SolidColorNode {
-                color,
-                bounds,
-                radius: None,
-            }),
-        };
+        let line = |bounds, color| solid_node(SceneId::new(), color, bounds, None);
         let color = t.header_text_color;
         let accent = t.unread_indicator_color;
         let control = em * 2.5;
@@ -145,16 +130,12 @@ impl Drawer {
                 tab.project.clone()
             };
             let row = |y| Rect::new(x + em * 0.35, y, tab_width - em * 0.6, em * 1.4);
-            nodes.push(text(
-                label,
-                row(strip),
-                if selected || tab.unread {
-                    accent
-                } else {
-                    color
-                },
-                em,
-            ));
+            let title_color = if selected || tab.unread {
+                accent
+            } else {
+                color
+            };
+            nodes.push(text(label, row(strip), title_color, em));
             let agent = tze_hud_scene::scope::owner_agent(&tab.key.agent);
             nodes.push(text(
                 if tab.project == tab.topic {
@@ -264,6 +245,20 @@ impl Drawer {
 }
 
 impl PortalDriver {
+    pub(super) fn restore_drawer(&mut self, saved: DrawerPlacement) {
+        let d = &mut self.drawer;
+        if let Some(tab) = d
+            .tabs
+            .iter()
+            .find(|t| self.entries.get(&t.key).and_then(|e| e.incarnation) == Some(saved.selected))
+        {
+            d.active = Some(tab.id);
+        }
+        d.expanded = Some(saved.bounds);
+        d.closed = saved.closed;
+        d.minimized = saved.minimized;
+    }
+
     pub(super) fn observe_conversation(&mut self, key: &PortalKey, incarnation: u64) {
         let Some(id) = self.entries.get(key).and_then(|e| e.tile_scene_id) else {
             return;
@@ -344,13 +339,23 @@ impl PortalDriver {
             }
         }
         scene.bump_geometry_epoch();
-        if d.closed {
-            return;
-        }
         let mut rect = d
             .bounds(scene)
             .unwrap_or_else(|| fresh_portal_bounds(scene));
         d.expanded = Some(rect);
+        if let Ok(mut hub) = self.portals.hub.lock() {
+            hub.drawer = self.entries[&key]
+                .incarnation
+                .map(|selected| DrawerPlacement {
+                    selected,
+                    bounds: rect,
+                    closed: d.closed,
+                    minimized: d.minimized,
+                });
+        }
+        if d.closed {
+            return;
+        }
         if d.minimized {
             rect.height = rect
                 .height
