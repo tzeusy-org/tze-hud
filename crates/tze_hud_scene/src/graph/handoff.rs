@@ -141,9 +141,8 @@ impl SceneGraph {
             let owner = &r.publisher_namespace;
             if !owners.contains(owner)
                 || r.expires_at_wall_us.is_some_and(|end| end <= now)
-                || !r
-                    .lease_id
-                    .is_some_and(|id| self.check_zone_publish_lease(owner, id).is_ok())
+                || r.lease_id
+                    .is_none_or(|id| self.check_zone_publish_lease(owner, id).is_err())
             {
                 continue;
             }

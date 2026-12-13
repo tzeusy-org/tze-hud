@@ -453,10 +453,8 @@ impl McpServer {
             });
         }
         rows.sort_by_key(|s| s.last_ms);
-        (
-            serde_json::json!((NEXT_ACTION_ID.load(Ordering::Relaxed), rows)),
-            keep,
-        )
+        let next = NEXT_ACTION_ID.load(Ordering::Relaxed);
+        (serde_json::json!((next, rows)), keep)
     }
 
     /// Rebuild authenticated namespaces before exposing the replacement listener.
@@ -470,8 +468,7 @@ impl McpServer {
         let (next, rows) = serde_json::from_value::<(u64, Vec<Primary>)>(data).ok()?;
         let scopes = self.scopes();
         let mut live = scopes.live();
-        let mut ids = HashSet::new();
-        let mut counts = HashMap::new();
+        let (mut ids, mut counts) = (HashSet::new(), HashMap::new());
         if !live.is_empty()
             || next == 0
             || rows.iter().any(|r| {

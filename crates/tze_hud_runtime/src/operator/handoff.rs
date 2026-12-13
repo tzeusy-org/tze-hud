@@ -720,10 +720,11 @@ fn transfer(
     let initial = live.map(policy);
     let send = |snapshot: Option<Snapshot>| {
         let receipt = random_nonce();
-        let bytes = serde_json::to_vec(&(&receipt, snapshot)).map_err(|_| invalid())?;
-        if bytes.len() as u64 > LIMIT {
-            return Err(invalid());
-        }
+        let mut bytes = vec![0; LIMIT as usize];
+        let mut output = io::Cursor::new(bytes.as_mut_slice());
+        serde_json::to_writer(&mut output, &(&receipt, snapshot)).map_err(|_| invalid())?;
+        let len = output.position() as usize;
+        bytes.truncate(len);
         // A blocked pipe cannot extend the takeover deadline. Killing a
         // stalled child closes the read end and releases the writer.
         std::thread::Builder::new().spawn(move || pipe.write_all(&bytes))?;
