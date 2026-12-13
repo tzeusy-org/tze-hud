@@ -371,15 +371,17 @@ report ready within 30 s, it is killed, the failed exe is renamed aside to
 put back, and the old HUD keeps running. An ordinary startup cleans up parked
 files only after taking the instance mutex and finding `tze_hud.exe` in place.
 A handoff child leaves the parent's rollback copy alone. If the put-back fails,
-`last_update.error` and the toast say to reinstall (the HTTP answer stays
-`UPDATE_FAILED`). Update and restart share one in-flight flag: while either
-runs, the other answers 429 `BUSY`. The new HUD toasts `Updated to dev-<sha7>`; a failure toasts
+`last_update.error` and the toast say to reinstall. The HTTP response remains
+`202` because it acknowledges the start of the background job.
+Update and restart share one in-flight flag. While either runs, the other
+answers 429 `BUSY`. The new HUD toasts `Updated to dev-<sha7>`. A failure
+with the previous executable in place toasts
 `Update failed; still on dev-<sha7>`. Once the installed replacement serves
 `/admin/status`, its `last_update` is `{"ok":true,"sha":"<running build SHA>","error":null}`.
 The SHA identifies the running build. Ordinary launches and plain restarts start
 with `last_update: null`. A failed update records `ok: false` with a null SHA
-and an error hint. The log identifies the cause (download, signature, channel or handoff). Over HTTP every failure is the same `UPDATE_FAILED`. Downloads are
-capped (256 MiB, 120 s per file, 5 redirects) and curl runs with `-q`, so no
+and an error hint. [Check the outcome](#verify-an-update-and-recover) before
+restarting or retrying. Downloads are capped (256 MiB, 120 s per file, 5 redirects) and curl runs with `-q`, so no
 `.curlrc` can add options.
 
 Accepted limits: `TZE_HUD_RELEASES_URL` may be plain `http` (it exists for
@@ -388,6 +390,38 @@ of the same channel is accepted, including an older one, so there is no
 downgrade or replay protection. The window between verifying the staged exe
 and renaming it into place is open to another process running as the same
 user, who could already replace the installed exe directly.
+
+### Verify an update and recover
+
+**Keep the running HUD open while diagnosing a failure.** Record the current
+`pid` and build `sha` from `GET /admin/status` before requesting an update.
+A plain restart clears the in-memory result.
+
+| Update response | What to check next |
+|---|---|
+| `200 up_to_date` | The verified build already matches. No replacement ran. A previous `last_update` can still be present. |
+| `202 updating` | Save the returned `sha`. Allow for a brief disconnect, then check status with the same pairing. Confirm a new `pid`, the requested build in both `sha` and `last_update.sha`, and `last_update.ok: true`. Compare build commits, not the executable checksum. |
+| `502 UPDATE_FAILED` | Check the current process and its log for a download or verification failure. |
+| Other refusal | Follow the [operator error](#logs-and-operator-endpoints) for this request. A bad request, an uninstalled copy or a busy updater can leave the previous outcome unchanged. |
+
+If the old process still answers after `202`, the handoff may still be running.
+Match the latest **update failed** event in `tze_hud.log` to the attempt by
+time. Use **Open log folder** in the control panel or the authenticated
+`GET /admin/logs?tail=200` endpoint. Check the event's `cause` locally.
+Share only the failing step and build IDs.
+
+| Logged cause | Recovery |
+|---|---|
+| `Fetch` | Check connectivity and availability of both release files, then retry. |
+| `Signature` or `Channel` | Stop. Confirm the executable and signature belong to the same [verified release](#download-and-verify) and the requested channel. Never run a rejected download. |
+| `Io` | Check the named file operation, available space and write access to the install directory. Leave parked executables in place. |
+| `Handoff` | The updater put the previous executable back. Check the replacement's startup log. If it reports a configuration error, back up the active config and correct the indicated line or unsupported key before retrying. Reinstalling preserves an existing config. |
+| `RestoreFailed` | The old process may still be serving even though its executable could not be restored. Save work first. Leave the parked files alone. [Verify a fresh download](#download-and-verify), then [install it from outside the install directory](#install). Check the running build and pairing afterward. |
+
+If neither process answers, use [the read-only doctor](#logs-and-operator-endpoints)
+and the local log to distinguish a connection problem from startup failure.
+A manual install can end live sessions. It does not produce a self-update
+receipt.
 
 ## Restart and handoff
 
