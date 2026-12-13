@@ -117,6 +117,8 @@ fn random_nonce() -> String {
 pub struct Ready {
     #[serde(default)]
     pub transfer: bool,
+    #[serde(default)]
+    pub update_failure: bool,
     pub version: String,
     pub sha: String,
     pub pid: u32,
@@ -264,7 +266,8 @@ pub(super) fn replace(
     let result = report.and_then(|(ready, stream)| {
         if ready.transfer {
             let pipe = child.pipe().ok_or(HandoffError::BadReady("missing pipe"))?;
-            transfer(live, pipe, stream, deadline, on_ready).map_err(HandoffError::Wait)?;
+            transfer(live, ready.update_failure, pipe, stream, deadline, on_ready)
+                .map_err(HandoffError::Wait)?;
         } else {
             on_ready();
         }
@@ -681,8 +684,17 @@ const PIPE: &str = "TZE_HUD_HANDOFF_PIPE_V1";
 const LIMIT: u64 = 16 * 1024 * 1024;
 type Snapshot = (Value, Value, tze_hud_portal::hub::PortalTransfer);
 
+// The optional tail keeps the original two-element packet for older peers.
+#[derive(Serialize, Deserialize)]
+struct Packet(
+    String,
+    Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<super::update::Step>,
+);
+
 #[derive(Clone)]
 pub(crate) struct Live {
+    pub update: super::update::LastUpdate,
     pub server: Arc<tze_hud_mcp::McpServer>,
     pub portals: tze_hud_mcp::PortalHandle,
     pub agents: tze_hud_scene::config::SharedAgents,
@@ -696,6 +708,7 @@ fn invalid() -> io::Error {
 
 fn transfer(
     live: Option<&Live>,
+    include_failure: bool,
     mut pipe: Box<dyn Write + Send>,
     mut stream: TcpStream,
     deadline: Instant,
@@ -709,7 +722,11 @@ fn transfer(
         let receipt = random_nonce();
         let mut bytes = vec![0; LIMIT as usize];
         let mut output = io::Cursor::new(bytes.as_mut_slice());
-        serde_json::to_writer(&mut output, &(&receipt, snapshot)).map_err(|_| invalid())?;
+        let failure = live
+            .filter(|_| include_failure)
+            .and_then(|l| l.update.lock().unwrap().as_ref()?.as_ref().err().copied());
+        let packet = Packet(receipt, snapshot, failure);
+        serde_json::to_writer(&mut output, &packet).map_err(|_| invalid())?;
         let len = output.position() as usize;
         bytes.truncate(len);
         // A blocked pipe cannot extend the takeover deadline. Killing a
@@ -726,7 +743,7 @@ fn transfer(
             }
             rest = &mut rest[n..];
         }
-        if reply != receipt.as_bytes() || Instant::now() >= cutoff {
+        if reply != packet.0.as_bytes() || Instant::now() >= cutoff {
             return Err(invalid());
         }
         if let (Some((before, paused)), Some((after, now))) = (&initial, live.map(policy))
@@ -784,6 +801,7 @@ fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
     }
     let ready = Ready {
         transfer: live.is_some(),
+        update_failure: true,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         sha: super::status::build_sha(),
         pid: std::process::id(),
@@ -792,7 +810,7 @@ fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
     let mut stream = TcpStream::connect_timeout(&spec.addr, Duration::from_secs(5))?;
     stream.write_all(ready_line(&ready).as_bytes())?;
     if let Some(live) = live {
-        let (receipt, state): (String, Option<Snapshot>) =
+        let Packet(receipt, state, failure) =
             serde_json::from_reader(io::stdin().lock().take(LIMIT + 1)).map_err(|_| invalid())?;
         if let Some((scopes, content, portals)) = state {
             let scene = live.server.scene_handle();
@@ -809,6 +827,10 @@ fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
             drop(scene);
             live.wake.notify();
         }
+        // Installed updates already recorded success. Paused restarts have no scene.
+        if let Some(step) = failure {
+            live.update.lock().unwrap().get_or_insert(Err(step));
+        }
         stream.write_all(receipt.as_bytes())?;
     }
     Ok(())
@@ -818,6 +840,18 @@ fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn paused_transfer_can_carry_a_failure_and_accept_legacy_packets() {
+        let legacy = json!(["receipt", null]);
+        let old: Packet = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(old.2.is_none());
+        assert_eq!(serde_json::to_value(old).unwrap(), legacy);
+        let paused = json!(["receipt", null, "Rollback"]);
+        let new: Packet = serde_json::from_value(paused.clone()).unwrap();
+        assert_eq!(serde_json::to_value(new).unwrap(), paused);
+        assert!(serde_json::from_value::<Packet>(json!(["receipt", null, "raw"])).is_err());
+    }
 
     const SHORT: Duration = Duration::from_millis(150);
 
@@ -1004,6 +1038,7 @@ mod tests {
             // Even a complete, correct READY received at the cutoff is late.
             let line = ready_line(&Ready {
                 transfer: false,
+                update_failure: false,
                 version: "test".into(),
                 sha: "test".into(),
                 pid: 42,

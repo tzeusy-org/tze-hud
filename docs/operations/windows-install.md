@@ -339,7 +339,7 @@ to do.
 | `PAIR_CODE_INVALID` | 403 | wrong code; read the current one off the HUD |
 | `BAD_REQUEST` | 400 | `/pair` body is not `{"agent","code"[,"admin"]}` JSON, or the agent id is not 1-32 characters of `a-z`, `0-9`, `-` |
 | `NOT_INSTALLED` | 409 | `/admin/update` on a copy that is not the installed one |
-| `UPDATE_FAILED` | 400, 502 | bad channel, or download, signature, channel or handoff failure (cause in the log) |
+| `UPDATE_FAILED` | 400, 502 | invalid request (400) or failed staging (502). Check `last_update` for asynchronous swap and handoff failures |
 | `BUSY` | 429 | a screenshot, restart or update is already running |
 | `UNAVAILABLE` | 503 | no display, compositor silent for 3 s, capture failed, restart or update could not start, or `/pair` could not save `agents.toml` (a new code is shown) |
 | `TOO_LARGE` | 422 | the frame exceeds the screenshot size limit |
@@ -378,10 +378,19 @@ answers 429 `BUSY`. The new HUD toasts `Updated to dev-<sha7>`. A failure
 with the previous executable in place toasts
 `Update failed; still on dev-<sha7>`. Once the installed replacement serves
 `/admin/status`, its `last_update` is `{"ok":true,"sha":"<running build SHA>","error":null}`.
-The SHA identifies the running build. Ordinary launches and plain restarts start
-with `last_update: null`. A failed update records `ok: false` with a null SHA
-and an error hint. [Check the outcome](#verify-an-update-and-recover) before
-restarting or retrying. Downloads are capped (256 MiB, 120 s per file, 5 redirects) and curl runs with `-q`, so no
+The SHA identifies the running build. A failed attempt records `ok: false`
+with a null SHA. Both `last_update.error` and **System → Install update** name
+the failed step and suggest a recovery action. A failure replaces any earlier
+installation message, including when rollback finishes after the request.
+The direct POST error stays generic.
+
+A compatible plain restart retains the latest failure even with agents paused.
+A successful installed update replaces it with the running build's receipt.
+Success receipts clear on the next plain restart. A cold launch or a restart
+without compatible failure transfer starts with `last_update: null`. No update
+history file is written. [Check the outcome](#verify-an-update-and-recover)
+before retrying. Downloads are capped (256 MiB, 120 s per file, 5 redirects)
+and curl runs with `-q`, so no
 `.curlrc` can add options.
 
 Accepted limits: `TZE_HUD_RELEASES_URL` may be plain `http` (it exists for
@@ -395,14 +404,14 @@ user, who could already replace the installed exe directly.
 
 **Keep the running HUD open while diagnosing a failure.** Record the current
 `pid` and build `sha` from `GET /admin/status` before requesting an update.
-A plain restart clears the in-memory result.
+Check a successful install before restarting, while its receipt is available.
 
 | Update response | What to check next |
 |---|---|
 | `200 up_to_date` | The verified build already matches. No replacement ran. A previous `last_update` can still be present. |
 | `202 updating` | Save the returned `sha`. Allow for a brief disconnect, then check status with the same pairing. Confirm a new `pid`, the requested build in both `sha` and `last_update.sha`, and `last_update.ok: true`. Compare build commits, not the executable checksum. |
 | `502 UPDATE_FAILED` | Check the current process and its log for a download or verification failure. |
-| Other refusal | Follow the [operator error](#logs-and-operator-endpoints) for this request. A bad request, an uninstalled copy or a busy updater can leave the previous outcome unchanged. |
+| Other refusal | Follow the [operator error](#logs-and-operator-endpoints) for this request. A bad request, an uninstalled copy, a busy updater or a worker that could not start can leave the previous outcome unchanged. |
 
 If the old process still answers after `202`, the handoff may still be running.
 Match the latest **update failed** event in `tze_hud.log` to the attempt by
