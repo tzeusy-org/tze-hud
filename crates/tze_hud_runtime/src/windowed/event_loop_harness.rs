@@ -1827,17 +1827,12 @@ mod tests {
         .await
         .unwrap();
         let appearance = hud.app.state.appearance.as_ref().unwrap().clone();
+        use crate::operator::handoff::dock_ready;
         let publish = |scene: &mut SceneGraph, index, kind| {
-            scene.publish_to_dock(
-                kind,
-                Default::default(),
-                &format!("owner-{index}"),
-                None,
-                0,
-                1_000,
-            )
+            let owner = format!("owner-{index}");
+            scene.publish_to_dock(kind, Default::default(), &owner, None, 0, 1_000)
         };
-        assert!(hud.scene().dock_projection().is_none());
+        assert!(!dock_ready(&hud.scene()));
         assert!(publish(&mut hud.scene(), 0, "progress-bar").is_err());
 
         let placeholder = super::super::displays::MonitorSpec {
@@ -1851,7 +1846,7 @@ mod tests {
         };
         hud.app.publish_displays_for(&placeholder, &[]);
         assert!(!appearance.apply_display_report().await);
-        assert!(hud.scene().dock_projection().is_none());
+        assert!(!dock_ready(&hud.scene()));
 
         let rect = |name: &str, x, y, width, height, primary| DisplayRect {
             name: name.into(),
@@ -1876,6 +1871,7 @@ mod tests {
         assert!(appearance.apply_display_report().await);
         {
             let mut scene = hud.scene();
+            assert!(dock_ready(&scene));
             let projected = scene.dock_projection().unwrap();
             assert_eq!(projected.target.as_deref(), Some("PRIMARY"));
             assert_eq!(projected.layout.capacity, 13);

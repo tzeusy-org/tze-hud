@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -124,10 +124,8 @@ pub struct Ready {
 }
 
 fn ready_line(ready: &Ready) -> String {
-    format!(
-        "READY {}\n",
-        serde_json::to_string(ready).unwrap_or_default()
-    )
+    let report = serde_json::to_string(ready).unwrap_or_default();
+    format!("READY {report}\n")
 }
 
 fn parse_ready_line(line: &str, spec: &ChildSpec) -> Result<Ready, HandoffError> {
@@ -159,21 +157,15 @@ pub fn child_args(original: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(original.len());
     let mut it = original.iter().peekable();
     while let Some(arg) = it.next() {
-        if arg.starts_with("--handoff=") || arg.starts_with("--updated-from=") {
-            continue;
-        }
-        if arg == "--updated-from" {
-            // The relaunch is not the update: drop the value too.
-            it.next();
-            continue;
-        }
-        if arg == "--handoff" {
-            // Drop the optional spec value too.
-            if it.peek().is_some_and(|next| !next.starts_with("--")) {
+        match arg.as_str() {
+            "--updated-from" => {
                 it.next();
             }
-        } else {
-            out.push(arg.clone());
+            "--handoff" => {
+                it.next_if(|value| !value.starts_with("--"));
+            }
+            s if s.starts_with("--handoff=") || s.starts_with("--updated-from=") => {}
+            _ => out.push(arg.clone()),
         }
     }
     out
@@ -210,7 +202,7 @@ impl ChildProc for std::process::Child {
 /// Start `exe` with `args` plus `--handoff <spec>`, detached from this process
 /// so it outlives it.
 pub fn spawn_child(
-    exe: &std::path::Path,
+    exe: &Path,
     args: &[String],
     spec: &ChildSpec,
 ) -> io::Result<Box<dyn ChildProc>> {
@@ -220,7 +212,7 @@ pub fn spawn_child(
 /// [`spawn_child`] with `extra` arguments (fixed by the caller, never from a
 /// request) appended after the cleaned argv.
 pub fn spawn_child_with(
-    exe: &std::path::Path,
+    exe: &Path,
     args: &[String],
     extra: &[String],
     spec: &ChildSpec,
@@ -268,17 +260,16 @@ pub(super) fn replace(
     let spec = ChildSpec::fresh(listener.local_addr().map_err(HandoffError::Listen)?);
     let deadline = Instant::now() + timeout;
     let mut child = spawn(&spec).map_err(HandoffError::Spawn)?;
-    let result = wait_ready(&listener, &spec, child.as_mut(), deadline, timeout).and_then(
-        |(ready, stream)| {
-            if ready.transfer {
-                let pipe = child.pipe().ok_or(HandoffError::BadReady("missing pipe"))?;
-                transfer(live, pipe, stream, deadline, on_ready).map_err(HandoffError::Wait)?;
-            } else {
-                on_ready();
-            }
-            Ok(ready)
-        },
-    );
+    let report = wait_ready(&listener, &spec, child.as_mut(), deadline, timeout);
+    let result = report.and_then(|(ready, stream)| {
+        if ready.transfer {
+            let pipe = child.pipe().ok_or(HandoffError::BadReady("missing pipe"))?;
+            transfer(live, pipe, stream, deadline, on_ready).map_err(HandoffError::Wait)?;
+        } else {
+            on_ready();
+        }
+        Ok(ready)
+    });
     if result.is_err() {
         child.kill();
     }
@@ -464,12 +455,8 @@ impl RestartHandle {
 
     /// Restart `exe` with `original_args` (this process's own argv).
     pub fn new(exe: PathBuf, original_args: Vec<String>, quit: Quit, busy: Busy) -> Self {
-        Self::with_spawner(
-            Box::new(move |spec| spawn_child(&exe, &original_args, spec)),
-            quit,
-            HANDOFF_TIMEOUT,
-            busy,
-        )
+        let spawn: Box<Spawner> = Box::new(move |spec| spawn_child(&exe, &original_args, spec));
+        Self::with_spawner(spawn, quit, HANDOFF_TIMEOUT, busy)
     }
 
     pub fn with_spawner(spawn: Box<Spawner>, quit: Quit, timeout: Duration, busy: Busy) -> Self {
@@ -776,9 +763,27 @@ pub fn report_ready(spec: &ChildSpec) -> io::Result<()> {
     receive(spec, None)
 }
 
+pub(crate) fn dock_ready(scene: &tze_hud_scene::SceneGraph) -> bool {
+    scene.dock_projection().is_some() || scene.dock_types().next().is_none()
+}
+
 fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
+    const DOCK_WAIT: Duration = Duration::from_secs(10);
+    let live = live.filter(|_| std::env::var(PIPE).as_ref() == Ok(&spec.nonce));
+    // The first frame may precede the display report. Wait before READY so
+    // the old process keeps serving and the receipt deadline hasn't started.
+    if let Some(live) = live {
+        let scene = live.server.scene_handle();
+        let deadline = Instant::now() + DOCK_WAIT;
+        while !scene.try_lock().is_ok_and(|s| dock_ready(&s)) {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("dock layout unavailable"));
+            }
+            std::thread::sleep(POLL_STEP);
+        }
+    }
     let ready = Ready {
-        transfer: live.is_some() && std::env::var(PIPE).as_ref() == Ok(&spec.nonce),
+        transfer: live.is_some(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         sha: super::status::build_sha(),
         pid: std::process::id(),
@@ -786,25 +791,21 @@ fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
     };
     let mut stream = TcpStream::connect_timeout(&spec.addr, Duration::from_secs(5))?;
     stream.write_all(ready_line(&ready).as_bytes())?;
-    if ready.transfer {
+    if let Some(live) = live {
         let (receipt, state): (String, Option<Snapshot>) =
             serde_json::from_reader(io::stdin().lock().take(LIMIT + 1)).map_err(|_| invalid())?;
         if let Some((scopes, content, portals)) = state {
-            let live = live.ok_or_else(invalid)?;
             let scene = live.server.scene_handle();
             let mut scene = scene.blocking_lock();
-            let owners = live
-                .server
-                .restore(&live.agents.load(), &mut scene, scopes)
-                .ok_or_else(invalid)?;
-            if !scene.restore_handoff(&owners, content) {
+            let restored = live.server.restore(&live.agents.load(), &mut scene, scopes);
+            let owners = restored.ok_or_else(invalid)?;
+            if !dock_ready(&scene) || !scene.restore_handoff(&owners, content) {
                 return Err(invalid());
             }
-            let hub = &live.portals;
-            hub.hub
-                .lock()
-                .unwrap()
-                .restore_handoff(&owners, portals, hub.clock.now_us());
+            let handle = &live.portals;
+            let mut hub = handle.hub.lock().unwrap();
+            hub.restore_handoff(&owners, portals, handle.clock.now_us());
+            drop(hub);
             drop(scene);
             live.wake.notify();
         }

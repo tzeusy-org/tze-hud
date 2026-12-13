@@ -3611,8 +3611,15 @@ def scenario_restart(run: Run) -> None:
         retained = "portal:g-retained"
         try:
             owner.ok("hud_publish", {"surface": retained, "content": "held", "ttl_ms": 0})
+            dock = "dock:progress-bar"
+            owner.ok("hud_publish", {"surface": dock, "params": {"progress": 0.5}, "ttl_ms": 120000})
+            if not entry_held(owner.ok("hud_surfaces"), dock):
+                raise ScenarioFailed("original HTTP session holds a dock widget", {})
             restart_owned(run)
-            if not any(e["s"] == retained for e in owner.ok("hud_surfaces")["surfaces"]):
+            restored = owner.ok("hud_surfaces")
+            if not entry_held(restored, dock):
+                raise ScenarioFailed("original HTTP session retains its dock widget", {})
+            if not any(e["s"] == retained for e in restored["surfaces"]):
                 raise ScenarioFailed("original HTTP session retains its own portal", {})
             run.expect("scoped transcript survives", on(retained, lambda p: p["output"]["first_visible_line"] == "held"))
         finally:
