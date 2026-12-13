@@ -394,8 +394,11 @@ user, who could already replace the installed exe directly.
 `POST /admin/restart` starts the same exe with the same arguments plus an
 internal `--handoff 127.0.0.1:<port>:<nonce>`; nothing from the request is
 used. The old instance keeps serving while the new one starts its window and
-GPU. When the new one has submitted its first frame it reports `READY` over the
-loopback socket. Compatible builds then transfer [live MCP sessions](../api.md#mcp-tools)
+GPU. After its first frame, a replacement that supports live transfer waits
+up to 10 seconds for the configured dock's display bounds before reporting
+`READY` over loopback. This lets it restore rows even when monitor discovery
+finishes after the first frame. If the layout never arrives, takeover fails
+and the old instance stays up. Compatible builds then transfer [live MCP sessions](../api.md#mcp-tools)
 through a private pipe. The snapshot is limited to 16 MiB. If the limit is
 exceeded or the child cannot confirm restoration within the receipt window
 (up to 2 s within the 30 s startup budget), the old HUD stays up. A failed
