@@ -2989,7 +2989,6 @@ impl WidgetRegistry {
     }
 
     /// Get the current active publish(es) for a widget instance.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn active_for_widget(&self, instance_name: &str) -> &[WidgetPublishRecord] {
         self.active_publishes
             .get(instance_name)

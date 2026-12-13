@@ -43,7 +43,7 @@ pub struct Scope {
     pub(crate) project: Option<String>,
     // Under the live table lock. Zero permits legacy links until the first resume.
     adapter_nonce: AtomicU64,
-    pub(crate) binding: std::sync::OnceLock<[u8; 32]>,
+    pub(crate) binding: Mutex<Option<[u8; 32]>>,
     label: Mutex<Option<SessionLabel>>,
     last_call: AtomicU64,
     last_call_ms: Arc<AtomicU64>,
@@ -64,6 +64,19 @@ pub struct ScopePresence {
 }
 
 impl Scope {
+    pub(crate) fn register(&self, scene: &mut SceneGraph) {
+        let parent = self
+            .parent
+            .as_deref()
+            .map(|id| scoped_namespace(&self.agent, id));
+        scene.register_scope(
+            &self.namespace,
+            parent,
+            self.session_label(),
+            Some(self.last_call_ms_handle()),
+        );
+    }
+
     /// The caption for this session's content, if it has one.
     pub fn label(&self) -> Option<String> {
         self.session_label().map(|label| label.caption)
@@ -406,7 +419,7 @@ struct Primary {
     id: String,
     agent: String,
     binding: [u8; 32],
-    label: Option<(String, Option<String>)>,
+    label: Option<SessionLabel>,
     project: Option<String>,
     nonce: u64,
     last_ms: u64,
@@ -421,19 +434,18 @@ impl McpServer {
         let mut keep = HashSet::new();
         let mut rows = Vec::new();
         for s in live.values().filter(|s| s.parent.is_none()) {
-            let Some(binding) = s.binding.get() else {
+            let Some(binding) = *s.binding.lock().unwrap() else {
                 continue;
             };
-            if agents.handoff_binding(&s.agent).as_ref() != Some(binding) {
+            if agents.handoff_binding(&s.agent) != Some(binding) {
                 continue;
             }
             keep.insert(s.namespace.clone());
-            let label = s.session_label().map(|l| (l.caption, l.window_token));
             rows.push(Primary {
                 id: s.id.clone(),
                 agent: s.agent.clone(),
-                binding: *binding,
-                label,
+                binding,
+                label: s.session_label(),
                 project: s.project.clone(),
                 nonce: s.adapter_nonce.load(Ordering::Relaxed),
                 last_ms: s.last_call_ms.load(Ordering::Relaxed),
@@ -479,10 +491,6 @@ impl McpServer {
                 continue;
             }
             let namespace = scoped_namespace(&row.agent, &row.id);
-            let label = row.label.map(|(caption, window_token)| SessionLabel {
-                caption,
-                window_token,
-            });
             if let Some(state) = row.state {
                 self.state().agents().insert(namespace.clone(), state);
             }
@@ -493,20 +501,15 @@ impl McpServer {
                 namespace,
                 project: row.project,
                 parent: None,
-                label: Mutex::new(label),
+                label: Mutex::new(row.label),
                 adapter_nonce: row.nonce.into(),
-                binding: row.binding.into(),
+                binding: Mutex::new(Some(row.binding)),
                 last_call: scopes.tick().into(),
                 last_call_ms: Arc::new(row.last_ms.into()),
                 presence: Mutex::new(None),
                 released: false.into(),
             });
-            scene.register_scope(
-                &scope.namespace,
-                None,
-                scope.session_label(),
-                Some(scope.last_call_ms_handle()),
-            );
+            scope.register(scene);
             live.insert(scope.id.clone(), scope);
         }
         Some(keep)

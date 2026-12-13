@@ -573,7 +573,7 @@ async fn handle_connection(
     tokio::select! {
         biased;
         _ = wait_shutdown(&shutdown) => {}
-        _ = serve_connection(stream, peer, server, admin) => {}
+        _ = serve_connection(stream, peer, server, admin, &shutdown) => {}
         _ = cut_off(cut) => tracing::debug!(peer = %peer, "MCP: Remote agents off, connection closed"),
     }
 }
@@ -583,6 +583,7 @@ async fn serve_connection(
     peer: SocketAddr,
     server: Arc<McpServer>,
     admin: Arc<StatusSource>,
+    shutdown: &ShutdownToken,
 ) {
     use crate::http::{self, OperatorCode, OperatorError, ReadError, Response, Route};
     use tokio::io::AsyncWriteExt;
@@ -671,6 +672,10 @@ async fn serve_connection(
             elapsed_us = started.elapsed().as_micros()
         );
         phase("response_write_begin");
+    }
+    // A synchronous portal lock may have blocked this poll through takeover.
+    if shutdown.is_triggered() {
+        return;
     }
     let written = stream.write_all(&bytes).await;
     if let Some(started) = &phase_started {

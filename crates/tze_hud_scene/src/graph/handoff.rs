@@ -29,14 +29,12 @@ impl SceneGraph {
             .filter(|l| owners.contains(&l.namespace) && l.is_active())
             .cloned()
             .collect();
-        // A synchronous wait owns a claimed answer until encoding or cancellation.
+        // Until encoded, even a claimed answer must survive cancellation of its waiter.
         let actions = self
             .pending_actions
             .values()
             .flatten()
-            .filter(|a| {
-                owners.contains(&a.publisher_namespace) && !self.notification_answer_is_claimed(a)
-            })
+            .filter(|a| owners.contains(&a.publisher_namespace))
             .cloned()
             .collect();
         let questions = self

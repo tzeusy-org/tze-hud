@@ -1096,7 +1096,17 @@ fn handoff_filters_owners_choices_and_expiry_and_keeps_widget_time() {
     scene.set_owner_away(true);
     clock.advance(300);
     let owners = HashSet::from(["a".to_owned(), "b".to_owned()]);
+    // The old inline waiter owns the click but has not yet encoded a reply.
+    scene.arm_notification_wait(
+        chosen,
+        "a",
+        std::sync::Arc::new(true.into()),
+        u64::MAX,
+        Default::default(),
+    );
+    assert!(scene.take_pending_actions("a").is_empty());
     let saved = scene.handoff(&owners);
+    scene.release_notification_wait(chosen);
     let (mut next, later) = setup(4);
     register_notifications(&mut next, 4);
     later.advance(500);
@@ -1107,6 +1117,7 @@ fn handoff_filters_owners_choices_and_expiry_and_keeps_widget_time() {
     assert_eq!(cards[1].expires_at_wall_us, Some(deadline + 300_000));
     assert_eq!(cards[0].merge_key.as_deref(), Some("open"));
     assert_eq!(cards[0].expires_at_wall_us, None);
+    assert!(next.notification_wait_answer(chosen, "a").is_some());
     assert_eq!(
         next.take_pending_actions("a"),
         scene.take_pending_actions("a")

@@ -241,6 +241,11 @@ async fn handoff_keeps_primary_input_and_epoch_only_for_an_unchanged_pairing() {
     assert_eq!(acked, json!({"items":[], "remaining":0}));
     new.dispatch(&adapter_dead(7), &a).await;
     assert!(!session_live(&new, &a).await);
+    let changed = directory(hash_psk(&psk()), "resident_mcp");
+    config.agents.store(Arc::new(changed));
+    old.dispatch(&adapter_dead(0), &a).await;
+    config.agents.store(Arc::new(agents.clone()));
+    assert!(old.handoff(&agents).1.is_empty());
 }
 
 /// R4.1: answers, ACKs and the backlog are per session; unscoped calls are

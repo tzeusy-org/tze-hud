@@ -716,6 +716,8 @@ fn transfer(
 ) -> io::Result<()> {
     // Keep both stores locked until shutdown or rollback. Only the launched
     // child can read the receipt. Never write session data to a TCP peer.
+    let policy = |l: &Live| (l.agents.load_full(), l.paused.load(Ordering::Acquire));
+    let initial = live.map(policy);
     let send = |snapshot: Option<Snapshot>| {
         let receipt = random_nonce();
         let bytes = serde_json::to_vec(&(&receipt, snapshot)).map_err(|_| invalid())?;
@@ -739,6 +741,11 @@ fn transfer(
         if reply != receipt.as_bytes() || Instant::now() >= cutoff {
             return Err(invalid());
         }
+        if let (Some((before, paused)), Some((after, now))) = (&initial, live.map(policy))
+            && (!Arc::ptr_eq(before, &after) || *paused != now)
+        {
+            return Err(invalid());
+        }
         quit();
         Ok(())
     };
@@ -755,10 +762,11 @@ fn transfer(
         }
         std::thread::sleep(POLL_STEP);
     };
-    if live.paused.load(Ordering::Acquire) {
+    let (agents, paused) = initial.as_ref().unwrap();
+    if *paused {
         return send(None);
     }
-    let (scopes, owners) = live.server.handoff(&live.agents.load());
+    let (scopes, owners) = live.server.handoff(agents);
     send(Some((scopes, scene.handoff(&owners), hub.handoff(&owners))))
 }
 

@@ -418,6 +418,8 @@ pub struct McpServer {
     text_fit: Option<Arc<dyn tze_hud_scene::TextFit>>,
 }
 
+type Authenticated = (tze_hud_scene::config::AgentIdentity, Option<[u8; 32]>);
+
 impl McpServer {
     /// A server over its own scene. Rejects every call until
     /// [`Self::with_config`] supplies PSKs.
@@ -494,10 +496,7 @@ impl McpServer {
 
     /// Build the per-call [`CallerContext`] from a transport bearer token.
     pub fn caller_context(&self, bearer_token: Option<String>) -> CallerContext {
-        match bearer_token {
-            Some(token) => CallerContext::with_bearer(token),
-            None => CallerContext::guest(),
-        }
+        bearer_token.map_or_else(CallerContext::guest, CallerContext::with_bearer)
     }
 
     /// Live session scopes (for `/admin/status` and tests).
@@ -505,15 +504,16 @@ impl McpServer {
         &self.scopes
     }
 
-    fn identity(&self, ctx: &CallerContext) -> Option<tze_hud_scene::config::AgentIdentity> {
-        ctx.bearer_token
-            .as_deref()
-            .and_then(|key| self.config.agents.load().resolve(key, "").ok())
+    fn identity(&self, ctx: &CallerContext) -> Option<Authenticated> {
+        let agents = self.config.agents.load();
+        let identity = agents.resolve(ctx.bearer_token.as_deref()?, "").ok()?;
+        let binding = agents.handoff_binding(&identity.agent_id);
+        Some((identity, binding))
     }
 
     /// End session `ctx.session_id` (HTTP `DELETE`): an explicit release.
     pub async fn end_session(&self, ctx: &CallerContext) -> SessionEnd {
-        let Some(identity) = self.identity(ctx) else {
+        let Some((identity, _)) = self.identity(ctx) else {
             return SessionEnd::Unauthenticated;
         };
         if let Some(id) = ctx.session_id.as_deref()
@@ -606,6 +606,7 @@ impl McpServer {
     async fn open_scope(
         &self,
         agent: &str,
+        binding: Option<[u8; 32]>,
         meta: Option<&serde_json::Value>,
         parent: Option<&str>,
     ) -> Result<String, JsonRpcError> {
@@ -644,21 +645,10 @@ impl McpServer {
                 !held.contains(&s.namespace)
             })
             .ok_or_else(|| JsonRpcError::invalid_params("Invalid MCP parent session"))?;
-        if let Some(binding) = self.config.agents.load().handoff_binding(agent) {
-            let _ = scope.binding.set(binding);
-        }
+        *scope.binding.lock().unwrap() = binding;
         // Its cards carry its label as a caption, and the dock roster tracks live scopes.
-        let parent_namespace = scope
-            .parent
-            .as_deref()
-            .map(|parent_id| tze_hud_scene::scope::scoped_namespace(agent, parent_id));
-        let roster_wake = parent_namespace.is_none() && scene.dock_roster_enabled();
-        scene.register_scope(
-            &scope.namespace,
-            parent_namespace,
-            scope.session_label(),
-            Some(scope.last_call_ms_handle()),
-        );
+        let roster_wake = scope.parent.is_none() && scene.dock_roster_enabled();
+        scope.register(&mut scene);
         drop(scene);
         if roster_wake {
             self.render_wake.notify();
@@ -716,7 +706,7 @@ impl McpServer {
     pub async fn dispatch_session(&self, body: &str, ctx: &CallerContext) -> SessionReply {
         let identity = self.identity(ctx);
         let scope = match (&identity, ctx.session_id.as_deref()) {
-            (Some(identity), Some(id)) => match self.scopes.find(&identity.agent_id, id) {
+            (Some((identity, _)), Some(id)) => match self.scopes.find(&identity.agent_id, id) {
                 Some(scope) => Some(scope),
                 None => return SessionReply::UnknownSession,
             },
@@ -732,7 +722,7 @@ impl McpServer {
     async fn dispatch_inner(
         &self,
         body: &str,
-        identity: Option<tze_hud_scene::config::AgentIdentity>,
+        identity: Option<Authenticated>,
         scope: Option<&crate::scopes::Scope>,
         opened: &mut Option<String>,
     ) -> String {
@@ -757,11 +747,18 @@ impl McpServer {
             return respond(McpResponse::err(id, JsonRpcError::invalid_request()));
         }
 
-        let Some(identity) = identity else {
+        let Some((identity, binding)) = identity else {
             warn!(method = %request.method, "MCP: authentication failed");
             return respond(McpResponse::err(id, JsonRpcError::unauthenticated()));
         };
 
+        // A scope used under mixed grants stays ineligible even after a revert.
+        if let Some(scope) = scope {
+            let mut saved = scope.binding.lock().unwrap();
+            if *saved != binding {
+                *saved = None;
+            }
+        }
         match request.method.as_str() {
             "initialize" => {
                 let meta = request.params.pointer("/_meta");
@@ -779,7 +776,10 @@ impl McpServer {
                 };
                 // A session's own re-initialize keeps its scope.
                 if scope.is_none() {
-                    match self.open_scope(&identity.agent_id, meta, parent).await {
+                    match self
+                        .open_scope(&identity.agent_id, binding, meta, parent)
+                        .await
+                    {
                         Ok(session) => *opened = Some(session),
                         Err(error) => return respond(McpResponse::err(id, error)),
                     }

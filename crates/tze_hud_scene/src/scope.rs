@@ -9,7 +9,7 @@
 
 /// Runtime-only caption and its original title token. A deduplicated
 /// caption can have a suffix that the window's title never had.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SessionLabel {
     pub caption: String,
     pub window_token: Option<String>,
