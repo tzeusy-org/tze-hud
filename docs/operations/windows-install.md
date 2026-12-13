@@ -339,7 +339,7 @@ to do.
 | `PAIR_CODE_INVALID` | 403 | wrong code; read the current one off the HUD |
 | `BAD_REQUEST` | 400 | `/pair` body is not `{"agent","code"[,"admin"]}` JSON, or the agent id is not 1-32 characters of `a-z`, `0-9`, `-` |
 | `NOT_INSTALLED` | 409 | `/admin/update` on a copy that is not the installed one |
-| `UPDATE_FAILED` | 400, 502 | bad channel, or download, signature, channel or handoff failure (cause in the log) |
+| `UPDATE_FAILED` | 400, 502 | invalid request (400) or failed staging (502). Check `last_update` for asynchronous swap and handoff failures |
 | `BUSY` | 429 | a screenshot, restart or update is already running |
 | `UNAVAILABLE` | 503 | no display, compositor silent for 3 s, capture failed, restart or update could not start, or `/pair` could not save `agents.toml` (a new code is shown) |
 | `TOO_LARGE` | 422 | the frame exceeds the screenshot size limit |

@@ -365,7 +365,13 @@ agents until one is paired.
   `{"up_to_date":true}` when the release is the running build, 202
   `{"updating":true,"sha":...}` once the download verified (the swap and
   handoff continue; `last_update` is `{ok, sha, error}`), 400 for a bad body,
-  409 `NOT_INSTALLED` when not running from the install path, 429 `BUSY`, and
-  502 `UPDATE_FAILED` with one constant hint for every failure cause.
+  409 `NOT_INSTALLED` when running outside the install path, 429 `BUSY`,
+  503 `UNAVAILABLE` if the worker cannot start, or 502 `UPDATE_FAILED` with
+  a generic hint if staging fails. Check authenticated `/admin/status` for
+  the outcome. On failure, `last_update.error` names the step and a recovery
+  action without including raw log text. The latest failure survives a
+  compatible plain restart, including when agents are paused. A successful
+  install replaces it with the new build's receipt. A no-op version check
+  or a refused request leaves it unchanged. A cold launch clears it.
 - The operator's local tools (cleanup, composer paste, SVG asset upload) are
   off the model surface: CLI/config, or gRPC for tooling.
