@@ -59,46 +59,26 @@ must not require it. A result is one text content block of compact
 JSON. Agents never send geometry, styling, or z-order. Times are
 milliseconds, named `*_ms`, everywhere.
 
-If a Linux/WSL stdio adapter dies without closing its session, a replacement
-started by the same live client can rejoin the primary session on the running
-HUD. The adapter checks the private record against the client process, working
-directory, client identity, pairing and endpoint, and verifies that the prior
-adapter is gone. Only one replacement can claim the record. The server must
-confirm the same live primary session for that agent. A matching label alone
-does not grant access.
+**Adapter recovery and orderly replacement.** If a Linux/WSL stdio adapter dies
+without closing its session, one replacement from the same live client (matching
+process, cwd, client identity, pairing and endpoint, after confirming the prior
+adapter is gone) may rejoin the live primary session on the HUD; matching label
+alone grants nothing. On rejoin, portals, keyed questions, widgets and queued
+input keep their lifetimes and ownership without republication, while prior
+sibling hook approvals are discarded; otherwise a fresh session opens. A local
+watcher releases an abandoned session after 30 s of confirmed adapter death
+unless rejoined (see [Sessions](api/identity.md) for the wire protocol; silence
+and network loss never start the timer; clean shutdown releases at once).
 
-With a compatible HUD and Linux/WSL adapter, a local watcher waits for the
-adapter process to die. After 30 seconds it makes one attempt to release the
-abandoned session, including indefinite holds, pending hook approvals and
-unacknowledged input. A successful rejoin before release protects the new
-owner from the old watcher's request. Silence and network loss alone never
-start the timer. Existing content lifetimes still apply during grace and if
-the watcher or HUD is unavailable. Clean shutdown releases immediately.
-
-On recovery the original portal, keyed questions, widgets and queued input
-keep their existing lifetimes and ownership. Nothing is republished. Pending
-hook approvals belong to the previous adapter's separate session and are
-discarded. A missing or unverifiable record, a live previous adapter, or an
-unavailable old scope leads to a fresh session.
-
-**Orderly HUD replacement.** Compatible builds transfer live primary MCP
-sessions directly during restart and signed self-update. With the same
-pairing and grants, keep using the same session ID. Retained portal history,
-drawer placement that still fits, unanswered keyed questions, eligible
-widgets and queued unacknowledged input keep their original owners and
-deadlines. Rediscover with `hud_surfaces` after reconnecting. A restored
-session receives no loss notice. An interrupted request can have run, so
-check holdings and input before retrying.
-
-Unscoped calls, hook approvals, unsent drafts, active waits, transient
-presence and scheduled publishes do not transfer. The handoff skips paused
-agents. Content must still fit the new configuration. No transcript is
-saved to disk for a cold start or a crash.
-
-When the paired stdio adapter replaces an established session after HTTP 404,
-the first successful tool result on the new scope includes `restarted:true`
-once. Rediscover holdings before republishing. The old scope may have expired
-or been released. No pending question is replayed automatically.
+During restart or signed self-update, compatible builds transfer live primary
+sessions directly (same pairing, grants, session ID, portal history, fitting
+drawer placement, unanswered keyed questions, eligible widgets and un-ACKed
+input); rediscover with `hud_surfaces` and check holdings/input before retrying
+interrupted calls. Unscoped calls, hook approvals, drafts, active waits,
+transient presence, scheduled publishes and paused agents do not transfer, and
+no transcript is saved for a cold start or crash. When the stdio adapter opens
+a replacement scope after HTTP 404, the first successful tool result includes
+`restarted:true` once; rediscover before republishing.
 
 **`hud_surfaces`** has no params. It returns one compact entry per surface:
 
@@ -112,47 +92,33 @@ or been released. No pending question is replayed automatically.
 ]}
 ```
 
-It includes nothing the model doesn't act on: no UUIDs, geometry, or
-timestamps. Holdings are the entries with `held: true`; `held` is omitted
-otherwise. Scheduled zone publications count as held before presentation;
-`expires_in_ms`, when present, includes their presentation delay.
-Single-occupant zones carry `one:true`; stacks carry `max:N`. A full
-notification stack trims its oldest card that is not an unanswered question.
-An unanswered question is a live card with a callback action and no accepted
-answer. Only a stack of nothing but questions drops its oldest question. An
-arriving non-question at such a stack is itself the card trimmed. The rule
-is the same on MCP and gRPC admission. Regular
-notification stacks present unanswered questions first, newest-first within
-the question and other-card groups, so a retained question stays reachable
-during a burst. Answered cards, expired cards and cards with only link or copy
-actions have no question priority. Alert banners keep their severity ordering.
-A portal entry carries `pending_input:N` for that portal's own queued replies
-(omitted at zero; unlike portal `hud_publish`, it stays per-portal so multiple
-portals in one scope do not double-count) and `unread:N` when the viewer has N
-output units it has not yet scrolled to (also omitted at zero). Check `unread`
-before re-notifying. `busy:true` appears only
-when another agent currently occupies a single-occupant zone.
-MCP accepts lists omit `static_image`: resource upload is on gRPC. Strings with
-an explicit positive byte limit appear as `string<=N`; others as `string`. Numeric discovery hints use JSON `number` with the
-declared bounds (for example `number 0..1`); admission still enforces finite f32.
-A whole-number count (`f32_integer = true` in the manifest) appears as
-`integer lo..hi` (for example `"step":"integer 0..12"`). `2` and `2.0` are the
-same count; a fraction is refused on both planes, never floored, and every
-refusal of such a count reads `<widget>.<param> must be an integer in lo..hi`.
-Widget discovery includes only parameters with `audience = "model"` (the
-manifest default). `owner` and `runtime` parameters remain declared for local
-configuration/rendering but are rejected atomically on both agent transports.
-`dock:` entries follow [Widget dock](api/configuration.md#widget-dock).
+It omits UUIDs, geometry and timestamps. Holdings carry `held: true` (including
+scheduled zone publishes, whose `expires_in_ms` includes presentation delay).
+Single-occupant zones carry `one:true`; stacks carry `max:N`. Full notification
+stacks trim the oldest non-question first (an unanswered question is a live
+card with a callback action and no accepted answer); an all-question stack
+drops its oldest question, or an arriving non-question, on both MCP and gRPC.
+Regular stacks present unanswered questions first, newest-first per group
+(answered, expired, link-only and copy-only cards have no question priority);
+alert banners keep severity order. Portal entries include per-portal
+`pending_input:N` and `unread:N` (omitted at 0; check `unread` before
+re-notifying). `busy:true` appears only when another agent holds a
+single-occupant zone. MCP accepts lists omit `static_image` (gRPC-only). String
+limits show as `string<=N` (else `string`); numeric hints show `number lo..hi`
+(finite f32) or `integer lo..hi` for `f32_integer = true` (`2` and `2.0` match;
+fractions fail with `<widget>.<param> must be an integer in lo..hi` on both
+planes). Only `audience = "model"` params appear; `owner`/`runtime` params fail
+atomically on both transports. `dock:` entries follow
+[Widget dock](api/configuration.md#widget-dock).
 
-**Portal project.** Each native conversation has a project and a separate topic.
-The adapter supplies `params._meta["tze-hud/project"]` on `initialize`, outside
-the model's tool arguments. The project is a nonblank UTF-8 name of up to 128
-bytes without control characters. The topic defaults to the portal id and
-can change via `display_name`. See [session metadata](api/identity.md) for
-inheritance and older clients. The project never selects an input queue.
+**Portal project.** Native conversations have a project and separate topic.
+Adapters pass `params._meta["tze-hud/project"]` on `initialize` (nonblank UTF-8
+≤128 bytes, no control chars; outside tool args). Topic defaults to portal id
+and changes via `display_name`; see [session metadata](api/identity.md). Project
+never selects an input queue.
 
-In `tools/list`, only `hud_surfaces` has `readOnlyHint:true`. Only `hud_hold`
-and `hud_clear` have `idempotentHint:true`; publish/input make neither claim.
+In `tools/list`, only `hud_surfaces` has `readOnlyHint:true`; only `hud_hold`
+and `hud_clear` have `idempotentHint:true`.
 
 **`hud_publish`** claims or updates a surface. See the
 [publishing reference](api/publish.md) for payloads, limits and replies.
@@ -199,90 +165,54 @@ The gRPC `Hold` and `Clear` behave the same on zones. An internal scene
 
 **`hud_input`** `{ack?: [input_id], wait_ms?, max_items?}`
 
-- Returns input from every surface the agent holds, oldest first:
+- Returns input from every held surface, oldest first:
   `{"items":[{"id":"i7","s":"portal:claude-main","text":"yes, ship it"}],"remaining":0}`.
-- Notification callbacks keep their existing shape:
-  `{"id":…,"s":"zone:notification-area","action":"approve"}`. A validated
-  human notification × uses `{"id":…,"s":"zone:notification-area","action":"dismiss","kind":"dismiss"}`.
-  A publisher callback named `dismiss` has no `kind` field. Callback activation
-  already disables its notification locally and finishes a finite chosen exit;
-  it emits no second human-X event. Keyed callbacks and human-X items also
-  include `"key":"…"`, snapshotted from the exact activated card before its
-  removal. Unkeyed items omit it. Replacement, clear and expiry never rewrite
-  or retract input already accepted into the scene FIFO, retained by MCP or
-  encoded in a response; its key and ACK id remain stable.
-  TTL expiry, `hud_clear` and stale/unmatched releases do not emit human-X input.
-- A sent reply uses `{"id":…,"s":"zone:notification-area","action":"describe","text":"use staging"}`
-  and includes the activated card's `key` if present. Only committed answers
-  reach input. An armed `hud_publish wait_ms` can consume the exact answer and
-  return its `action` and `text` in the publish result.
-- A card trimmed from a full notification stack before anyone answered it
-  queues one `{"id":…,"s":"zone:notification-area","kind":"displaced"}` item
-  (with `"key"` when the card was keyed) for its publisher only. Expiry,
-  `hud_clear`, same-key replacement, answered or already-expired cards, and a
-  card whose armed `wait_ms` call returns `gone:"displaced"` queue nothing.
-  Receipts are bounded for publishers that never poll: a newer receipt for the
-  same key replaces the older one, and at most 5 wait per publisher (the oldest
-  receipt drops first; accepted human events are never dropped for them).
-- Accepted notification events are retained in a growable per-publisher FIFO,
-  with stable ids until `ack`; one publisher cannot evict or acknowledge another's
-  records. Retention is in memory, with no crash/disk durability claim. Portal
-  replies keep their existing admission bounds, TTL, clear and reclaim rules.
-  A key identifies a reusable visual slot, not an answer-generation nonce.
-  Under owner option D, an old accepted human × or delayed keyed clear may
-  cancel a replacement card. The stdio adapter routes answers by callback
-  nonce and owns the stale-cancellation race tests (`hud-rf026.3.2`).
-  A cancelled question falls through to the terminal and a cancelled nudge
-  stays silent. The API keeps the existing key-only routing contract.
-- `ack` confirms earlier items once per call; unacked items are redelivered.
-  `max_items` limits the result and `remaining` reports the retained backlog;
-  zero returns the backlog without consuming it. Notification FIFO items precede
-  portal replies in their existing chronological order.
-- The paired stdio adapter may hand a main Claude Code session's owner answers
-  (portal replies, typed card answers, presses and human dismisses on its cards;
-  not displaced receipts) to its PostToolBatch hook and ACK them as that
-  session; that session's `hud_input` then never returns them.
-- The [opt-in roster reply hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#roster-instructions)
-  can also receive one instruction before a session has published anything.
-  Its private `hud_input` poll echoes the active `reply_turn` from
-  `notifications/tze/session_state` in `params._meta["tze-hud/turn"]`.
-  A line arrives as `{"id":…,"s":"dock:session","text":"use staging"}`.
-  Before the first publication, `tze-hud/dock-only: true` in that metadata
-  leaves other input alone. Ordinary polls cannot read roster instructions.
-- The opt-in [AskUserQuestion hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#askuserquestion-choice-cards-opt-in)
-  publishes through the paired adapter's sibling scope, where the adapter
-  consumes and ACKs the presses. It uses the reported answer window plus the
-  five-second press grace as its local wall-clock bound.
-- The opt-in [idle nudge hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#one-tap-idle-nudges-opt-in)
-  publishes a ten-minute button card through the same sibling scope. The
-  adapter matches the idle notice to the completed main prompt and clears the
-  nudge on new main activity. A selected button wakes only its Claude session.
-- `wait_ms` defaults to 0 and caps at 55000. The caller's armed readiness wait
-  wakes on committed input and uses one absolute deadline with a final queue
-  check. It neither polls every 150 ms nor changes the stdio adapter's 60 s cap.
-  A finite active poll protects only its agent from idle degradation, including
-  first attachment; completion/cancellation releases ownership without a future
-  heartbeat. Explicit upstream loss, reclaim, holds and input TTL still apply.
-- Acquiring the scene or portal Hub waits within the same request deadline,
-  or 500 ms from the attempt when that is later, so a poll with no `wait_ms`
-  or an ACK outlasts a transient holder (a frame turn) instead of failing.
-  A contended Hub waits cooperatively without blocking the async executor;
-  ordinary empty input waits remain event-driven. If contention outlasts that
-  bound, the call can return `INTERNAL` with `input state busy; retry hud_input`.
-  Repeating the same ACK is safe:
-  acknowledgements are idempotent and unacknowledged input keeps its stable id.
-  The production `poc_demo` client retries only this exact typed input error,
-  with one 100 ms recovery deadline and 10 ms cooperative backoff. A retried
-  positive `wait_ms` may still wait until the original input deadline, with
-  a fixed 100 ms response allowance after it. Default-zero polls and ACK
-  arguments stay unchanged and recovery remains bounded by 100 ms. Every
-  actual attempt prints its request/error
-  or success token cost. Other tool, transport and protocol errors fail normally;
-  the canonical token calibration does not retry or omit an attempt.
-- An accepted local portal reply is echoed in the submitting scene-maintenance
-  turn, inside the ordinary 100 ms output pacing slot. Refused replies add no
-  accepted input or success echo; their truthful local feedback is also urgent.
-  Scene readiness is separate from physical display presentation.
+- Notification callbacks use `{"id":…,"s":"zone:notification-area","action":"approve"}`;
+  validated human × uses `{"id":…,"s":"zone:notification-area","action":"dismiss","kind":"dismiss"}`
+  (a callback named `dismiss` has no `kind`; callback activation disables the
+  card and emits no human-X). Keyed items snapshot `"key":"…"` before removal;
+  later replace/clear/expiry never alter already-accepted items or ACK ids.
+  TTL expiry, `hud_clear` and stale releases never emit human-X.
+- Sent replies use `{"id":…,"s":"zone:notification-area","action":"describe","text":"use staging"}`
+  (plus `"key"` when keyed). Only committed replies enter input; an armed
+  `hud_publish wait_ms` can consume the exact answer and return `action`/`text`.
+- An unanswered, unexpired card trimmed from a full stack queues one
+  `{"id":…,"s":"zone:notification-area","kind":"displaced"}` item (with `"key"`
+  if keyed) for its publisher only (none on expiry, clear, same-key replace,
+  answered cards, or an armed wait returning `gone:"displaced"`). Per-publisher
+  receipts replace same-key older ones and cap at 5 (oldest drops first; human
+  events are never evicted for them).
+- Accepted notification events sit in an in-memory growable per-publisher FIFO
+  with stable ids until `ack`; publishers cannot evict or ACK each other. Portal
+  replies keep their existing bounds, TTL, clear and reclaim rules. Keys name
+  reusable visual slots, not answer nonces; an old human × or delayed keyed
+  clear may cancel a replacement card (the stdio adapter routes by callback
+  nonce; cancelled questions fall through to the terminal and cancelled nudges
+  stay silent).
+- `ack` confirms earlier items once per call (idempotent); unacked items
+  redeliver. `max_items` bounds the result (`0` reads `remaining` without
+  consuming). Notification items precede portal replies chronologically.
+- The paired stdio adapter may deliver a main Claude Code session's owner
+  answers (portal replies, typed card replies, presses and human dismisses; not
+  displaced receipts) to its PostToolBatch hook and ACK them as that session.
+- Opt-in [hooks](../.claude/skills/hud-projection/references/claude-code-hooks.md):
+  the **roster reply hook** reads one instruction via `params._meta["tze-hud/turn"]`
+  (echoing `reply_turn`) as `{"id":…,"s":"dock:session","text":"use staging"}`
+  (with `tze-hud/dock-only: true` before first publish; ordinary polls never see
+  it); **AskUserQuestion** publishes through the adapter's sibling scope with
+  answer window + 5 s grace; **idle nudge** publishes a 10 min sibling card
+  cleared on new main activity and wakes only its Claude session.
+- `wait_ms` defaults to 0 and caps at 55000 (event-driven wake on committed
+  input, single absolute deadline + final check, no 150 ms polling). An active
+  finite poll protects only its agent from portal idle degradation (including
+  first attach) until completion/cancellation; reclaim, holds and TTLs still
+  apply. Hub/scene acquisition waits up to the request deadline or 500 ms
+  cooperatively, else returns `INTERNAL` (`input state busy; retry hud_input`).
+  `poc_demo` retries only that error with a 100 ms bound and 10 ms backoff,
+  printing every attempt's token cost; canonical calibration never retries.
+- Accepted local portal replies echo in the submitting maintenance turn inside
+  the 100 ms output pacing slot; refused replies add no input and show urgent
+  local feedback. Scene readiness is separate from physical presentation.
 
 ### Errors
 
@@ -477,55 +407,28 @@ distinguishes arguments from responses and partial configuration examples.
 | Discover (unheld `production.toml`: 6 zones, 2 widget instances, 2 dock surfaces) | n/a | 320 | 244 | ≤ 250 |
 | Error | up to ~212 | 101 | 45 | ≤ 60 |
 
-All rows use canonical flow version 4 and `tiktoken-rs` 0.12.0
-(`o200k_base`); the canonical gate requires two byte-identical final-source
-measurements. The implementation PR records owner decisions on changes to
-flow bytes or ceilings. The owner-approved progress and copy baseline measures
-2,749 model-visible bytes and 635 tokens. The typed reply schema raises
-`tools/list` to the approved 2,806 model-visible bytes and 647 tokens
-(2,908 wire bytes and 684 wire tokens).
-Naming the dock surface in `tools/list` ("Zone/widget/dock from
-hud_surfaces", "Widget/dock: typed params") moves it to the approved 2,826
-model-visible bytes and 655 tokens (2,928 wire bytes and 692 wire tokens). The
-other canonical flows keep identical bytes. Adopting `[dock] accepts =
-["progress-bar", "countdown"]` in `production.toml` in place of `main-progress`
-and `main-countdown` moves fresh unheld production discovery from 882 to 872
-model-visible bytes and 245 to 244 tokens (wire 1,171 to 1,161 bytes and 321 to
-320 tokens), within the 250-token ceiling (pending owner acceptance at review).
+All rows use canonical flow version 4 and `tiktoken-rs` 0.12.0 (`o200k_base`);
+the gate requires two byte-identical final-source measurements, and PRs record
+owner decisions on flow-byte or ceiling changes. Approved `tools/list` measures
+2,826 model-visible bytes / 655 tokens (2,928 wire bytes / 692 wire tokens);
+fresh unheld `production.toml` discovery (with `[dock] accepts = ["progress-bar",
+"countdown"]`) measures 872 model-visible bytes / 244 tokens (1,161 wire bytes /
+320 wire tokens), within the 250-token ceiling.
 
-- `notification_choice` publishes Ship/Hold/Skip/Open, activates Skip through
-  `SceneGraph::activate_notification` (the shared pointer/keyboard producer),
-  polls the retained `hud_input` answer and acknowledges it; all three calls
-  count toward its 120-token ceiling.
-- `notification_choice_wait` asks the same question with `wait_ms:30000` and
-  `ttl_ms:0` and returns the accepted Skip in its only call, without polling
-  or ACK. `notification_choice_labels` uses label-only actions with
-  `ttl_ms:30000`, so the card leaves with the wait, and returns
-  `"action":"Skip"`; the calibration freezes the scene clock so the reply's
-  `expires_in_ms` is byte-stable.
-- The calibration also runs an over-limit notification publish
-  (`notification_action_limit_error`) and holds its `result_text` to the
-  60-token error ceiling.
-- Default reply fields (`reattached`, `pending_input`, `remaining`) stay
-  byte-identical, and outcome receipts (`clipped`, `unread`, displaced items)
-  are omitted on every canonical flow. Only a reply that reports them grows:
-  `"unread":N`, or about one token per clipped field.
-- The fixture signals shared activation through a local readiness pipe outside
-  MCP; answers and ACKs still pass through the real MCP handler. Its ordering
-  does not promise success under external scene contention.
-
-The portal flow takes 4 round trips in the canonical fixture because the
-first poll has nothing to ack; in a steady loop each `hud_input` both acks
-the previous items and polls, so poll+ack is one round trip.
-
-`integration` `poc_acceptance` checks model-visible counts on the POC
-acceptance flows (`docs/scope.md`), run end to end against `production.toml`.
-Its fresh, unheld discovery budget is the production row above: <=250 tokens,
-retaining model-owned parameter names, bounds and actionable occupancy hints.
-The live-state POC fixture envelope is 285 tokens: the unheld baseline plus a
-40-token allowance for holdings and portal state. It is not a promise for
-arbitrary numbers of live portals; required state fields are never dropped to
-fit the unheld baseline.
+- `notification_choice` publishes Ship/Hold/Skip/Open, activates Skip via
+  `SceneGraph::activate_notification`, polls `hud_input` and ACKs (all 3 calls
+  count toward ≤120). `notification_choice_wait` (`wait_ms:30000`, `ttl_ms:0`)
+  and `notification_choice_labels` (label-only, `ttl_ms:30000`, frozen clock)
+  return the answer in one call without polling/ACK.
+- `notification_action_limit_error` holds its `result_text` to ≤60 tokens.
+  Default fields (`reattached`, `pending_input`, `remaining`) stay byte-identical
+  and outcome receipts (`clipped`, `unread`, displaced) stay omitted on canonical
+  flows. The local readiness pipe signals activation outside MCP; ordering does
+  not promise success under external contention.
+- Portal calibration uses 4 round trips (first poll has no ACK; steady loops
+  piggyback ACK on poll). `poc_acceptance` checks `production.toml` end to end
+  (≤250 unheld; 285 live-state envelope = unheld + 40-token allowance for
+  holdings/portal state; required state fields are never dropped to fit).
 
 ## Runtime ownership
 
