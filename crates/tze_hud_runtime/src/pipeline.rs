@@ -203,7 +203,6 @@ impl FrameTurnState {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn last_rendered(&self) -> (u64, u64) {
         self.last_rendered
     }

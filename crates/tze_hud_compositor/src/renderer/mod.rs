@@ -226,9 +226,18 @@ pub struct Compositor {
     /// coverage).  Selected by `encode_rounded_rect_pass` when
     /// `self.overlay_mode` is true.
     rounded_rect_overlay_pipeline: wgpu::RenderPipeline,
+    /// GPU SDF vector primitive pipelines (arcs/rings/circles, capsule segments,
+    /// and gradient area fills) for both fullscreen and premultiplied overlay mode.
+    vector_pipelines: crate::vector_primitives::VectorPrimitivePipelines,
     pub width: u32,
     pub height: u32,
     frame_number: u64,
+    /// Monotonic generation stamped onto each [`frame::WindowedFrameBuild`].
+    build_generation: u64,
+    /// Retained glyphon-prepared inputs for single-target cached build replay.
+    prepared_encode_cache: Option<frame::PreparedEncodeCache>,
+    /// Cumulative glyphon text-prepare passes executed on windowed encodes.
+    glyphon_prepare_count: u64,
     /// Clock used for the last frame's animation opacity and admin phase.
     last_animation_frame_at: Option<std::time::Instant>,
     /// Opt-in work counts for the most recent completed headless frame.
@@ -1168,6 +1177,10 @@ impl Compositor {
             &device,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         );
+        let vector_pipelines = crate::vector_primitives::VectorPrimitivePipelines::new(
+            &device,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
 
         let texture_rect_bind_group_layout = create_texture_rect_bind_group_layout(&device);
         let texture_rect_pipeline = create_texture_rect_pipeline(
@@ -1195,9 +1208,13 @@ impl Compositor {
             image_sampler,
             rounded_rect_pipeline,
             rounded_rect_overlay_pipeline,
+            vector_pipelines,
             width,
             height,
             frame_number: 0,
+            build_generation: 0,
+            prepared_encode_cache: None,
+            glyphon_prepare_count: 0,
             last_animation_frame_at: None,
             #[cfg(any(test, feature = "dev-mode"))]
             work_observation: work_observation::WorkObservation::default(),
@@ -1526,6 +1543,8 @@ impl Compositor {
         let rounded_rect_pipeline = Self::create_rounded_rect_pipeline(&device, surface_format);
         let rounded_rect_overlay_pipeline =
             Self::create_rounded_rect_overlay_pipeline(&device, surface_format);
+        let vector_pipelines =
+            crate::vector_primitives::VectorPrimitivePipelines::new(&device, surface_format);
 
         let texture_rect_bind_group_layout = create_texture_rect_bind_group_layout(&device);
         let texture_rect_pipeline =
@@ -1556,9 +1575,13 @@ impl Compositor {
             image_sampler,
             rounded_rect_pipeline,
             rounded_rect_overlay_pipeline,
+            vector_pipelines,
             width: clamped_width,
             height: clamped_height,
             frame_number: 0,
+            build_generation: 0,
+            prepared_encode_cache: None,
+            glyphon_prepare_count: 0,
             last_animation_frame_at: None,
             #[cfg(any(test, feature = "dev-mode"))]
             work_observation: work_observation::WorkObservation::default(),
@@ -1653,6 +1676,21 @@ impl Compositor {
     /// Identity of the adapter selected when this compositor was created.
     pub fn adapter_info(&self) -> &CompositorAdapterInfo {
         &self.adapter_info
+    }
+
+    /// True when the active wgpu adapter is a CPU software rasterizer (llvmpipe/WARP).
+    pub fn is_software_adapter(&self) -> bool {
+        self.adapter_info.device_type == "Cpu"
+    }
+
+    /// Cumulative windowed `prepare_encode_inputs` executions since creation.
+    pub fn glyphon_prepare_count(&self) -> u64 {
+        self.glyphon_prepare_count
+    }
+
+    /// Drop any retained glyphon-prepared encode cache.
+    pub(super) fn invalidate_prepared_encode_cache(&mut self) {
+        self.prepared_encode_cache = None;
     }
 
     /// Factory for the surfaces of additional display windows; `None` for a
@@ -1776,62 +1814,17 @@ impl Compositor {
         format: wgpu::TextureFormat,
         label_prefix: &str,
     ) -> wgpu::RenderPipeline {
-        use crate::pipeline::{RECT_SHADER, RectVertex};
-
-        let shader_label = format!("{label_prefix}rect_shader");
-        let layout_label = format!("{label_prefix}rect_pipeline_layout");
-        let pipeline_label = format!("{label_prefix}rect_pipeline");
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(&shader_label),
-            source: wgpu::ShaderSource::Wgsl(RECT_SHADER.into()),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(&layout_label),
-            bind_group_layouts: &[],
-            push_constant_ranges: &[],
-        });
-
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&pipeline_label),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[RectVertex::desc()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        })
+        let label = format!("{label_prefix}rect_pipeline");
+        crate::pipeline::create_vertex_pipeline(
+            device,
+            format,
+            &label,
+            crate::pipeline::RECT_SHADER,
+            RectVertex::desc(),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        )
     }
 
-    /// Create a render pipeline targeting a dynamic swapchain format.
-    ///
-    /// Called by `new_windowed` so the pipeline matches the negotiated
-    /// surface format (which varies by platform/driver).
     fn create_pipeline_with_format(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -1839,172 +1832,50 @@ impl Compositor {
         Self::create_pipeline_inner(device, format, "windowed_")
     }
 
-    /// Create a pipeline with no blending — writes RGBA directly.
-    /// Used to clear the framebuffer to transparent in overlay mode.
     fn create_clear_pipeline(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        use crate::pipeline::{RECT_SHADER, RectVertex};
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("clear_shader"),
-            source: wgpu::ShaderSource::Wgsl(RECT_SHADER.into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("clear_pipeline_layout"),
-            bind_group_layouts: &[],
-            push_constant_ranges: &[],
-        });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("clear_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[RectVertex::desc()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None, // No blending — direct RGBA write
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        })
+        crate::pipeline::create_vertex_pipeline(
+            device,
+            format,
+            "clear_pipeline",
+            crate::pipeline::RECT_SHADER,
+            RectVertex::desc(),
+            None,
+        )
     }
 
-    /// Create a render pipeline for headless mode (`Rgba8UnormSrgb`).
     fn create_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
         Self::create_pipeline_inner(device, wgpu::TextureFormat::Rgba8UnormSrgb, "")
     }
 
-    /// Create the SDF rounded-rectangle pipeline for the given output format.
-    ///
-    /// Uses `ROUNDED_RECT_SHADER` and `RoundedRectVertex::desc()`.
-    /// Alpha blending is enabled (standard source-over) so rounded corners
-    /// composite correctly over any background.
-    ///
-    /// This pipeline is used in `encode_rounded_rect_pass` for zones whose
-    /// `RenderingPolicy` has `backdrop_radius` set.
     fn create_rounded_rect_pipeline(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rounded_rect_shader"),
-            source: wgpu::ShaderSource::Wgsl(ROUNDED_RECT_SHADER.into()),
-        });
-
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rounded_rect_pipeline_layout"),
-            bind_group_layouts: &[],
-            push_constant_ranges: &[],
-        });
-
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rounded_rect_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[RoundedRectVertex::desc()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        })
+        crate::pipeline::create_vertex_pipeline(
+            device,
+            format,
+            "rounded_rect_pipeline",
+            ROUNDED_RECT_SHADER,
+            RoundedRectVertex::desc(),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        )
     }
 
-    /// Create the SDF rounded-rectangle pipeline for overlay / premultiplied-alpha mode.
-    ///
-    /// Uses `ROUNDED_RECT_OVERLAY_SHADER` (which scales all four RGBA channels by
-    /// SDF coverage) and `BlendState::PREMULTIPLIED_ALPHA_BLENDING`.  Selected by
-    /// `encode_rounded_rect_pass` when `self.overlay_mode` is true.
-    ///
-    /// In overlay mode vertex colors are premultiplied by `gpu_color`; the shader
-    /// must therefore output `(rgb * cov, a * cov)` so the premultiplied blend
-    /// equation applies coverage exactly once without double-multiplying alpha.
     fn create_rounded_rect_overlay_pipeline(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rounded_rect_overlay_shader"),
-            source: wgpu::ShaderSource::Wgsl(ROUNDED_RECT_OVERLAY_SHADER.into()),
-        });
-
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rounded_rect_overlay_pipeline_layout"),
-            bind_group_layouts: &[],
-            push_constant_ranges: &[],
-        });
-
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rounded_rect_overlay_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[RoundedRectVertex::desc()],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        })
+        crate::pipeline::create_vertex_pipeline(
+            device,
+            format,
+            "rounded_rect_overlay_pipeline",
+            ROUNDED_RECT_OVERLAY_SHADER,
+            RoundedRectVertex::desc(),
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        )
     }
 
     /// The tokens `zone` draws with: its monitor's px per dp when it is
@@ -2027,6 +1898,7 @@ impl Compositor {
     /// style, layout and font state that depends on it. Missing notification
     /// and alert roles use their canonical token defaults.
     pub fn set_token_map(&mut self, map: HashMap<String, String>) {
+        self.invalidate_prepared_encode_cache();
         self.zone_motion = easing::ZoneMotion::from_token_map(&map);
         // A focused composer keeps its focus and draft; only the blink
         // changes (a steady caret from the next frame when blinking is off).
@@ -3230,6 +3102,7 @@ impl Compositor {
         frame_view: &wgpu::TextureView,
         inputs: &EncodeInputs,
         textured_cmds: &[TexturedDrawCmd],
+        vector_primitives: &crate::vector_primitives::VectorPrimitiveBatches,
         surf_w: u32,
         surf_h: u32,
         use_overlay_pipeline: bool,
@@ -3237,6 +3110,7 @@ impl Compositor {
         tile_spans: &[TileVertexRange],
         tiles_vertex_end: usize,
         chrome_vertex_start: usize,
+        trim_atlas: bool,
     ) -> (wgpu::CommandEncoder, u64, bool) {
         let encode_start = std::time::Instant::now();
         let mut signature_current = true;
@@ -3350,6 +3224,7 @@ impl Compositor {
             sh,
             Some(LayerAttachment::Content),
         );
+        self.encode_vector_primitives_pass(&mut encoder, frame_view, vector_primitives, sw, sh);
         self.encode_prepared_text_pass(
             &mut encoder,
             frame_view,
@@ -3383,9 +3258,10 @@ impl Compositor {
             use_overlay_pipeline,
         );
 
-        // Trim every frame regardless of item count — glyphs from prior frames
-        // must be evicted even when the current frame has no text.
-        if let Some(ref mut tr) = self.text_rasterizer {
+        // Trim on freshly prepared frames only: replaying cached prepared
+        // text skips glyphon::prepare, so trimming on a replay would evict
+        // glyphs whose `in_use` mark was cleared by the prior trim.
+        if trim_atlas && let Some(ref mut tr) = self.text_rasterizer {
             tr.trim_atlas();
         }
 
@@ -3489,11 +3365,13 @@ impl Compositor {
             sources.text_chrome.extend_from_slice(dock_captions);
             self.prepare_encode_inputs(sources, (surf_w, surf_h))
         };
+        let empty_vectors = crate::vector_primitives::VectorPrimitiveBatches::default();
         let (encoder, encode_us, signature_current) = self.encode_from_inputs(
             vertices,
             frame_view,
             &inputs,
             textured_cmds,
+            &empty_vectors,
             surf_w,
             surf_h,
             use_overlay_pipeline,
@@ -3501,6 +3379,7 @@ impl Compositor {
             tile_spans,
             tiles_vertex_end,
             chrome_vertex_start,
+            true,
         );
         (encoder, encode_us, inputs, signature_current)
     }

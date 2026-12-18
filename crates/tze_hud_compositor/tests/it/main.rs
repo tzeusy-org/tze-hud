@@ -10,6 +10,9 @@ mod gauge_binding_rendering;
 #[path = "../gpu_canary.rs"]
 mod gpu_canary;
 
+#[path = "../vector_and_replay.rs"]
+mod vector_and_replay;
+
 #[path = "../widget_raster_count.rs"]
 mod widget_raster_count;
 

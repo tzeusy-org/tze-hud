@@ -148,27 +148,26 @@ impl super::Compositor {
         wr.composite_prepared(&mut widget_pass, quads, surf_w, surf_h, &self.device);
     }
 
-    /// Encode a top-most chrome pass for drag-handle quads.
-    pub(super) fn encode_drag_handle_pass(
+    fn encode_load_vertex_pass<V: bytemuck::Pod>(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         frame_view: &wgpu::TextureView,
-        vertices: &[crate::pipeline::RectVertex],
+        pipeline: &wgpu::RenderPipeline,
+        label: &str,
+        vertices: &[V],
     ) {
         if vertices.is_empty() {
             return;
         }
-
-        let vertex_buffer = self
+        let buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("drag_handle_vertex_buffer"),
+                label: Some(label),
                 contents: bytemuck::cast_slice(vertices),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("drag_handle_pass"),
+            label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: frame_view,
                 resolve_target: None,
@@ -181,13 +180,24 @@ impl super::Compositor {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        if self.use_opaque_rect_pipeline() {
-            pass.set_pipeline(&self.clear_pipeline);
-        } else {
-            pass.set_pipeline(&self.pipeline);
-        }
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, buf.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
+    }
+
+    /// Encode a top-most chrome pass for drag-handle quads.
+    pub(super) fn encode_drag_handle_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_view: &wgpu::TextureView,
+        vertices: &[crate::pipeline::RectVertex],
+    ) {
+        let pipeline = if self.use_opaque_rect_pipeline() {
+            &self.clear_pipeline
+        } else {
+            &self.pipeline
+        };
+        self.encode_load_vertex_pass(encoder, frame_view, pipeline, "drag_handle_pass", vertices);
     }
 
     /// Encode a render pass for textured image quads.
@@ -982,51 +992,55 @@ impl super::Compositor {
         if cmds.is_empty() {
             return;
         }
-
-        // Build vertex buffer from all commands.
         let vertices: Vec<RoundedRectVertex> = cmds
             .iter()
             .filter_map(|cmd| rounded_rect_cmd_vertices(cmd, sw, sh))
             .flatten()
             .collect();
-        if vertices.is_empty() {
-            return;
-        }
-
-        let vertex_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rounded_rect_vertex_buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("rounded_rect_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load, // preserve background pixels
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-
-        // In overlay mode select the premultiplied pipeline; otherwise use the
-        // straight-alpha pipeline.  Vertex colors are premultiplied by gpu_color
-        // in overlay mode, so the blend equation and shader must match.
         let pipeline = if self.overlay_mode {
             &self.rounded_rect_overlay_pipeline
         } else {
             &self.rounded_rect_pipeline
         };
-        pass.set_pipeline(pipeline);
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        pass.draw(0..vertices.len() as u32, 0..1);
+        self.encode_load_vertex_pass(
+            encoder,
+            frame_view,
+            pipeline,
+            "rounded_rect_pass",
+            &vertices,
+        );
+    }
+
+    /// Encode GPU SDF vector primitives (area fills, arcs/rings/circles, capsule
+    /// segments) in a single draw call using `LoadOp::Load`. Skips area fills
+    /// under `DegradationLevel::Simplified` (Invariant 6).
+    pub(super) fn encode_vector_primitives_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_view: &wgpu::TextureView,
+        batches: &crate::vector_primitives::VectorPrimitiveBatches,
+        sw: f32,
+        sh: f32,
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+        let level = self.degradation_policy.level;
+        let include_areas = level < tze_hud_scene::DegradationLevel::Simplified;
+        let verts =
+            batches.build_vertices((sw, sh), include_areas, |c| simplify_flat_alpha(c, level));
+        let pipeline = if self.overlay_mode {
+            &self.vector_pipelines.overlay
+        } else {
+            &self.vector_pipelines.straight
+        };
+        self.encode_load_vertex_pass(
+            encoder,
+            frame_view,
+            pipeline,
+            "vector_primitives_pass",
+            &verts,
+        );
     }
 }
 

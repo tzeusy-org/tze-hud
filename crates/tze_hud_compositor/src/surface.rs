@@ -371,6 +371,14 @@ pub trait CompositorSurface: Send + 'static {
 
     /// Surface dimensions in pixels.
     fn size(&self) -> (u32, u32);
+
+    /// Whether the compositor should synchronously wait (`Maintain::Wait`) after
+    /// submitting to this surface. Headless/readback targets default to `true`;
+    /// live window swapchains override to `false` so hardware GPUs can pipeline
+    /// without blocking the compositor thread.
+    fn prefers_sync_wait(&self) -> bool {
+        true
+    }
 }
 
 // ─── WindowSurface ─────────────────────────────────────────────────────────────
@@ -1195,6 +1203,10 @@ impl CompositorSurface for WindowSurface {
             self.width.load(std::sync::atomic::Ordering::Acquire),
             self.height.load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+
+    fn prefers_sync_wait(&self) -> bool {
+        false
     }
 }
 

@@ -284,6 +284,25 @@ target = "client_skills"
 python = 436
 markdown = 140
 
+# Platform v2 Step 1 (GPU vector primitives, cached WindowedFrameBuild replay,
+# primary PresentLedger): measured growth against origin/main eddd43df is
+# render +515 rust (<= +520) / +339 rust_test (<= +350) and ui_and_shell
+# +177 rust (<= +180) / +216 rust_test (<= +220). Each permanent allowance pins
+# effective == landed_current (zero spare headroom; owner-merge hold applies).
+[[allowances]]
+feature = "hud-z2b6l.1"
+approval = "hud-z2b6l.1 Spec #1 owner-signed in chat 2026-12-18T18:10:36Z (grants render <= +520 rust / <= +350 rust_test, ui_and_shell <= +180 rust / <= +220 rust_test; pinned effective == landed_current against eddd43df)"
+target = "render"
+rust = 513
+rust_test = 274
+
+[[allowances]]
+feature = "hud-z2b6l.1"
+approval = "hud-z2b6l.1 Spec #1 owner-signed in chat 2026-12-18T18:10:36Z (grants render <= +520 rust / <= +350 rust_test, ui_and_shell <= +180 rust / <= +220 rust_test; pinned effective == landed_current against eddd43df)"
+target = "ui_and_shell"
+rust = 167
+rust_test = 214
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

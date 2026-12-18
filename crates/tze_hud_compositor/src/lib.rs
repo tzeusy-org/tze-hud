@@ -13,6 +13,7 @@ pub(crate) mod pipeline;
 pub mod renderer;
 pub mod surface;
 pub(crate) mod text;
+pub mod vector_primitives;
 pub mod vertical_flow;
 pub mod widget;
 
@@ -21,7 +22,9 @@ pub use display::{
 };
 pub use markdown::{MarkdownCache, MarkdownTokens, ParsedMarkdown};
 
+pub use pipeline::RoundedRectClip;
 pub use renderer::capture::{CaptureError, CapturedFrame};
+pub use renderer::frame::PresentSyncMode;
 pub use renderer::{
     ComposerPreedit, ComposerVisualLayoutHandle, Compositor, CompositorAdapterInfo,
     CompositorDegradationPolicy, CompositorError, ControlPanelGeometry, ControlPanelModel,
@@ -36,6 +39,9 @@ pub use renderer::{
 };
 pub use surface::{CompositorSurface, HeadlessSurface, SurfaceFactory, WindowSurface};
 pub use text::{TextItem, markdown_node_tail_cursor_color};
+pub use vector_primitives::{
+    AreaFillDrawCmd, SdfArcDrawCmd, SdfSegmentDrawCmd, VectorPrimitiveBatches, polyline_to_segments,
+};
 
 #[cfg(test)]
 #[path = "../tests/common/pixels.rs"]

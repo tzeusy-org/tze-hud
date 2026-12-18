@@ -451,7 +451,7 @@ impl PresentLedger {
     /// A stale denied raster draw submitted different pixels from prediction.
     /// Forget that signature and owe one bounded retry, without reporting a
     /// surface failure or allowing a same-pixel replacement to settle it.
-    fn record_current(
+    pub(super) fn record_current(
         &mut self,
         signature: u64,
         submitted: bool,
@@ -630,6 +630,27 @@ fn runtime_hover_attachment_current(
                 && current.column.shares_attachment(&presented.frame.column)
         })
     })
+}
+
+/// Whether the primary surface's last presented dock hover receipt still covers
+/// `build`'s dock hover on `frame_target`.
+pub(super) fn primary_hover_attachment_current(
+    build: &tze_hud_compositor::renderer::frame::WindowedFrameBuild,
+    frame_target: &FrameTarget,
+    surface: &WindowSurface,
+) -> bool {
+    let build_hover = build.dock_hover().filter(|hover| {
+        (!hover.runtime_targets.is_empty() || !hover.captions.is_empty())
+            && hover.column.display
+                == Rect::new(
+                    frame_target.x,
+                    frame_target.y,
+                    frame_target.width as f32,
+                    frame_target.height as f32,
+                )
+    });
+    let presented_hover = build_hover.and_then(|_| surface.presented_dock_hover());
+    runtime_hover_attachment_current(build_hover.map(Arc::as_ref), presented_hover.as_deref())
 }
 
 /// Attributes for an overlay window covering `spec` (shared by the primary
