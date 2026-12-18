@@ -48,6 +48,99 @@ fn hash_f32s(hasher: &mut impl std::hash::Hasher, values: &[f32]) {
     }
 }
 
+/// Hash every pixel-affecting field of a [`TextItem`] without allocating.
+/// Destructures exhaustively so new fields cannot be silently omitted.
+fn hash_text_item(h: &mut impl std::hash::Hasher, item: &TextItem) {
+    use std::hash::Hash;
+    let TextItem {
+        text,
+        pixel_x,
+        pixel_y,
+        bounds_width,
+        bounds_height,
+        clip_pixel_x,
+        clip_pixel_y,
+        clip_bounds_width,
+        clip_bounds_height,
+        font_size_px,
+        font_family,
+        font_weight,
+        color,
+        alignment,
+        overflow,
+        outline_color,
+        outline_width,
+        opacity,
+        color_runs,
+        styled_runs,
+        viewport,
+        line_height_multiplier,
+    } = item;
+    text.hash(h);
+    hash_f32s(
+        h,
+        &[
+            *pixel_x,
+            *pixel_y,
+            *bounds_width,
+            *bounds_height,
+            *clip_pixel_x,
+            *clip_pixel_y,
+            *clip_bounds_width,
+            *clip_bounds_height,
+            *font_size_px,
+            *opacity,
+            *line_height_multiplier,
+        ],
+    );
+    (
+        std::mem::discriminant(font_family),
+        font_weight,
+        color,
+        std::mem::discriminant(alignment),
+        std::mem::discriminant(overflow),
+        std::mem::discriminant(viewport),
+        outline_color,
+        outline_width.map(f32::to_bits),
+    )
+        .hash(h);
+    color_runs.len().hash(h);
+    for crate::text::ColorRunItem {
+        start_byte,
+        end_byte,
+        color,
+    } in color_runs.iter()
+    {
+        (start_byte, end_byte, color).hash(h);
+    }
+    styled_runs.len().hash(h);
+    for crate::text::StyledRunItem {
+        start_byte,
+        end_byte,
+        weight,
+        italic,
+        monospace,
+        color,
+        background_color,
+        size_scale,
+        fill_line_width,
+    } in styled_runs.iter()
+    {
+        (
+            start_byte,
+            end_byte,
+            weight,
+            italic,
+            monospace,
+            color,
+            background_color,
+            size_scale.map(f32::to_bits),
+            fill_line_width,
+        )
+            .hash(h);
+    }
+}
+
 /// Hash the triangles (3 vertices each) that touch the NDC viewport. A
 /// triangle's bounding box is tested against `[-1, 1]²`; anything wholly off
 /// this window contributes nothing.
@@ -1015,19 +1108,18 @@ impl Compositor {
         // before the encode that replays it.
         let render_menu_text = self.prepare_menu_text(&tv.context_menu_text, tv.width, tv.height);
         let inputs = self.prepare_encode_inputs(
-            EncodeSources {
-                rr_background: tv.rr_background.into_owned(),
-                text_background: tv.text_background.into_owned(),
-                tile_rr: tv.tile_rr.into_owned(),
-                tile_text: tv.tile_text.into_owned(),
-                rr_content: tv.rr_content.into_owned(),
-                text_content: tv.text_content.into_owned(),
-                rr_post: tv.rr_post.into_owned(),
-                text_chrome: tv.text_chrome.into_owned(),
-                card_items: tv.card_items.into_owned(),
-                notice_items: 0,
-                affordance_items: tv.affordance_items.into_owned(),
-                affordance_rects: tv.affordance_rects.into_owned(),
+            EncodeSourceRefs {
+                rr_background: &tv.rr_background,
+                text_background: &tv.text_background,
+                tile_rr: &tv.tile_rr,
+                tile_text: &tv.tile_text,
+                rr_content: &tv.rr_content,
+                text_content: &tv.text_content,
+                rr_post: &tv.rr_post,
+                text_chrome: &tv.text_chrome,
+                card_items: &tv.card_items,
+                affordance_items: &tv.affordance_items,
+                affordance_rects: &tv.affordance_rects,
             },
             (tv.width, tv.height),
         );
@@ -1083,7 +1175,7 @@ impl Compositor {
             view,
             tv.system_card_vertices,
             tv.system_card_rounded_rects.as_ref(),
-            &inputs,
+            inputs.render_card_text,
             (sw, sh),
         );
 
@@ -1280,20 +1372,7 @@ impl Compositor {
             drag_highlight_cmds: Cow::Owned(shift_rr(&build.drag_highlight_cmds)),
             focus_ring_vertices: Cow::Owned(map(&build.focus_ring_vertices)),
             context_menu_vertices: Cow::Owned(map(&build.context_menu_vertices)),
-            context_menu_text: Cow::Owned(
-                build
-                    .context_menu_text
-                    .iter()
-                    .map(|item| {
-                        let mut item = item.clone();
-                        item.pixel_x += dx;
-                        item.pixel_y += dy;
-                        item.clip_pixel_x += dx;
-                        item.clip_pixel_y += dy;
-                        item
-                    })
-                    .collect(),
-            ),
+            context_menu_text: Cow::Owned(shift_text(&build.context_menu_text)),
             safe_mode_vertices: Cow::Borrowed(&[]),
             system_card_vertices: if let Some(panel) = secondary_panel {
                 &panel.vertices
@@ -1333,20 +1412,7 @@ impl Compositor {
         let Some(tr) = self.text_rasterizer.as_ref() else {
             return;
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("context_menu_text"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut pass = Self::begin_load_pass(encoder, view, "context_menu_text");
         if let Err(error) = tr.render_menu_text_pass(&mut pass) {
             tracing::warn!(%error, "context menu text render failed");
         }
@@ -1489,8 +1555,7 @@ impl Compositor {
                     i.clip_bounds_height,
                 )
             }) {
-                // Every TextItem field affects pixels; Debug covers them all.
-                format!("{item:?}").hash(hasher);
+                hash_text_item(hasher, item);
             }
         };
         hash_text_slice(&mut hasher, tv.text_background.as_ref());
@@ -1714,7 +1779,7 @@ impl Compositor {
         let (widget_quads, dock_captions, dock_marks) =
             widgets.for_target(&FrameTarget::primary(surf_w, surf_h), None);
         // Headless never uses overlay mode — pass false for the pipeline selector.
-        let (mut encoder, encode_us, encode_inputs, _) = self.encode_frame(
+        let (mut encoder, encode_us, render_card_text, _) = self.encode_frame(
             &vertices,
             &frame.view,
             scene,
@@ -1768,7 +1833,7 @@ impl Compositor {
             &frame.view,
             &system_card_vertices,
             &system_card_rounded_rects,
-            &encode_inputs,
+            render_card_text,
             (sw, sh),
         );
 

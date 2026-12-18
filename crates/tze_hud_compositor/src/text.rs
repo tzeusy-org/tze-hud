@@ -32,6 +32,7 @@
 //!   fits.  Whole-line vertical visibility is enforced: no partially clipped
 //!   glyph rows.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1446,7 +1447,7 @@ impl TextRasterizer {
         // versions; for non-truncated items they are item.styled_runs as-is.
         // compute_inline_backdrop_quads uses these instead of item.styled_runs
         // so that glyph↔run byte-offset matching is always correct.
-        let mut effective_styled_runs_per_item: Vec<Vec<StyledRunItem>> =
+        let mut effective_styled_runs_per_item: Vec<Cow<'_, [StyledRunItem]>> =
             Vec::with_capacity(items.len());
 
         let mut shape_keys: Vec<[u8; 32]> = Vec::with_capacity(items.len());
@@ -1950,33 +1951,11 @@ fn shape_key_for_item(item: &TextItem, effective_text: &str) -> [u8; 32] {
         h.update(&(b.len() as u64).to_le_bytes());
         h.update(b);
     }
-    fn hash_opt_u16(h: &mut blake3::Hasher, v: Option<u16>) {
+    fn hash_opt<T>(h: &mut blake3::Hasher, v: Option<T>, f: impl FnOnce(&mut blake3::Hasher, T)) {
         match v {
             Some(x) => {
                 h.update(&[1u8]);
-                h.update(&x.to_le_bytes());
-            }
-            None => {
-                h.update(&[0u8]);
-            }
-        }
-    }
-    fn hash_opt_color(h: &mut blake3::Hasher, v: Option<[u8; 4]>) {
-        match v {
-            Some(c) => {
-                h.update(&[1u8]);
-                h.update(&c);
-            }
-            None => {
-                h.update(&[0u8]);
-            }
-        }
-    }
-    fn hash_opt_f32(h: &mut blake3::Hasher, v: Option<f32>) {
-        match v {
-            Some(x) => {
-                h.update(&[1u8]);
-                h.update(&x.to_bits().to_le_bytes());
+                f(h, x);
             }
             None => {
                 h.update(&[0u8]);
@@ -1984,10 +1963,18 @@ fn shape_key_for_item(item: &TextItem, effective_text: &str) -> [u8; 32] {
         }
     }
 
-    // Text: original (run reslicing maps from original byte offsets) + effective
-    // (the exact string shaped when truncated).
-    hash_bytes(&mut h, item.text.as_bytes());
-    hash_bytes(&mut h, effective_text.as_bytes());
+    // Text: discriminant distinguishes untruncated (hashed once) from truncated
+    // (original + effective both hashed so run reslicing stays collision-free).
+    if std::ptr::eq(item.text.as_bytes(), effective_text.as_bytes())
+        || item.text.as_bytes() == effective_text.as_bytes()
+    {
+        h.update(&[0u8]);
+        hash_bytes(&mut h, item.text.as_bytes());
+    } else {
+        h.update(&[1u8]);
+        hash_bytes(&mut h, item.text.as_bytes());
+        hash_bytes(&mut h, effective_text.as_bytes());
+    }
 
     // Layout-affecting geometry / font (scroll-invariant).
     h.update(&item.bounds_width.to_bits().to_le_bytes());
@@ -2021,11 +2008,19 @@ fn shape_key_for_item(item: &TextItem, effective_text: &str) -> [u8; 32] {
     for r in item.styled_runs.iter() {
         h.update(&(r.start_byte as u64).to_le_bytes());
         h.update(&(r.end_byte as u64).to_le_bytes());
-        hash_opt_u16(&mut h, r.weight);
+        hash_opt(&mut h, r.weight, |h, x| {
+            h.update(&x.to_le_bytes());
+        });
         h.update(&[r.italic as u8, r.monospace as u8]);
-        hash_opt_color(&mut h, r.color);
-        hash_opt_color(&mut h, r.background_color);
-        hash_opt_f32(&mut h, r.size_scale);
+        hash_opt(&mut h, r.color, |h, c| {
+            h.update(&c);
+        });
+        hash_opt(&mut h, r.background_color, |h, c| {
+            h.update(&c);
+        });
+        hash_opt(&mut h, r.size_scale, |h, x| {
+            h.update(&x.to_bits().to_le_bytes());
+        });
     }
 
     // Color runs.
@@ -2048,62 +2043,23 @@ fn shape_key_for_item(item: &TextItem, effective_text: &str) -> [u8; 32] {
 ///   string's coordinate space (`reslice_styled_runs_for_item`);
 /// - non-empty `styled_runs`, not truncated → the original runs;
 /// - otherwise (plain text or color-run items) → none (no backdrop quads).
-fn effective_styled_runs_for_item(item: &TextItem, truncated: Option<&str>) -> Vec<StyledRunItem> {
+fn effective_styled_runs_for_item<'a>(
+    item: &'a TextItem,
+    truncated: Option<&str>,
+) -> Cow<'a, [StyledRunItem]> {
     if item.styled_runs.is_empty() {
-        return Vec::new();
+        return Cow::Borrowed(&[]);
     }
     match truncated {
-        Some(truncated_str) => reslice_styled_runs_for_item(item, truncated_str),
-        None => item.styled_runs.to_vec(),
+        Some(truncated_str) if truncated_str != &*item.text => {
+            Cow::Owned(reslice_styled_runs_for_item(item, truncated_str))
+        }
+        _ => Cow::Borrowed(&item.styled_runs),
     }
 }
 
-/// Compute pixel-exact backdrop quads for inline code spans from glyph layout data.
-///
-/// Called from `TextRasterizer::prepare_text_items` after `shape_until_scroll`
-/// so that `buffer.layout_runs()` reflects actual glyph positions.
-///
-/// # Algorithm
-///
-/// For each `(item, buffer)` pair:
-/// 1. Build a line-to-byte-offset map: `line_byte_offsets[line_i]` = the byte
-///    offset in `item.text` where `BufferLine[line_i]` begins.  Consecutive
-///    `BufferLine`s are separated by a single `\n` in the flat text.
-/// 2. Iterate `buffer.layout_runs()`.  For each run, convert each glyph's
-///    line-relative byte range to a full-text byte range using `line_byte_offsets`.
-/// 3. For each glyph that falls within a `StyledRunItem` byte range that has a
-///    `background_color`, record the glyph's pixel rect
-///    `(item.pixel_x + g.x, item.pixel_y + run.line_top, g.w, run.line_height)`.
-/// 4. Merge contiguous glyph rects within the same styled run + layout run into
-///    a single quad (extend width on each subsequent glyph).
-///
-/// # Frame-loop budget
-///
-/// The function is O(G × S) in the number of glyphs G and styled runs S per
-/// item.  In practice inline code spans are short and S is small; the cost is
-/// negligible within the Stage 6 text budget.
-///
-/// # Parameters
-///
-/// `effective_styled_runs` must be parallel to `items`/`buffers`: one
-/// `Vec<StyledRunItem>` per item, containing the styled runs that were actually
-/// used for shaping the corresponding buffer.  For truncated (`Ellipsis`) items
-/// these are the resliced runs; for non-truncated items they are the original
-/// `item.styled_runs`.  Passing `item.styled_runs` directly for truncated items
-/// would cause byte-offset mismatches between the shaped glyph positions and
-/// the styled-run ranges.
-///
-/// Quads are clipped to each item's `clip_pixel_x/y + clip_bounds_width/height`
-/// before being returned, so they never bleed outside the item's `TextBounds`.
 /// Extend a per-visual-line selection quad toward the box edges for the standard
-/// multi-line text-selection shape.
-///
-/// `clip_x0`/`clip_x1` are the box interior left/right (the text item's clip
-/// bounds). `continues_left` means the selection began on a previous visual line
-/// (so this line's highlight should start at the box left); `continues_right`
-/// means it continues onto the next line (highlight to the box right). A fully
-/// interior line has both → a full-width band; the first line extends right only,
-/// the last line left only, and a single-line selection extends neither.
+/// multi-line text-selection shape (full-width interior lines, partial first/last).
 fn extend_selection_quad_to_box(
     mut q: InlineBackdropQuad,
     clip_x0: f32,
@@ -2125,7 +2081,7 @@ fn extend_selection_quad_to_box(
 pub(crate) fn compute_inline_backdrop_quads(
     items: &[TextItem],
     buffers: &[Buffer],
-    effective_styled_runs: &[Vec<StyledRunItem>],
+    effective_styled_runs: &[Cow<'_, [StyledRunItem]>],
 ) -> Vec<InlineBackdropQuad> {
     let mut quads: Vec<InlineBackdropQuad> = Vec::new();
 
@@ -2134,60 +2090,37 @@ pub(crate) fn compute_inline_backdrop_quads(
         .zip(buffers.iter())
         .zip(effective_styled_runs.iter())
     {
-        // Only items with (effective) styled runs can have backdrop colors.
-        if eff_runs.is_empty() {
+        if eff_runs.is_empty() || !eff_runs.iter().any(|r| r.background_color.is_some()) {
             continue;
         }
-        // Only emit quads when at least one run has a background_color.
-        let has_backdrop = eff_runs.iter().any(|r| r.background_color.is_some());
-        if !has_backdrop {
-            continue;
-        }
-
-        // Clip rect for this item — quads must not bleed outside the TextBounds.
         let clip_x0 = item.clip_pixel_x;
         let clip_y0 = item.clip_pixel_y;
         let clip_x1 = item.clip_pixel_x + item.clip_bounds_width;
         let clip_y1 = item.clip_pixel_y + item.clip_bounds_height;
+        if !(clip_x1 > clip_x0 && clip_y1 > clip_y0) {
+            continue;
+        }
 
-        // Build line_byte_offsets: the flat-text byte offset where each BufferLine begins.
-        // BufferLines in the buffer correspond to paragraphs (hard newlines in item.text).
-        // They are joined by '\n' in the flat text, so:
-        //   line 0 starts at 0
-        //   line N starts at sum(line[0].text().len() + 1, …, line[N-1].text().len() + 1)
-        let line_byte_offsets: Vec<usize> = {
-            let mut offsets = Vec::with_capacity(buf.lines.len());
-            let mut running = 0usize;
-            for line in buf.lines.iter() {
-                offsets.push(running);
-                // +1 for the '\n' that separates this line from the next.
-                running += line.text().len() + 1;
-            }
-            offsets
-        };
+        let mut line_byte_offsets = Vec::with_capacity(buf.lines.len());
+        let mut running = 0usize;
+        for line in buf.lines.iter() {
+            line_byte_offsets.push(running);
+            running += line.text().len() + 1;
+        }
 
-        // With `Shaping::Advanced` (rustybuzz), `LayoutGlyph::start` and `end`
-        // are byte offsets within the `BufferLine` text (the `start_run` offset
-        // is already included).  We can therefore map each glyph directly to its
-        // full-text byte range as `line_offset + glyph.start.. line_offset + glyph.end`.
-        //
-        // (Under the old `Shaping::Basic`/shape_skip mode `start` was a char index
-        // within the word being shaped, not a byte offset — that required the
-        // per-run char-cursor table that was removed here when production code
-        // switched to `Shaping::Advanced`.)
-
-        // Record the quads length before this item so we can clip only the
-        // quads appended for this item at the end of the layout-runs pass.
         let len_before_clip = quads.len();
 
         for run in buf.layout_runs() {
+            let quad_y = item.pixel_y + run.line_top;
+            let quad_h = run.line_height;
+            if quad_y + quad_h <= clip_y0
+                || quad_y >= clip_y1
+                || quad_h <= 0.0
+                || run.glyphs.is_empty()
+            {
+                continue;
+            }
             let line_offset = line_byte_offsets.get(run.line_i).copied().unwrap_or(0);
-
-            // Full-text byte span of THIS visual line: the min/max glyph
-            // byte over the run. Used to decide, for a `fill_line_width` selection
-            // run, whether the selection continues onto the previous/next line so
-            // the highlight can extend to the box edge (standard text-selection
-            // shape: full-width interior lines, partial first/last).
             let (line_first_byte, line_last_byte) =
                 run.glyphs
                     .iter()
@@ -2198,52 +2131,32 @@ pub(crate) fn compute_inline_backdrop_quads(
                         )
                     });
 
-            // For each StyledRunItem (from the effective/resliced set) with a
-            // background_color, find glyphs that overlap its byte range and
-            // accumulate a quad.  Using `eff_runs` (not `item.styled_runs`) ensures
-            // byte offsets match the buffer that was actually shaped — critical for
-            // truncated (Ellipsis) items where reslicing shifted the offsets.
             for styled_run in eff_runs.iter() {
-                let bg_color = match styled_run.background_color {
-                    Some(c) => c,
-                    None => continue,
+                let Some(bg_color) = styled_run.background_color else {
+                    continue;
                 };
-                // styled_run byte range is relative to the effective (possibly
-                // truncated) text that was shaped into `buf`.
-                let sr_start = styled_run.start_byte;
-                let sr_end = styled_run.end_byte;
+                let (sr_start, sr_end) = (styled_run.start_byte, styled_run.end_byte);
+                if line_first_byte == usize::MAX
+                    || sr_end <= line_first_byte
+                    || sr_start >= line_last_byte
+                {
+                    continue;
+                }
 
-                // Track whether we're currently building a quad for this run.
                 let mut current_quad: Option<InlineBackdropQuad> = None;
-
                 for glyph in run.glyphs.iter() {
-                    // With Shaping::Advanced, glyph.start/end are byte offsets
-                    // in the BufferLine text; add line_offset for the full-text range.
                     let g_start = line_offset + glyph.start;
                     let g_end = line_offset + glyph.end;
-
-                    // Check overlap: glyph range [g_start, g_end) vs styled run [sr_start, sr_end).
-                    // A glyph overlaps if g_start < sr_end && g_end > sr_start.
                     if g_start >= sr_end || g_end <= sr_start {
-                        // Glyph is outside this styled run; flush any current quad.
                         if let Some(q) = current_quad.take() {
                             quads.push(q);
                         }
                         continue;
                     }
-
-                    // Glyph overlaps the styled run — compute its pixel rect.
                     let glyph_x = item.pixel_x + glyph.x;
                     let glyph_w = glyph.w;
-                    let quad_y = item.pixel_y + run.line_top;
-                    let quad_h = run.line_height;
-
                     match current_quad.as_mut() {
-                        Some(q) => {
-                            // Extend the existing quad to cover this glyph.
-                            let new_right = (q.x + q.w).max(glyph_x + glyph_w);
-                            q.w = new_right - q.x;
-                        }
+                        Some(q) => q.w = (q.x + q.w).max(glyph_x + glyph_w) - q.x,
                         None => {
                             current_quad = Some(InlineBackdropQuad {
                                 x: glyph_x,
@@ -2256,21 +2169,14 @@ pub(crate) fn compute_inline_backdrop_quads(
                     }
                 }
 
-                // Flush any in-progress quad after scanning all glyphs in this run.
                 if let Some(mut q) = current_quad.take() {
-                    // Full-width selection shape: when this selection run
-                    // continues from the previous visual line, extend the highlight
-                    // left to the box edge; when it continues onto the next line,
-                    // extend right to the box edge. Interior lines get both → a
-                    // full-width band; the first/last lines stay partial. The final
-                    // clip pass below trims to the item's TextBounds.
                     if styled_run.fill_line_width && line_first_byte != usize::MAX {
                         q = extend_selection_quad_to_box(
                             q,
                             clip_x0,
                             clip_x1,
-                            sr_start < line_first_byte, // continues from previous line
-                            sr_end > line_last_byte,    // continues onto next line
+                            sr_start < line_first_byte,
+                            sr_end > line_last_byte,
                         );
                     }
                     quads.push(q);
@@ -2278,29 +2184,29 @@ pub(crate) fn compute_inline_backdrop_quads(
             }
         }
 
-        // Clip all quads for this item to its TextBounds (clip_pixel_x/y +
-        // clip_bounds_width/height).  Backdrop rects must not bleed outside the
-        // tile clip region — e.g. for scrolled or partially visible text items.
-        // We retain only quads that have non-zero visible area after clipping.
-        //
-        // Collect clipped quads for this item from `item_quads_buf`, then
-        // drain and re-push into `quads`.
-        let item_quads_buf: Vec<InlineBackdropQuad> = quads.drain(len_before_clip..).collect();
-        for q in item_quads_buf {
-            let x0 = q.x.max(clip_x0);
-            let y0 = q.y.max(clip_y0);
-            let x1 = (q.x + q.w).min(clip_x1);
-            let y1 = (q.y + q.h).min(clip_y1);
+        // Clip quads in-place to the item's TextBounds.
+        let mut write = len_before_clip;
+        for read in len_before_clip..quads.len() {
+            let (qx, qy, qw, qh, color) = {
+                let q = &quads[read];
+                (q.x, q.y, q.w, q.h, q.color)
+            };
+            let x0 = qx.max(clip_x0);
+            let y0 = qy.max(clip_y0);
+            let x1 = (qx + qw).min(clip_x1);
+            let y1 = (qy + qh).min(clip_y1);
             if x1 > x0 && y1 > y0 {
-                quads.push(InlineBackdropQuad {
+                quads[write] = InlineBackdropQuad {
                     x: x0,
                     y: y0,
                     w: x1 - x0,
                     h: y1 - y0,
-                    color: q.color,
-                });
+                    color,
+                };
+                write += 1;
             }
         }
+        quads.truncate(write);
     }
 
     quads
@@ -4118,9 +4024,23 @@ mod tests {
         tail.text = Arc::from("…already_short");
         tail.styled_runs = [styled(0..3), styled(3..14)].into();
         let unchanged = effective_styled_runs_for_item(&tail, Some(&tail.text));
+        assert!(matches!(unchanged, Cow::Borrowed(_)));
+        assert!(matches!(
+            effective_styled_runs_for_item(&tail, None),
+            Cow::Borrowed(_)
+        ));
         assert_eq!(unchanged.len(), 2);
         assert_eq!((unchanged[0].start_byte, unchanged[0].end_byte), (0, 3));
         assert_eq!((unchanged[1].start_byte, unchanged[1].end_byte), (3, 14));
+        let cloned_text = String::from(&*tail.text);
+        assert_eq!(
+            shape_key_for_item(&tail, &tail.text),
+            shape_key_for_item(&tail, &cloned_text),
+        );
+        assert_ne!(
+            shape_key_for_item(&tail, &tail.text),
+            shape_key_for_item(&tail, "…already"),
+        );
     }
 
     #[test]
@@ -4245,7 +4165,7 @@ mod tests {
             compute_inline_backdrop_quads(
                 std::slice::from_ref(item),
                 &[buffer],
-                &[item.styled_runs.to_vec()],
+                &[Cow::Borrowed(&item.styled_runs)],
             )
         };
 
@@ -4282,5 +4202,17 @@ mod tests {
             assert!((last.x - selection.pixel_x).abs() < 0.01);
             assert!((last.x + last.w - unfilled[2].x - unfilled[2].w).abs() < 0.01);
         }
+
+        // Scrolled vertical clip + byte-range culling: only the middle visible
+        // line's backdrop survives when lines 0 and 2 lie outside clip_y.
+        let mut clipped = item("aa\nbb\ncc", 300.0, 200.0);
+        clipped.styled_runs = [styled(0..2), styled(3..5), styled(6..8)].into();
+        let full = quads(&clipped, &mut fonts);
+        assert_eq!(full.len(), 3);
+        clipped.clip_pixel_y = full[1].y;
+        clipped.clip_bounds_height = full[1].h;
+        let visible_only = quads(&clipped, &mut fonts);
+        assert_eq!(visible_only.len(), 1);
+        assert!((visible_only[0].y - full[1].y).abs() < 0.01);
     }
 }

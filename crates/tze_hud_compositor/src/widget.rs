@@ -858,6 +858,7 @@ impl PrimitiveText {
             draw_tinted_text_mask_at(
                 pixmap,
                 mask.pixmap.as_ref().as_ref(),
+                mask.alpha_bounds,
                 0,
                 mask.pixel_y,
                 color,
@@ -869,13 +870,15 @@ impl PrimitiveText {
             return;
         };
         let text_svg = self.render_mask_svg(content, crop.view_box);
-        let Some(layer) = rasterize_cached_text_svg(&text_svg, pixel_width, crop.pixel_height)
+        let Some((layer, alpha_bounds)) =
+            rasterize_cached_text_svg_with_bounds(&text_svg, pixel_width, crop.pixel_height)
         else {
             return;
         };
         draw_tinted_text_mask_at(
             pixmap,
             layer.as_ref().as_ref(),
+            alpha_bounds,
             0,
             crop.pixel_y,
             color,
@@ -981,13 +984,14 @@ impl PrimitiveText {
             return None;
         }
         let cache_key = self.direct_text_mask_cache_key(content, &crop, pixel_width, pixel_height);
-        if let Some(cached) = text_svg_layer_cache()
+        if let Some((pixmap, alpha_bounds)) = text_svg_layer_cache()
             .lock()
             .expect("text SVG layer cache poisoned")
-            .get(&cache_key)
+            .get_with_alpha_bounds(&cache_key)
         {
             return Some(DirectTextMask {
-                pixmap: cached,
+                pixmap,
+                alpha_bounds,
                 pixel_y: crop.pixel_y,
             });
         }
@@ -1015,6 +1019,12 @@ impl PrimitiveText {
         let baseline_y = (self.y - crop.view_box.min_y) * scale;
 
         let mut pixmap = tiny_skia::Pixmap::new(pixel_width, crop.pixel_height)?;
+        let (mut left, mut top, mut right, mut bottom) = (
+            pixel_width as usize,
+            crop.pixel_height as usize,
+            0usize,
+            0usize,
+        );
         previous = None;
         for ch in content.chars() {
             let glyph_id = scaled_font.glyph_id(ch);
@@ -1035,7 +1045,8 @@ impl PrimitiveText {
                     {
                         return;
                     }
-                    let idx = py as usize * pixel_width as usize + px as usize;
+                    let (ux, uy) = (px as usize, py as usize);
+                    let idx = uy * pixel_width as usize + ux;
                     let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
                     if alpha <= pixmap.pixels()[idx].alpha() {
                         return;
@@ -1043,35 +1054,21 @@ impl PrimitiveText {
                     pixmap.pixels_mut()[idx] =
                         tiny_skia::PremultipliedColorU8::from_rgba(alpha, alpha, alpha, alpha)
                             .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+                    left = left.min(ux);
+                    top = top.min(uy);
+                    right = right.max(ux + 1);
+                    bottom = bottom.max(uy + 1);
                 });
             }
             cursor_x += scaled_font.h_advance(glyph_id);
             previous = Some(glyph_id);
         }
+        let alpha_bounds = (right > left && bottom > top).then_some((left, top, right, bottom));
 
-        if !text_svg_layer_cache_admission()
-            .lock()
-            .expect("text SVG layer cache admission poisoned")
-            .admit(cache_key)
-        {
-            return Some(DirectTextMask {
-                pixmap: Arc::new(pixmap),
-                pixel_y: crop.pixel_y,
-            });
-        }
-
-        let mut cache = text_svg_layer_cache()
-            .lock()
-            .expect("text SVG layer cache poisoned");
-        let pixmap = cache.insert_with_limits(
-            cache_key,
-            pixmap,
-            TEXT_SVG_LAYER_CACHE_MAX_ENTRIES,
-            TEXT_SVG_LAYER_CACHE_MAX_BYTES,
-            STATIC_SVG_LAYER_CACHE_MAX_ENTRY_BYTES,
-        );
+        let pixmap = insert_text_svg_cache(cache_key, pixmap, Some(alpha_bounds));
         Some(DirectTextMask {
             pixmap,
+            alpha_bounds,
             pixel_y: crop.pixel_y,
         })
     }
@@ -1127,8 +1124,11 @@ struct TextMaskCrop {
     pixel_height: u32,
 }
 
+type AlphaBounds = (usize, usize, usize, usize);
+
 struct DirectTextMask {
     pixmap: Arc<tiny_skia::Pixmap>,
+    alpha_bounds: Option<AlphaBounds>,
     pixel_y: i32,
 }
 
@@ -1425,6 +1425,7 @@ fn rounded_rect_path(rect: tiny_skia::Rect, rx: f32, ry: f32) -> Option<tiny_ski
 fn draw_tinted_text_mask_at(
     pixmap: &mut tiny_skia::Pixmap,
     mask: tiny_skia::PixmapRef<'_>,
+    alpha_bounds: Option<AlphaBounds>,
     dst_x: i32,
     dst_y: i32,
     color: (u8, u8, u8, f32),
@@ -1434,36 +1435,29 @@ fn draw_tinted_text_mask_at(
     if color_alpha <= 0.0 {
         return;
     }
-    let Some((left, top, right, bottom)) = text_mask_alpha_bounds(mask) else {
+    let Some((left, top, right, bottom)) = alpha_bounds else {
         return;
     };
     let color_alpha_u8 = (color_alpha * 255.0).round() as u32;
     let src_width = mask.width() as usize;
     let dst_width = pixmap.width() as usize;
     let dst_height = pixmap.height() as usize;
+    let y_start = top.max((-dst_y).max(0) as usize);
+    let y_end = bottom.min((dst_height as i32 - dst_y).max(0) as usize);
+    let x_start = left.max((-dst_x).max(0) as usize);
+    let x_end = right.min((dst_width as i32 - dst_x).max(0) as usize);
+    if y_start >= y_end || x_start >= x_end {
+        return;
+    }
     let dst_pixels = pixmap.pixels_mut();
     let src_pixels = mask.pixels();
-
-    for src_y in top..bottom {
-        let Some(target_y) = (dst_y + src_y as i32)
-            .try_into()
-            .ok()
-            .filter(|target_y: &usize| *target_y < dst_height)
-        else {
-            continue;
-        };
-        let src_row_start = src_y * src_width;
-        let dst_row_start = target_y * dst_width;
-        for src_x in left..right {
-            let Some(target_x) = (dst_x + src_x as i32)
-                .try_into()
-                .ok()
-                .filter(|target_x: &usize| *target_x < dst_width)
-            else {
-                continue;
-            };
-            let dst = &mut dst_pixels[dst_row_start + target_x];
-            let src = &src_pixels[src_row_start + src_x];
+    for src_y in y_start..y_end {
+        let target_y = (dst_y + src_y as i32) as usize;
+        let src_row = &src_pixels[src_y * src_width + x_start..src_y * src_width + x_end];
+        let dst_x0 = (dst_x + x_start as i32) as usize;
+        let dst_row = &mut dst_pixels
+            [target_y * dst_width + dst_x0..target_y * dst_width + dst_x0 + (x_end - x_start)];
+        for (dst, src) in dst_row.iter_mut().zip(src_row) {
             tint_text_mask_pixel(dst, src, color, color_alpha_u8);
         }
     }
@@ -1506,23 +1500,17 @@ fn tint_text_mask_pixel(
 fn text_mask_alpha_bounds(mask: tiny_skia::PixmapRef<'_>) -> Option<(usize, usize, usize, usize)> {
     let width = mask.width() as usize;
     let height = mask.height() as usize;
-    let mut left = width;
-    let mut top = height;
-    let mut right = 0usize;
-    let mut bottom = 0usize;
-
-    for (idx, pixel) in mask.pixels().iter().enumerate() {
-        if pixel.alpha() == 0 {
-            continue;
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0usize, 0usize);
+    for (y, row) in mask.pixels().chunks_exact(width).enumerate() {
+        for (x, pixel) in row.iter().enumerate() {
+            if pixel.alpha() != 0 {
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
         }
-        let x = idx % width;
-        let y = idx / width;
-        left = left.min(x);
-        top = top.min(y);
-        right = right.max(x + 1);
-        bottom = bottom.max(y + 1);
     }
-
     (right > left && bottom > top).then_some((left, top, right, bottom))
 }
 
@@ -2084,6 +2072,7 @@ const STATIC_SVG_LAYER_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
 struct StaticSvgLayerCacheEntry {
     pixmap: Arc<tiny_skia::Pixmap>,
+    alpha_bounds: Option<Option<AlphaBounds>>,
     byte_len: usize,
 }
 
@@ -2101,6 +2090,19 @@ impl StaticSvgLayerCache {
         Some(pixmap)
     }
 
+    fn get_with_alpha_bounds(
+        &mut self,
+        key: &StaticSvgLayerCacheKey,
+    ) -> Option<(Arc<tiny_skia::Pixmap>, Option<AlphaBounds>)> {
+        let entry = self.entries.get_mut(key)?;
+        let bounds = *entry
+            .alpha_bounds
+            .get_or_insert_with(|| text_mask_alpha_bounds(entry.pixmap.as_ref().as_ref()));
+        let pixmap = Arc::clone(&entry.pixmap);
+        self.promote(key);
+        Some((pixmap, bounds))
+    }
+
     fn insert(
         &mut self,
         key: StaticSvgLayerCacheKey,
@@ -2113,6 +2115,12 @@ impl StaticSvgLayerCache {
             STATIC_SVG_LAYER_CACHE_MAX_BYTES,
             STATIC_SVG_LAYER_CACHE_MAX_ENTRY_BYTES,
         )
+    }
+
+    fn set_alpha_bounds(&mut self, key: &StaticSvgLayerCacheKey, bounds: Option<AlphaBounds>) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.alpha_bounds = Some(bounds);
+        }
     }
 
     fn insert_with_limits(
@@ -2139,6 +2147,7 @@ impl StaticSvgLayerCache {
             key,
             StaticSvgLayerCacheEntry {
                 pixmap: Arc::clone(&pixmap),
+                alpha_bounds: None,
                 byte_len,
             },
         );
@@ -2409,6 +2418,34 @@ fn insert_admitted_bound_layer(
     )
 }
 
+fn insert_text_svg_cache(
+    key: StaticSvgLayerCacheKey,
+    pixmap: tiny_skia::Pixmap,
+    alpha_bounds: Option<Option<AlphaBounds>>,
+) -> Arc<tiny_skia::Pixmap> {
+    if !text_svg_layer_cache_admission()
+        .lock()
+        .expect("text SVG layer cache admission poisoned")
+        .admit(key)
+    {
+        return Arc::new(pixmap);
+    }
+    let mut cache = text_svg_layer_cache()
+        .lock()
+        .expect("text SVG layer cache poisoned");
+    let shared = cache.insert_with_limits(
+        key,
+        pixmap,
+        TEXT_SVG_LAYER_CACHE_MAX_ENTRIES,
+        TEXT_SVG_LAYER_CACHE_MAX_BYTES,
+        STATIC_SVG_LAYER_CACHE_MAX_ENTRY_BYTES,
+    );
+    if let Some(bounds) = alpha_bounds {
+        cache.set_alpha_bounds(&key, bounds);
+    }
+    shared
+}
+
 fn rasterize_cached_text_svg(
     svg_text: &str,
     pixel_width: u32,
@@ -2422,27 +2459,26 @@ fn rasterize_cached_text_svg(
     {
         return Some(cached);
     }
-
     let pixmap = rasterize_single_svg_layer(svg_text, pixel_width, pixel_height)?;
-    if !text_svg_layer_cache_admission()
-        .lock()
-        .expect("text SVG layer cache admission poisoned")
-        .admit(key)
-    {
-        return Some(Arc::new(pixmap));
-    }
+    Some(insert_text_svg_cache(key, pixmap, None))
+}
 
-    let mut cache = text_svg_layer_cache()
+fn rasterize_cached_text_svg_with_bounds(
+    svg_text: &str,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> Option<(Arc<tiny_skia::Pixmap>, Option<AlphaBounds>)> {
+    let key = static_svg_layer_cache_key(svg_text, pixel_width, pixel_height);
+    if let Some(cached) = text_svg_layer_cache()
         .lock()
-        .expect("text SVG layer cache poisoned");
-    let pixmap = cache.insert_with_limits(
-        key,
-        pixmap,
-        TEXT_SVG_LAYER_CACHE_MAX_ENTRIES,
-        TEXT_SVG_LAYER_CACHE_MAX_BYTES,
-        STATIC_SVG_LAYER_CACHE_MAX_ENTRY_BYTES,
-    );
-    Some(pixmap)
+        .expect("text SVG layer cache poisoned")
+        .get_with_alpha_bounds(&key)
+    {
+        return Some(cached);
+    }
+    let pixmap = rasterize_single_svg_layer(svg_text, pixel_width, pixel_height)?;
+    let bounds = text_mask_alpha_bounds(pixmap.as_ref());
+    Some((insert_text_svg_cache(key, pixmap, Some(bounds)), bounds))
 }
 
 fn composed_widget_cache_key(
@@ -2889,6 +2925,7 @@ pub fn rasterize_svg_layers(
 ) -> Option<tiny_skia::Pixmap> {
     let plan = WidgetRenderPlan::compile(svg_layers);
     rasterize_widget_render_plan(&plan, param_constraints, params, pixel_width, pixel_height)
+        .map(|pixmap| Arc::try_unwrap(pixmap).unwrap_or_else(|shared| (*shared).clone()))
 }
 
 fn rasterize_compact_countdown(
@@ -2897,32 +2934,26 @@ fn rasterize_compact_countdown(
     params: &HashMap<String, WidgetParameterValue>,
     width: u32,
     height: u32,
-) -> Option<(tiny_skia::Pixmap, bool)> {
+) -> Option<(Arc<tiny_skia::Pixmap>, bool)> {
     let [layer] = plan.layers.as_slice() else {
         return None;
     };
     let prepared =
         compact_countdown::prepare(&layer.svg_text, &layer.bindings, constraints, params)?;
-    let mut raster = None;
-    composite_layer(
-        &mut raster,
-        RasterizedSvgLayer::Shared(rasterize_cached_text_svg(&prepared.svg, width, height)?),
-    );
-    Some((raster?, prepared.clipped))
+    Some((
+        rasterize_cached_text_svg(&prepared.svg, width, height)?,
+        prepared.clipped,
+    ))
 }
 
-/// Rasterize a retained widget render plan.
-///
-/// Static layers use the static layer cache, bound layers use a digest of the
-/// source SVG plus resolved binding values, and primitive-compatible layers
-/// avoid reparsing XML on warm parameter changes.
+/// Rasterize a retained widget render plan, sharing cached composed pixmaps via `Arc`.
 pub fn rasterize_widget_render_plan(
     plan: &WidgetRenderPlan,
     param_constraints: &HashMap<String, (f32, f32)>,
     params: &HashMap<String, WidgetParameterValue>,
     pixel_width: u32,
     pixel_height: u32,
-) -> Option<tiny_skia::Pixmap> {
+) -> Option<Arc<tiny_skia::Pixmap>> {
     if plan.builtin_countdown_layout {
         return rasterize_compact_countdown(
             plan,
@@ -2944,7 +2975,7 @@ pub fn rasterize_widget_render_plan(
         .expect("composed widget cache poisoned")
         .get(&composed_key)
     {
-        return Some((*cached).clone());
+        return Some(cached);
     }
 
     let mut composed: Option<tiny_skia::Pixmap> = None;
@@ -3022,20 +3053,19 @@ pub fn rasterize_widget_render_plan(
             .expect("composed widget cache admission poisoned")
             .admit(composed_key)
         {
-            return Some(pixmap);
+            return Some(Arc::new(pixmap));
         }
 
         let mut cache = composed_widget_cache()
             .lock()
             .expect("composed widget cache poisoned");
-        let cached = cache.insert_with_limits(
+        return Some(cache.insert_with_limits(
             composed_key,
             pixmap,
             COMPOSED_WIDGET_CACHE_MAX_ENTRIES,
             COMPOSED_WIDGET_CACHE_MAX_BYTES,
             STATIC_SVG_LAYER_CACHE_MAX_ENTRY_BYTES,
-        );
-        return Some((*cached).clone());
+        ));
     }
 
     None
