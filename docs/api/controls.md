@@ -175,36 +175,25 @@ chosen monitor has no overlay. The panel stays on its display until closed
 and chooses again on reopening. The hidden-content pill and pairing system
 card use the primary.
 
-The full-width pane contains a search field, quick-action tiles, and section
-cards that scroll vertically. Its header line counts the agents connected or showing
-something and what they hold ("3 agents · 2 portals · 5 zones · 1 widget")
-and says "restart pending" while a saved setting waits for a
-restart (Restart now is in System, Alt+8). The panel takes keyboard focus on
-that display (if Windows refuses, the header says to click it). On close it
-returns focus to the prior app if the HUD still owns focus. Typing searches
-every row; Space continues the query after automatic
-result focus. Arrows and Tab navigate, Enter acts on the best match, and Space
-acts on an explicitly selected control. Esc clears the search, then closes.
-The search text edits like a value field (below): Ctrl+A and Shift+arrows or
-Shift+Home/End select, typing and Backspace replace the selection, Delete
-deletes forward, and Ctrl+C/X/V use the clipboard, also while typing onto an
-automatic result, which they leave unchanged. There, plain Left/Right still
-change the result and Home/End still jump; in the focused search field with
-text they move the caret. Paste converts line breaks and tabs to spaces;
-search text is capped at 256 UTF-8 bytes, and text left as only spaces clears.
-A failed search clipboard shortcut shows in the search field.
-A row whose value differs from
-its default (an override that matches the theme does not) shows Reset:
-clicking it, or Delete on the row (not while typing in a field or the
-search), puts the default back live and removes the key from the config
-file. Visibility, Appearance, Advanced tokens, Input, Diagnostics and the
-Agents answer-window row offer it; ports and widget boxes take a typed value.
-Safe mode pauses agents globally while dimming only the control panel's monitor;
-other monitors stay undimmed and click-through (any live preview from the panel
-updates there without dimming or taking focus), and pausing without an open
-panel dims and captures no monitor. Clicks outside the panel pass through to the
-desktop. Closing the panel always resumes agents. While paused, the pause tile
-and row turn caution-colored.
+The full-width pane has a search field, quick-action tiles, and vertically
+scrolling section cards. Its header counts active/showing agents and holdings
+("3 agents · 2 portals · 5 zones · 1 widget") and shows "restart pending" when
+a saved setting needs restart (Restart now is in System, Alt+8). The panel
+takes focus on its display (prompting to click if Windows refuses) and returns
+focus on close if the HUD still owns it. Typing searches every row (Space
+continues after automatic result focus); arrows/Tab navigate, Enter runs the
+best match, Space activates an explicit control, and Esc clears search then
+closes. Search edits like a value field (Ctrl+A, Shift+arrows/Home/End,
+Ctrl+C/X/V; paste flattens line breaks/tabs to spaces; capped at 256 UTF-8
+bytes; whitespace-only clears; clipboard failures show inline); on an automatic
+result, typing/clipboard keep the selection unchanged while plain Left/Right
+change the result and Home/End jump. Non-default rows show Reset (click or
+Delete outside text fields) to restore the default live and remove the config
+key across Visibility, Appearance, Advanced tokens, Input, Diagnostics and the
+Agents answer-window row. Safe mode pauses agents globally while dimming only
+the panel's display (other monitors stay undimmed and click-through; pausing
+without an open panel dims none). Clicks outside pass through, closing the
+panel resumes agents, and paused controls turn caution-colored.
 
 Value fields edit locally. Clicking a field or pressing Enter on a field result
 selects its current value; typing replaces the selection. Left/Right move by
@@ -396,21 +385,17 @@ runtime logs why. The widget body outside the handle and corner grip stays
 click-through and retains `tooltip_visible` hover; per-session dock rows
 (`dock:*`) have no individual handles and move with the `dock` zone. Agents
 still cannot move or resize widgets and receive no reposition events.
-Move handles for draggable tiles, portal frames and primary zones are hidden
-until the pointer enters the element or its handle. They draw a 32×4 dp rounded
-pill in the theme's `color.on_surface.variant` role at `opacity.drag.hover`;
-pressing or dragging uses `opacity.drag.active` and keeps the pill visible after
-the pointer leaves. A 12 dp hit row contains the small pill, separated from the
-card by `space.s` (8 dp); the continuous hover envelope includes that gap without
-capturing it. The row clamps to the display edges. Portal header bands
-keep their full input area and yield to header controls. Notification hover uses
-the painted stack, including gaps, rather than empty logical zone space; bodies
-remain click-through. Hover is local and repaints only on entry/exit, with no
-polling deadline or agent event. Active drag uses the semantic primary outline,
-`stroke.border.width` and `shape.l`. All sizes follow monitor scale × `ui.scale`.
-The pip resize target and its existing corner dot mark remain separate.
-Overlapping element bodies reveal the frontmost element's pill; this hover
-selection does not change existing grip capture precedence.
+Move handles for draggable tiles, portal frames and primary zones appear on
+hover as a 32×4 dp rounded pill (`color.on_surface.variant` at
+`opacity.drag.hover`, `opacity.drag.active` while pressed/dragged) in a 12 dp
+hit row `space.s` (8 dp) above the card, clamped to display edges (hover spans
+the gap without capturing it; portal header bands keep their area and yield to
+controls; notification hover uses the painted stack while bodies stay
+click-through). Hover repaints only on entry/exit (no polling or agent event);
+active drag draws the primary outline (`stroke.border.width`, `shape.l`), scaled
+by monitor scale × `ui.scale`. Overlapping bodies reveal the frontmost pill
+without changing grip capture precedence; the `pip` corner resize mark stays
+separate.
 Typing four numbers and Enter moves or resizes it at once (a box that does
 not fit on the display is refused); "Clears after" (Never, 5 s ... 1 h)
 caps each publication at that long after it was published, including what
@@ -496,19 +481,9 @@ semantic tokens of the active theme.
 
 ## Notification capture delivery
 
-This proposal still needs Windows owner acceptance.
-
-The UI-thread observer retains per-installation/per-press cancellation history
-until the corresponding application edge is delivered. Every delivered left
-edge consumes its receipt before control-panel routing, including panel-owned
-presses and releases that never reach the scene. This prevents a panel click
-from leaving history that disables the next notification action. Normal native Up and
-valid synthesized release activate once; cancelled or retired-window edges and
-late Up do not impersonate an action. Callback code borrows no scene/runtime
-owner and forwards native messages; local feedback cleanup uses the existing
-settle and lock-availability continuation, rendering only after actual mutation.
-No new idle poll or timer is introduced. Ambiguous completed/active receipts,
-mismatched history or bounded-admission failure disable notification actions
-until a clean runtime restart. Valid reentrant histories may trigger that
-availability limit; its frequency has not been measured. Unrelated pointer input
-continues, and this source model does not replace held-press/release owner proof.
+This proposal still needs Windows owner acceptance. The UI-thread observer
+retains per-installation/per-press cancellation receipts until matching
+application edges arrive, consuming every left edge before control-panel routing
+and pausing notification actions fail-closed on ambiguous/mismatched history or
+queue overflow. See [invariant 3](../invariants.md#3-the-runtime-owns-the-screen-the-human-override-always-wins)
+for the complete capture-receipt, recovery and deferral contract.
