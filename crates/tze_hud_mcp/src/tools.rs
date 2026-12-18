@@ -7,7 +7,9 @@
 //! namespace or token. Times are milliseconds. Failures are
 //! [`McpError::Tool`] with a stable code and a hint naming the next call.
 
-use crate::publish_wait::{PublishReply, WaitClaim};
+use crate::publish_wait::{
+    PortalWaitClaim, PortalWaitEntry, PortalWaitMap, PublishReply, WaitClaim,
+};
 use crate::{
     error::McpError,
     server::{InputNotifiers, PortalHandle},
@@ -15,7 +17,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex;
@@ -46,6 +48,8 @@ pub const MAX_DELAY_MS: u64 = 300_000;
 pub const MCP_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Longest `wait_ms` long-poll for `hud_input`.
 pub const MAX_WAIT_MS: u64 = 55_000;
+/// Longest `wait_ms` long-poll for a portal publish (10 s inside the adapter's 60 s deadline).
+pub const MAX_PORTAL_WAIT_MS: u64 = 50_000;
 
 /// Build a tool error: a stable code plus a hint for the model.
 pub fn tool_err(code: &'static str, hint: impl Into<String>) -> McpError {
@@ -96,6 +100,9 @@ pub struct McpState {
     /// re-attach publish after 404 re-init reports `reattached: true`.
     reclaimed_portals:
         std::sync::Mutex<std::collections::VecDeque<(String, Option<String>, String)>>,
+    /// Armed portal `wait_ms` reservations keyed by `(owner, portal_id)`.
+    portal_waits: PortalWaitMap,
+    next_portal_wait: AtomicU64,
 }
 
 impl McpState {
@@ -129,9 +136,63 @@ impl McpState {
         self.agents().get(owner).map_or(0, |s| s.delivered.len())
     }
 
-    /// Drop a released session's lease record and un-ACKed actions.
+    /// Drop a released session's lease record, un-ACKed actions, and portal waits.
     pub(crate) fn forget(&self, owner: &str) {
         self.agents().remove(owner);
+        self.portal_waits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(entry_owner, _), _| entry_owner != owner);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_arm_portal_wait(
+        &self,
+        owner: &str,
+        pid: &str,
+        incarnation: u64,
+        accepted_at_us: u64,
+        preexisting_ids: HashSet<String>,
+        portals: PortalHandle,
+        portal_wake: RenderWakeNotifier,
+        input_notifiers: InputNotifiers,
+    ) -> Option<PortalWaitClaim> {
+        let key = (owner.to_owned(), pid.to_owned());
+        let mut waits = self.portal_waits.lock().unwrap_or_else(|p| p.into_inner());
+        if waits.contains_key(&key) {
+            return None;
+        }
+        let token = self.next_portal_wait.fetch_add(1, Ordering::Relaxed) + 1;
+        let entry = PortalWaitEntry {
+            token,
+            incarnation,
+            accepted_at_us,
+            preexisting_ids,
+        };
+        waits.insert(key, entry.clone());
+        drop(waits);
+        Some(PortalWaitClaim {
+            waits: Arc::clone(&self.portal_waits),
+            owner: owner.to_owned(),
+            portal_id: pid.to_owned(),
+            entry,
+            portals,
+            portal_wake,
+            input_notifiers,
+        })
+    }
+
+    fn reserved_portal_input_ids(&self, hub: &PortalHub, owner: &str, now_us: u64) -> Vec<String> {
+        let waits = self.portal_waits.lock().unwrap_or_else(|p| p.into_inner());
+        waits
+            .iter()
+            .filter(|((entry_owner, _), _)| entry_owner == owner)
+            .filter_map(|((_, pid), entry)| {
+                entry
+                    .claimed_input(hub, owner, pid, now_us)
+                    .map(|input| input.id.clone())
+            })
+            .collect()
     }
 
     pub(crate) fn mark_portal_reclaimed(
@@ -594,9 +655,7 @@ pub(crate) async fn hud_publish<'a>(
             .await
             .map(PublishReply::plain),
         Surface::Dock(kind) => publish_dock(ctx, &kind, p).await.map(PublishReply::plain),
-        Surface::Portal(pid) => publish_portal(ctx, &pid, p, project)
-            .await
-            .map(PublishReply::plain),
+        Surface::Portal(pid) => publish_portal(ctx, &pid, p, project, started).await,
     }
 }
 
@@ -607,7 +666,7 @@ fn check_fields(surface: &Surface, p: &PublishParams, scoped: bool) -> McpResult
     let zone = matches!(surface, Surface::Zone(_));
     let portal = matches!(surface, Surface::Portal(_));
     let fields = [
-        ("wait_ms", !zone && p.wait_ms.is_some()),
+        ("wait_ms", !(zone || portal) && p.wait_ms.is_some()),
         ("content", !zone && !portal && p.content.is_some()),
         ("params", (zone || portal) && p.params.is_some()),
         ("delay_ms", portal && p.delay_ms.is_some()),
@@ -625,6 +684,9 @@ fn check_fields(surface: &Surface, p: &PublishParams, scoped: bool) -> McpResult
     };
     if let Some((field, _)) = fields.into_iter().find(|(_, set)| *set) {
         return Err(invalid(format!("{field} doesn't apply to {target}")));
+    }
+    if portal && p.wait_ms.is_some() && p.expects_reply != Some(true) {
+        return Err(invalid("wait_ms on a portal needs expects_reply:true"));
     }
     Ok(())
 }
@@ -1356,12 +1418,19 @@ pub(crate) fn project_name(value: &Value) -> Result<&str, &'static str> {
         .ok_or("tze-hud/project needs a nonblank name of at most 128 bytes without controls")
 }
 
-async fn publish_portal(
-    ctx: &ToolCtx<'_>,
+fn unreserved_portal_pending(hub: &PortalHub, state: &McpState, owner: &str, now_us: u64) -> usize {
+    let total: usize = hub.list(owner).iter().map(|p| p.pending_input).sum();
+    let reserved = state.reserved_portal_input_ids(hub, owner, now_us).len();
+    total.saturating_sub(reserved)
+}
+
+async fn publish_portal<'a>(
+    ctx: &ToolCtx<'a>,
     pid: &str,
     p: PublishParams,
     project: Option<&Value>,
-) -> McpResult<Value> {
+    started: tokio::time::Instant,
+) -> McpResult<PublishReply<'a>> {
     let project = match ctx.scope {
         Some(scope) => scope.project.as_deref(),
         None => project.map(project_name).transpose().map_err(invalid)?,
@@ -1393,7 +1462,13 @@ async fn publish_portal(
         .map(PortalStatus::parse)
         .transpose()
         .map_err(|_| invalid("portal status must be active or degraded; hud_clear detaches"))?;
-    let (was_live, outcome, portal_pending) = with_portals(ctx, |hub, now| {
+    let wait_ms = p
+        .wait_ms
+        .unwrap_or(0)
+        .min(MAX_WAIT_MS)
+        .min(MAX_PORTAL_WAIT_MS);
+    let deadline = started + std::time::Duration::from_millis(wait_ms);
+    let (was_live, outcome, portal_pending, claim) = with_portals(ctx, |hub, now| {
         if let Err(error) = check_not_safe_mode(ctx).and_then(|()| check_scope_live(ctx)) {
             return (Err(error), false);
         }
@@ -1433,31 +1508,130 @@ async fn publish_portal(
                 now,
             )
             .map(|outcome| {
-                let portal_pending: usize =
-                    hub.list(ctx.owner).iter().map(|p| p.pending_input).sum();
-                (was_live, outcome, portal_pending)
+                let claim = if wait_ms > 0 {
+                    let incarnation = hub.incarnation(&key).expect("live portal after publish");
+                    let preexisting_ids: HashSet<String> = hub
+                        .get(&key)
+                        .map(|portal| portal.inputs.iter().map(|i| i.id.clone()).collect())
+                        .unwrap_or_default();
+                    ctx.state.try_arm_portal_wait(
+                        ctx.owner,
+                        pid,
+                        incarnation,
+                        now,
+                        preexisting_ids,
+                        ctx.portals.expect("enabled portal handle").clone(),
+                        ctx.portal_wake.clone(),
+                        ctx.input_notifiers.clone(),
+                    )
+                } else {
+                    None
+                };
+                let portal_pending = unreserved_portal_pending(hub, ctx.state, ctx.owner, now);
+                (was_live, outcome, portal_pending, claim)
             })
             .map_err(|e| portal_err(e, &p.surface)),
             true,
         )
     })?;
-    let zone_pending = {
-        let scene = ctx.scene.lock().await;
-        scene.pending_action_count(ctx.owner) + ctx.state.delivered_count(ctx.owner)
-    };
-    let mut result = ok_with_expiry(p.ttl_ms.filter(|ms| *ms > 0));
     let scope_label = ctx.scope.and_then(crate::scopes::Scope::label);
     let reattached = outcome.reattached
         || (!was_live
             && ctx
                 .state
                 .take_portal_reclaimed(&ctx.agent.agent_id, scope_label.as_deref(), pid));
-    result["reattached"] = json!(reattached);
-    result["pending_input"] = json!(portal_pending + zone_pending);
-    if outcome.unread > 0 {
-        result["unread"] = json!(outcome.unread);
+    let build_reply = |pending_input: usize| {
+        let mut result = ok_with_expiry(p.ttl_ms.filter(|ms| *ms > 0));
+        result["reattached"] = json!(reattached);
+        result["pending_input"] = json!(pending_input);
+        if outcome.unread > 0 {
+            result["unread"] = json!(outcome.unread);
+        }
+        result
+    };
+    let Some(claim) = claim else {
+        let zone_pending = {
+            let scene = ctx.scene.lock().await;
+            scene.pending_action_count(ctx.owner) + ctx.state.delivered_count(ctx.owner)
+        };
+        return Ok(PublishReply::plain(build_reply(
+            portal_pending + zone_pending,
+        )));
+    };
+    let ns = ctx.owner.to_owned();
+    let released = || ctx.scope.is_some_and(crate::scopes::Scope::is_released);
+    let portals = ctx.portals.expect("enabled portal handle");
+    let ready = {
+        let _scene = lock_scene(ctx, deadline).await?;
+        if released() {
+            return Ok(PublishReply::plain(json!({"ok": true, "gone": "cleared"})));
+        }
+        ctx.input_notifiers.try_for_agent(&ns)?
+    };
+    let activity = InputPollLease::start(ctx, &ns, deadline).await?;
+    loop {
+        let mut notified = std::pin::pin!(ready.notified());
+        notified.as_mut().enable();
+        if released() {
+            return Ok(PublishReply::plain(json!({"ok": true, "gone": "cleared"})));
+        }
+        let matched = with_input_hub(portals, deadline, |hub| {
+            let now_us = portals.clock.now_us();
+            if let Some(input) = claim.claimed_input(hub, now_us) {
+                let id = input.id.clone();
+                let text = input.text.clone();
+                let portal_pending = unreserved_portal_pending(hub, ctx.state, &ns, now_us);
+                Ok(Some((id, text, portal_pending)))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        if let Some((input_id, text, portal_pending)) = matched {
+            let zone_pending = {
+                let scene = lock_scene(ctx, deadline).await?;
+                if released() {
+                    return Ok(PublishReply::plain(json!({"ok": true, "gone": "cleared"})));
+                }
+                scene.pending_action_count(&ns) + ctx.state.delivered_count(&ns)
+            };
+            let mut reply = build_reply(portal_pending + zone_pending);
+            reply["reply"] = json!(text);
+            return Ok(PublishReply::portal_answered(
+                reply, claim, input_id, activity,
+            ));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            drop(claim);
+            let portal_pending = with_input_hub(portals, deadline, |hub| {
+                Ok(unreserved_portal_pending(
+                    hub,
+                    ctx.state,
+                    &ns,
+                    portals.clock.now_us(),
+                ))
+            })
+            .await?;
+            let zone_pending = {
+                let scene = lock_scene(ctx, deadline).await?;
+                if released() {
+                    return Ok(PublishReply::plain(json!({"ok": true, "gone": "cleared"})));
+                }
+                scene.pending_action_count(&ns) + ctx.state.delivered_count(&ns)
+            };
+            return Ok(PublishReply::plain(build_reply(
+                portal_pending + zone_pending,
+            )));
+        }
+        {
+            #[cfg(any(test, feature = "test-harness"))]
+            let _waiting = ctx.input_wait_probe.map(crate::server::InputWaitGuard::arm);
+            tokio::select! {
+                _ = notified.as_mut() => {},
+                _ = tokio::time::sleep_until(deadline) => {},
+            }
+        }
     }
-    Ok(result)
 }
 
 /// A portal id belongs to the session that attached it until it detaches
@@ -1857,16 +2031,38 @@ pub(crate) async fn hud_input_with_meta(
         };
         if !dock_only && portals_enabled(ctx) {
             let portals = ctx.portals.expect("enabled portal handle");
+            let portal_max =
+                (max_items - items.len()).saturating_sub(usize::from(instruction.is_some()));
             let (batch, changed) = with_input_hub(portals, deadline, |hub| {
-                Ok(hub.poll_input_with_changes(
+                let now_us = portals.clock.now_us();
+                let mut poll_ack = std::mem::take(&mut ack);
+                let reserved = ctx.state.reserved_portal_input_ids(hub, &ns, now_us);
+                if reserved.is_empty() {
+                    return Ok(hub.poll_input_with_changes(
+                        &ns,
+                        &poll_ack,
+                        Some(portal_max),
+                        now_us,
+                    ));
+                }
+                poll_ack.retain(|id| !reserved.contains(id));
+                let (mut batch, changed) = hub.poll_input_with_changes(
                     &ns,
-                    &std::mem::take(&mut ack),
-                    Some(
-                        (max_items - items.len())
-                            .saturating_sub(usize::from(instruction.is_some())),
-                    ),
-                    portals.clock.now_us(),
-                ))
+                    &poll_ack,
+                    Some(portal_max.saturating_add(reserved.len())),
+                    now_us,
+                );
+                let before = batch.items.len();
+                batch.items.retain(|item| !reserved.contains(&item.id));
+                let filtered = before - batch.items.len();
+                let reserved_in_remaining = reserved.len() - filtered;
+                let extra = batch.items.len().saturating_sub(portal_max);
+                batch.items.truncate(portal_max);
+                batch.remaining = batch
+                    .remaining
+                    .saturating_sub(reserved_in_remaining)
+                    .saturating_add(extra);
+                Ok((batch, changed))
             })
             .await?;
             if changed {

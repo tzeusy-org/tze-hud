@@ -175,6 +175,24 @@ def main():
     )
     if labelled.get("action") != "Skip":
         raise RuntimeError(f"label-only choice did not return its label: {labelled}")
+    print("portal-ask-wait-start", flush=True)
+    portal_waited = tool(
+        "portal_ask_wait",
+        "1_ask_reply",
+        "hud_publish",
+        {
+            "surface": PORTAL,
+            "content": "Tests pass. Ship it?",
+            "status": "active",
+            "expects_reply": True,
+            "ttl_ms": 120000,
+            "wait_ms": 30000,
+        },
+    )
+    if portal_waited.get("reply") != "Canonical HUD-originated input.":
+        raise RuntimeError(
+            f"one-call portal ask did not return its reply: {portal_waited}"
+        )
     json.dump(
         {"transactions": transactions, "notification_action_limit_error": limit_error},
         sys.stdout,

@@ -44,7 +44,7 @@ One call per intent ([full guide](references/guide.md), budgets in `docs/api.md`
 ## Routing & Rules
 - Discover first; `dock:<type>` (no `key`) for standing progress/countdowns, never commandeer `widget:`. Status-bar pill accepted; default portal held; prefer finite cards & dock ([AGENTS.md](../../../AGENTS.md)).
 - Portals → [hud-projection](../hud-projection/SKILL.md); Windows/logs → [user-test](../user-test/SKILL.md); no tools → [connect](references/connection.md)/[CLI](references/guide.md#cli-fallback); unreachable → continue in chat.
-- Offer buttons only when this session will consume them. At most four actions (1 reply); answered `wait_ms` needs no ACK; timeout/`gone`/dismiss is not consent.
-- **Recurring question:** if you will ask the same reversible question again this task, add a last action Always <choice>. After that press, apply the choice without asking until the task ends, say so once in chat, and persist nothing. Never offer it for deletes, pushes, merges, publishes, sends, deploys, secrets, spend, or anything your instructions say to confirm each time.
+- Offer buttons only when this session will consume them. At most four actions (1 reply); answered `wait_ms` (cards, or portals with `expects_reply:true`, ≤50 s) needs no ACK; timeout/`gone`/dismiss is not consent.
+- **Recurring question:** if asking the same reversible question again this task, add a last action Always <choice>; once pressed, apply it without asking until task end, note once in chat, persist nothing. Never for deletes, pushes, merges, publishes, sends, deploys, secrets, spend, or confirmed-each-time actions.
 - ACK each `hud_input` id once; no keyless `hud_clear` on shared zones; finite `ttl_ms`, no heartbeats.
 - On `clipped`, shorten/link out; `displaced`, republish if needed. Follow `{code,hint}`: stop on `NOT_ALLOWED`; `SAFE_MODE_ACTIVE` stops mutating (polling still works).

@@ -842,3 +842,29 @@ decision = "hud-3n24e.32"
 target = "client_skills"
 python = 221
 markdown = 63
+
+# hud-66nb0.7 portal ask-and-wait (R7.1-R7.3): measured growth against origin/main 9c965d28.
+[[inflight_allowances]]
+feature = "hud-66nb0.7"
+approval = "hud-66nb0.7 design field, owner-signed 2026-11-21 (funnel-r4-7-portal-ask-spec = A, packet tze-hud-2026-11-21-funnel)"
+signed_at = "2026-11-21"
+decision = "hud-3n24e.32"
+target = "api"
+rust = 316
+rust_test = 523
+
+[[inflight_allowances]]
+feature = "hud-66nb0.7"
+approval = "hud-66nb0.7 design field, owner-signed 2026-11-21 (funnel-r4-7-portal-ask-spec = A, packet tze-hud-2026-11-21-funnel)"
+signed_at = "2026-11-21"
+decision = "hud-3n24e.32"
+target = "integration"
+rust_test = 64
+
+[[inflight_allowances]]
+feature = "hud-66nb0.7"
+approval = "hud-66nb0.7 design field, owner-signed 2026-11-21 (funnel-r4-7-portal-ask-spec = A, packet tze-hud-2026-11-21-funnel)"
+signed_at = "2026-11-21"
+decision = "hud-3n24e.32"
+target = "tools"
+rust = 32

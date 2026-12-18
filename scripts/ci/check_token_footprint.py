@@ -109,6 +109,7 @@ def _incompatibility_checks(measurement, baseline):
         ("notification_choice", 120),
         ("notification_choice_wait", 90),
         ("notification_choice_labels", 85),
+        ("portal_ask_wait", 90),
     ):
         if flow_name not in measured_flows:
             continue

@@ -39,8 +39,16 @@ def fake_rpc_factory(calls):
                 result = {"content": [{"type": "text", "text": json.dumps(text)}], "isError": True}
                 return None, json.dumps({"method": method, "params": params}), "{}", {"result": result}
             if params["name"] == "hud_publish" and "wait_ms" in params["arguments"]:
-                options = params["arguments"]["content"]["actions"]
-                text = {"ok": True, "action": options[2].get("callback_id", options[2]["label"])}
+                if params["arguments"].get("surface") == flow.PORTAL:
+                    text = {
+                        "ok": True,
+                        "reattached": False,
+                        "pending_input": 0,
+                        "reply": "Canonical HUD-originated input.",
+                    }
+                else:
+                    options = params["arguments"]["content"]["actions"]
+                    text = {"ok": True, "action": options[2].get("callback_id", options[2]["label"])}
             result = {"content": [{"type": "text", "text": json.dumps(text)}]}
         return None, json.dumps({"method": method, "params": params}), "{}", {"result": result}
 
@@ -91,19 +99,25 @@ class CanonicalFlowTests(unittest.TestCase):
                 ("notification_choice", "3_ack"),
                 ("notification_choice_wait", "1_ask_answer"),
                 ("notification_choice_labels", "1_ask_answer"),
+                ("portal_ask_wait", "1_ask_reply"),
             ],
         )
         # Synthetic framing fixture only; real token evidence comes from the
         # runtime-backed calibration, never this mocked response.
-        wait_marker, labels_marker, raw = output.getvalue().split("\n", 2)
+        wait_marker, labels_marker, portal_marker, raw = output.getvalue().split("\n", 3)
         self.assertEqual(wait_marker, "notification-choice-wait-start")
         self.assertEqual(labels_marker, "notification-choice-labels-start")
-        labelled = calls[-1][1]["arguments"]
+        self.assertEqual(portal_marker, "portal-ask-wait-start")
+        labelled = calls[-2][1]["arguments"]
         self.assertEqual(labelled["ttl_ms"], labelled["wait_ms"])
         self.assertTrue(all(set(a) == {"label"} for a in labelled["content"]["actions"]))
+        portal_ask = calls[-1][1]["arguments"]
+        self.assertEqual(portal_ask["surface"], flow.PORTAL)
+        self.assertTrue(portal_ask["expects_reply"])
+        self.assertEqual(portal_ask["wait_ms"], 30000)
         candidate = json.loads(raw)["notification_action_limit_error"]
         self.assertEqual(candidate["flow"], "notification_action_limit_error")
-        self.assertEqual(len(calls[-3][1]["arguments"]["content"]["actions"]), 5)
+        self.assertEqual(len(calls[-4][1]["arguments"]["content"]["actions"]), 5)
 
     def test_portal_ack_uses_the_polled_id(self):
         calls = []

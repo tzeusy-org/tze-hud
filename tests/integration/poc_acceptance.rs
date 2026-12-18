@@ -870,6 +870,70 @@ async fn poc_portal_attach_stream_reply_detach() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poc_portal_ask_and_wait_returns_reply_in_one_call() {
+    let mut poc = Poc::boot().await;
+    let args = json!({
+        "surface": PORTAL,
+        "content": "Tests pass. Ship it?",
+        "status": "active",
+        "expects_reply": true,
+        "ttl_ms": 120_000,
+        "wait_ms": 30_000,
+    });
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "hud_publish", "arguments": args},
+    })
+    .to_string();
+    let mut waiting = tokio::spawn(post(poc.hud.mcp_addr(), CLAUDE_PSK, request));
+    let deadline = Instant::now() + WAIT;
+    let mut typed = false;
+    let raw = loop {
+        poc.hud.tick();
+        if !typed && let Some((x, y)) = poc.hud.composer_center() {
+            poc.hud.click(x, y);
+            poc.hud.type_text("yes ship it");
+            poc.hud.tick();
+            poc.hud.press_named_key("Enter");
+            typed = true;
+        }
+        tokio::select! {
+            done = &mut waiting => break done.expect("one-call portal HTTP task"),
+            () = tokio::task::yield_now() => {},
+        }
+        assert!(
+            Instant::now() < deadline,
+            "one-call portal question did not finish"
+        );
+    };
+    assert!(typed, "response required an actual typed composer reply");
+    let response: Value = serde_json::from_str(&raw).unwrap();
+    assert_ne!(response["result"]["isError"], true, "{raw}");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    let answer: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        answer,
+        json!({
+            "ok": true,
+            "expires_in_ms": 120_000,
+            "reattached": false,
+            "pending_input": 0,
+            "reply": "yes ship it",
+        })
+    );
+    assert!(
+        tokens(&format!("hud_publish{args}{text}")) <= 90,
+        "portal ask-and-wait exceeded 90 model-visible tokens"
+    );
+    assert!(
+        input_items(&poc.call("hud_input", json!({})).await).is_empty(),
+        "reply consumed on encode without ACK"
+    );
+}
+
 /// R5.1: Hide blurs the composer so hidden input cannot reach it.
 /// Hiding and showing while paused must preserve the pause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

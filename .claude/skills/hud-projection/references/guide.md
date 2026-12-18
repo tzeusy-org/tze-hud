@@ -35,7 +35,7 @@ zones and widgets (`docs/api.md`):
 | Step | Call |
 |---|---|
 | Attach + publish | `hud_publish {"surface": "portal:my-session", "content": "Working on it", "status": "active"}` |
-| Publish more | `hud_publish {"surface": "portal:my-session", "content": "Tests pass. Ship it?", "expects_reply": true}` |
+| Ask + wait | `hud_publish {"surface": "portal:my-session", "content": "Tests pass. Ship it?", "expects_reply": true, "wait_ms": 30000}` → `{"ok":true,"reattached":false,"pending_input":0,"reply":"yes"}` |
 | Collect replies | `hud_input {"wait_ms": 30000}` → `{"items":[{"id":"i7","s":"portal:my-session","text":"yes"}],"remaining":0}` |
 | Ack + keep polling | `hud_input {"ack": ["i7"], "wait_ms": 30000}` |
 | Detach | `hud_clear {"surface": "portal:my-session"}` |
@@ -48,7 +48,11 @@ zones and widgets (`docs/api.md`):
   (progress lines).
 - `status` labels agent activity: `active` or `degraded`; it can be sent
   without content. Omit content and status for a bare attach; `hud_clear` detaches.
-- `expects_reply: true` arms the composer.
+- `expects_reply: true` arms the composer. Add `wait_ms` (capped at 50000 ms)
+  to wait for the first reply accepted at or after this call and return it in
+  `"reply"`, consumed without ACK. `pending_input > 0` on return means an older
+  reply waits in `hud_input`. If an older HUD refuses `wait_ms` on a portal,
+  drop `wait_ms` and poll `hud_input`.
 - `ttl_ms` on publish holds the portal in that same call, just like `hud_hold`
   (0 = until clear). `delay_ms` is not valid for portals.
 - Publish returns `reattached` (true after runtime reclaim) and `pending_input`
@@ -76,6 +80,11 @@ Errors are tool results with `isError: true` and `{"code", "hint"}`. Portal
 rejections use the same codes (`docs/api.md` lists them all).
 
 ## Waiting for a human reply
+
+For a quick question expected back within 50 s, pass `"expects_reply": true` and
+`"wait_ms": 30000` (capped at 50000 ms) on `hud_publish`: the reply returns in
+that same call as `"reply"` with no ACK needed. If `pending_input > 0` on return,
+an older reply is still waiting in `hud_input`.
 
 Each `hud_input` call from the model is a full model request: the payload is
 ~10-25 tokens, but the request re-reads the whole conversation. Polling every
