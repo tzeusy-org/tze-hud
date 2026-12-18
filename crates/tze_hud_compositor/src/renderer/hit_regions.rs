@@ -25,7 +25,11 @@ use super::token_colors::{
     resolve_scroll_indicator_tokens, resolve_tile_close_tokens, resolve_token_color,
     tile_close_button_bounds,
 };
-use crate::pipeline::{RectVertex, rect_vertices};
+use crate::pipeline::{RoundedRectBorder, RoundedRectDrawCmd};
+
+/// Interaction id for the right-click "Reset to default" context menu item in
+/// `SceneGraph::overlay.chrome_states`.
+pub const CONTEXT_MENU_RESET_INTERACTION_ID: &str = "context-menu:reset";
 
 impl Compositor {
     /// Populate drag-handle hit regions from a `collect_drag_handle_entries`
@@ -74,7 +78,7 @@ impl Compositor {
         scene: &mut SceneGraph,
         sw: f32,
         sh: f32,
-    ) -> (Vec<RectVertex>, Vec<crate::text::TextItem>) {
+    ) -> (Vec<RoundedRectDrawCmd>, Vec<crate::text::TextItem>) {
         let Some(menu) = scene.overlay.drag_handle_context_menu.as_ref() else {
             return (Vec::new(), Vec::new());
         };
@@ -95,7 +99,7 @@ impl Compositor {
             self.token_map
                 .get(key)
                 .and_then(|s| tze_hud_config::tokens::parse_numeric(s))
-                .filter(|n| *n > 0.0)
+                .filter(|n| *n >= 0.0)
                 .unwrap_or_else(|| canonical_number(key))
         };
         let font_px = token_num("type.body.m.size") * scale;
@@ -103,8 +107,13 @@ impl Compositor {
         let weight = (token_num("type.body.m.weight") as u16).clamp(100, 900);
         let padding = token_num("space.s") * scale;
         let min_h = token_num("space.xxl") * scale;
+        let radius = if self.degradation_policy.level >= DegradationLevel::Simplified {
+            0.0
+        } else {
+            token_num("shape.s") * scale
+        };
+        let border_w = token_num("stroke.border.width") * scale;
         let Some(tr) = self.text_rasterizer.as_mut() else {
-            // A plate without its label is not an actionable menu.
             scene
                 .overlay
                 .drag_handle_context_menu
@@ -135,8 +144,30 @@ impl Compositor {
                 .or_else(|| canonical_color(key))
                 .expect("canonical context menu color")
         };
-        let background = color("color.surface.container.highest");
+        let mut background = color("color.surface.container.highest");
         let foreground = color("color.on_surface");
+        let outline = color("color.outline");
+        let local = scene
+            .overlay
+            .chrome_states
+            .get(CONTEXT_MENU_RESET_INTERACTION_ID)
+            .copied()
+            .unwrap_or_default();
+        let state_alpha = if local.pressed {
+            token_num("state.pressed.opacity").clamp(0.0, 1.0)
+        } else if local.hovered {
+            token_num("state.hover.opacity").clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if state_alpha > 0.0 {
+            background = Rgba::new(
+                background.r + (foreground.r - background.r) * state_alpha,
+                background.g + (foreground.g - background.g) * state_alpha,
+                background.b + (foreground.b - background.b) * state_alpha,
+                background.a + (1.0 - background.a) * state_alpha,
+            );
+        }
         let policy = RenderingPolicy {
             font_size_px: Some(font_px),
             font_weight: Some(weight),
@@ -165,19 +196,20 @@ impl Compositor {
             .as_mut()
             .unwrap()
             .reset_button_rect = Some(rect);
-        (
-            rect_vertices(
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                sw,
-                sh,
-                self.gpu_color_raw(background.to_array()),
-            )
-            .to_vec(),
-            vec![text],
-        )
+        let cmd = RoundedRectDrawCmd {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            radius: radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0),
+            color: self.gpu_color(background),
+            border: (border_w > 0.0).then(|| RoundedRectBorder {
+                width: border_w,
+                color: self.gpu_color(outline),
+            }),
+            clip: None,
+        };
+        (vec![cmd], vec![text])
     }
 
     /// Recompute the zone interaction hit regions for the current frame:
@@ -777,6 +809,7 @@ fn prune_chrome_states(scene: &mut SceneGraph) {
                 .zone_hit_regions
                 .iter()
                 .any(|r| &r.interaction_id == k)
+            || (k == CONTEXT_MENU_RESET_INTERACTION_ID && overlay.drag_handle_context_menu.is_some())
             || (widgets_shown
                 && k.strip_prefix("dock-close:")
                     .is_some_and(|ns| overlay.dock_hovered_row.as_deref() == Some(ns)))

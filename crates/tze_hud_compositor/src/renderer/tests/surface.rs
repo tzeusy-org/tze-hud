@@ -200,7 +200,17 @@ async fn test_chrome_always_above_max_zorder_tile() {
                 ("space.s".into(), "12".into()),
                 ("space.xxl".into(), "48".into()),
             ]));
-            let (_, menu_txt) = compositor.collect_context_menu(&mut scene, 256.0, 256.0);
+            let (menu_cmds, menu_txt) = compositor.collect_context_menu(&mut scene, 256.0, 256.0);
+            assert_eq!(menu_cmds.len(), 1);
+            assert!(menu_cmds[0].radius > 0.0 && menu_cmds[0].border.is_some(), "SDF shape.s + outline border");
+            let idle_color = menu_cmds[0].color;
+            scene.overlay.chrome_states.insert(
+                crate::CONTEXT_MENU_RESET_INTERACTION_ID.into(),
+                tze_hud_scene::ChromeLocalState { hovered: true, pressed: false, focused: false },
+            );
+            let (hover_cmds, _) = compositor.collect_context_menu(&mut scene, 256.0, 256.0);
+            assert_ne!(hover_cmds[0].color, idle_color, "hover state layer shifts fill");
+            scene.overlay.chrome_states.remove(crate::CONTEXT_MENU_RESET_INTERACTION_ID);
             let raw_w = compositor
                 .text_rasterizer
                 .as_mut()

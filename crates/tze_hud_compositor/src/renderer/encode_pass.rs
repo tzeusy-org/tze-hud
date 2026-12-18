@@ -32,7 +32,7 @@ use super::draw_cmds::TexturedDrawCmd;
 use super::hit_regions::{notification_action_interaction_id, notification_dismiss_interaction_id};
 use super::notification_style::{NotificationStyle, dismiss_bounds};
 use super::token_colors::{
-    STATIC_IMAGE_PLACEHOLDER_COLOR, linear_to_srgb, srgb_to_linear, zone_opacity_ceiling,
+    linear_to_srgb, srgb_to_linear, static_image_placeholder_color, zone_opacity_ceiling,
 };
 
 #[inline]
@@ -714,7 +714,9 @@ impl super::Compositor {
         );
         let backdrop_rgba: Option<Rgba> = match content {
             ZoneContent::SolidColor(rgba) => Some(*rgba),
-            ZoneContent::StaticImage(_) => Some(STATIC_IMAGE_PLACEHOLDER_COLOR),
+            ZoneContent::StaticImage(_) => {
+                Some(static_image_placeholder_color(self.zone_tokens(zone_name)))
+            }
             ZoneContent::Notification(n) => policy.backdrop.map(|_| {
                 NotificationStyle::for_zone(zone_name, self.zone_tokens(zone_name), policy)
                     .tone(n.urgency)

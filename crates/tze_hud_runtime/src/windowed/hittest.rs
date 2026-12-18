@@ -520,6 +520,13 @@ impl WinitApp {
             };
         }
         let (x, y) = (self.state.cursor_x, self.state.cursor_y);
+        let context_menu_hovered = self
+            .state
+            .pipeline
+            .hit_test_snapshot
+            .load()
+            .context_menu
+            .is_some_and(|r| r.contains_point(x, y));
         CursorEntrySignature {
             capture: should_capture_pointer_event(
                 WindowMode::Overlay,
@@ -529,13 +536,7 @@ impl WinitApp {
             ) || self.cursor_over_focused_portal_affordance()
                 || self.panel_captures_cursor()
                 || self.system_card_captures_cursor()
-                || self
-                    .state
-                    .pipeline
-                    .hit_test_snapshot
-                    .load()
-                    .context_menu
-                    .is_some_and(|r| r.contains_point(x, y)),
+                || context_menu_hovered,
             grip: self.resize_grip_hover_target(),
             close_target: self.close_hover_target(),
             drag_handle: self.drag_handle_hover_target(),
@@ -546,6 +547,7 @@ impl WinitApp {
                 .filter(|tracker| tracker.region.contains(x, y))
                 .count() as u32,
             notification_reveal: self.notification_reveal_under_cursor(),
+            context_menu_hovered,
         }
     }
 
@@ -1504,34 +1506,40 @@ mod tests {
                 scene.overlay.drag_handle_context_menu = None;
                 scene.reset_zone_placement(zone_id);
                 if case == "removed" {
-                    scene
-                        .publish_to_zone(
-                            "notifications",
-                            ZoneContent::Notification(NotificationPayload {
-                                progress: None,
-                                text: "Move the stack".into(),
-                                title: "Placement".into(),
-                                icon: String::new(),
-                                urgency: 1,
-                                ttl_ms: None,
-                                actions: vec![NotificationAction {
-                                    copy: None,
-                                    reply: None,
-                                    label: "Open".into(),
-                                    callback_id: Some("open".into()),
-                                    url: None,
-                                    role: None,
-                                }],
-                            }),
-                            "zone-owner",
-                            None,
-                            None,
-                            None,
-                        )
-                        .unwrap();
+                    let action = NotificationAction { label: "Open".into(), callback_id: Some("open".into()), ..Default::default() };
+                    let payload = NotificationPayload { text: "Move the stack".into(), title: "Placement".into(), urgency: 1, actions: vec![action], ..Default::default() };
+                    scene.publish_to_zone("notifications", ZoneContent::Notification(payload), "zone-owner", None, None, None).unwrap();
                 }
             }
             app.tick_context_menu_auto_dismiss();
+        }
+        // Hover pauses the 3s auto-dismiss and updates chrome_states; Esc dismisses immediately.
+        let rect = Rect::new(20.0, 20.0, 120.0, 32.0);
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            scene.overlay.drag_handle_context_menu = Some(tze_hud_scene::DragHandleContextMenuState {
+                element_id: zone_id, anchor_x: 20.0, anchor_y: 20.0,
+                shown_at_ns: 0, reset_button_rect: Some(rect), viewport: None, px_scale: None,
+            });
+        }
+        app.state.context_menu_open = true;
+        app.state.cursor_x = 40.0;
+        app.state.cursor_y = 30.0;
+        app.tick_context_menu_auto_dismiss();
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let scene = shared.scene.try_lock().unwrap();
+            assert!(scene.overlay.drag_handle_context_menu.is_some(), "hovered menu stays open past 3s");
+            assert!(scene.overlay.chrome_states.get(tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID).is_some_and(|s| s.hovered));
+        }
+        app.dispatch_key_down_event(&tze_hud_input::RawKeyDownEvent {
+            key_code: "Escape".into(), key: "Escape".into(), modifiers: Default::default(), repeat: false, timestamp_mono_us: tze_hud_scene::MonoUs(0),
+        });
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let scene = shared.scene.try_lock().unwrap();
+            assert!(scene.overlay.drag_handle_context_menu.is_none(), "Esc dismisses open context menu");
         }
     }
 

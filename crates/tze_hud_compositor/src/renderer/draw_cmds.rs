@@ -489,6 +489,7 @@ pub(crate) struct StreamRevealState {
 }
 
 impl StreamRevealState {
+    #[cfg(test)]
     pub(crate) fn new(pub_key: PubKey, breakpoints: Vec<u64>) -> Self {
         Self::new_at(pub_key, breakpoints, std::time::Instant::now())
     }

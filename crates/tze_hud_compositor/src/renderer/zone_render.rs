@@ -26,7 +26,7 @@ use super::Compositor;
 use super::draw_cmds::TexturedDrawCmd;
 use super::notification_style::NotificationStyle;
 use super::token_colors::{
-    STATIC_IMAGE_PLACEHOLDER_COLOR, is_alert_banner_zone, sort_alert_banner_indices,
+    is_alert_banner_zone, sort_alert_banner_indices, static_image_placeholder_color,
     zone_opacity_ceiling,
 };
 use crate::pipeline::RectVertex;
@@ -212,8 +212,7 @@ impl Compositor {
                                     });
                                     None // skip the color quad
                                 } else {
-                                    // Placeholder warm-gray backdrop.
-                                    Some(STATIC_IMAGE_PLACEHOLDER_COLOR)
+                                    Some(static_image_placeholder_color(zone_tokens))
                                 }
                             }
                             ZoneContent::Notification(n) => {
@@ -363,8 +362,7 @@ impl Compositor {
                                 });
                                 None // skip the color quad
                             } else {
-                                // Placeholder warm-gray backdrop.
-                                Some(STATIC_IMAGE_PLACEHOLDER_COLOR)
+                                Some(static_image_placeholder_color(zone_tokens))
                             }
                         }
                         ZoneContent::StatusBar(_) => card.as_ref().map(|c| c.style.fill),

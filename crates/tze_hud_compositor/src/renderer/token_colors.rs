@@ -63,17 +63,13 @@ pub(crate) fn adaptive_reprime_interval_ms(total_content_bytes: usize) -> u64 {
     }
 }
 
-/// Warm-gray placeholder color rendered for `ZoneContent::StaticImage` zones.
-///
-/// Full GPU texture upload (wgpu sampler pipeline) is deferred to a follow-up
-/// iteration. This constant is intentionally shared between the Stack and
-/// non-Stack contention-policy branches so both render the same placeholder.
-pub(super) const STATIC_IMAGE_PLACEHOLDER_COLOR: Rgba = Rgba {
-    r: 0.3,
-    g: 0.3,
-    b: 0.3,
-    a: 1.0,
-};
+/// Themed placeholder color for uncached `ZoneContent::StaticImage` zones.
+pub(super) fn static_image_placeholder_color(tokens: &HashMap<String, String>) -> Rgba {
+    resolve_token_color(tokens, "color.surface.container")
+        .or_else(|| resolve_token_color(tokens, "color.tile.background.static_image"))
+        .or_else(|| canonical_color("color.surface.container"))
+        .unwrap_or(TILE_BG_STATIC_IMAGE)
+}
 
 // ─── Tile background token fallback colors ────────────────────────────────────
 

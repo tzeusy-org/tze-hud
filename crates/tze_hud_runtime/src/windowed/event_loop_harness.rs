@@ -179,6 +179,7 @@ impl WindowedRuntimeState {
             window_go_to: Default::default(),
             context_menu_press: None,
             context_menu_open: false,
+            context_menu_last_hovered_ns: 0,
             context_menu_dismiss_pending: false,
             notification_keydowns: Default::default(),
             answer_keyboard: Default::default(),

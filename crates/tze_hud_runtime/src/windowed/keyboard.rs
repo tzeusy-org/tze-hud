@@ -712,6 +712,29 @@ impl WinitApp {
             }
         }
 
+        // Esc dismisses an open drag-handle context menu before outer focus return.
+        if is_escape_key(&raw.key, &raw.key_code)
+            && !raw.modifiers.ctrl
+            && !raw.modifiers.alt
+            && !raw.modifiers.meta
+            && (self.state.context_menu_open
+                || self
+                    .state
+                    .pipeline
+                    .hit_test_snapshot
+                    .load()
+                    .context_menu
+                    .is_some())
+        {
+            self.state.context_menu_open = true;
+            self.cancel_context_menu();
+            self.tick_context_menu_auto_dismiss();
+            self.state
+                .consumed_command_keydowns
+                .insert(keyboard_key_identity(&raw.key_code, &raw.key));
+            return;
+        }
+
         match self.route_notification_key(raw, active_tab) {
             Ok(true) => return,
             Err(()) => {

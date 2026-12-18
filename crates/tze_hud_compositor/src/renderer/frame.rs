@@ -25,7 +25,7 @@ struct TargetView<'a> {
     drag_handle_vertices: Cow<'a, [RectVertex]>,
     drag_highlight_cmds: Cow<'a, [RoundedRectDrawCmd]>,
     focus_ring_vertices: Cow<'a, [RectVertex]>,
-    context_menu_vertices: Cow<'a, [RectVertex]>,
+    context_menu_cmds: Cow<'a, [RoundedRectDrawCmd]>,
     context_menu_text: Cow<'a, [TextItem]>,
     safe_mode_vertices: Cow<'a, [RectVertex]>,
     system_card_vertices: &'a [RectVertex],
@@ -201,8 +201,8 @@ pub struct WindowedFrameBuild {
     drag_highlight_cmds: Vec<RoundedRectDrawCmd>,
     /// Precomputed keyboard focus-ring chrome vertices.
     focus_ring_vertices: Vec<RectVertex>,
-    /// Precomputed drag-handle reset context-menu chrome vertices.
-    context_menu_vertices: Vec<RectVertex>,
+    /// Precomputed drag-handle reset context-menu SDF commands.
+    context_menu_cmds: Vec<RoundedRectDrawCmd>,
     context_menu_text: Vec<TextItem>,
     /// System card backdrop quads (empty unless a card is set), or the control
     /// panel scrim while the panel is open; the very last pass, above the
@@ -864,7 +864,7 @@ impl Compositor {
         self.append_composer_preedit_underline_vertices(scene, &mut focus_ring_vertices, sw, sh);
 
         // ── Chrome context menu ─────────────────────────────────
-        let (context_menu_vertices, context_menu_text) = self.collect_context_menu(scene, sw, sh);
+        let (context_menu_cmds, context_menu_text) = self.collect_context_menu(scene, sw, sh);
         let system_card_vertices = self.final_chrome_vertices(sw, sh, panel_on_primary);
         let (system_card_rounded_rects, notice_shapes) =
             self.final_chrome_rounded_rects(sw, sh, panel_on_primary);
@@ -897,7 +897,7 @@ impl Compositor {
             drag_handle_vertices,
             drag_highlight_cmds,
             focus_ring_vertices,
-            context_menu_vertices,
+            context_menu_cmds,
             context_menu_text,
             system_card_vertices,
             system_card_rounded_rects,
@@ -1156,8 +1156,8 @@ impl Compositor {
 
         // ── Chrome context menu ─────────────────────────────────
         // Render the drag-handle reset context menu on top of everything.
-        if !tv.context_menu_vertices.is_empty() {
-            self.encode_drag_handle_pass(&mut encoder, view, &tv.context_menu_vertices);
+        if !tv.context_menu_cmds.is_empty() {
+            self.encode_rounded_rect_pass(&mut encoder, view, &tv.context_menu_cmds, sw, sh);
         }
         if render_menu_text {
             self.encode_menu_text_pass(&mut encoder, view);
@@ -1256,7 +1256,7 @@ impl Compositor {
                 drag_handle_vertices: Cow::Borrowed(&build.drag_handle_vertices),
                 drag_highlight_cmds: Cow::Borrowed(&build.drag_highlight_cmds),
                 focus_ring_vertices: Cow::Borrowed(&build.focus_ring_vertices),
-                context_menu_vertices: Cow::Borrowed(&build.context_menu_vertices),
+                context_menu_cmds: Cow::Borrowed(&build.context_menu_cmds),
                 context_menu_text: Cow::Borrowed(&build.context_menu_text),
                 safe_mode_vertices: Cow::Borrowed(&[]),
                 system_card_vertices: &build.system_card_vertices,
@@ -1371,7 +1371,7 @@ impl Compositor {
             drag_handle_vertices: Cow::Owned(map(&build.drag_handle_vertices)),
             drag_highlight_cmds: Cow::Owned(shift_rr(&build.drag_highlight_cmds)),
             focus_ring_vertices: Cow::Owned(map(&build.focus_ring_vertices)),
-            context_menu_vertices: Cow::Owned(map(&build.context_menu_vertices)),
+            context_menu_cmds: Cow::Owned(shift_rr(&build.context_menu_cmds)),
             context_menu_text: Cow::Owned(shift_text(&build.context_menu_text)),
             safe_mode_vertices: Cow::Borrowed(&[]),
             system_card_vertices: if let Some(panel) = secondary_panel {
@@ -1455,7 +1455,6 @@ impl Compositor {
         for list in [
             tv.drag_handle_vertices.as_ref(),
             tv.focus_ring_vertices.as_ref(),
-            tv.context_menu_vertices.as_ref(),
             tv.safe_mode_vertices.as_ref(),
             tv.system_card_vertices,
         ] {
@@ -1540,6 +1539,7 @@ impl Compositor {
             tv.rr_post.as_ref(),
             tv.affordance_rects.as_ref(),
             tv.drag_highlight_cmds.as_ref(),
+            tv.context_menu_cmds.as_ref(),
             tv.system_card_rounded_rects.as_ref(),
         ] {
             hash_rr_list(&mut hasher, list);
@@ -1773,7 +1773,7 @@ impl Compositor {
             }
         };
 
-        let (context_menu_vertices, context_menu_text) = self.collect_context_menu(scene, sw, sh);
+        let (context_menu_cmds, context_menu_text) = self.collect_context_menu(scene, sw, sh);
         let render_menu_text = self.prepare_menu_text(&context_menu_text, surf_w, surf_h);
 
         let (widget_quads, dock_captions, dock_marks) =
@@ -1818,8 +1818,8 @@ impl Compositor {
         }
 
         // ── Chrome context menu ─────────────────────────────────
-        if !context_menu_vertices.is_empty() {
-            self.encode_drag_handle_pass(&mut encoder, &frame.view, &context_menu_vertices);
+        if !context_menu_cmds.is_empty() {
+            self.encode_rounded_rect_pass(&mut encoder, &frame.view, &context_menu_cmds, sw, sh);
         }
         if render_menu_text {
             self.encode_menu_text_pass(&mut encoder, &frame.view);

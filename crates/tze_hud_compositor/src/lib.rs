@@ -22,6 +22,7 @@ pub use display::{
 pub use markdown::{MarkdownCache, MarkdownTokens, ParsedMarkdown};
 
 pub use renderer::capture::{CaptureError, CapturedFrame};
+pub use renderer::hit_regions::CONTEXT_MENU_RESET_INTERACTION_ID;
 pub use renderer::{
     ComposerPreedit, ComposerVisualLayoutHandle, Compositor, CompositorAdapterInfo,
     CompositorDegradationPolicy, CompositorError, ControlPanelGeometry, ControlPanelModel,

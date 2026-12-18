@@ -328,6 +328,7 @@ pub(super) fn make_windowed_keyboard_test_app(
         window_go_to: Default::default(),
         context_menu_press: None,
         context_menu_open: false,
+        context_menu_last_hovered_ns: 0,
         context_menu_dismiss_pending: false,
         primary_drag_gesture: None,
         global_tokens: std::collections::HashMap::new(),

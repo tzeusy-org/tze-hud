@@ -1630,10 +1630,38 @@ async fn pip_grip_takes_the_corner_facing_the_centre_in_every_quadrant() {
     let mut scene = SceneGraph::new(sw, sh);
     let pip_id = publish_grip_test_zone(&mut scene, PIP_ZONE, 0.70, 0.70);
     let other = publish_grip_test_zone(&mut scene, "other-zone", 0.05, 0.70);
+    let _amb = publish_grip_test_zone(&mut scene, "ambient-background", 0.0, 0.0);
     populate_drag_handles(&compositor, &mut scene, sw, sh);
     let pip = Rect::new(0.70 * sw, 0.70 * sh, 0.25 * sw, 0.25 * sh);
     let regions = &scene.overlay.drag_handle_hit_regions;
-    assert_eq!(regions.len(), 3, "two move handles and one PiP resize grip");
+    assert_eq!(regions.len(), 3, "ambient-background excluded: two move handles and one PiP grip");
+    // PIP resize grip draws a contrasting scrim + 6 dots (7 quads = 42 vertices) and square drag highlight.
+    let handles = compositor.collect_drag_handle_entries(&scene, sw, sh);
+    let mut grip_verts = Vec::new();
+    compositor.append_drag_handle_vertices(&scene, &handles, &mut grip_verts, sw, sh);
+    assert_eq!(grip_verts.len(), 42, "1 corner scrim + 6 dots");
+    let mut active_scene = scene.clone();
+    active_scene.set_drag_active(pip_id);
+    let pip_hl = compositor.drag_highlight_cmds(&active_scene, &handles);
+    assert_eq!(pip_hl[0].radius, 0.0, "pip active-drag highlight is square");
+    // Uncached StaticImage uses themed color.surface.container, not hardcoded (0.3, 0.3, 0.3).
+    let ph = super::super::token_colors::static_image_placeholder_color(&compositor.token_map);
+    assert_ne!((ph.r, ph.g, ph.b), (0.3, 0.3, 0.3));
+    // Status-bar and alert-banner active-drag highlights match their rendered corner radii.
+    let mut radius_scene = SceneGraph::new(sw, sh);
+    radius_scene.zone_registry = ZoneRegistry::with_defaults();
+    let sb_id = radius_scene.zone_registry.zones["status-bar"].id;
+    let ab_id = radius_scene.zone_registry.zones["alert-banner"].id;
+    radius_scene.publish_to_zone("status-bar", ZoneContent::StatusBar(StatusBarPayload { entries: HashMap::from([("k".into(), "v".into())]) }), "t", None, None, None).unwrap();
+    radius_scene.publish_to_zone("alert-banner", ZoneContent::Notification(NotificationPayload { text: "Alert".into(), urgency: 2, ..Default::default() }), "t", None, None, None).unwrap();
+    let rh = compositor.collect_drag_handle_entries(&radius_scene, sw, sh);
+    radius_scene.set_drag_active(sb_id);
+    let sb_hl = compositor.drag_highlight_cmds(&radius_scene, &rh);
+    assert!((sb_hl[0].radius - sb_hl[0].height * 0.5).abs() < 0.1, "status-bar drag highlight is pill");
+    radius_scene.set_drag_active(ab_id);
+    let ab_hl = compositor.drag_highlight_cmds(&radius_scene, &rh);
+    let alert_r = super::super::notification_style::dp(&compositor.token_map, "shape.alert");
+    assert!((ab_hl[0].radius - alert_r).abs() < 0.1, "alert-banner drag highlight matches shape.alert");
     let grip = grip_region(&scene);
     assert_eq!(grip.element_id, pip_id);
     assert!(grip.interaction_id.starts_with(RESIZE_GRIP_PREFIX));

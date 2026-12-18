@@ -41,6 +41,7 @@ pub(super) struct CursorEntrySignature {
     /// Number of widget hover regions containing the cursor.
     pub(super) widget_regions: u32,
     pub(super) notification_reveal: Option<tze_hud_scene::graph::overlay::NotificationRevealTarget>,
+    pub(super) context_menu_hovered: bool,
 }
 
 /// Cursor-entry bookkeeping kept between event-loop turns.

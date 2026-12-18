@@ -694,6 +694,7 @@ impl WinitApp {
         if opened {
             self.state.context_menu_open = true;
             self.state.context_menu_dismiss_pending = false;
+            self.state.context_menu_last_hovered_ns = 0;
             if let Some(press) = self.state.context_menu_press.as_mut() {
                 press.armed = false;
             }
@@ -742,12 +743,26 @@ impl WinitApp {
                 .as_ref()
                 .and_then(|m| m.as_ref())
                 .filter(|_| !self.state.context_menu_dismiss_pending);
+            let armed = current
+                .is_some_and(|m| m.reset_button_rect.is_some_and(|r| r.contains_point(x, y)));
             self.state.context_menu_press = Some(ContextMenuPress {
                 menu: current.map(|m| (m.element_id, m.shown_at_ns)),
                 window,
-                armed: current
-                    .is_some_and(|m| m.reset_button_rect.is_some_and(|r| r.contains_point(x, y))),
+                armed,
             });
+            if armed {
+                self.state.context_menu_last_hovered_ns = nanoseconds_since_start();
+                if let Ok(shared) = self.state.shared_state.try_lock()
+                    && let Ok(mut scene) = shared.scene.try_lock()
+                {
+                    let id = tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID;
+                    scene.overlay.chrome_states.insert(
+                        id.to_owned(),
+                        tze_hud_scene::ChromeLocalState { hovered: true, pressed: true, focused: false },
+                    );
+                    scene.bump_geometry_epoch();
+                }
+            }
             if menu.is_none() {
                 self.cancel_context_menu();
             }
@@ -766,7 +781,6 @@ impl WinitApp {
                     && native_allowed
                     && press.window == window
                     && press.menu == Some((menu.element_id, menu.shown_at_ns))
-                    && nanoseconds_since_start().saturating_sub(menu.shown_at_ns) < 3_000_000_000
                     && menu
                         .reset_button_rect
                         .is_some_and(|r| r.contains_point(x, y))
@@ -775,6 +789,7 @@ impl WinitApp {
                     reset = Some(menu.element_id);
                 }
                 if scene.overlay.drag_handle_context_menu.take().is_some() {
+                    scene.overlay.chrome_states.remove(tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID);
                     scene.bump_geometry_epoch();
                 }
                 self.state.context_menu_dismiss_pending = false;
@@ -803,26 +818,48 @@ impl WinitApp {
         }
     }
 
-    /// Auto-dismiss the context menu after 3 seconds.
-    ///
-    /// Called each frame from `RedrawRequested`.  No-op when no menu is showing.
+    /// Auto-dismiss the context menu after 3 seconds of pointer inactivity
+    /// (paused while hovered or pressed) and sync hover/pressed chrome state.
     pub(super) fn tick_context_menu_auto_dismiss(&mut self) {
         let settled = {
             if let Ok(shared) = self.state.shared_state.try_lock()
                 && let Ok(mut scene) = shared.scene.try_lock()
             {
-                let expired = scene
+                let id = tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID;
+                let now_ns = nanoseconds_since_start();
+                let (expired, hovered, pressed) = scene
                     .overlay
                     .drag_handle_context_menu
                     .as_ref()
-                    .is_some_and(|m| {
-                        nanoseconds_since_start().saturating_sub(m.shown_at_ns) >= 3_000_000_000
-                            || !menu_target_live(&scene, m.element_id)
+                    .map_or((false, false, false), |m| {
+                        let hovered = !self.state.cursor_left_window
+                            && m.reset_button_rect
+                                .is_some_and(|r| r.contains_point(self.state.cursor_x, self.state.cursor_y));
+                        let pressed = self.state.context_menu_press.as_ref().is_some_and(|p| p.armed);
+                        if hovered || pressed {
+                            self.state.context_menu_last_hovered_ns = now_ns;
+                        }
+                        let anchor = m.shown_at_ns.max(self.state.context_menu_last_hovered_ns);
+                        let expired = (!hovered && !pressed && now_ns.saturating_sub(anchor) >= 3_000_000_000)
+                            || !menu_target_live(&scene, m.element_id);
+                        (expired, hovered, pressed && hovered)
                     });
                 if (expired || self.state.context_menu_dismiss_pending)
                     && scene.overlay.drag_handle_context_menu.take().is_some()
                 {
+                    scene.overlay.chrome_states.remove(id);
                     scene.bump_geometry_epoch();
+                } else if scene.overlay.drag_handle_context_menu.is_some() {
+                    let next = tze_hud_scene::ChromeLocalState { hovered, pressed, focused: false };
+                    let prev = scene.overlay.chrome_states.get(id).copied().unwrap_or_default();
+                    if next != prev {
+                        if next == tze_hud_scene::ChromeLocalState::default() {
+                            scene.overlay.chrome_states.remove(id);
+                        } else {
+                            scene.overlay.chrome_states.insert(id.to_owned(), next);
+                        }
+                        scene.bump_geometry_epoch();
+                    }
                 }
                 self.state.context_menu_open = scene.overlay.drag_handle_context_menu.is_some();
                 self.state.context_menu_dismiss_pending = false;
