@@ -249,40 +249,20 @@ The gRPC `Hold` and `Clear` behave the same on zones. An internal scene
   A line arrives as `{"id":…,"s":"dock:session","text":"use staging"}`.
   Before the first publication, `tze-hud/dock-only: true` in that metadata
   leaves other input alone. Ordinary polls cannot read roster instructions.
-- The opt-in [AskUserQuestion hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#askuserquestion-choice-cards-opt-in)
-  publishes through the paired adapter's sibling scope, where the adapter
-  consumes and ACKs the presses. It uses the reported answer window plus the
-  five-second press grace as its local wall-clock bound.
-- The opt-in [idle nudge hook](../.claude/skills/hud-projection/references/claude-code-hooks.md#one-tap-idle-nudges-opt-in)
-  publishes a ten-minute button card through the same sibling scope. The
-  adapter matches the idle notice to the completed main prompt and clears the
-  nudge on new main activity. A selected button wakes only its Claude session.
-- `wait_ms` defaults to 0 and caps at 55000. The caller's armed readiness wait
-  wakes on committed input and uses one absolute deadline with a final queue
-  check. It neither polls every 150 ms nor changes the stdio adapter's 60 s cap.
-  A finite active poll protects only its agent from idle degradation, including
-  first attachment; completion/cancellation releases ownership without a future
-  heartbeat. Explicit upstream loss, reclaim, holds and input TTL still apply.
-- Acquiring the scene or portal Hub waits within the same request deadline,
-  or 500 ms from the attempt when that is later, so a poll with no `wait_ms`
-  or an ACK outlasts a transient holder (a frame turn) instead of failing.
-  A contended Hub waits cooperatively without blocking the async executor;
-  ordinary empty input waits remain event-driven. If contention outlasts that
-  bound, the call can return `INTERNAL` with `input state busy; retry hud_input`.
-  Repeating the same ACK is safe:
-  acknowledgements are idempotent and unacknowledged input keeps its stable id.
-  The production `poc_demo` client retries only this exact typed input error,
-  with one 100 ms recovery deadline and 10 ms cooperative backoff. A retried
-  positive `wait_ms` may still wait until the original input deadline, with
-  a fixed 100 ms response allowance after it. Default-zero polls and ACK
-  arguments stay unchanged and recovery remains bounded by 100 ms. Every
-  actual attempt prints its request/error
-  or success token cost. Other tool, transport and protocol errors fail normally;
-  the canonical token calibration does not retry or omit an attempt.
-- An accepted local portal reply is echoed in the submitting scene-maintenance
-  turn, inside the ordinary 100 ms output pacing slot. Refused replies add no
-  accepted input or success echo; their truthful local feedback is also urgent.
-  Scene readiness is separate from physical display presentation.
+- The opt-in [AskUserQuestion](../.claude/skills/hud-projection/references/claude-code-hooks.md#askuserquestion-choice-cards-opt-in)
+  and [idle nudge](../.claude/skills/hud-projection/references/claude-code-hooks.md#one-tap-idle-nudges-opt-in)
+  hooks publish through the adapter's sibling scope, where the adapter consumes
+  and ACKs presses. `AskUserQuestion` bounds its local wait by the reported
+  answer window plus the 5 s press grace; idle nudges post a 10-minute card
+  matched to the completed prompt, clear on new main activity, and wake only
+  their Claude session.
+- `wait_ms` defaults to 0 (max 55000), waking event-driven on committed input
+  with one absolute deadline and final queue check (no 150 ms polling; stdio
+  adapter keeps its 60 s cap). An active finite poll defers idle degradation
+  for its agent only (including first attach) without extending liveness after
+  return or cancellation; upstream loss, reclaim, holds and input TTL still apply.
+- Scene/portal lock acquisition waits until the request deadline or 500 ms (whichever is later) so zero-wait polls and ACKs outlast a frame turn; contended waits yield cooperatively and return `INTERNAL` (`input state busy; retry hud_input`) on timeout. ACKs are idempotent and unacked items keep stable ids. `poc_demo` retries only that exact error within 100 ms (10 ms backoff), printing every attempt's token cost; canonical token calibration does not retry.
+- Accepted local portal replies echo in the submitting maintenance turn (within 100 ms pacing); refused replies add no input/echo and show urgent local feedback. Scene readiness is separate from physical display presentation.
 
 ### Errors
 
@@ -363,48 +343,30 @@ unscoped `hud_input` namespace. The same paired agent reads and acknowledges
 them through MCP without an `Mcp-Session-Id`. A scoped MCP session on that
 pairing owns only its own answers. Another agent owns a different namespace.
 
-Public `ClaimTile`, `MutationBatch`, `SceneSnapshot`, `Reclaimed`, placement
-and tile surfaces are removed. Their wire tags and names stay reserved.
-Only structured PSK credentials authenticate `SessionInit`. Legacy PSKs,
-local-socket credentials and protocol-version negotiation are removed.
-The handshake sends no scene content, foreign portal transcript or draft.
+Only structured PSK credentials authenticate `SessionInit`; the handshake sends
+no scene content, portal transcript or draft. Retired wire tags and names
+(public tiles, `MutationBatch`, `SceneSnapshot`, `Reclaimed`, reconnect/resume,
+resident input/reposition/frame-presented events, legacy credentials and version
+negotiation) stay reserved. A removed resume envelope as the first message
+returns `SessionError(INVALID_HANDSHAKE)`; a sequence-valid removed-only envelope
+on an active stream returns `INVALID_ARGUMENT`. Keyboard, pointer, focus, scroll
+and composer editing stay local to the runtime (no resident input, draft or
+frame-receipt feed).
 
-A transport termination, explicit close, or termination by the existing
-receive-timeout handling ends the resident session. The runtime clears that
-session's active and scheduled publications, aborts its pending uploads and
-returns its admission slot. A client reconnects with `SessionInit` to establish
-a fresh origin and republish its desired state. `SessionResumed` means leaving
-safe mode on a connected stream. The removed reconnect envelope and response
-and their token fields have reserved tags and names. A removed resume envelope
-as the first message receives `SessionError(INVALID_HANDSHAKE)`; a
-sequence-valid removed-only envelope on an active stream follows the existing
-`INVALID_ARGUMENT` request path. An old token field on a valid `SessionInit`
-is ignored by protobuf.
+Stream termination (EOF, explicit close, receive timeout or unpair) clears that
+origin's active and scheduled publications, aborts pending uploads and releases
+its admission slot. Reconnects open a fresh origin with `SessionInit` and
+republish state; `SessionResumed` signals leaving safe mode on a connected stream.
 
 A successful RGBA8, PNG or JPEG upload grants the current authenticated pairing
-use of that image through `StaticImageRef` in a zone allowing static images.
-A first grant requires the matching bytes, type and dimensions even when another
-namespace stored the same hash. PNG/JPEG dimensions may be omitted as zero;
-nonzero dimensions must match the decoded image. Digest-only reuse requires a
-current matching grant. Unknown, foreign or unusable image references return
-`INVALID_ARGUMENT` with the same resource hint on a non-ephemeral zone; an
-ephemeral zone keeps its fire-and-forget behavior. Rejected references add no
-active or scheduled content. Admission and due application both check the
-current pairing. Unpair or re-pair invalidates that pairing's grants; ordinary
-allow-list edits retain connected permissions and grants. A revoked stream
-cannot Clear, Hold or replace its fresh pairing's content. SVG and font uploads
-keep their existing behavior and do not grant resident static-image use.
-
-Resident input events, subscription confirmations, element reposition notices and
-frame-presented telemetry are removed. Their envelope and handshake tags and names
-stay reserved. Keyboard, pointer, focus, portal input/ACK and scroll remain local
-runtime behavior. The runtime retains its internal input-to-present measurements;
-it sends no resident frame receipt.
-
-Composer editing is local to native portals. Only accepted submissions enter the
-portal input queue returned by `hud_input`; resident sessions receive no draft
-snapshots, submit or cancel events. The retired resident event messages cannot
-activate the internal native composer flag.
+`StaticImageRef` use in static-image zones. First grants validate matching bytes,
+type and dimensions (PNG/JPEG may pass zero dimensions; nonzero must match);
+digest-only reuse requires a live grant. Unknown, foreign or unusable refs return
+`INVALID_ARGUMENT` on non-ephemeral zones without mutating state (ephemeral zones
+remain fire-and-forget). Admission and due application recheck the current
+pairing; unpair/re-pair revokes its grants and blocks Clear/Hold/replace from
+revoked streams, while allow-list edits keep active grants. SVG and font uploads
+keep their existing paths and never grant raster use.
 
 - **Every `RequestResult` carries `code` + `hint`.** Scene validation hints
   reach the agent rather than being flattened to `MUTATION_REJECTED`.
@@ -449,83 +411,46 @@ The budgets are enforced on model-visible tokens; the JSON-RPC envelope adds
 about 50 tokens per call that the model never sees. Both measures are
 baselined against regressions.
 
-The same artifact separately reports `client_layer.skill_bodies` (the complete
-`th-hud-publish` and `hud-projection` `SKILL.md` files, including frontmatter,
-counted with that pinned tokenizer) and `client_layer.model_turns` (one per
-executed `tools/call`; protocol `tools/list` is zero). Each skill file has a
-ceiling of 1,000 tokens (owner decision, 2026-11-09). A skill leads with a
-one-call formula table, then routing and safety rules; the detail is in its
-`references/`. A checked fixture
-([`skill_routing_intents.json`](../scripts/ci/skill_routing_intents.json))
-lists the intents each body must still route. These measures do not alter
-canonical MCP flow bytes, fingerprints or budgets. Skill and reference JSON examples are
-checked against production MCP argument types by
-[`skill_json_examples_use_production_arguments`](../crates/tze_hud_mcp/tests/skill_examples.rs);
-the [annotation convention](../.claude/skills/th-hud-publish/references/examples.md)
-distinguishes arguments from responses and partial configuration examples.
+The same artifact reports `client_layer.skill_bodies` (`th-hud-publish` and
+`hud-projection` `SKILL.md` files, each capped at 1,000 tokens; owner 2026-11-09)
+and `client_layer.model_turns` (one per `tools/call`; `tools/list` is zero).
+[`skill_routing_intents.json`](../scripts/ci/skill_routing_intents.json) checks
+required routing intents, and [`skill_json_examples_use_production_arguments`](../crates/tze_hud_mcp/tests/skill_examples.rs)
+validates skill JSON examples against production argument types using the
+[annotation convention](../.claude/skills/th-hud-publish/references/examples.md).
 
-| Measure | Before T5 (wire) | Wire | Model-visible | Budget (model-visible) |
-|---|---|---|---|---|
-| `tools/list` | 4,418 | 692 | 655 | ≤ 900 |
-| Discover (default scene) | ~430 (`list_zones`) | 194 | 126 | ≤ 150 |
-| Zone publish | ~197 | 90 | 39 | ≤ 80 |
-| Four-option notification ask + returned answer + ACK | — | 273 | 114 | ≤ 120 |
-| Four-option notification ask-and-wait (`notification_choice_wait`) | — | 129 | 77 | ≤ 90 |
-| Four label-only options ask-and-wait (`notification_choice_labels`) | — | 117 | 65 | ≤ 85 |
-| Widget publish | ~168 | 73 | 22 | ≤ 80 |
-| Portal: attach+publish+hold, poll, ack, clear | ~575 over 5 round trips | 343 over 4 | 137 over 4 | ≤ 250 |
-| Discover (unheld `production.toml`: 6 zones, 2 widget instances, 2 dock surfaces) | n/a | 320 | 244 | ≤ 250 |
-| Error | up to ~212 | 101 | 45 | ≤ 60 |
+| Measure | Wire | Model-visible | Budget (model-visible) |
+|---|---|---|---|
+| `tools/list` | 692 | 655 | ≤ 900 |
+| Discover (default scene) | 194 | 126 | ≤ 150 |
+| Zone publish | 90 | 39 | ≤ 80 |
+| Four-option notification ask + returned answer + ACK | 273 | 114 | ≤ 120 |
+| Four-option notification ask-and-wait (`notification_choice_wait`) | 129 | 77 | ≤ 90 |
+| Four label-only options ask-and-wait (`notification_choice_labels`) | 117 | 65 | ≤ 85 |
+| Widget publish | 73 | 22 | ≤ 80 |
+| Portal: attach+publish+hold, poll, ack, clear | 343 over 4 | 137 over 4 | ≤ 250 |
+| Discover (unheld `production.toml`: 6 zones, 2 widget instances, 2 dock surfaces) | 320 | 244 | ≤ 250 |
+| Error | 101 | 45 | ≤ 60 |
 
-All rows use canonical flow version 4 and `tiktoken-rs` 0.12.0
-(`o200k_base`); the canonical gate requires two byte-identical final-source
-measurements. The implementation PR records owner decisions on changes to
-flow bytes or ceilings. The owner-approved progress and copy baseline measures
-2,749 model-visible bytes and 635 tokens. The typed reply schema raises
-`tools/list` to the approved 2,806 model-visible bytes and 647 tokens
-(2,908 wire bytes and 684 wire tokens).
-Naming the dock surface in `tools/list` ("Zone/widget/dock from
-hud_surfaces", "Widget/dock: typed params") moves it to the approved 2,826
-model-visible bytes and 655 tokens (2,928 wire bytes and 692 wire tokens). The
-other canonical flows keep identical bytes. Adopting `[dock] accepts =
-["progress-bar", "countdown"]` in `production.toml` in place of `main-progress`
-and `main-countdown` moves fresh unheld production discovery from 882 to 872
-model-visible bytes and 245 to 244 tokens (wire 1,171 to 1,161 bytes and 321 to
-320 tokens), within the 250-token ceiling (pending owner acceptance at review).
+All rows use canonical flow v4 (`tiktoken-rs` 0.12.0, `o200k_base`) and require
+two byte-identical measurements; changing canonical bytes or ceilings needs
+owner approval (exact baselines live in `scripts/ci/token_footprint_baseline.json`).
 
-- `notification_choice` publishes Ship/Hold/Skip/Open, activates Skip through
-  `SceneGraph::activate_notification` (the shared pointer/keyboard producer),
-  polls the retained `hud_input` answer and acknowledges it; all three calls
-  count toward its 120-token ceiling.
-- `notification_choice_wait` asks the same question with `wait_ms:30000` and
-  `ttl_ms:0` and returns the accepted Skip in its only call, without polling
-  or ACK. `notification_choice_labels` uses label-only actions with
-  `ttl_ms:30000`, so the card leaves with the wait, and returns
-  `"action":"Skip"`; the calibration freezes the scene clock so the reply's
-  `expires_in_ms` is byte-stable.
-- The calibration also runs an over-limit notification publish
-  (`notification_action_limit_error`) and holds its `result_text` to the
-  60-token error ceiling.
+- `notification_choice` runs publish + `SceneGraph::activate_notification` +
+  `hud_input` + ACK (≤120 tokens). `notification_choice_wait` (`wait_ms:30000`,
+  `ttl_ms:0`) and `notification_choice_labels` (label-only, `ttl_ms:30000`,
+  frozen clock for byte-stable `expires_in_ms`) return the answer in one call.
+  `notification_action_limit_error` holds over-limit refusals to ≤60 tokens.
 - Default reply fields (`reattached`, `pending_input`, `remaining`) stay
-  byte-identical, and outcome receipts (`clipped`, `unread`, displaced items)
-  are omitted on every canonical flow. Only a reply that reports them grows:
-  `"unread":N`, or about one token per clipped field.
-- The fixture signals shared activation through a local readiness pipe outside
-  MCP; answers and ACKs still pass through the real MCP handler. Its ordering
-  does not promise success under external scene contention.
-
-The portal flow takes 4 round trips in the canonical fixture because the
-first poll has nothing to ack; in a steady loop each `hud_input` both acks
-the previous items and polls, so poll+ack is one round trip.
-
-`integration` `poc_acceptance` checks model-visible counts on the POC
-acceptance flows (`docs/scope.md`), run end to end against `production.toml`.
-Its fresh, unheld discovery budget is the production row above: <=250 tokens,
-retaining model-owned parameter names, bounds and actionable occupancy hints.
-The live-state POC fixture envelope is 285 tokens: the unheld baseline plus a
-40-token allowance for holdings and portal state. It is not a promise for
-arbitrary numbers of live portals; required state fields are never dropped to
-fit the unheld baseline.
+  byte-identical and outcome receipts (`clipped`, `unread`, displaced items)
+  are omitted on canonical flows. Activation uses a local readiness pipe outside
+  MCP (ordering does not promise success under external scene contention).
+- Portal takes 4 round trips in the fixture (first poll has nothing to ack);
+  steady-state `hud_input` combines poll and ack into one round trip.
+- `integration` `poc_acceptance` checks model-visible counts against
+  `production.toml`: ≤250 tokens fresh unheld discovery and 285 tokens live-state
+  fixture envelope (+40 for holdings/portal state; required fields are never
+  dropped to fit).
 
 ## Runtime ownership
 
