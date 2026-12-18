@@ -63,7 +63,9 @@ even if dispatch resumes late, while an event at/after deadline cannot acquire i
 post-admission scenes cannot extend the wait (bounded contention returns the input-state error and
 releases ownership for polling). Reserved input is consumed after reply encoding with no
 intervening await; cancel before encoding or deadline release returns it to stable-id
-`hud_input`/ACK. Other publications and portal input keep their ownership; delayed scheduling keeps
+`hud_input`/ACK. Other publications and portal input keep their ownership. An armed portal `wait_ms`
+reserves only the first reply to that portal accepted after the call, consumed after reply encoding
+on the same rule. Delayed scheduling keeps
 a private admission identity without wire/origin changes, and waiting wakes rendering before
 awaiting input without idle polling.
 

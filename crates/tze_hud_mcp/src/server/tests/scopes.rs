@@ -1672,6 +1672,123 @@ async fn portal_publish_pending_input_excludes_wait_ms_claims_until_released() {
             assert_eq!(p_pub(&s, &a, "portal:main").await["pending_input"], 0);
         }
     }
+    // Same guarantee for an armed portal wait: claimed reply stays excluded from pending_input
+    // on sibling publishes until cancelled, then appears immediately.
+    let portal_ask =
+        json!({"surface":"portal:main","content":"Ship?","expects_reply":true,"wait_ms":30000});
+    for cancel in [false, true] {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut ask = Box::pin(ok(&s, &a, "hud_publish", portal_ask.clone()));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        s.portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&PortalKey::new(ns.clone(), "main"), "yes".into(), 0)
+            .unwrap();
+        assert_eq!(p_pub(&s, &a, "portal:other").await["pending_input"], 0);
+        if cancel {
+            drop(ask);
+            assert_eq!(p_pub(&s, &a, "portal:other").await["pending_input"], 1);
+            let got = ok(&s, &a, "hud_input", json!({})).await;
+            assert_eq!(got["items"][0]["text"], "yes");
+            ack_all(&s, &a, &got).await;
+        } else {
+            let Poll::Ready(ans) = ask.as_mut().poll(&mut cx) else {
+                panic!("portal wait");
+            };
+            assert_eq!(ans["reply"], "yes");
+            assert_eq!(p_pub(&s, &a, "portal:other").await["pending_input"], 0);
+        }
+    }
+}
+
+/// Portal wait reservations are keyed by (agent, scope, portal) and scope release
+/// ends an armed portal wait at once with `gone: "cleared"`.
+#[tokio::test]
+async fn portal_publish_wait_is_scoped_and_ends_cleared_on_session_release() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let clock = TestClock::new(1_000);
+    let mut agents = AgentDirectory::unrestricted(psk());
+    agents.insert("foreign", hash_psk("f-key"), vec!["*".into()]);
+    let s = McpServer::new(scene(&clock)).with_config(McpConfig::with_agents(agents.shared()));
+    let (s, _) = hub_portal(s);
+    let a = session(&s, "a").await;
+    let b = session(&s, "b").await;
+    let foreign = CallerContext::with_bearer("f-key");
+    let a_ns = scope_of(&s, &a).namespace.clone();
+    let b_ns = scope_of(&s, &b).namespace.clone();
+
+    // Two scopes of the same agent and a foreign agent with the same portal id wait independently.
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wait_a = Box::pin(ok(
+        &s,
+        &a,
+        "hud_publish",
+        json!({"surface":"portal:shared","content":"A?","expects_reply":true,"wait_ms":30000}),
+    ));
+    let mut wait_b = Box::pin(ok(
+        &s,
+        &b,
+        "hud_publish",
+        json!({"surface":"portal:other","content":"B?","expects_reply":true,"wait_ms":30000}),
+    ));
+    let mut wait_f = Box::pin(ok(
+        &s,
+        &foreign,
+        "hud_publish",
+        json!({"surface":"portal:shared","content":"F?","expects_reply":true,"wait_ms":30000}),
+    ));
+    assert!(wait_a.as_mut().poll(&mut cx).is_pending());
+    assert!(wait_b.as_mut().poll(&mut cx).is_pending());
+    assert!(wait_f.as_mut().poll(&mut cx).is_pending());
+
+    let portals = s.portals.as_ref().unwrap();
+    portals
+        .submit_reply(&PortalKey::new("foreign", "shared"), "from-f".into(), 0)
+        .unwrap();
+    assert!(wait_a.as_mut().poll(&mut cx).is_pending());
+    assert!(wait_b.as_mut().poll(&mut cx).is_pending());
+    let Poll::Ready(ans_f) = wait_f.as_mut().poll(&mut cx) else {
+        panic!("foreign reply wakes only foreign wait");
+    };
+    assert_eq!(ans_f["reply"], "from-f");
+
+    portals
+        .submit_reply(&PortalKey::new(b_ns, "other"), "from-b".into(), 0)
+        .unwrap();
+    assert!(wait_a.as_mut().poll(&mut cx).is_pending());
+    let Poll::Ready(ans_b) = wait_b.as_mut().poll(&mut cx) else {
+        panic!("scope B reply wakes only scope B wait");
+    };
+    assert_eq!(ans_b["reply"], "from-b");
+    drop(wait_a);
+
+    // Scope release ends an armed portal wait at once with gone:"cleared".
+    let mut probe = s.input_notifiers.observe_input_wait(&a_ns);
+    let ask_req = json!({
+        "jsonrpc": "2.0",
+        "id": probe.request_id(),
+        "method": "tools/call",
+        "params": {
+            "name": "hud_publish",
+            "arguments": {"surface":"portal:shared","content":"End?","expects_reply":true,"wait_ms":30000}
+        }
+    })
+    .to_string();
+    let (raw, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(s.dispatch(&ask_req, &a), async {
+            assert!(probe.wait_until_waiting().await);
+            assert_eq!(s.end_session(&a).await, SessionEnd::Released);
+        })
+    })
+    .await
+    .expect("session release ends armed portal wait at once");
+    let resp: Value = serde_json::from_str(&raw).unwrap();
+    assert_ne!(resp["result"]["isError"], true, "{resp}");
+    let body: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body, json!({"ok": true, "gone": "cleared"}));
 }
 
 /// REQ-pending-input-008: scoped sessions, unscoped caller (same PSK), and foreign

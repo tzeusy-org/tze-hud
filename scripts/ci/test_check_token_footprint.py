@@ -339,6 +339,7 @@ class CandidatePacketTests(unittest.TestCase):
                 "zone_publish": 80,
                 "widget_publish": 80,
                 "portal": 250,
+                "portal_ask_wait": 90,
                 "error": 60,
                 "notification_choice": 120,
                 "notification_choice_wait": 90,
@@ -391,11 +392,11 @@ class CandidatePacketTests(unittest.TestCase):
                     })
                     self.assertEqual(
                         actual["session_flows"]["one_question_session"]["model_visible"]["tokens"],
-                        1000 + 655 + 244 + 77,
+                        1000 + 657 + 244 + 77,
                     )
                     self.assertEqual(
                         actual["session_flows"]["twenty_turn_portal_session"]["model_visible"]["tokens"],
-                        900 + 655 + 244 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
+                        900 + 657 + 244 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
                     )
 
             # A body at the ceiling passes (above); one token over fails, as
@@ -463,13 +464,13 @@ class CandidatePacketTests(unittest.TestCase):
         self.assertEqual(report["warnings"], [])
         self.assertEqual(
             report["session_flows"]["one_question_session"]["model_visible"],
-            {"bytes": 7425, "tokens": 1948},
+            {"bytes": 7429, "tokens": 1950},
         )
         self.assertEqual(
             report["session_flows"]["one_question_session"]["budget"], 2050
         )
         self.assertEqual(
-            report["session_flows"]["one_question_session"]["headroom_tokens"], 102
+            report["session_flows"]["one_question_session"]["headroom_tokens"], 100
         )
         self.assertEqual(
             report["session_flows"]["one_question_session"]["post_cheaper_ask_target"],
@@ -477,14 +478,14 @@ class CandidatePacketTests(unittest.TestCase):
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["model_visible"],
-            {"bytes": 11958, "tokens": 3186},
+            {"bytes": 11962, "tokens": 3188},
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["budget"], 3346
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["headroom_tokens"],
-            160,
+            158,
         )
 
         # Budget violation fails closed on either session flow.

@@ -30,9 +30,31 @@ never queue an additional displacement event: a trim during an armed wait
 returns `gone:"displaced"` and nothing reaches `hud_input`. If the wait ends while the card
 is still admitted, the reply has the ordinary shape with `expires_in_ms`
 recomputed at return; a later answer uses `hud_input` and ACK normally. Passing
-`wait_ms`, including 0, for a widget, portal, or action-less notification returns
-`INVALID_ARGUMENT` without publishing. Waiting counts as finite agent activity,
-with the same cancellation and idle semantics as a `hud_input` wait.
+`wait_ms`, including 0, for a widget, a portal without `expects_reply:true`, or
+an action-less notification returns `INVALID_ARGUMENT` without publishing
+(portals return hint `wait_ms on a portal needs expects_reply:true`). Waiting
+counts as finite agent activity, with the same cancellation and idle semantics
+as a `hud_input` wait.
+
+For a portal publish with `expects_reply:true`, `wait_ms` (default 0, capped at
+`min(wait_ms, 55000, 50000)` = 50000 ms, leaving a 10 s margin inside the stdio
+adapter's 60 s deadline) claims the first reply typed into that portal and
+accepted (`Input.at_us`) at or after the call was accepted. Pre-queued replies
+are not claimed and remain counted in `pending_input`. Reservations are keyed by
+`(agent, scope, portal)`. Only one wait per portal is armed: a second `wait_ms`
+publish to an already-armed portal returns at once with the ordinary reply.
+While armed, a concurrent `hud_input` excludes the claimed reply from `items`
+and `remaining` (other portals and card answers stay queued). When a reply
+arrives in time, the call returns the ordinary portal reply plus
+`"reply":"<text>"`, consumed once the reply is encoded and never delivered by
+`hud_input` (no ACK needed); a client cancel before encoding leaves the reply
+queued with its stable id. At the deadline, or if the owner closes the portal
+mid-wait, the call returns the ordinary reply with `pending_input` as of return
+(the next publish after a close still reports `reattached:true`, and later
+replies use `hud_input` with an ACK). Pausing agents before the call refuses
+with `SAFE_MODE_ACTIVE` without arming a wait; pausing during an armed wait
+keeps waiting. Releasing the session scope ends the armed portal wait at once
+with `gone:"cleared"`.
 
 - Zone: `content` is a string, or a typed object for structured zones
   (`notification` with optional `title`, `body`, integer `urgency` 0–3

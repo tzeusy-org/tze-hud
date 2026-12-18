@@ -3404,6 +3404,18 @@ async fn portal_refusals_name_the_field_and_its_limit() {
             "CONTENT_REJECTED",
             "portal publish is at most 16384 bytes; split it",
         ),
+        (
+            named(json!({"wait_ms": 1000})),
+            "main",
+            "INVALID_ARGUMENT",
+            "wait_ms on a portal needs expects_reply:true",
+        ),
+        (
+            named(json!({"expects_reply": false, "wait_ms": 0})),
+            "main",
+            "INVALID_ARGUMENT",
+            "wait_ms on a portal needs expects_reply:true",
+        ),
     ];
     for (args, id, code, hint) in cases {
         let (server, _) = server();
@@ -3417,6 +3429,400 @@ async fn portal_refusals_name_the_field_and_its_limit() {
                 .is_none(),
             "nothing attached: {args}"
         );
+    }
+}
+
+/// R7.1 S1–S4: reply in the call, deadline reply, pre-queued reply kept,
+/// 50 s portal wait cap, and active-poll liveness during the wait.
+#[tokio::test(start_paused = true)]
+async fn portal_publish_wait_returns_reply_or_deadline_and_caps_at_50s() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let make = || {
+        let (server, clock) = self::server();
+        let portals = PortalHandle::new(PortalHub::default(), Arc::new(clock.clone()));
+        let hub = Arc::clone(&portals.hub);
+        (server.with_portals(portals), clock, hub)
+    };
+    let advance = |clock: &TestClock, ms: u64| {
+        clock.advance(ms);
+        tokio::time::advance(std::time::Duration::from_millis(ms))
+    };
+    let key = PortalKey::new(psk_agent(), "s");
+
+    // S1: reply typed after 4 s returns in the same call and is consumed without ACK.
+    {
+        let (server, clock, _) = make();
+        let mut ask = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Ship it?","expects_reply":true,"wait_ms":20000}),
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        advance(&clock, 4_000).await;
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        server
+            .portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&key, "yes".into(), clock.now_us())
+            .unwrap();
+        let Poll::Ready(reply) = ask.as_mut().poll(&mut cx) else {
+            panic!("reply at 4 s completes portal wait");
+        };
+        assert_eq!(
+            reply,
+            json!({"ok":true,"reattached":false,"pending_input":0,"reply":"yes"})
+        );
+        assert_eq!(
+            call(&server, "hud_input", json!({})).await,
+            json!({"items":[],"remaining":0})
+        );
+    }
+
+    // S2: deadline returns ordinary reply; later reply arrives through hud_input + ACK.
+    {
+        let (server, clock, _) = make();
+        let mut ask = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Ship it?","expects_reply":true,"wait_ms":5000}),
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        advance(&clock, 4_999).await;
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        advance(&clock, 1).await;
+        let Poll::Ready(reply) = ask.as_mut().poll(&mut cx) else {
+            panic!("deadline ends portal wait");
+        };
+        assert_eq!(
+            reply,
+            json!({"ok":true,"reattached":false,"pending_input":0})
+        );
+        server
+            .portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&key, "later".into(), clock.now_us())
+            .unwrap();
+        let polled = call(&server, "hud_input", json!({})).await;
+        assert_eq!(polled["items"][0]["text"], "later");
+        let ack = call(
+            &server,
+            "hud_input",
+            json!({"ack":[polled["items"][0]["id"]]}),
+        )
+        .await;
+        assert_eq!(ack, json!({"items":[],"remaining":0}));
+    }
+
+    // S3: pre-queued reply (even at the same timestamp) is not claimed; pending_input counts it.
+    {
+        let (server, clock, _) = make();
+        call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Older","expects_reply":true}),
+        )
+        .await;
+        server
+            .portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&key, "stale".into(), clock.now_us())
+            .unwrap();
+        let mut ask = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"New?","expects_reply":true,"wait_ms":5000}),
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        advance(&clock, 5_000).await;
+        let Poll::Ready(deadline_reply) = ask.as_mut().poll(&mut cx) else {
+            panic!("pre-queued reply must not satisfy wait");
+        };
+        assert!(deadline_reply.get("reply").is_none());
+        assert_eq!(deadline_reply["pending_input"], 1);
+        // Same pre-queued reply stays counted when a fresh reply satisfies the next wait.
+        let mut ask2 = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Again?","expects_reply":true,"wait_ms":5000}),
+        ));
+        assert!(ask2.as_mut().poll(&mut cx).is_pending());
+        server
+            .portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&key, "fresh".into(), clock.now_us())
+            .unwrap();
+        let Poll::Ready(answered) = ask2.as_mut().poll(&mut cx) else {
+            panic!("fresh reply satisfies wait");
+        };
+        assert_eq!(answered["reply"], "fresh");
+        assert_eq!(answered["pending_input"], 1);
+        let polled = call(&server, "hud_input", json!({})).await;
+        assert_eq!(polled["items"].as_array().unwrap().len(), 1);
+        assert_eq!(polled["items"][0]["text"], "stale");
+    }
+
+    // S4: wait_ms > 50 s clamps to min(wait_ms, MAX_WAIT_MS, 50_000) and counts as agent activity.
+    {
+        let (server, clock, hub) = make();
+        let mut ask = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Long?","expects_reply":true,"wait_ms":300000}),
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        advance(&clock, 45_000).await;
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        hub.lock().unwrap().sweep(clock.now_us());
+        assert_eq!(
+            hub.lock().unwrap().get(&key).unwrap().status,
+            tze_hud_portal::hub::PortalStatus::Active,
+            "armed portal wait keeps the portal from degrading"
+        );
+        advance(&clock, 4_999).await;
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        advance(&clock, 1).await;
+        let Poll::Ready(reply) = ask.as_mut().poll(&mut cx) else {
+            panic!("portal wait caps at 50 s");
+        };
+        assert_eq!(
+            reply,
+            json!({"ok":true,"reattached":false,"pending_input":0})
+        );
+    }
+}
+
+/// R7.2 S1–S6: concurrent hud_input isolation, second wait immediate return,
+/// cancel before encoding, pause before/during wait, and mid-wait portal close.
+#[tokio::test(start_paused = true)]
+async fn portal_publish_wait_isolation_cancellation_pause_and_close() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let make = || {
+        let (server, clock) = self::server();
+        let portals = PortalHandle::new(PortalHub::default(), Arc::new(clock.clone()));
+        let hub = Arc::clone(&portals.hub);
+        (server.with_portals(portals), clock, hub)
+    };
+    let key = PortalKey::new(psk_agent(), "s");
+    let other_key = PortalKey::new(psk_agent(), "other");
+
+    // S1 + S2 + S3: concurrent hud_input never gets claimed reply; other portal & card go to
+    // hud_input; second wait on armed portal returns at once; cancel leaves reply with stable id.
+    for cancel in [false, true] {
+        let (server, clock, _) = make();
+        call(&server, "hud_publish", json!({"surface":"portal:other"})).await;
+        let mut ask = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Ship?","expects_reply":true,"wait_ms":20000}),
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+
+        // S2: a second wait on the same armed portal returns at once.
+        let second = call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Still?","expects_reply":true,"wait_ms":20000}),
+        )
+        .await;
+        assert!(second.get("reply").is_none());
+        assert_eq!(second["ok"], true);
+
+        let mut input = Box::pin(call(
+            &server,
+            "hud_input",
+            json!({"wait_ms":20000,"max_items":1}),
+        ));
+        assert!(input.as_mut().poll(&mut cx).is_pending());
+
+        // Claimed reply arrives on portal:s: concurrent hud_input stays pending.
+        server
+            .portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&key, "claimed".into(), clock.now_us())
+            .unwrap();
+        assert!(
+            input.as_mut().poll(&mut cx).is_pending(),
+            "concurrent hud_input never steals claimed reply"
+        );
+        // Another portal's reply and a card answer go to hud_input, with remaining excluding claimed.
+        server
+            .portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&other_key, "elsewhere".into(), clock.now_us())
+            .unwrap();
+        let Poll::Ready(other_reply) = input.as_mut().poll(&mut cx) else {
+            panic!("unrelated portal reply wakes hud_input");
+        };
+        assert_eq!(other_reply["items"].as_array().unwrap().len(), 1);
+        assert_eq!(other_reply["items"][0]["text"], "elsewhere");
+        assert_eq!(other_reply["remaining"], 0);
+        call(
+            &server,
+            "hud_input",
+            json!({"ack":[other_reply["items"][0]["id"]]}),
+        )
+        .await;
+
+        call(
+            &server,
+            "hud_publish",
+            json!({"surface":"zone:notification-area","content":{"title":"Other","actions":[{"label":"Go","callback_id":"go"}]},"ttl_ms":0}),
+        )
+        .await;
+        activate_card(&server, latest_card(&server).await, false).await;
+        let card = call(&server, "hud_input", json!({})).await;
+        assert_eq!(card["items"].as_array().unwrap().len(), 1);
+        assert_eq!(card["items"][0]["action"], "go");
+        assert_eq!(card["remaining"], 0);
+        call(
+            &server,
+            "hud_input",
+            json!({"ack":[card["items"][0]["id"]]}),
+        )
+        .await;
+
+        if cancel {
+            drop(ask);
+            let queued = call(&server, "hud_input", json!({})).await;
+            assert_eq!(queued["items"][0]["text"], "claimed");
+            assert_eq!(
+                call(&server, "hud_input", json!({})).await,
+                queued,
+                "cancel preserves stable id"
+            );
+        } else {
+            let Poll::Ready(answer) = ask.as_mut().poll(&mut cx) else {
+                panic!("claimed reply completes portal wait");
+            };
+            assert_eq!(answer["reply"], "claimed");
+            assert_eq!(
+                call(&server, "hud_input", json!({})).await,
+                json!({"items":[],"remaining":0})
+            );
+        }
+    }
+
+    // S3 (post-prepare, pre-encode): dropping PublishReply before encoded() keeps stable id.
+    {
+        let (server, clock, _) = make();
+        let identity = server.config.agents.load().resolve(&psk(), "").unwrap();
+        let tool_ctx = server.tool_context(&identity, None, None);
+        let mut ask = Box::pin(tools::hud_publish(
+            &tool_ctx,
+            json!({"surface":"portal:s","content":"Ship?","expects_reply":true,"wait_ms":20000}),
+            None,
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        server
+            .portals
+            .as_ref()
+            .unwrap()
+            .submit_reply(&key, "buffered".into(), clock.now_us())
+            .unwrap();
+        let Poll::Ready(Ok(prepared)) = ask.as_mut().poll(&mut cx) else {
+            panic!("prepared portal reply");
+        };
+        assert_eq!(prepared.value["reply"], "buffered");
+        // Still reserved while prepared reply is held unencoded.
+        assert_eq!(
+            call(&server, "hud_input", json!({})).await,
+            json!({"items":[],"remaining":0})
+        );
+        drop(prepared);
+        let queued = call(&server, "hud_input", json!({})).await;
+        assert_eq!(queued["items"][0]["text"], "buffered");
+        assert_eq!(call(&server, "hud_input", json!({})).await, queued);
+    }
+
+    // S4: pause before call refuses SAFE_MODE_ACTIVE with the paused hint and arms nothing.
+    {
+        let (server, _, hub) = make();
+        set_safe_mode(&server, true);
+        let err = call_err(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Ship?","expects_reply":true,"wait_ms":20000}),
+        )
+        .await;
+        assert_eq!(err, json!({"code":"SAFE_MODE_ACTIVE","hint":PAUSED_HINT}));
+        assert!(hub.lock().unwrap().get(&key).is_none());
+    }
+
+    // S5: pause during armed wait keeps waiting; returns a reply typed meanwhile (or deadline).
+    for reply_during_pause in [true, false] {
+        let (server, clock, _) = make();
+        let mut ask = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Ship?","expects_reply":true,"wait_ms":5000}),
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        set_safe_mode(&server, true);
+        clock.advance(2_000);
+        tokio::time::advance(std::time::Duration::from_millis(2_000)).await;
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        if reply_during_pause {
+            server
+                .portals
+                .as_ref()
+                .unwrap()
+                .submit_reply(&key, "while paused".into(), clock.now_us())
+                .unwrap();
+            let Poll::Ready(reply) = ask.as_mut().poll(&mut cx) else {
+                panic!("reply during pause completes wait");
+            };
+            assert_eq!(reply["reply"], "while paused");
+        } else {
+            clock.advance(3_000);
+            tokio::time::advance(std::time::Duration::from_millis(3_000)).await;
+            let Poll::Ready(reply) = ask.as_mut().poll(&mut cx) else {
+                panic!("deadline during pause ends wait");
+            };
+            assert!(reply.get("reply").is_none());
+            assert_eq!(reply["ok"], true);
+        }
+    }
+
+    // S6: portal closed mid-wait returns ordinary reply at deadline; next publish reattaches.
+    {
+        let (server, clock, hub) = make();
+        let mut ask = Box::pin(call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Ship?","expects_reply":true,"wait_ms":5000}),
+        ));
+        assert!(ask.as_mut().poll(&mut cx).is_pending());
+        hub.lock().unwrap().reclaim(&key);
+        clock.advance(5_000);
+        tokio::time::advance(std::time::Duration::from_millis(5_000)).await;
+        let Poll::Ready(reply) = ask.as_mut().poll(&mut cx) else {
+            panic!("closed portal wait finishes at deadline");
+        };
+        assert_eq!(
+            reply,
+            json!({"ok":true,"reattached":false,"pending_input":0})
+        );
+        let next = call(
+            &server,
+            "hud_publish",
+            json!({"surface":"portal:s","content":"Back"}),
+        )
+        .await;
+        assert_eq!(next["reattached"], true);
     }
 }
 

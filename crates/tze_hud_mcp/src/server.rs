@@ -308,6 +308,19 @@ impl InputNotifiers {
         }
     }
 
+    /// Wake current waiters without recreating a forgotten scope entry.
+    pub(crate) fn notify_if_present(&self, namespace: &str) {
+        let ready = self
+            .agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(namespace)
+            .cloned();
+        if let Some(ready) = ready {
+            ready.notify_waiters();
+        }
+    }
+
     /// Wait-path acquisition must not block the request's absolute deadline.
     /// Producers retain for_agent's admission/routing behavior above.
     pub(crate) fn try_for_agent(&self, namespace: &str) -> Result<Arc<Notify>, McpError> {

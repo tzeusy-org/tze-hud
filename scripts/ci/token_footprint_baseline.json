@@ -8,7 +8,7 @@
     "vocab_fingerprint": "sha256:446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
     "counting_policy": "each canonical JSON-RPC body independently; UTF-8 bytes; encode_with_special_tokens; operation and flow totals are integer sums; model_visible counts tool name + arguments + result text only"
   },
-  "fixture_fingerprint": "blake3:af69141d97706958756ec6b141c22f65943849dd5a625f693077177e5efd905b",
+  "fixture_fingerprint": "blake3:4252a8b46dfee2795e6bad43d1d88bd4773df6bfa5aac0dc24f295489b494f09",
   "flows": {
     "discover": {
       "flow_version": 4,
@@ -292,9 +292,41 @@
         "tokens": 137
       }
     },
+    "portal_ask_wait": {
+      "flow_version": 4,
+      "flow_fingerprint": "blake3:05fb9b092e64673af237cecc05d6e38667feb6b9f7b42adfb99a1753d8ed786d",
+      "operations": {
+        "1_ask_reply": {
+          "request": {
+            "bytes": 228,
+            "tokens": 66
+          },
+          "response": {
+            "bytes": 199,
+            "tokens": 58
+          },
+          "total": {
+            "bytes": 427,
+            "tokens": 124
+          },
+          "model_visible": {
+            "bytes": 260,
+            "tokens": 73
+          }
+        }
+      },
+      "total": {
+        "bytes": 427,
+        "tokens": 124
+      },
+      "model_visible": {
+        "bytes": 260,
+        "tokens": 73
+      }
+    },
     "tools_list": {
       "flow_version": 4,
-      "flow_fingerprint": "blake3:177de19af3f5cb5871416b7bd85d83a19e0662131f259035d0829c6b04852d7c",
+      "flow_fingerprint": "blake3:4ad2ebff2fbc17abbc220f28072c94eed9918f863194683ec9c7bb0fbcdcda1b",
       "operations": {
         "tools/list": {
           "request": {
@@ -302,26 +334,26 @@
             "tokens": 21
           },
           "response": {
-            "bytes": 2870,
-            "tokens": 671
+            "bytes": 2874,
+            "tokens": 673
           },
           "total": {
-            "bytes": 2928,
-            "tokens": 692
+            "bytes": 2932,
+            "tokens": 694
           },
           "model_visible": {
-            "bytes": 2826,
-            "tokens": 655
+            "bytes": 2830,
+            "tokens": 657
           }
         }
       },
       "total": {
-        "bytes": 2928,
-        "tokens": 692
+        "bytes": 2932,
+        "tokens": 694
       },
       "model_visible": {
-        "bytes": 2826,
-        "tokens": 655
+        "bytes": 2830,
+        "tokens": 657
       }
     },
     "widget_publish": {
@@ -421,6 +453,7 @@
       "zone_publish": 80,
       "widget_publish": 80,
       "portal": 250,
+      "portal_ask_wait": 90,
       "error": 60,
       "notification_choice": 120,
       "notification_choice_wait": 90,
@@ -433,8 +466,8 @@
   },
   "approval": {
     "status": "pending_owner_review",
-    "decision_reference": "hud-ljhku.10.2 R10.5 S1 and G6 (spec hud-ljhku.10, owner-signed 2026-11-10; funnel-10-dock-production-config = A): fresh production discovery with [dock] accepts = [\"progress-bar\", \"countdown\"] (model 882->872 bytes / 245->244 tokens; wire 1,171->1,161 bytes / 321->320 tokens) pending owner acceptance at PR review.",
-    "basis": "Canonical nine flow objects, tokenizer, fingerprints, versions, ceilings, action-limit error and reply defaults are unchanged from PR #1797. Source-bound poc_acceptance measurement against app/tze_hud_app/config/production.toml shows fresh unheld production discovery moving from 882 model-visible bytes / 245 tokens (1,171 wire bytes / 321 tokens) to 872 model-visible bytes / 244 tokens (1,161 wire bytes / 320 tokens) when [dock] accepts = [\"progress-bar\", \"countdown\"] replaces main-progress and main-countdown one-for-one (main-gauge and main-status kept), within the 250-token ceiling."
+    "decision_reference": "hud-66nb0.7 R7.3 S2 (owner-signed 2026-11-21, funnel-r4-7-portal-ask-spec = A, packet tze-hud-2026-11-21-funnel): accepts portal_ask_wait (260 model-visible bytes / 73 tokens, ceiling 90; 427 wire bytes / 124 tokens) and tools/list +4 bytes / +2 tokens (2,826->2,830 model-visible bytes / 655->657 tokens; 2,928->2,932 wire bytes / 692->694 tokens), alongside hud-ljhku.10.2 production discovery pending owner acceptance at PR review.",
+    "basis": "Two byte-identical measurements on the hud-66nb0.7 branch add portal_ask_wait (260 model-visible bytes / 73 tokens <= 90 ceiling, 1 call) and update tools/list wait_ms description (+4 bytes / +2 tokens). All eight other canonical flows, their fingerprints, action-limit error, tokenizer and existing ceilings are byte-identical."
   },
   "previous_approval": {
     "status": "owner_approved",
@@ -474,8 +507,8 @@
     "basis": "Whole-session model-visible o200k token sums composed from calibration skill_bodies, canonical flows, and production_discovery; canonical flow fingerprints and per-call budgets are unchanged.",
     "one_question_session": {
       "model_visible": {
-        "bytes": 7425,
-        "tokens": 1948
+        "bytes": 7429,
+        "tokens": 1950
       },
       "components": {
         "skill_body": "client_layer.skill_bodies.th-hud-publish",
@@ -484,12 +517,12 @@
         "ask_answer": "flows.notification_choice_wait.model_visible"
       },
       "post_cheaper_ask_target": 1750,
-      "notes": "Measured on production.toml discovery (972 + 655 + 244 + 77 = 1,948 model-visible tokens). Budget is measured + 5% rounded up to the nearest 10/50 (2,050). Target drops to 1,750 after hud-ywji8.10 drops mandatory discovery and uses label-only asks (972 + 655 + 65 = 1,692)."
+      "notes": "Measured on production.toml discovery (972 + 657 + 244 + 77 = 1,950 model-visible tokens). Budget is 2,050. Target drops to 1,750 after hud-ywji8.10 drops mandatory discovery and uses label-only asks (972 + 657 + 65 = 1,694)."
     },
     "twenty_turn_portal_session": {
       "model_visible": {
-        "bytes": 11958,
-        "tokens": 3186
+        "bytes": 11962,
+        "tokens": 3188
       },
       "components": {
         "skill_body": "client_layer.skill_bodies.hud-projection",
@@ -500,7 +533,7 @@
         "portal_reply_acks": "2 * flows.portal.operations.3_input_ack.model_visible",
         "portal_clear": "1 * flows.portal.operations.4_clear.model_visible"
       },
-      "notes": "Measured on production.toml discovery plus 20 portal turns (20 publishes, 2 owner replies polled and ACKed, 1 clear: 985 + 655 + 244 + 20*58 + 2*43 + 2*20 + 16 = 3,186 model-visible tokens). Budget is ceil(3,186 * 1.05) = 3,346."
+      "notes": "Measured on production.toml discovery plus 20 portal turns (20 publishes, 2 owner replies polled and ACKed, 1 clear: 985 + 657 + 244 + 20*58 + 2*43 + 2*20 + 16 = 3,188 model-visible tokens). Budget is 3,346."
     }
   }
 }

@@ -224,7 +224,8 @@ unknown PSK) is a JSON-RPC error.
 - The message isn't repeated. The hint names the next call.
 - A portal argument refusal names the field and its limit: `portal id is
   1..128 bytes`, `display_name is 1..128 bytes`, `portal key is 1..128
-  bytes; omit key to append` (`INVALID_ARGUMENT`), and `portal publish is at
+  bytes; omit key to append`, `wait_ms on a portal needs expects_reply:true`
+  (`INVALID_ARGUMENT`), and `portal publish is at
   most 16384 bytes; split it` (`CONTENT_REJECTED`). A scene refusal whose own
   text is internal, and can carry ids, returns one fixed hint per code
   instead, such as `request not accepted; call hud_surfaces and resend`.
@@ -396,7 +397,7 @@ distinguishes arguments from responses and partial configuration examples.
 
 | Measure | Before T5 (wire) | Wire | Model-visible | Budget (model-visible) |
 |---|---|---|---|---|
-| `tools/list` | 4,418 | 692 | 655 | ≤ 900 |
+| `tools/list` | 4,418 | 694 | 657 | ≤ 900 |
 | Discover (default scene) | ~430 (`list_zones`) | 194 | 126 | ≤ 150 |
 | Zone publish | ~197 | 90 | 39 | ≤ 80 |
 | Four-option notification ask + returned answer + ACK | — | 273 | 114 | ≤ 120 |
@@ -404,14 +405,17 @@ distinguishes arguments from responses and partial configuration examples.
 | Four label-only options ask-and-wait (`notification_choice_labels`) | — | 117 | 65 | ≤ 85 |
 | Widget publish | ~168 | 73 | 22 | ≤ 80 |
 | Portal: attach+publish+hold, poll, ack, clear | ~575 over 5 round trips | 343 over 4 | 137 over 4 | ≤ 250 |
+| Portal ask-and-wait (`portal_ask_wait`) | — | 124 | 73 | ≤ 90 |
 | Discover (unheld `production.toml`: 6 zones, 2 widget instances, 2 dock surfaces) | n/a | 320 | 244 | ≤ 250 |
 | Error | up to ~212 | 101 | 45 | ≤ 60 |
 
 All rows use canonical flow version 4 and `tiktoken-rs` 0.12.0 (`o200k_base`);
 the gate requires two byte-identical final-source measurements, and PRs record
-owner decisions on flow-byte or ceiling changes. Approved `tools/list` measures
-2,826 model-visible bytes / 655 tokens (2,928 wire bytes / 692 wire tokens);
-fresh unheld `production.toml` discovery (with `[dock] accepts = ["progress-bar",
+owner decisions on flow-byte or ceiling changes. `tools/list` measures 2,830
+model-visible bytes / 657 tokens (2,932 wire bytes / 694 wire tokens; +4 bytes /
++2 tokens for portal `wait_ms`, owner-signed 2026-11-21), and `portal_ask_wait`
+measures 260 model-visible bytes / 73 tokens (427 wire bytes / 124 wire tokens,
+ceiling 90, one call); fresh unheld `production.toml` discovery (with `[dock] accepts = ["progress-bar",
 "countdown"]`) measures 872 model-visible bytes / 244 tokens (1,161 wire bytes /
 320 wire tokens), within the 250-token ceiling.
 

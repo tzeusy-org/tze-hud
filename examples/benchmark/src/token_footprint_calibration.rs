@@ -233,6 +233,17 @@ mod calibration {
             *producer.phase.lock().expect("calibration phase") = PortalPhase::ChoiceAllowed;
             producer.changed.notify_one();
         }
+        let portal_marker = b"portal-ask-wait-start\n";
+        let mut actual = vec![0; portal_marker.len()];
+        child
+            .stdout
+            .as_mut()
+            .expect("piped driver stdout")
+            .read_exact(&mut actual)
+            .expect("read portal-ask-wait barrier");
+        assert_eq!(actual, portal_marker, "driver portal-ask-wait barrier");
+        *producer.phase.lock().expect("calibration phase") = PortalPhase::AwaitAskWait;
+        producer.changed.notify_one();
         let output = child
             .wait_with_output()
             .expect("wait for Python flow driver");
@@ -388,6 +399,13 @@ mod calibration {
                     "label-only choice exceeds its owner-set ceiling"
                 );
             }
+            if flow_name == "portal_ask_wait" {
+                assert_eq!(operations.len(), 1, "portal ask and reply share one call");
+                assert!(
+                    flow_model.tokens <= 90,
+                    "one-call portal ask exceeds its signed ceiling"
+                );
+            }
             flows.insert(
                 flow_name,
                 FlowMeasurement {
@@ -467,6 +485,8 @@ mod calibration {
         AwaitClear,
         ChoiceAllowed,
         ChoiceActivated,
+        AwaitAskWait,
+        Done,
     }
 
     // Fixture ordering only. Choice work still owns SharedState -> scene and
@@ -509,7 +529,9 @@ mod calibration {
                     let mut phase = phase.lock().expect("calibration phase");
                     if matches!(
                         *phase,
-                        PortalPhase::ChoiceAllowed | PortalPhase::ChoiceActivated
+                        PortalPhase::ChoiceAllowed
+                            | PortalPhase::ChoiceActivated
+                            | PortalPhase::Done
                     ) {
                         return;
                     }
@@ -528,6 +550,16 @@ mod calibration {
                         PortalPhase::AwaitClear if hub.get(&key).is_none() => {
                             *phase = PortalPhase::ChoiceAllowed;
                             (false, true)
+                        }
+                        PortalPhase::AwaitAskWait if hub.get(&key).is_some() => {
+                            hub.submit_reply(
+                                &key,
+                                "Canonical HUD-originated input.".into(),
+                                portals.clock.now_us(),
+                            )
+                            .expect("submit canonical portal reply");
+                            *phase = PortalPhase::Done;
+                            (true, false)
                         }
                         _ => (false, false),
                     }
