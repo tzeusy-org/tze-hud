@@ -1,26 +1,4 @@
-//! The notification card's resolved Tonal Glass style.
-//!
-//! Every size, colour and opacity a `notification-area` card draws with comes
-//! from here, read from design tokens: the card's own roles
-//! (`color.notification.*`, `color.on_notification.*`, with titles in
-//! `color.on_surface`,
-//! `opacity.notification`, `shape.notification`, `space.notification`,
-//! `type.notification.{title,body}.*`; Tonal Glass gives them its generic
-//! surface, outline, text, corner, padding and type values, Classic its legacy
-//! card look) and generic roles for the controls: `space.xxl` actions in
-//! `shape.s` with `state.*` overlays. Urgency 2 and 3 fill with the caution
-//! and error container roles. Backdrop, SDF border, icon,
-//! text bands, dismiss and action geometry all read this one view, so drawing
-//! and hit testing cannot drift. The only literals are the canonical defaults
-//! in `tze_hud_config`, used when a token is absent.
-//!
-//! Alert banners (`alert-banner`) are the same card drawn
-//! from their own roles (`color.alert.*`, `color.on_alert.*`,
-//! `opacity.alert`, `space.alert.*`, `type.alert.*`, corners from
-//! `shape.alert` via the policy) and add an outer inset
-//! (`space.alert.margin`) and a severity mark: a ring with an `i` or `!`
-//! glyph tinted `color.severity.*` (a transparent tint draws none). A lone
-//! message line takes the title role in a banner, the body role in a card.
+//! Resolved notification-card and alert-banner styles from design tokens.
 
 use std::collections::HashMap;
 
@@ -394,6 +372,12 @@ impl NotificationStyle {
             let title = color(tokens, roles.titles[i]);
             let opaque = Rgba { a: 1.0, ..fill };
             fill.a *= opacity;
+            let (hold_fill, held_label) = if contrast(error_container, opaque) >= MIN_SWEEP_CONTRAST
+            {
+                (error_container, on_error_container)
+            } else {
+                (on_error_container, error_container)
+            };
             NotificationTone {
                 fill,
                 outline: color(tokens, roles.outlines[i]),
@@ -401,18 +385,8 @@ impl NotificationStyle {
                 destructive: Some(error)
                     .filter(|e| i <= 1 && contrast(*e, opaque) >= MIN_TEXT_CONTRAST)
                     .unwrap_or(title),
-                // The same role pair either way round, so the held label
-                // keeps the pair's text contrast.
-                hold_fill: if contrast(error_container, opaque) >= MIN_SWEEP_CONTRAST {
-                    error_container
-                } else {
-                    on_error_container
-                },
-                held_label: if contrast(error_container, opaque) >= MIN_SWEEP_CONTRAST {
-                    on_error_container
-                } else {
-                    error_container
-                },
+                hold_fill,
+                held_label,
                 body: color(tokens, roles.bodies[i]),
                 mark: roles
                     .marks
@@ -614,7 +588,13 @@ impl NotificationStyle {
         {
             tone.destructive
         } else if payload.urgency <= 1
-            && contrast(self.primary, Rgba { a: 1.0, ..tone.fill }) >= MIN_TEXT_CONTRAST
+            && contrast(
+                self.primary,
+                Rgba {
+                    a: 1.0,
+                    ..tone.fill
+                },
+            ) >= MIN_TEXT_CONTRAST
         {
             self.primary
         } else {
@@ -623,7 +603,11 @@ impl NotificationStyle {
     }
 
     pub(super) fn error_text_on(&self, bg: Rgba, fallback: Rgba) -> Rgba {
-        best_contrast(bg, MIN_TEXT_CONTRAST, &[self.error, fallback, self.on_surface])
+        best_contrast(
+            bg,
+            MIN_TEXT_CONTRAST,
+            &[self.error, fallback, self.on_surface],
+        )
     }
 
     pub(super) fn action_error_color(&self, payload: &NotificationPayload, index: usize) -> Rgba {
@@ -646,7 +630,11 @@ impl NotificationStyle {
 
     /// Contrast-guarded focus ring colour (>=3:1 against `bg`).
     pub(super) fn focus_color_on(&self, bg: Rgba, tone: NotificationTone) -> Rgba {
-        best_contrast(bg, MIN_SWEEP_CONTRAST, &[self.focus, tone.title, self.on_surface])
+        best_contrast(
+            bg,
+            MIN_SWEEP_CONTRAST,
+            &[self.focus, tone.title, self.on_surface],
+        )
     }
 }
 
@@ -673,22 +661,46 @@ pub(super) fn go_to_control(
     fonts: &mut glyphon::FontSystem,
 ) -> Option<(Rect, Option<tze_hud_scene::graph::overlay::GoToCue>)> {
     style.caption(record.caption.as_deref())?;
-    if scene.overlay.notification_choices.contains_key(&record.publication_id) {
+    if scene
+        .overlay
+        .notification_choices
+        .contains_key(&record.publication_id)
+    {
         return None;
     }
-    let state = scene.overlay.notification_go_to.get(&record.publication_id)?;
+    let state = scene
+        .overlay
+        .notification_go_to
+        .get(&record.publication_id)?;
     if !state.available {
         return None;
     }
     let row_width = (card.width - 2.0 * style.padding_h).max(1.0);
     let label = go_to_label(state.cue);
-    let shaped = crate::text::single_line_width(fonts, &label, style.body.size, font, style.body.weight).ceil();
+    let shaped =
+        crate::text::single_line_width(fonts, &label, style.body.size, font, style.body.weight)
+            .ceil();
     let pad = style.action_gap;
-    let width = (shaped + 2.0 * pad).max(style.min_hit_target).min(row_width);
-    let height = style.body.line_height.max(style.min_hit_target).min(card.height).max(1.0);
+    let width = (shaped + 2.0 * pad)
+        .max(style.min_hit_target)
+        .min(row_width);
+    let height = style
+        .body
+        .line_height
+        .max(style.min_hit_target)
+        .min(card.height)
+        .max(1.0);
     let cy = card.y + style.padding_v + style.body.line_height * 0.5;
     let y = (cy - height * 0.5).clamp(card.y, (card.y + card.height - height).max(card.y));
-    Some((Rect::new(card.x + card.width - style.padding_h - width, y, width, height), state.cue))
+    Some((
+        Rect::new(
+            card.x + card.width - style.padding_h - width,
+            y,
+            width,
+            height,
+        ),
+        state.cue,
+    ))
 }
 
 /// Bounds of a notification's dismiss × (>=24dp scaled hit target centered on title row).

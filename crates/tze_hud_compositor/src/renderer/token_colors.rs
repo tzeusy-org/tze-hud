@@ -5,54 +5,15 @@ use tze_hud_config::tokens::px_scale;
 
 use tze_hud_scene::types::*;
 
-/// Adaptive mid-drag re-truncation cadence thresholds.
-///
-/// # Cadence contract
-///
-/// When a portal tile's bounds change rapidly (resize hotkey repeat, or
-/// pointer-drag resize gesture), the scene version increments on every change
-/// and `prime_truncation_cache` would otherwise re-prime every frame —
-/// O(n) per prime in text content length, which can exceed the Stage 5 / Stage 6
-/// frame budget on large content.
-///
-/// The cadence gate in `Compositor::prime_truncation_cache` ensures at most one
-/// re-prime per the adaptive interval during a continuous geometry change, while
-/// guaranteeing that every distinct intermediate geometry *is* eventually
-/// reflected in the truncation output — not only at drag-end.
-///
-/// The interval is derived from the total byte count of Ellipsis text content
-/// visible in the scene at the time of the last successful prime:
-///
-/// - **Short content** (< 1 KiB): 16 ms ≈ 60 Hz — cheap re-prime keeps
-///   truncation visually responsive during resize.
-/// - **Medium content** (1 KiB – 16 KiB): 50 ms ≈ 20 Hz — the former fixed
-///   default; good balance for typical transcript panes.
-/// - **Long content** (≥ 16 KiB): 100 ms ≈ 10 Hz — throttled to protect the
-///   frame budget when O(n) shaping cost is highest.
-///
-/// The adaptive decision is O(1) (a single `usize` comparison against constants
-/// using the last-prime byte count) and must never allocate or block on the hot
-/// path.
-///
-/// The gate is bypassed when the sentinel is `u64::MAX` (a forced re-prime
-/// requested by `set_token_map` or initialisation) so that token/font-metric
-/// changes are always reflected immediately regardless of resize cadence.
-pub(super) const RESIZE_REPRIME_SHORT_THRESHOLD_BYTES: usize = 1_024; // < 1 KiB → fast cadence
-pub(super) const RESIZE_REPRIME_LONG_THRESHOLD_BYTES: usize = 16_384; // ≥ 16 KiB → slow cadence
-
-/// Re-prime interval for short content (< 1 KiB): ≈60 Hz.
+/// Adaptive mid-drag re-truncation cadence thresholds and intervals.
+/// Short (<1 KiB): 16ms; Medium (<16 KiB): 50ms; Long (>=16 KiB): 100ms.
+pub(super) const RESIZE_REPRIME_SHORT_THRESHOLD_BYTES: usize = 1_024;
+pub(super) const RESIZE_REPRIME_LONG_THRESHOLD_BYTES: usize = 16_384;
 pub(super) const RESIZE_REPRIME_INTERVAL_SHORT_MS: u64 = 16;
-/// Re-prime interval for medium content (1 KiB – 16 KiB): ≈20 Hz.
 pub(super) const RESIZE_REPRIME_INTERVAL_MEDIUM_MS: u64 = 50;
-/// Re-prime interval for long content (≥ 16 KiB): ≈10 Hz.
 pub(super) const RESIZE_REPRIME_INTERVAL_LONG_MS: u64 = 100;
 
-/// Compute the adaptive re-prime interval in milliseconds from the total byte
-/// count of Ellipsis text content in the scene.
-///
-/// This is O(1) — a single `usize` comparison — and must never allocate.
-/// See the [`RESIZE_REPRIME_SHORT_THRESHOLD_BYTES`] /
-/// [`RESIZE_REPRIME_LONG_THRESHOLD_BYTES`] constants for the threshold values.
+/// Compute the O(1) adaptive re-prime interval (ms) from total Ellipsis bytes.
 pub(crate) fn adaptive_reprime_interval_ms(total_content_bytes: usize) -> u64 {
     if total_content_bytes < RESIZE_REPRIME_SHORT_THRESHOLD_BYTES {
         RESIZE_REPRIME_INTERVAL_SHORT_MS

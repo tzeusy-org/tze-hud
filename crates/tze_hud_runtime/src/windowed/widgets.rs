@@ -194,32 +194,9 @@ impl WinitApp {
         }
     }
 
-    /// Anchor the OS IME candidate window to the shaped composer caret position.
-    ///
-    /// `set_ime_allowed(true)` is set at composer focus (see
-    /// [`super::native::focus_window_for_text_input`]) but `set_ime_cursor_area`
-    /// was never called, so CJK/accented candidate windows floated at the window
-    /// origin instead of following the caret. This re-anchors the IME area on
-    /// every composer caret move. Position-only: `Ime::Preedit` composition stays
-    /// separate from this position update, which only tells the OS *where* to
-    /// place the candidate window, not how to render preedit.
-    ///
-    /// Geometry is single-authority: the caret x, visual row, and input-box come
-    /// from the compositor-published `composer_visual_layout` (the same slot the
-    /// pointer hit-test and vertical caret movement read), never re-derived here.
-    /// When no fresh layout is published yet (e.g. the first frame after focus, or
-    /// a single-line profile before its layout is published) the area is anchored
-    /// to the composer node's interior as a safe fallback — still near the caret,
-    /// never the window origin. Best-effort: a momentarily-contended scene lock
-    /// skips this update and the next caret move refreshes it.
-    /// Resolve the next OS IME cursor anchor if one should be pushed to `window_id`.
-    ///
-    /// Returns `None` without mutating the cached anchor while an IME preedit
-    /// composition is active (`hud-ljhku.13`: the OS candidate popup keeps the
-    /// anchor it had when composition began), or when the resolved anchor is
-    /// unchanged for `(window_id, node_id)` (avoiding redundant OS IME calls on
-    /// caret-blink and streaming frames). Clears the cached anchor when no
-    /// composer is focused so the next focus re-anchors unconditionally.
+    /// Resolve the next OS IME cursor anchor for `window_id` from the compositor-published
+    /// `composer_visual_layout` (falling back to node interior when unavailable). Returns `None`
+    /// while IME preedit is active or the anchor is unchanged for `(window_id, node_id)`.
     pub(super) fn next_composer_ime_anchor(
         &mut self,
         window_id: WindowId,
@@ -758,7 +735,11 @@ impl WinitApp {
                     let id = tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID;
                     scene.overlay.chrome_states.insert(
                         id.to_owned(),
-                        tze_hud_scene::ChromeLocalState { hovered: true, pressed: true, focused: false },
+                        tze_hud_scene::ChromeLocalState {
+                            hovered: true,
+                            pressed: true,
+                            focused: false,
+                        },
                     );
                     scene.bump_geometry_epoch();
                 }
@@ -789,7 +770,10 @@ impl WinitApp {
                     reset = Some(menu.element_id);
                 }
                 if scene.overlay.drag_handle_context_menu.take().is_some() {
-                    scene.overlay.chrome_states.remove(tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID);
+                    scene
+                        .overlay
+                        .chrome_states
+                        .remove(tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID);
                     scene.bump_geometry_epoch();
                 }
                 self.state.context_menu_dismiss_pending = false;
@@ -833,14 +817,17 @@ impl WinitApp {
                     .as_ref()
                     .map_or((false, false, false), |m| {
                         let hovered = !self.state.cursor_left_window
-                            && m.reset_button_rect
-                                .is_some_and(|r| r.contains_point(self.state.cursor_x, self.state.cursor_y));
-                        let pressed = self.state.context_menu_press.as_ref().is_some_and(|p| p.armed);
+                            && m.reset_button_rect.is_some_and(|r| {
+                                r.contains_point(self.state.cursor_x, self.state.cursor_y)
+                            });
+                        let pressed = self.state.context_menu_press.is_some_and(|p| p.armed);
                         if hovered || pressed {
                             self.state.context_menu_last_hovered_ns = now_ns;
                         }
                         let anchor = m.shown_at_ns.max(self.state.context_menu_last_hovered_ns);
-                        let expired = (!hovered && !pressed && now_ns.saturating_sub(anchor) >= 3_000_000_000)
+                        let expired = (!hovered
+                            && !pressed
+                            && now_ns.saturating_sub(anchor) >= 3_000_000_000)
                             || !menu_target_live(&scene, m.element_id);
                         (expired, hovered, pressed && hovered)
                     });
@@ -850,10 +837,19 @@ impl WinitApp {
                     scene.overlay.chrome_states.remove(id);
                     scene.bump_geometry_epoch();
                 } else if scene.overlay.drag_handle_context_menu.is_some() {
-                    let next = tze_hud_scene::ChromeLocalState { hovered, pressed, focused: false };
-                    let prev = scene.overlay.chrome_states.get(id).copied().unwrap_or_default();
+                    let next = tze_hud_scene::ChromeLocalState {
+                        hovered,
+                        pressed,
+                        focused: false,
+                    };
+                    let prev = scene
+                        .overlay
+                        .chrome_states
+                        .get(id)
+                        .copied()
+                        .unwrap_or_default();
                     if next != prev {
-                        if next == tze_hud_scene::ChromeLocalState::default() {
+                        if next == Default::default() {
                             scene.overlay.chrome_states.remove(id);
                         } else {
                             scene.overlay.chrome_states.insert(id.to_owned(), next);
@@ -874,26 +870,13 @@ impl WinitApp {
     }
 
     /// Reset the saved geometry override and release local viewer geometry locks.
-    ///
-    /// The "Reset to default" context-menu action runs on the main thread and
-    /// persists the updated element store in the background.
-    ///
-    /// No-op if the element has no user override.
     fn perform_reset_element_geometry(&mut self, element_id: tze_hud_scene::SceneId) {
-        // Clear the override and collect the updated store and optional persist path.
         let (store_snapshot, persist_file) = {
             let Ok(mut state) = self.state.shared_state.try_lock() else {
                 tracing::warn!("perform_reset_element_geometry: could not acquire shared state");
                 return;
             };
-            // Hand geometry authority back to the adapter FIRST,
-            // before the override no-op short-circuit below: a whole-portal
-            // move/resize takes the viewer lock but does not always write an
-            // element-store override, so the lock must be released here even when
-            // there is no override to clear. A portal member's reset releases the
-            // WHOLE portal group so every constituent surface becomes
-            // adapter-controlled again — not just the one the reset menu was
-            // opened on.
+            // Release local viewer lock for the element/portal group first.
             {
                 // Classify under the scene lock before touching saved overrides.
                 // A busy or removed Zone menu must never fall into Tile persistence.

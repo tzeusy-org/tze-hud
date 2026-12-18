@@ -1,6 +1,6 @@
 //! One measured horizontal status pill for text, dividers, icons and drag bounds.
-pub(super) use super::notification_style::number;
 use super::notification_style::color;
+pub(super) use super::notification_style::number;
 use crate::text::TextItem;
 use std::collections::HashMap;
 use tze_hud_config::tokens::{DesignTokenMap, px_scale};

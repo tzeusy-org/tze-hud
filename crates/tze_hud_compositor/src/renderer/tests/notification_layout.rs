@@ -6,8 +6,34 @@ use super::*;
 //   - semantic type.notification.* and color.on_surface / color.on_notification.* roles
 //   - bounded title/body bands visibly ellipsize incomplete text
 
+fn register_notif_zone(
+    scene: &mut SceneGraph,
+    (x_pct, width_pct, height_pct): (f32, f32, f32),
+    rendering_policy: RenderingPolicy,
+    auto_clear_ms: Option<u64>,
+) {
+    scene.register_zone(ZoneDefinition {
+        id: SceneId::new(),
+        name: "notification-area".to_owned(),
+        description: String::new(),
+        geometry_policy: GeometryPolicy::Relative {
+            x_pct,
+            y_pct: 0.0,
+            width_pct,
+            height_pct,
+        },
+        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
+        rendering_policy,
+        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
+        max_publishers: 8,
+        auto_clear_ms,
+        ephemeral: false,
+        layer_attachment: LayerAttachment::Chrome,
+    });
+}
+
 fn notification_body_scene(
-    description: &str,
+    _description: &str,
     body: &str,
     agent: &str,
     (x_pct, width_pct): (f32, f32),
@@ -16,39 +42,23 @@ fn notification_body_scene(
     urgency: u32,
 ) -> SceneGraph {
     let mut scene = SceneGraph::new(1280.0, 720.0);
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".to_owned(),
-        description: description.to_owned(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct,
-            y_pct: 0.0,
-            width_pct,
-            height_pct: 0.5,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy {
+    register_notif_zone(
+        &mut scene,
+        (x_pct, width_pct, 0.5),
+        RenderingPolicy {
             backdrop: Some(Rgba::new(0.1, 0.1, 0.1, 0.9)),
             font_size_px,
             ..Default::default()
         },
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
         auto_clear_ms,
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
+    );
     scene
         .publish_to_zone(
             "notification-area",
             ZoneContent::Notification(NotificationPayload {
-                progress: None,
                 text: body.to_owned(),
-                icon: String::new(),
                 urgency,
-                ttl_ms: None,
-                title: String::new(),
-                actions: Vec::new(),
+                ..Default::default()
             }),
             agent,
             None,
@@ -329,41 +339,25 @@ async fn test_two_line_notification_title_produces_two_text_items() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(1280, 720).await);
 
     let mut scene = SceneGraph::new(1280.0, 720.0);
-    // Zone at x=0 (x_pct=0) so items are easy to find (pixel_x near 0).
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".to_owned(),
-        description: "two-line title test".to_owned(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.0,
-            y_pct: 0.0,
-            width_pct: 0.5,
-            height_pct: 0.5,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy {
+    register_notif_zone(
+        &mut scene,
+        (0.0, 0.5, 0.5),
+        RenderingPolicy {
             backdrop: Some(Rgba::new(0.1, 0.1, 0.1, 0.9)),
             font_size_px: Some(16.0),
             ..Default::default()
         },
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
+        None,
+    );
 
     scene
         .publish_to_zone(
             "notification-area",
             ZoneContent::Notification(NotificationPayload {
-                progress: None,
                 title: "System Alert".to_owned(),
                 text: "Disk space low on /dev/sda1".to_owned(),
-                icon: String::new(),
                 urgency: 2,
-                ttl_ms: None,
-                actions: vec![],
+                ..Default::default()
             }),
             "test-agent",
             None,
@@ -761,42 +755,26 @@ async fn test_two_line_notifications_stack_correctly() {
     });
 
     // Publish two two-line notifications.
-    scene
-        .publish_to_zone(
-            "notification-area",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                title: "First Alert".to_owned(),
-                text: "First body text".to_owned(),
-                icon: String::new(),
-                urgency: 1,
-                ttl_ms: None,
-                actions: vec![],
-            }),
-            "agent-a",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-    scene
-        .publish_to_zone(
-            "notification-area",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                title: "Second Alert".to_owned(),
-                text: "Second body text".to_owned(),
-                icon: String::new(),
-                urgency: 1,
-                ttl_ms: None,
-                actions: vec![],
-            }),
-            "agent-b",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+    for (agent, title, text) in [
+        ("agent-a", "First Alert", "First body text"),
+        ("agent-b", "Second Alert", "Second body text"),
+    ] {
+        scene
+            .publish_to_zone(
+                "notification-area",
+                ZoneContent::Notification(NotificationPayload {
+                    title: title.to_owned(),
+                    text: text.to_owned(),
+                    urgency: 1,
+                    ..Default::default()
+                }),
+                agent,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
 
     let items = compositor.collect_text_items(&scene, 1280.0, 720.0);
 
@@ -882,24 +860,7 @@ async fn test_rounded_notification_backdrop_uses_two_line_slot_height() {
         font_size_px: Some(16.0),
         ..Default::default()
     };
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".to_owned(),
-        description: "rounded notification slot height test".to_owned(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.0,
-            y_pct: 0.0,
-            width_pct: 0.5,
-            height_pct: 0.5,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: policy.clone(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
+    register_notif_zone(&mut scene, (0.0, 0.5, 0.5), policy.clone(), None);
 
     let payload = NotificationPayload {
         title: "Critical Alert".to_owned(),
@@ -1061,65 +1022,31 @@ async fn test_prune_faded_publications_removes_completed_fades() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(1280, 720).await);
 
     let mut scene = SceneGraph::new(1280.0, 720.0);
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".to_owned(),
-        description: "prune test".to_owned(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.75,
-            y_pct: 0.0,
-            width_pct: 0.25,
-            height_pct: 0.5,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy {
+    register_notif_zone(
+        &mut scene,
+        (0.75, 0.25, 0.5),
+        RenderingPolicy {
             backdrop: Some(Rgba::new(0.1, 0.1, 0.1, 0.9)),
             ..Default::default()
         },
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: Some(8_000),
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
-
-    // Publish two notifications.
-    scene
-        .publish_to_zone(
-            "notification-area",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                text: "First".to_owned(),
-                icon: String::new(),
-                urgency: 0,
-                ttl_ms: None,
-                title: String::new(),
-                actions: Vec::new(),
-            }),
-            "agent-a",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-    scene
-        .publish_to_zone(
-            "notification-area",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                text: "Second".to_owned(),
-                icon: String::new(),
-                urgency: 1,
-                ttl_ms: None,
-                title: String::new(),
-                actions: Vec::new(),
-            }),
-            "agent-b",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        Some(8_000),
+    );
+    for (agent, text, urgency) in [("agent-a", "First", 0), ("agent-b", "Second", 1)] {
+        scene
+            .publish_to_zone(
+                "notification-area",
+                ZoneContent::Notification(NotificationPayload {
+                    text: text.to_owned(),
+                    urgency,
+                    ..Default::default()
+                }),
+                agent,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
 
     // Manually seed pub_animation_states with a completed-fade for "agent-a".
     let publishes = scene
@@ -1242,30 +1169,15 @@ async fn test_stack_reflow_after_publication_pruned() {
         720.0,
         std::sync::Arc::new(tze_hud_scene::TestClock::new(1_000)),
     );
-    // Zone at x=0, y=0 with font_size 16px default → slot_h = line_height(22.4) + 2*8 + 4 = 42.4px.
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".to_owned(),
-        description: "reflow test".to_owned(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.0,
-            y_pct: 0.0,
-            width_pct: 1.0,
-            height_pct: 1.0,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy {
+    register_notif_zone(
+        &mut scene,
+        (0.0, 1.0, 1.0),
+        RenderingPolicy {
             backdrop: Some(Rgba::new(0.1, 0.1, 0.1, 0.9)),
             ..Default::default()
         },
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: Some(8_000),
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
-
-    // Publish three notifications from three agents.
+        Some(8_000),
+    );
     for (agent, text) in [
         ("agent-a", "Alpha"),
         ("agent-b", "Beta"),
@@ -1275,13 +1187,9 @@ async fn test_stack_reflow_after_publication_pruned() {
             .publish_to_zone(
                 "notification-area",
                 ZoneContent::Notification(NotificationPayload {
-                    progress: None,
                     text: text.to_owned(),
-                    icon: String::new(),
                     urgency: 1,
-                    ttl_ms: None,
-                    title: String::new(),
-                    actions: Vec::new(),
+                    ..Default::default()
                 }),
                 agent,
                 None,
@@ -1641,36 +1549,20 @@ fn test_update_publication_animations_seeds_fresh_state() {
     let clock = Arc::new(TestClock::new(1_000)); // start at t=1000ms
     let mut scene = SceneGraph::new_with_clock(1280.0, 720.0, clock.clone());
 
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".to_owned(),
-        description: "animation seed test".to_owned(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.75,
-            y_pct: 0.0,
-            width_pct: 0.25,
-            height_pct: 0.5,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: Some(8_000),
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
-
+    register_notif_zone(
+        &mut scene,
+        (0.75, 0.25, 0.5),
+        RenderingPolicy::default(),
+        Some(8_000),
+    );
     scene
         .publish_to_zone(
             "notification-area",
             ZoneContent::Notification(NotificationPayload {
-                progress: None,
                 text: "Hello".to_owned(),
-                icon: String::new(),
                 urgency: 1,
                 ttl_ms: Some(3_000),
-                title: String::new(),
-                actions: Vec::new(),
+                ..Default::default()
             }),
             "agent-a",
             None,
@@ -1679,62 +1571,18 @@ fn test_update_publication_animations_seeds_fresh_state() {
         )
         .unwrap();
 
-    // Build a minimal compositor state just for the animation map test.
-    // We can't construct a full headless Compositor without GPU, so we test
-    // the helper methods directly.
-    let publishes = scene
-        .zone_registry
-        .active_publishes
-        .get("notification-area")
-        .unwrap();
-    let record = &publishes[0];
-
-    // Urgency-derived expires_at_wall_us (urgency=1: now + 8 s) sets the delay:
-    // 8_000 - NOTIFICATION_FADE_OUT_MS(150) = 7_850. The per-notification
-    // ttl_ms=3_000 is superseded.
-    let ttl = Compositor::publication_fade_delay_ms(
-        record.expires_at_wall_us,
-        record.published_at_wall_us,
-        150,
-    );
+    let record = &scene.zone_registry.active_publishes["notification-area"][0];
     assert_eq!(
-        ttl,
+        Compositor::publication_fade_delay_ms(
+            record.expires_at_wall_us,
+            record.published_at_wall_us,
+            150,
+        ),
         Some(7_850),
-        "fade delay must use urgency-derived expires_at_wall_us (8_000ms - 150ms fade = 7_850ms)"
     );
-
-    // No expiry: held, not the zone auto_clear_ms.
-    let record_no_ttl = ZonePublishRecord {
-        answer_window: false,
-        publication_id: SceneId::new(),
-        lease_id: None,
-        resident_raster: None,
-        publication_origin: None,
-        caption: None,
-        window_token: None,
-        display: None,
-        zone_name: "notification-area".to_string(),
-        publisher_namespace: "agent-b".to_string(),
-        content: ZoneContent::Notification(NotificationPayload {
-            progress: None,
-            text: "No TTL".to_owned(),
-            icon: String::new(),
-            urgency: 0,
-            ttl_ms: None,
-            title: String::new(),
-            actions: Vec::new(),
-        }),
-        published_at_wall_us: 2_000_000,
-        merge_key: None,
-        expires_at_wall_us: None,
-        content_classification: None,
-        breakpoints: Vec::new(),
-    };
-    let ttl_fallback =
-        Compositor::publication_fade_delay_ms(record_no_ttl.expires_at_wall_us, 2_000_000, 150);
     assert_eq!(
-        ttl_fallback, None,
-        "a notification with no expiry is held, not faded at the zone auto_clear_ms"
+        Compositor::publication_fade_delay_ms(None, 2_000_000, 150),
+        None
     );
     let profile = super::easing::ZoneMotion::from_token_map(&HashMap::from([
         ("motion.exit.ms".into(), "240".into()),
@@ -1769,33 +1617,18 @@ fn test_update_publication_animations_seeds_fresh_state() {
 async fn test_session_caption_takes_one_secondary_line_above_the_title() {
     let (compositor, _surface) = require_gpu!(make_compositor_and_surface(1280, 720).await);
     let mut scene = SceneGraph::new(1280.0, 720.0);
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".to_owned(),
-        description: "caption test".to_owned(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.0,
-            y_pct: 0.0,
-            width_pct: 0.5,
-            height_pct: 0.9,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
+    register_notif_zone(
+        &mut scene,
+        (0.0, 0.5, 0.9),
+        RenderingPolicy::default(),
+        None,
+    );
     let card = |title: &str| {
         ZoneContent::Notification(NotificationPayload {
-            progress: None,
             title: title.to_owned(),
             text: "Body".to_owned(),
-            icon: String::new(),
             urgency: 1,
-            ttl_ms: None,
-            actions: vec![],
+            ..Default::default()
         })
     };
     let session = tze_hud_scene::scope::scoped_namespace("claude", "s1");
@@ -1987,9 +1820,15 @@ async fn go_to_uses_existing_caption_geometry_and_draws_local_cues() {
         if cue.is_none() {
             assert_eq!(goto.color, caption.color);
         } else {
-            assert_ne!(goto.color, caption.color, "failure cue uses semantic error color");
+            assert_ne!(
+                goto.color, caption.color,
+                "failure cue uses semantic error color"
+            );
         }
-        assert!(bounds.width >= 24.0 && bounds.height >= 24.0, "Go to >= 24dp hit target");
+        assert!(
+            bounds.width >= 24.0 && bounds.height >= 24.0,
+            "Go to >= 24dp hit target"
+        );
         let pad = super::super::notification_style::dp(&compositor.token_map, "space.xs");
         assert!((goto.pixel_x + goto.bounds_width - (bounds.x + bounds.width - pad)).abs() < 0.01);
         let measured = compositor
@@ -2275,10 +2114,21 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
 
     let pixels = surface.read_pixels(&compositor.device);
     let reply_texts = compositor.collect_text_items(&scene, WIDTH as f32, HEIGHT as f32);
-    assert!(reply_texts.iter().any(|t| t.text.as_ref() == "280/280"), "at-capacity byte counter shown");
-    let reply_cmds = compositor.collect_all_rounded_rect_cmds(&scene, WIDTH as f32, HEIGHT as f32).chrome;
-    let field_cmd = reply_cmds.iter().find(|c| (c.x - field.x).abs() < 0.1 && (c.y - field.y).abs() < 0.1).unwrap();
-    assert!(field_cmd.radius > 0.0 && field_cmd.border.is_some(), "reply field has shape.s corners and border");
+    assert!(
+        reply_texts.iter().any(|t| t.text.as_ref() == "280/280"),
+        "at-capacity byte counter shown"
+    );
+    let reply_cmds = compositor
+        .collect_all_rounded_rect_cmds(&scene, WIDTH as f32, HEIGHT as f32)
+        .chrome;
+    let field_cmd = reply_cmds
+        .iter()
+        .find(|c| (c.x - field.x).abs() < 0.1 && (c.y - field.y).abs() < 0.1)
+        .unwrap();
+    assert!(
+        field_cmd.radius > 0.0 && field_cmd.border.is_some(),
+        "reply field has shape.s corners and border"
+    );
     scene.set_notification_reply_view(Some(NotificationReplyView {
         publication_id: action.publication_id,
         action_index: 0,
@@ -2288,7 +2138,12 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
         at_capacity: false,
     }));
     let empty_texts = compositor.collect_text_items(&scene, WIDTH as f32, HEIGHT as f32);
-    assert!(empty_texts.iter().any(|t| t.text.as_ref() == "Type a reply…"), "empty reply shows placeholder");
+    assert!(
+        empty_texts
+            .iter()
+            .any(|t| t.text.as_ref() == "Type a reply…"),
+        "empty reply shows placeholder"
+    );
     scene.set_notification_reply_view(Some(NotificationReplyView {
         publication_id: action.publication_id,
         action_index: 0,

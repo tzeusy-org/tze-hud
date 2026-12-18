@@ -17,48 +17,19 @@ use super::token_colors::{
 };
 use super::token_colors::{resolve_composer_overlay_tokens, resolve_transcript_max_measure_px};
 
-/// Default line-height multiplier (`font_size_px × 1.4 = line_height_px`).
-///
-/// Mirrors [`crate::markdown::MarkdownTokens::default().line_height_multiplier`]
-/// (1.4) and is used by all notification/icon-inset `TextItem` builders below so
-/// we avoid constructing a default `MarkdownTokens` struct six times per frame.
+/// Default line-height multiplier (`font_size_px × 1.4`).
 const DEFAULT_LINE_HEIGHT_MULTIPLIER: f32 = 1.4;
 
-/// Below this whole-tile opacity a tile contributes no visible text, so the
-/// text collector skips shaping/rasterizing its glyphs entirely rather than
-/// emitting fully-transparent `TextItem`s.  This mirrors the quad/backdrop path
-/// (which paints nothing at a zero-alpha tile) so a minimized tile — opacity
-/// driven to 0 by `update_tile_opacity(0.0)` — leaves NO floating glyphs on
-/// screen. Chosen well below one 8-bit alpha step (1/255 ≈ 0.0039)
-/// so any perceptible fraction still blends.
+/// Below this whole-tile opacity a tile skips text emission.
 pub(super) const TILE_TEXT_OPACITY_EPSILON: f32 = 1e-4;
 
-/// Font size of the close button's x mark relative to the button: a `×` fills
-/// about half its em, so the mark spans roughly 40% of the button.
+/// Close button glyph scale relative to button size.
 const TILE_CLOSE_GLYPH_SCALE: f32 = 0.9;
 
 // ─── Text-collection impl block ───────────────────────────────────────────────
 
 impl super::Compositor {
-    /// Build a zone-derived [`TextItem`] with the shared boilerplate filled in.
-    ///
-    /// All notification and icon-inset `TextItem` literals in
-    /// [`Self::collect_text_items`] share four constant tail fields
-    /// (`color_runs`, `styled_runs`, `line_height_multiplier`,
-    /// `viewport`) and always set `clip_*` to mirror `pixel_*` / `bounds_*`.
-    /// This builder centralises those seven fields so each call site only
-    /// supplies the twelve fields that actually vary.
-    ///
-    /// Call sites (all in `collect_text_items`):
-    /// - Stack / single-line notification (text = body, `alignment = Start`)
-    /// - Stack / two-line title line (`font_weight = notif_title_weight`)
-    /// - Stack / two-line body line (`font_size_px = body_font_size`)
-    /// - MergeByKey fallback icon-inset notification
-    /// - LatestWins/Replace icon-inset notification (identical to MergeByKey)
-    // Lint suppressed deliberately: this IS the consolidation the lint would
-    // suggest — it already absorbs seven shared fields, leaving only the
-    // twelve genuinely-varying `TextItem` fields, each a distinct primitive.
-    // Bundling them into a struct would just rename the same flat argument list.
+    /// Build a zone-derived [`TextItem`] with shared clip/run defaults.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn make_zone_text_item(
         text: Arc<str>,
@@ -102,30 +73,7 @@ impl super::Compositor {
         }
     }
 
-    /// Build a `TextItem` for `ZoneContent::StreamText`, honouring the zone's
-    /// tail-anchor opt-in.
-    ///
-    /// Delegates geometry, color, and typography to
-    /// [`TextItem::from_zone_policy`] (so all visual properties still come from
-    /// `RenderingPolicy` — no hardcoded styling), then selects the truncation
-    /// viewport:
-    ///
-    /// - `policy.stream_tail_anchored == Some(true)` →
-    ///   [`TruncationViewport::TailAnchored`]: a streaming surface shows the
-    ///   **newest** content (the tail), mirroring the transcript portal's
-    ///   follow-tail behaviour.
-    /// - otherwise → [`TruncationViewport::HeadAnchored`] (the default;
-    ///   preserves the pre-existing behaviour for all zones that have not opted
-    ///   in).
-    ///
-    /// The viewport only changes which side is truncated when overflow resolves
-    /// to [`TextOverflow::Ellipsis`]; for `Clip` it is inert.  This is the single
-    /// place the zone-vs-portal tail-anchor decision is made for StreamText, so
-    /// the per-frame item and any primed cache entry agree on `viewport` (the
-    /// truncation key includes it).
-    ///
-    /// [`TruncationViewport`]: crate::overflow::TruncationViewport
-    /// [`TextOverflow`]: tze_hud_scene::types::TextOverflow
+    /// Build a `TextItem` for `ZoneContent::StreamText`, honoring tail-anchor opt-in.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn zone_stream_text_item(
         text: &str,
@@ -144,34 +92,7 @@ impl super::Compositor {
         item
     }
 
-    /// Collect the `Ellipsis`-overflow `ZoneContent::StreamText` `TextItem`s in
-    /// the scene, plus every status-bar row (always ellipsized), for off-frame
-    /// truncation-cache priming.
-    ///
-    /// Zone StreamText items are not produced by the tile-node walk in
-    /// [`Compositor::prime_truncation_cache`], so without this pass an
-    /// overflowing streaming zone would hit the render path cold and fall back to
-    /// raw clipping (never tail- or head-anchored truncation).  This method
-    /// rebuilds the same StreamText items `collect_text_items` emits — identical
-    /// geometry, policy, and `viewport` (via [`Self::zone_stream_text_item`]) —
-    /// so the per-frame key matches the primed cache entry.
-    ///
-    /// Only `Ellipsis` items are emitted: `effective_truncation_key` returns
-    /// `None` for any other overflow, so priming them would be wasted work.
-    /// Opacity is irrelevant to the truncation key (which keys on text, geometry,
-    /// font, and viewport only), so this pass uses `1.0`.
-    ///
-    /// # Word-by-word reveal interaction
-    ///
-    /// This pass primes the **full** StreamText content.  While a
-    /// `LatestWins`/`Replace` zone is mid word-by-word reveal, the render path
-    /// keys on the partially-revealed *prefix* (`visible_text`), so the primed
-    /// full-text entry will not match until the reveal completes — those frames
-    /// fall back to raw clipping (the doctrinal arrival≠presentation graceful
-    /// path).  Once the reveal finishes (`visible_text == text`) the keys agree
-    /// and the steady-state streaming surface renders correctly anchored.  Reveal
-    /// prefixes are short and typically fit without overflow, so this is rarely
-    /// observable in practice.
+    /// Collect ellipsized zone `StreamText` and status-bar `TextItem`s for truncation priming.
     pub(super) fn collect_zone_stream_text_ellipsis_items(
         &self,
         scene: &SceneGraph,

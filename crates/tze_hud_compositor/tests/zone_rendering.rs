@@ -208,7 +208,11 @@ const ALERT_THEMES: [AlertThemePixels; 3] = [
 /// intentionally unresolved defaults.
 fn alert_scene(gpu: &mut Gpu, theme: &str) -> SceneGraph {
     let tokens = tze_hud_config::themes::resolve_config_tokens(
-        &[("theme".to_owned(), theme.to_owned())].into(),
+        &[
+            ("theme".to_owned(), theme.to_owned()),
+            ("motion.enter.ms".to_owned(), "0".to_owned()),
+        ]
+        .into(),
     );
     let mut scene = default_scene(256, 256);
     let policy = &mut scene
@@ -390,7 +394,7 @@ async fn subtitle_backdrop_follows_policy() {
         for (x, y, expected) in [
             (28, SUBTITLE_Y, outside),
             (128, SUBTITLE_Y, inside),
-            (128, 170, CLEAR),
+            (128, 120, CLEAR),
         ] {
             frame.expect(x, y, expected, 10, &label);
         }
@@ -422,7 +426,7 @@ async fn subtitle_text_is_drawn() {
 // ─── Ambient background ──────────────────────────────────────────────────────
 
 const AMBIENT_BLUE: [u8; 4] = [89, 89, 148, 255];
-const PLACEHOLDER: [u8; 4] = [149, 149, 149, 255];
+const PLACEHOLDER: [u8; 4] = [27, 31, 39, 255];
 
 const CORNERS: [(u32, u32); 4] = [(0, 0), (255, 0), (0, 255), (255, 255)];
 

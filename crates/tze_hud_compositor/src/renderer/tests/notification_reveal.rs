@@ -112,7 +112,9 @@ async fn notification_reveal_flips_within_the_display_and_keeps_the_button_clear
         )
         .unwrap();
     let big_surface = crate::surface::HeadlessSurface::new(&compositor.device, 1920, 240);
-    compositor.set_token_map(tze_hud_config::themes::resolve_config_tokens(&HashMap::new()));
+    compositor.set_token_map(tze_hud_config::themes::resolve_config_tokens(
+        &HashMap::new(),
+    ));
     compositor.prime_markdown_cache(&alert_scene);
     compositor.render_frame_headless(&mut alert_scene, &big_surface);
     let src = alert_scene
@@ -126,5 +128,9 @@ async fn notification_reveal_flips_within_the_display_and_keeps_the_button_clear
     });
     compositor.render_frame_headless(&mut alert_scene, &big_surface);
     let panel = alert_scene.overlay.notification_reveal_panel.unwrap();
-    assert!(panel.bounds.width <= 640.5, "alert reveal caps width: {}", panel.bounds.width);
+    assert!(
+        panel.bounds.width <= 640.5,
+        "alert reveal caps width: {}",
+        panel.bounds.width
+    );
 }

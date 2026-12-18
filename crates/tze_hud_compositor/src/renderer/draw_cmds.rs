@@ -494,11 +494,7 @@ impl StreamRevealState {
         Self::new_at(pub_key, breakpoints, std::time::Instant::now())
     }
 
-    pub(crate) fn new_at(
-        pub_key: PubKey,
-        breakpoints: Vec<u64>,
-        now: std::time::Instant,
-    ) -> Self {
+    pub(crate) fn new_at(pub_key: PubKey, breakpoints: Vec<u64>, now: std::time::Instant) -> Self {
         Self {
             pub_key,
             breakpoints: breakpoints.into_iter().map(|b| b as usize).collect(),
@@ -525,8 +521,8 @@ impl StreamRevealState {
             return false;
         }
         let elapsed_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
-        self.segment_idx = (elapsed_ms / STREAM_REVEAL_SEGMENT_MS)
-            .min(self.breakpoints.len() as u64) as usize;
+        self.segment_idx =
+            (elapsed_ms / STREAM_REVEAL_SEGMENT_MS).min(self.breakpoints.len() as u64) as usize;
         self.segment_idx < self.breakpoints.len()
     }
 }
@@ -744,13 +740,19 @@ mod tests {
         // Two segments → in flight until monotonic time reaches both boundaries.
         let t0 = std::time::Instant::now();
         let mut s = StreamRevealState::new_at(key, vec![3, 6], t0);
-        assert!(s.is_revealing(), "fresh multi-segment reveal must be in flight");
+        assert!(
+            s.is_revealing(),
+            "fresh multi-segment reveal must be in flight"
+        );
         assert!(s.advance_at(t0 + std::time::Duration::from_millis(STREAM_REVEAL_SEGMENT_MS - 1)));
         assert_eq!(s.visible_byte_offset(), 3);
         assert!(s.advance_at(t0 + std::time::Duration::from_millis(STREAM_REVEAL_SEGMENT_MS)));
         assert_eq!(s.visible_byte_offset(), 6);
         assert!(!s.advance_at(t0 + std::time::Duration::from_millis(2 * STREAM_REVEAL_SEGMENT_MS)));
-        assert!(!s.is_revealing(), "a fully-revealed stream must no longer be in flight");
+        assert!(
+            !s.is_revealing(),
+            "a fully-revealed stream must no longer be in flight"
+        );
     }
 
     #[test]

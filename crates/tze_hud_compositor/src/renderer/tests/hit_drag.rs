@@ -172,147 +172,39 @@ async fn zone_hit_notification_with_two_actions_produces_three_regions() {
     );
 }
 
-/// Tab order MUST be sequential: dismiss=0, action[0]=1, action[1]=2.
 #[tokio::test]
 async fn zone_hit_tab_order_is_sequential() {
     let (compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
-
-    let mut scene = SceneGraph::new(1920.0, 1080.0);
-    let _tab = scene.create_tab("Main", 0).unwrap();
-    scene.register_zone(tze_hud_scene::types::ZoneDefinition {
-        id: SceneId::new(),
-        name: "notif".to_string(),
-        description: "Stack zone".to_string(),
-        geometry_policy: tze_hud_scene::types::GeometryPolicy::Relative {
-            x_pct: 0.75,
-            y_pct: 0.0,
-            width_pct: 0.24,
-            height_pct: 0.30,
-        },
-        accepted_media_types: vec![tze_hud_scene::types::ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: tze_hud_scene::types::RenderingPolicy {
-            font_size_px: Some(16.0),
-            ..Default::default()
-        },
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        layer_attachment: tze_hud_scene::types::LayerAttachment::Chrome,
-        ephemeral: false,
-    });
-    scene
-        .publish_to_zone(
-            "notif",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                text: "Tab order test".to_string(),
-                icon: String::new(),
-                urgency: 1,
-                ttl_ms: None,
-
-                title: String::new(),
-                actions: vec![
-                    NotificationAction {
-                        copy: None,
-                        reply: None,
-                        label: "A".to_string(),
-                        callback_id: Some("a".to_string()),
-                        url: None,
-                        role: None,
-                    },
-                    NotificationAction {
-                        copy: None,
-                        reply: None,
-                        label: "B".to_string(),
-                        callback_id: Some("b".to_string()),
-                        url: None,
-                        role: None,
-                    },
-                ],
-            }),
-            "agent-a",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-
+    let mut scene = notif_hit_scene(
+        "Tab order test",
+        vec![
+            NotificationAction {
+                label: "A".into(),
+                callback_id: Some("a".into()),
+                ..Default::default()
+            },
+            NotificationAction {
+                label: "B".into(),
+                callback_id: Some("b".into()),
+                ..Default::default()
+            },
+        ],
+    );
     compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
-
-    assert_eq!(
-        scene.overlay.zone_hit_regions.len(),
-        3,
-        "must produce 3 regions"
-    );
-    assert_eq!(
-        scene.overlay.zone_hit_regions[0].tab_order, 0,
-        "dismiss tab_order must be 0"
-    );
-    assert_eq!(
-        scene.overlay.zone_hit_regions[1].tab_order, 1,
-        "action[0] tab_order must be 1"
-    );
-    assert_eq!(
-        scene.overlay.zone_hit_regions[2].tab_order, 2,
-        "action[1] tab_order must be 2"
-    );
+    assert_eq!(scene.overlay.zone_hit_regions.len(), 3);
+    assert_eq!(scene.overlay.zone_hit_regions[0].tab_order, 0);
+    assert_eq!(scene.overlay.zone_hit_regions[1].tab_order, 1);
+    assert_eq!(scene.overlay.zone_hit_regions[2].tab_order, 2);
 }
 
-/// Calling `populate_zone_hit_regions` twice MUST clear stale regions (no accumulation).
 #[tokio::test]
 async fn zone_hit_populate_clears_on_repeated_calls() {
     let (compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
-
-    let mut scene = SceneGraph::new(1920.0, 1080.0);
-    let _tab = scene.create_tab("Main", 0).unwrap();
-    scene.register_zone(tze_hud_scene::types::ZoneDefinition {
-        id: SceneId::new(),
-        name: "notif".to_string(),
-        description: "Stack zone".to_string(),
-        geometry_policy: tze_hud_scene::types::GeometryPolicy::Relative {
-            x_pct: 0.75,
-            y_pct: 0.0,
-            width_pct: 0.24,
-            height_pct: 0.30,
-        },
-        accepted_media_types: vec![tze_hud_scene::types::ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: tze_hud_scene::types::RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 5 },
-        max_publishers: 8,
-        auto_clear_ms: None,
-        layer_attachment: tze_hud_scene::types::LayerAttachment::Chrome,
-        ephemeral: false,
-    });
-    scene
-        .publish_to_zone(
-            "notif",
-            ZoneContent::Notification(NotificationPayload {
-                progress: None,
-                text: "Once".to_string(),
-                icon: String::new(),
-                urgency: 1,
-                ttl_ms: None,
-
-                title: String::new(),
-                actions: Vec::new(),
-            }),
-            "agent-a",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-
+    let mut scene = notif_hit_scene("Once", Vec::new());
     compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
-    let first_count = scene.overlay.zone_hit_regions.len();
-    assert_eq!(first_count, 1, "first call must produce 1 region");
-
+    assert_eq!(scene.overlay.zone_hit_regions.len(), 1);
     compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
-    assert_eq!(
-        scene.overlay.zone_hit_regions.len(),
-        1,
-        "second call must still produce 1 (not accumulate to 2)"
-    );
+    assert_eq!(scene.overlay.zone_hit_regions.len(), 1);
 }
 
 /// a portal frame tile (largest-area member of a scrollable lease)
@@ -443,44 +335,30 @@ async fn drag_handle_regions_cover_visible_tile_zone_and_widget() {
         )
         .unwrap();
 
-    let visible_zone_id = SceneId::new();
-    scene.register_zone(ZoneDefinition {
-        id: visible_zone_id,
-        name: "drag-zone".to_string(),
-        description: "zone with active content".to_string(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.55,
-            y_pct: 0.10,
-            width_pct: 0.30,
-            height_pct: 0.20,
-        },
-        accepted_media_types: vec![ZoneMediaType::StreamText],
-        rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::LatestWins,
-        max_publishers: 1,
-        auto_clear_ms: None,
-        layer_attachment: LayerAttachment::Chrome,
-        ephemeral: false,
-    });
-    let empty_zone_id = SceneId::new();
-    scene.register_zone(ZoneDefinition {
-        id: empty_zone_id,
-        name: "empty-zone".to_string(),
-        description: "zone without active content".to_string(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.10,
-            y_pct: 0.10,
-            width_pct: 0.20,
-            height_pct: 0.20,
-        },
-        accepted_media_types: vec![ZoneMediaType::StreamText],
-        rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::LatestWins,
-        max_publishers: 1,
-        auto_clear_ms: None,
-        layer_attachment: LayerAttachment::Chrome,
-        ephemeral: false,
-    });
+    let reg_zone = |scene: &mut SceneGraph, name: &str, x_pct, width_pct| {
+        let id = SceneId::new();
+        scene.register_zone(ZoneDefinition {
+            id,
+            name: name.to_string(),
+            description: String::new(),
+            geometry_policy: GeometryPolicy::Relative {
+                x_pct,
+                y_pct: 0.10,
+                width_pct,
+                height_pct: 0.20,
+            },
+            accepted_media_types: vec![ZoneMediaType::StreamText],
+            rendering_policy: RenderingPolicy::default(),
+            contention_policy: ContentionPolicy::LatestWins,
+            max_publishers: 1,
+            auto_clear_ms: None,
+            layer_attachment: LayerAttachment::Chrome,
+            ephemeral: false,
+        });
+        id
+    };
+    let visible_zone_id = reg_zone(&mut scene, "drag-zone", 0.55, 0.30);
+    let empty_zone_id = reg_zone(&mut scene, "empty-zone", 0.10, 0.20);
     scene
         .publish_to_zone(
             "drag-zone",
@@ -1634,7 +1512,11 @@ async fn pip_grip_takes_the_corner_facing_the_centre_in_every_quadrant() {
     populate_drag_handles(&compositor, &mut scene, sw, sh);
     let pip = Rect::new(0.70 * sw, 0.70 * sh, 0.25 * sw, 0.25 * sh);
     let regions = &scene.overlay.drag_handle_hit_regions;
-    assert_eq!(regions.len(), 3, "ambient-background excluded: two move handles and one PiP grip");
+    assert_eq!(
+        regions.len(),
+        3,
+        "ambient-background excluded: two move handles and one PiP grip"
+    );
     // PIP resize grip draws a contrasting scrim + 6 dots (7 quads = 42 vertices) and square drag highlight.
     let handles = compositor.collect_drag_handle_entries(&scene, sw, sh);
     let mut grip_verts = Vec::new();
@@ -1652,16 +1534,46 @@ async fn pip_grip_takes_the_corner_facing_the_centre_in_every_quadrant() {
     radius_scene.zone_registry = ZoneRegistry::with_defaults();
     let sb_id = radius_scene.zone_registry.zones["status-bar"].id;
     let ab_id = radius_scene.zone_registry.zones["alert-banner"].id;
-    radius_scene.publish_to_zone("status-bar", ZoneContent::StatusBar(StatusBarPayload { entries: HashMap::from([("k".into(), "v".into())]) }), "t", None, None, None).unwrap();
-    radius_scene.publish_to_zone("alert-banner", ZoneContent::Notification(NotificationPayload { text: "Alert".into(), urgency: 2, ..Default::default() }), "t", None, None, None).unwrap();
+    radius_scene
+        .publish_to_zone(
+            "status-bar",
+            ZoneContent::StatusBar(StatusBarPayload {
+                entries: HashMap::from([("k".into(), "v".into())]),
+            }),
+            "t",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    radius_scene
+        .publish_to_zone(
+            "alert-banner",
+            ZoneContent::Notification(NotificationPayload {
+                text: "Alert".into(),
+                urgency: 2,
+                ..Default::default()
+            }),
+            "t",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     let rh = compositor.collect_drag_handle_entries(&radius_scene, sw, sh);
     radius_scene.set_drag_active(sb_id);
     let sb_hl = compositor.drag_highlight_cmds(&radius_scene, &rh);
-    assert!((sb_hl[0].radius - sb_hl[0].height * 0.5).abs() < 0.1, "status-bar drag highlight is pill");
+    assert!(
+        (sb_hl[0].radius - sb_hl[0].height * 0.5).abs() < 0.1,
+        "status-bar drag highlight is pill"
+    );
     radius_scene.set_drag_active(ab_id);
     let ab_hl = compositor.drag_highlight_cmds(&radius_scene, &rh);
     let alert_r = super::super::notification_style::dp(&compositor.token_map, "shape.alert");
-    assert!((ab_hl[0].radius - alert_r).abs() < 0.1, "alert-banner drag highlight matches shape.alert");
+    assert!(
+        (ab_hl[0].radius - alert_r).abs() < 0.1,
+        "alert-banner drag highlight matches shape.alert"
+    );
     let grip = grip_region(&scene);
     assert_eq!(grip.element_id, pip_id);
     assert!(grip.interaction_id.starts_with(RESIZE_GRIP_PREFIX));

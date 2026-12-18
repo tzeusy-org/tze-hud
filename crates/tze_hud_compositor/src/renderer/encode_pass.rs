@@ -1,22 +1,4 @@
 //! GPU encode-pass methods and rounded-rect helpers for the compositor.
-//!
-//! ## Methods in this file
-//!
-//! **Color helpers** (used by many encode methods):
-//! - `gpu_color` — converts `Rgba` to GPU-ready `[f32; 4]` (overlay-aware premultiply)
-//! - `gpu_color_raw` — same as `gpu_color` but for raw `[f32; 4]` arrays
-//! - `clear_color` — returns the wgpu clear color (transparent in overlay, dark in fullscreen)
-//!
-//! **Encode passes**:
-//! - `encode_widget_pass_prepared` — composites widget textures into the frame
-//! - `encode_drag_handle_pass` — chrome pass for drag-handle quads
-//! - `encode_image_pass` — textured image quad render pass
-//!
-//! **Rounded rect**:
-//! - `collect_all_rounded_rect_cmds` — partitions zone rounded-rect cmds by layer
-//! - `collect_tile_rounded_rect_cmds` — collects rounded-rect cmds from tile scene nodes
-//! - `collect_tile_rounded_rect_cmds_from_node` — recursive per-node helper
-//! - `encode_rounded_rect_pass` — GPU pass for SDF rounded-rectangle rendering
 
 use tze_hud_scene::graph::SceneGraph;
 use tze_hud_scene::types::*;
@@ -46,19 +28,7 @@ fn simplify_flat_alpha(mut color: [f32; 4], level: tze_hud_scene::DegradationLev
 // ─── Encode-pass impl block ───────────────────────────────────────────────────
 
 impl super::Compositor {
-    /// Convert an Rgba to GPU-ready `[f32; 4]`.
-    ///
-    /// In overlay mode the clear_pipeline writes RGBA directly (no GPU blending);
-    /// DWM composites with premultiplied alpha **in sRGB space**.  The GPU
-    /// auto-encodes fragment output from linear→sRGB (`Bgra8UnormSrgb`), so we
-    /// must output the linear value that, after encoding, yields the correct
-    /// sRGB-premultiplied result:
-    ///
-    ///   stored_R = sRGB(R) × A          (what DWM expects)
-    ///   fragment_R = linear(sRGB(R) × A) (what we must output)
-    ///
-    /// In fullscreen mode the blend pipeline handles compositing, so straight
-    /// alpha is correct.
+    /// Convert an Rgba to GPU-ready `[f32; 4]` (sRGB-premultiplied in overlay mode).
     #[inline]
     pub(super) fn gpu_color(&self, rgba: Rgba) -> [f32; 4] {
         self.gpu_color_raw(rgba.to_array())
@@ -326,22 +296,7 @@ impl super::Compositor {
         }
     }
 
-    /// Collect all zone draw commands for the SDF pipeline in a single pass,
-    /// partitioned by layer.
-    ///
-    /// - Zones with `backdrop_radius` (when not degraded) draw their backdrop
-    ///   here instead of in the flat-rect pass (`render_zone_content`).
-    /// - Notification cards and alert banners always get their hairline here:
-    ///   on the rounded backdrop itself, or as a border-only shape over the
-    ///   flat backdrop (no radius, or `Simplified` degradation, which draws
-    ///   backdrops square). An alert banner's severity mark ring draws here
-    ///   too (its glyph is text).
-    /// - Notification action buttons (every Stack zone) draw here, after their
-    ///   backdrop, as filled and outlined controls. Action and dismiss buttons
-    ///   take the hover/pressed fill from `scene.overlay.chrome_states`.
-    ///
-    /// Mirrors the backdrop-resolution logic in `render_zone_content` so color
-    /// derivation (severity tokens, urgency colors, opacity) is consistent.
+    /// Collect all zone SDF rounded-rect draw commands partitioned by layer.
     pub(super) fn collect_all_rounded_rect_cmds(
         &self,
         scene: &SceneGraph,
@@ -925,15 +880,6 @@ impl super::Compositor {
 
         if let NodeData::SolidColor(sc) = &node.data {
             if let Some(radius) = sc.radius.filter(|r| *r > 0.0) {
-                // (review finding on, confirmed real): a
-                // rounded SolidColor is emitted here, not by render_node's flat-
-                // quad path (which explicitly skips radius > 0), so it needs the
-                // SAME `effective_y` vertical-flow substitution `render_node`
-                // applies — otherwise a rounded backdrop stays at its own
-                // `bounds.y` while its siblings (and, for a shared node, its own
-                // glyphs) move to the resolved stack position. Absent from the
-                // map (every node in an Absolute scene) falls back to `sc.bounds.y`,
-                // matching the old behavior exactly.
                 let effective_y = self
                     .tile_flow_offsets
                     .get(&node_id)

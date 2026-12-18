@@ -990,9 +990,8 @@ pub(super) fn policy_for_stack<'a>(
     if stack.display.is_none() {
         return std::borrow::Cow::Borrowed(policy);
     }
-    let own = tze_hud_config::tokens::px_scale(&tze_hud_config::tokens::for_zone(
-        token_map, stack.name,
-    ));
+    let own =
+        tze_hud_config::tokens::px_scale(&tze_hud_config::tokens::for_zone(token_map, stack.name));
     let placed = tze_hud_config::tokens::px_scale(&tze_hud_config::tokens::for_zone(
         token_map,
         &stack.token_key(),

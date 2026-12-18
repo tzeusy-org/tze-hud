@@ -643,60 +643,22 @@ impl WinitApp {
         }
 
         {
-            // ── Priority 4: Portal resize hotkey intercept ────────
-            //
-            // Ctrl+`+`/Ctrl+`=` (grow) and Ctrl+`-` (shrink) resize the
-            // focused portal tile.  The hotkey is focus-scoped: only the
-            // portal that holds keyboard focus consumes it.
-            //
-            // Composer focus is still portal-surface focus.  Run this before
-            // composer draft routing so Ctrl resize chords can resize a
-            // focused text-stream portal without leaking to the agent.
-            //
-            // The hotkey is consumed (returns early) when applied so it does
-            // NOT propagate to the composer or the agent's raw KeyDown path.
-            // Resolve the resize direction from the logical key first, then fall
-            // back to the **physical** KeyCode. The logical match is fragile
-            // under Ctrl on Windows (winit may not resolve bare `=`/`-`/`+`, and
-            // `+` needs Shift), which is the root cause of — the
-            // physical fallback (`Equal`/`Minus`/numpad) makes the chord
-            // deterministic regardless of layout or held modifiers.
+            // Priority 4: Portal resize hotkeys (Ctrl+`+`/`-` and Ctrl+Shift+Arrow).
             if let Some(dir) = HotkeyResizeDir::from_key(&raw.key, raw.modifiers.ctrl)
                 .or_else(|| HotkeyResizeDir::from_key_code(&raw.key_code, raw.modifiers.ctrl))
             {
                 if self.apply_portal_resize_hotkey(tab_id, dir, HotkeyResizeAxis::Both) {
-                    // Remember this chord so its matching `KeyUp` is swallowed by
-                    // the key-up fallback instead of resizing a second time
-                    // (live Windows can deliver key-up-only streams, so
-                    // the key-up path also resizes — this dedup keeps a normal
-                    // down/up pair to exactly one resize).
                     self.state
                         .consumed_portal_resize_keydowns
                         .insert(keyboard_key_identity(&raw.key_code, &raw.key));
                     tracing::debug!(
                         key = %str_preview(&raw.key),
                         key_code = %str_preview(&raw.key_code),
-                        "portal resize: Ctrl hotkey consumed (resize applied)"
+                        "portal resize: Ctrl hotkey consumed"
                     );
                     return;
                 }
-            }
-            // ── Priority 4b: Directional whole-portal resize (Ctrl+Shift+Arrow) ─
-            //
-            // A per-axis whole-portal resize affordance: Ctrl+Shift+
-            // Left/Right steps WIDTH, Up/Down steps HEIGHT. It takes the same
-            // viewer-geometry-lock as the pointer-drag and Ctrl+`+`/`-` paths, so
-            // a width step reflows the transcript and drives the dynamic
-            // reconcile-on-republish path WITHOUT pointer injection — the axis the
-            // autopilot live-verify needs on a multi-monitor console where the
-            // 22px pointer resize handle is unreachable.
-            //
-            // Gated on `!is_composer_active()` so it never steals the composer's
-            // Ctrl+Shift+Arrow word/line-selection while the viewer is typing; a
-            // keyboard viewer (or the autopilot) reaches it by focusing a
-            // non-composer surface of the portal (click transcript / Tab to a
-            // control), matching the click-to-focus and Tab focus semantics.
-            else if !self.state.input_processor.is_composer_active()
+            } else if !self.state.input_processor.is_composer_active()
                 && let Some((dir, axis)) = directional_portal_resize(&raw.key_code, &raw.modifiers)
                 && self.apply_portal_resize_hotkey(tab_id, dir, axis)
             {
@@ -706,7 +668,7 @@ impl WinitApp {
                 tracing::debug!(
                     key_code = %str_preview(&raw.key_code),
                     ?axis,
-                    "portal resize: Ctrl+Shift+Arrow directional hotkey consumed (resize applied)"
+                    "portal resize: Ctrl+Shift+Arrow consumed"
                 );
                 return;
             }
@@ -714,9 +676,7 @@ impl WinitApp {
 
         // Esc dismisses an open drag-handle context menu before outer focus return.
         if is_escape_key(&raw.key, &raw.key_code)
-            && !raw.modifiers.ctrl
-            && !raw.modifiers.alt
-            && !raw.modifiers.meta
+            && !(raw.modifiers.ctrl || raw.modifiers.alt || raw.modifiers.meta)
             && (self.state.context_menu_open
                 || self
                     .state
@@ -746,10 +706,7 @@ impl WinitApp {
             Ok(false) => {}
         }
 
-        // ── Portal OUTPUT reading keys (hud-ljhku.2) ─────────────────────
-        // Ctrl+C copies the OUTPUT selection; Esc clears it (or a reading
-        // stop) before any outer exit; Tab walks visible links and copy
-        // buttons after the composer; Enter/Space activates the stop.
+        // Portal OUTPUT reading keys (hud-ljhku.2).
         match self.route_output_reading_key(raw, tab_id) {
             Ok(true) => {
                 self.state
@@ -766,21 +723,7 @@ impl WinitApp {
             Ok(false) => {}
         }
 
-        // ── Keyboard focus traversal: Tab / Shift+Tab ─────────
-        //
-        // Tab advances keyboard focus to the next focusable affordance and
-        // Shift+Tab to the previous one, so the composer (and any focusable
-        // region) is reachable without a pointer.
-        //
-        // Scoping precedence: this runs AFTER the safe-mode capture (outer fn),
-        // the shell/chrome-reserved set, and the portal-resize hotkey, and
-        // BEFORE composer/agent routing.  Ctrl+Tab / Ctrl+Shift+Tab are
-        // shell-reserved (tab switching, handled at the chrome layer) and are
-        // excluded here by the `!ctrl` guard; only the bare Tab / Shift+Tab
-        // chord drives focus traversal.  Alt+Tab (OS window switcher) and
-        // Meta+Tab (Win+Tab on Windows / Cmd+Tab on macOS — also OS window
-        // switchers) are likewise excluded.  The Tab key is always consumed so
-        // it is never forwarded to the composer draft or the agent as raw input.
+        // Bare Tab / Shift+Tab focus traversal (after shell/resize, before composer).
         if is_bare_tab_chord(&raw.key, &raw.modifiers) {
             let command = keyboard_command(raw, self.state.focus_manager.current_owner(tab_id))
                 .expect("bare Tab is always a command binding");

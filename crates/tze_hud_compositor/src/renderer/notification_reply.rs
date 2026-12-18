@@ -67,13 +67,21 @@ pub(super) fn reply_style(
     let placeholder_rgba = best_contrast(
         bg,
         super::control_panel::MIN_TEXT_CONTRAST,
-        &[color(tokens, "color.on_surface.variant"), color(tokens, "color.on_surface")],
+        &[
+            color(tokens, "color.on_surface.variant"),
+            color(tokens, "color.on_surface"),
+        ],
     );
     let cap_rgba = best_contrast(
         bg,
         super::control_panel::MIN_TEXT_CONTRAST,
         &[
-            tze_hud_scene::Rgba::new(chrome.at_capacity_r, chrome.at_capacity_g, chrome.at_capacity_b, 1.0),
+            tze_hud_scene::Rgba::new(
+                chrome.at_capacity_r,
+                chrome.at_capacity_g,
+                chrome.at_capacity_b,
+                1.0,
+            ),
             color(tokens, "color.error"),
             color(tokens, "color.on_surface"),
         ],
@@ -282,6 +290,46 @@ pub(super) fn layout_snapshot(
 }
 
 impl ReplyLayoutGeometry {
+    #[allow(clippy::too_many_arguments)]
+    fn clipped_item(
+        &self,
+        text: Arc<str>,
+        y: f32,
+        height: f32,
+        role: TextRole,
+        font_family: FontFamily,
+        color: [u8; 4],
+        alignment: TextAlign,
+        overflow: TextOverflow,
+        opacity: f32,
+        styled_runs: Box<[StyledRunItem]>,
+    ) -> TextItem {
+        TextItem {
+            text,
+            pixel_x: self.clip.x,
+            pixel_y: y,
+            bounds_width: self.clip.width,
+            bounds_height: height,
+            clip_pixel_x: self.clip.x,
+            clip_pixel_y: self.clip.y,
+            clip_bounds_width: self.clip.width,
+            clip_bounds_height: self.clip.height,
+            font_size_px: role.size,
+            font_family,
+            font_weight: role.weight,
+            color,
+            alignment,
+            overflow,
+            outline_color: None,
+            outline_width: None,
+            opacity,
+            color_runs: Box::new([]),
+            styled_runs,
+            line_height_multiplier: role.multiplier(),
+            viewport: crate::overflow::TruncationViewport::HeadAnchored,
+        }
+    }
+
     pub(super) fn text_items(
         &self,
         draft: &NotificationReplyView,
@@ -292,30 +340,18 @@ impl ReplyLayoutGeometry {
         let mut out = Vec::with_capacity(2);
         let line_height = style.text.line_height.max(1.0);
         if draft.text.is_empty() && !has_preedit {
-            out.push(TextItem {
-                text: Arc::from(NOTIFICATION_REPLY_PLACEHOLDER),
-                pixel_x: self.clip.x,
-                pixel_y: self.clip.y,
-                bounds_width: self.clip.width,
-                bounds_height: line_height.min(self.clip.height),
-                clip_pixel_x: self.clip.x,
-                clip_pixel_y: self.clip.y,
-                clip_bounds_width: self.clip.width,
-                clip_bounds_height: self.clip.height,
-                font_size_px: style.text.size,
-                font_family: style.font_family,
-                font_weight: style.text.weight,
-                color: apply_opacity_to_color(style.placeholder_color, opacity),
-                alignment: TextAlign::Start,
-                overflow: TextOverflow::Ellipsis,
-                outline_color: None,
-                outline_width: None,
+            out.push(self.clipped_item(
+                Arc::from(NOTIFICATION_REPLY_PLACEHOLDER),
+                self.clip.y,
+                line_height.min(self.clip.height),
+                style.text,
+                style.font_family,
+                apply_opacity_to_color(style.placeholder_color, opacity),
+                TextAlign::Start,
+                TextOverflow::Ellipsis,
                 opacity,
-                color_runs: Box::new([]),
-                styled_runs: Box::new([]),
-                line_height_multiplier: style.text.multiplier(),
-                viewport: crate::overflow::TruncationViewport::HeadAnchored,
-            });
+                Box::new([]),
+            ));
             return out;
         }
         let styled_runs: Box<[StyledRunItem]> = match self.selection {
@@ -332,66 +368,41 @@ impl ReplyLayoutGeometry {
             }]),
             None => Box::new([]),
         };
-        out.push(TextItem {
-            text: Arc::from(self.text.as_str()),
-            pixel_x: self.clip.x,
-            pixel_y: self.clip.y - self.first_visible_row as f32 * line_height,
-            bounds_width: self.clip.width,
-            bounds_height: (self.total_rows as f32 * line_height).max(self.clip.height),
-            clip_pixel_x: self.clip.x,
-            clip_pixel_y: self.clip.y,
-            clip_bounds_width: self.clip.width,
-            clip_bounds_height: self.clip.height,
-            font_size_px: style.text.size,
-            font_family: style.font_family,
-            font_weight: style.text.weight,
-            color: composer_draft_base_color(&style.chrome, draft.at_capacity, false),
-            alignment: TextAlign::Start,
-            overflow: TextOverflow::Clip,
-            outline_color: None,
-            outline_width: None,
+        out.push(self.clipped_item(
+            Arc::from(self.text.as_str()),
+            self.clip.y - self.first_visible_row as f32 * line_height,
+            (self.total_rows as f32 * line_height).max(self.clip.height),
+            style.text,
+            style.font_family,
+            composer_draft_base_color(&style.chrome, draft.at_capacity, false),
+            TextAlign::Start,
+            TextOverflow::Clip,
             opacity,
-            color_runs: Box::new([]),
             styled_runs,
-            line_height_multiplier: style.text.multiplier(),
-            viewport: crate::overflow::TruncationViewport::HeadAnchored,
-        });
+        ));
         if draft.at_capacity || draft.text.len() >= NOTIFICATION_REPLY_COUNTER_THRESHOLD {
             let counter_h = style.counter.line_height.max(1.0).min(self.clip.height);
-            let cy = self.clip.y + (self.clip.height - counter_h).max(0.0);
             let color = if draft.at_capacity {
                 style.at_capacity_color
             } else {
                 style.placeholder_color
             };
-            out.push(TextItem {
-                text: Arc::from(format!(
+            out.push(self.clipped_item(
+                Arc::from(format!(
                     "{}/{}",
                     draft.text.len(),
                     tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES
                 )),
-                pixel_x: self.clip.x,
-                pixel_y: cy,
-                bounds_width: self.clip.width,
-                bounds_height: counter_h,
-                clip_pixel_x: self.clip.x,
-                clip_pixel_y: self.clip.y,
-                clip_bounds_width: self.clip.width,
-                clip_bounds_height: self.clip.height,
-                font_size_px: style.counter.size,
-                font_family: FontFamily::SystemMonospace,
-                font_weight: style.counter.weight,
-                color: apply_opacity_to_color(color, opacity),
-                alignment: TextAlign::End,
-                overflow: TextOverflow::Clip,
-                outline_color: None,
-                outline_width: None,
+                self.clip.y + (self.clip.height - counter_h).max(0.0),
+                counter_h,
+                style.counter,
+                FontFamily::SystemMonospace,
+                apply_opacity_to_color(color, opacity),
+                TextAlign::End,
+                TextOverflow::Clip,
                 opacity,
-                color_runs: Box::new([]),
-                styled_runs: Box::new([]),
-                line_height_multiplier: style.counter.multiplier(),
-                viewport: crate::overflow::TruncationViewport::HeadAnchored,
-            });
+                Box::new([]),
+            ));
         }
         out
     }
@@ -437,7 +448,12 @@ impl Compositor {
             color: self.gpu_color(border_color),
         });
         let mut cmds = Vec::with_capacity(4 + geometry.preedit_underlines.len());
-        cmds.push(cmd(field, [c.bg_r, c.bg_g, c.bg_b, c.bg_a * opacity], radius, border));
+        cmds.push(cmd(
+            field,
+            [c.bg_r, c.bg_g, c.bg_b, c.bg_a * opacity],
+            radius,
+            border,
+        ));
         if style.focus_width > 0.0 {
             let expand = style.focus_offset + style.focus_width;
             let ring = Rect::new(
@@ -446,7 +462,9 @@ impl Compositor {
                 field.width + 2.0 * expand,
                 field.height + 2.0 * expand,
             );
-            let ring_r = (radius + expand).min(ring.width * 0.5).min(ring.height * 0.5);
+            let ring_r = (radius + expand)
+                .min(ring.width * 0.5)
+                .min(ring.height * 0.5);
             let mut fc = style.focus_color;
             fc.a *= opacity;
             cmds.push(self.border_only_cmd(ring, ring_r, style.focus_width, fc));

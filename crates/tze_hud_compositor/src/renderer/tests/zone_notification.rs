@@ -259,13 +259,29 @@ async fn test_zone_subtitle_pill_layout_and_streaming() {
         let mut tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
         tze_hud_config::tokens::set_px_scale(&mut tokens, f64::from(scale));
         compositor.set_token_map(tokens.clone());
-        let policy = tze_hud_config::build_effective_policy("subtitle", &RenderingPolicy::default(), &tokens);
+        let policy = tze_hud_config::build_effective_policy(
+            "subtitle",
+            &RenderingPolicy::default(),
+            &tokens,
+        );
         let zone_rect = Rect::new(192.0, 972.0 - 108.0, 1536.0, 108.0);
-        let single = compositor.subtitle_layout("subtitle", "One line", &policy, zone_rect).unwrap();
-        let multi = compositor.subtitle_layout("subtitle", "Line one\nLine two", &policy, zone_rect).unwrap();
-        let line_h = tokens["type.caption.display.line_height"].parse::<f32>().unwrap() * scale;
-        assert!((single.rect.y + single.rect.height - (zone_rect.y + zone_rect.height)).abs() < 0.01);
-        assert!(single.content.height >= line_h - 0.1, "scale={scale}: single line unclipped");
+        let single = compositor
+            .subtitle_layout("subtitle", "One line", &policy, zone_rect)
+            .unwrap();
+        let multi = compositor
+            .subtitle_layout("subtitle", "Line one\nLine two", &policy, zone_rect)
+            .unwrap();
+        let line_h = tokens["type.caption.display.line_height"]
+            .parse::<f32>()
+            .unwrap()
+            * scale;
+        assert!(
+            (single.rect.y + single.rect.height - (zone_rect.y + zone_rect.height)).abs() < 0.01
+        );
+        assert!(
+            single.content.height >= line_h - 0.1,
+            "scale={scale}: single line unclipped"
+        );
         assert!(multi.rect.y < single.rect.y && multi.content.height >= 2.0 * line_h - 0.1);
         assert!((multi.rect.y + multi.rect.height - (zone_rect.y + zone_rect.height)).abs() < 0.01);
     }
@@ -672,7 +688,11 @@ async fn notification_actions_layout_matches_hit_regions() {
                                 && (c.height - (bounds.height + 2.0 * expand)).abs() < 0.01
                         })
                         .collect();
-                    assert_eq!(ring.len(), 1, "focused ring offset outward by focus.ring.offset");
+                    assert_eq!(
+                        ring.len(),
+                        1,
+                        "focused ring offset outward by focus.ring.offset"
+                    );
                     assert_eq!(ring[0].color, [0.0; 4], "focused: ring only");
                     assert_eq!(ring[0].border.as_ref().unwrap().width, style.focus_width);
                 }
@@ -833,7 +853,9 @@ async fn notification_actions_layout_matches_hit_regions() {
                 assert_eq!(item.color, idle.color);
             }
             assert!(
-                !shown.iter().any(|i| i.text.trim() == "↗" && (i.pixel_y - item.pixel_y).abs() < 1.0),
+                !shown
+                    .iter()
+                    .any(|i| i.text.trim() == "↗" && (i.pixel_y - item.pixel_y).abs() < 1.0),
                 "link mark '↗' hides during {state:?} feedback"
             );
             assert_eq!(
@@ -851,11 +873,43 @@ async fn notification_actions_layout_matches_hit_regions() {
     tze_hud_config::tokens::set_px_scale(&mut scaled, 2.0);
     let mut scene = SceneGraph::new(1920.0, 1080.0);
     scene.zone_registry = ZoneRegistry::with_defaults();
-    let z = scene.zone_registry.zones.get_mut("notification-area").unwrap();
-    z.rendering_policy = tze_hud_config::build_effective_policy("notification-area", &RenderingPolicy::default(), &scaled);
-    let actions = ["Long action label one", "Long action label two", "Long action label three", "Long action label four"]
-        .map(|l| NotificationAction { label: l.into(), callback_id: Some(l.into()), ..Default::default() }).to_vec();
-    scene.publish_to_zone("notification-area", ZoneContent::Notification(NotificationPayload { title: "Title".into(), text: "Body".into(), actions, ..Default::default() }), "t", None, None, None).unwrap();
+    let z = scene
+        .zone_registry
+        .zones
+        .get_mut("notification-area")
+        .unwrap();
+    z.rendering_policy = tze_hud_config::build_effective_policy(
+        "notification-area",
+        &RenderingPolicy::default(),
+        &scaled,
+    );
+    let actions = [
+        "Long action label one",
+        "Long action label two",
+        "Long action label three",
+        "Long action label four",
+    ]
+    .map(|l| NotificationAction {
+        label: l.into(),
+        callback_id: Some(l.into()),
+        ..Default::default()
+    })
+    .to_vec();
+    scene
+        .publish_to_zone(
+            "notification-area",
+            ZoneContent::Notification(NotificationPayload {
+                title: "Title".into(),
+                text: "Body".into(),
+                actions,
+                ..Default::default()
+            }),
+            "t",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     compositor.set_token_map(scaled);
     compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
     let card = &scene.overlay.notification_geometry[0];

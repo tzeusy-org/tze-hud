@@ -983,35 +983,31 @@ mod tests {
         tile.bounds.x = 500.0;
         tile.bounds.y = 330.0;
 
+        let mut render = |scene: &mut SceneGraph| {
+            compositor.prime_markdown_cache(scene);
+            compositor.prime_truncation_cache(scene);
+            compositor.render_frame(scene, &surface);
+            refresh_interaction_hit_regions_after_render(&compositor, scene, &surface);
+        };
         let stale_snapshot = crate::pipeline::HitTestSnapshot::from_scene(&scene);
-
-        compositor.prime_markdown_cache(&scene);
-        compositor.prime_truncation_cache(&scene);
-        compositor.render_frame(&mut scene, &surface);
-        refresh_interaction_hit_regions_after_render(&compositor, &mut scene, &surface);
+        render(&mut scene);
         let refreshed_snapshot = crate::pipeline::HitTestSnapshot::from_scene(&scene);
         let grip = scene
             .overlay
             .drag_handle_hit_regions
             .iter()
-            .find(|handle| handle.element_id == tile_id)
+            .find(|h| h.element_id == tile_id)
             .unwrap()
             .bounds;
         let grip_center = (grip.x + grip.width / 2.0, grip.y + grip.height / 2.0);
         assert!(grip.y + grip.height < scene.tiles[&tile_id].bounds.y);
-        assert!(
-            !stale_snapshot.hit_test_drag_handle(grip_center.0, grip_center.1),
-            "pre-refresh snapshot still carries the previous frame's drag-handle bounds"
-        );
-        assert!(
-            refreshed_snapshot.hit_test_drag_handle(grip_center.0, grip_center.1),
-            "snapshot built after the windowed post-render refresh must match the newly displayed drag-handle geometry"
-        );
+        assert!(!stale_snapshot.hit_test_drag_handle(grip_center.0, grip_center.1));
+        assert!(refreshed_snapshot.hit_test_drag_handle(grip_center.0, grip_center.1));
 
         // Body hover follows the front tile, independently of grip capture.
         let rear = scene.tiles[&tile_id].clone();
         let front_lease = scene.grant_lease("front-agent", 60_000);
-        let front_bounds = tze_hud_scene::Rect::new(
+        let front_bounds = Rect::new(
             rear.bounds.x + 100.0,
             rear.bounds.y + 40.0,
             rear.bounds.width - 100.0,
@@ -1026,10 +1022,7 @@ mod tests {
                 rear.z_order + 1,
             )
             .unwrap();
-        compositor.prime_markdown_cache(&scene);
-        compositor.prime_truncation_cache(&scene);
-        compositor.render_frame(&mut scene, &surface);
-        refresh_interaction_hit_regions_after_render(&compositor, &mut scene, &surface);
+        render(&mut scene);
         let overlap = crate::pipeline::HitTestSnapshot::from_scene(&scene);
         let (x, y) = (front_bounds.x + 20.0, front_bounds.y + 80.0);
         assert_eq!(
@@ -1037,15 +1030,10 @@ mod tests {
             front_id.to_bytes_le()
         );
         assert!(!overlap.hit_test_drag_handle(x, y));
-        assert_eq!(
-            overlap.drag_handle_hover_target(x, y),
-            Some(front_id),
-            "overlapping body hover must reveal the front tile's pill"
-        );
+        assert_eq!(overlap.drag_handle_hover_target(x, y), Some(front_id));
         assert_eq!(
             overlap.drag_handle_hover_target(rear.bounds.x + 20.0, y),
-            Some(tile_id),
-            "the uncovered rear body still reveals its own pill"
+            Some(tile_id)
         );
 
         // Use the actual renderer's Zone handle, not a tile-shaped synthetic hit.
@@ -1061,35 +1049,23 @@ mod tests {
         };
         let zone_id = zone.id;
         scene.register_zone(zone);
+        let notif = || {
+            ZoneContent::Notification(NotificationPayload {
+                text: "Move the stack".into(),
+                title: "Placement".into(),
+                urgency: 1,
+                actions: vec![NotificationAction {
+                    label: "Open".into(),
+                    callback_id: Some("open".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
         scene
-            .publish_to_zone(
-                "notifications",
-                ZoneContent::Notification(NotificationPayload {
-                    progress: None,
-                    text: "Move the stack".into(),
-                    title: "Placement".into(),
-                    icon: String::new(),
-                    urgency: 1,
-                    ttl_ms: None,
-                    actions: vec![NotificationAction {
-                        copy: None,
-                        reply: None,
-                        label: "Open".into(),
-                        callback_id: Some("open".into()),
-                        url: None,
-                        role: None,
-                    }],
-                }),
-                "zone-owner",
-                None,
-                None,
-                None,
-            )
+            .publish_to_zone("notifications", notif(), "zone-owner", None, None, None)
             .unwrap();
-        compositor.prime_markdown_cache(&scene);
-        compositor.prime_truncation_cache(&scene);
-        compositor.render_frame(&mut scene, &surface);
-        refresh_interaction_hit_regions_after_render(&compositor, &mut scene, &surface);
+        render(&mut scene);
         let handle = scene
             .overlay
             .drag_handle_hit_regions
@@ -1169,10 +1145,7 @@ mod tests {
         let mut scene = shared.scene.try_lock().unwrap();
         assert_eq!(scene.tiles[&tile_id].bounds, tile_bounds);
         assert!(scene.overlay.drag_active_elements.is_empty());
-        compositor.prime_markdown_cache(&scene);
-        compositor.prime_truncation_cache(&scene);
-        compositor.render_frame(&mut scene, &surface);
-        refresh_interaction_hit_regions_after_render(&compositor, &mut scene, &surface);
+        render(&mut scene);
         let moved = scene
             .overlay
             .drag_handle_hit_regions
@@ -1212,8 +1185,7 @@ mod tests {
         {
             let shared = app.state.shared_state.try_lock().unwrap();
             let mut scene = shared.scene.try_lock().unwrap();
-            compositor.render_frame(&mut scene, &surface);
-            refresh_interaction_hit_regions_after_render(&compositor, &mut scene, &surface);
+            render(&mut scene);
             let menu = scene.overlay.drag_handle_context_menu.as_ref().unwrap();
             let button = menu.reset_button_rect.unwrap();
             let capture = combined_overlay_hit_regions(&[], &scene);
@@ -1253,7 +1225,7 @@ mod tests {
                 .values()
                 .all(|e| e.geometry_override.is_none())
         );
-        compositor.render_frame(&mut scene, &surface);
+        render(&mut scene);
         let reset = scene
             .overlay
             .drag_handle_hit_regions
@@ -1309,10 +1281,7 @@ mod tests {
                         },
                     );
                 }
-                compositor.prime_markdown_cache(&scene);
-                compositor.prime_truncation_cache(&scene);
-                compositor.render_frame(&mut scene, &surface);
-                refresh_interaction_hit_regions_after_render(&compositor, &mut scene, &surface);
+                render(&mut scene);
                 old_grip = scene
                     .overlay
                     .drag_handle_hit_regions
@@ -1367,8 +1336,7 @@ mod tests {
                     menu.anchor_x = action.x;
                     menu.anchor_y = action.y;
                 }
-                compositor.render_frame(&mut scene, &surface);
-                refresh_interaction_hit_regions_after_render(&compositor, &mut scene, &surface);
+                render(&mut scene);
                 action = scene
                     .overlay
                     .drag_handle_context_menu
@@ -1506,41 +1474,61 @@ mod tests {
                 scene.overlay.drag_handle_context_menu = None;
                 scene.reset_zone_placement(zone_id);
                 if case == "removed" {
-                    let action = NotificationAction { label: "Open".into(), callback_id: Some("open".into()), ..Default::default() };
-                    let payload = NotificationPayload { text: "Move the stack".into(), title: "Placement".into(), urgency: 1, actions: vec![action], ..Default::default() };
-                    scene.publish_to_zone("notifications", ZoneContent::Notification(payload), "zone-owner", None, None, None).unwrap();
+                    scene
+                        .publish_to_zone("notifications", notif(), "zone-owner", None, None, None)
+                        .unwrap();
                 }
             }
             app.tick_context_menu_auto_dismiss();
         }
         // Hover pauses the 3s auto-dismiss and updates chrome_states; Esc dismisses immediately.
-        let rect = Rect::new(20.0, 20.0, 120.0, 32.0);
         {
             let shared = app.state.shared_state.try_lock().unwrap();
             let mut scene = shared.scene.try_lock().unwrap();
-            scene.overlay.drag_handle_context_menu = Some(tze_hud_scene::DragHandleContextMenuState {
-                element_id: zone_id, anchor_x: 20.0, anchor_y: 20.0,
-                shown_at_ns: 0, reset_button_rect: Some(rect), viewport: None, px_scale: None,
-            });
+            scene.overlay.drag_handle_context_menu =
+                Some(tze_hud_scene::DragHandleContextMenuState {
+                    element_id: zone_id,
+                    anchor_x: 20.0,
+                    anchor_y: 20.0,
+                    shown_at_ns: 0,
+                    reset_button_rect: Some(Rect::new(20.0, 20.0, 120.0, 32.0)),
+                    viewport: None,
+                    px_scale: None,
+                });
         }
         app.state.context_menu_open = true;
-        app.state.cursor_x = 40.0;
-        app.state.cursor_y = 30.0;
+        (app.state.cursor_x, app.state.cursor_y) = (40.0, 30.0);
         app.tick_context_menu_auto_dismiss();
         {
             let shared = app.state.shared_state.try_lock().unwrap();
             let scene = shared.scene.try_lock().unwrap();
-            assert!(scene.overlay.drag_handle_context_menu.is_some(), "hovered menu stays open past 3s");
-            assert!(scene.overlay.chrome_states.get(tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID).is_some_and(|s| s.hovered));
+            assert!(scene.overlay.drag_handle_context_menu.is_some());
+            let id = tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID;
+            assert!(
+                scene
+                    .overlay
+                    .chrome_states
+                    .get(id)
+                    .is_some_and(|s| s.hovered)
+            );
         }
         app.dispatch_key_down_event(&tze_hud_input::RawKeyDownEvent {
-            key_code: "Escape".into(), key: "Escape".into(), modifiers: Default::default(), repeat: false, timestamp_mono_us: tze_hud_scene::MonoUs(0),
+            key_code: "Escape".into(),
+            key: "Escape".into(),
+            modifiers: Default::default(),
+            repeat: false,
+            timestamp_mono_us: tze_hud_scene::MonoUs(0),
         });
-        {
-            let shared = app.state.shared_state.try_lock().unwrap();
-            let scene = shared.scene.try_lock().unwrap();
-            assert!(scene.overlay.drag_handle_context_menu.is_none(), "Esc dismisses open context menu");
-        }
+        let shared = app.state.shared_state.try_lock().unwrap();
+        assert!(
+            shared
+                .scene
+                .try_lock()
+                .unwrap()
+                .overlay
+                .drag_handle_context_menu
+                .is_none()
+        );
     }
 
     #[test]

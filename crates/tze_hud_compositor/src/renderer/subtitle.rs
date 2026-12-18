@@ -168,8 +168,7 @@ impl SubtitleLayoutCache {
     fn resolve(
         &mut self,
         text: &str,
-        zone: Rect,
-        display_top: f32,
+        (zone, display_top): (Rect, f32),
         tokens: &DesignTokenMap,
         policy: &RenderingPolicy,
         fonts: &mut glyphon::FontSystem,
@@ -204,7 +203,12 @@ impl SubtitleLayoutCache {
         let available = (max_lines * line)
             .min((max_text_h / line).floor().max(1.0) * line)
             .min(max_text_h);
-        let item = style.text_item(text, Rect::new(0.0, 0.0, cap, available.max(line)), 1.0, tokens);
+        let item = style.text_item(
+            text,
+            Rect::new(0.0, 0.0, cap, available.max(line)),
+            1.0,
+            tokens,
+        );
         let measured = crate::overflow::viewport_adjacent_input(
             text,
             available.max(line),
@@ -299,8 +303,7 @@ impl super::Compositor {
         let mut fonts = self.notification_layouts.borrow_mut();
         Some(self.subtitle_layouts.borrow_mut().resolve(
             text,
-            zone,
-            display_top,
+            (zone, display_top),
             tokens,
             policy,
             fonts.fallback_fonts(tokens),
@@ -336,8 +339,7 @@ impl super::Compositor {
         if let Some(rasterizer) = self.text_rasterizer.as_mut() {
             self.subtitle_layouts.borrow_mut().resolve(
                 text,
-                Rect::new(x, y, w, h),
-                display_top,
+                (Rect::new(x, y, w, h), display_top),
                 &tokens,
                 &zone.rendering_policy,
                 rasterizer.font_system_mut(),

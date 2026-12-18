@@ -383,9 +383,8 @@ impl Compositor {
                     }
                     radius = if self.degradation_policy.level
                         >= tze_hud_scene::DegradationLevel::Simplified
+                        || zone.name == PIP_ZONE
                     {
-                        0.0
-                    } else if zone.name == PIP_ZONE {
                         0.0
                     } else if zone.name == "subtitle" {
                         token_dp(zone_tokens, "shape.l")
@@ -406,7 +405,10 @@ impl Compositor {
                 Some(
                     self.border_only_cmd(
                         bounds,
-                        radius.min(bounds.width * 0.5).min(bounds.height * 0.5).max(0.0),
+                        radius
+                            .min(bounds.width * 0.5)
+                            .min(bounds.height * 0.5)
+                            .max(0.0),
                         style.highlight_width,
                         style.highlight,
                     ),

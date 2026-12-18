@@ -201,19 +201,7 @@ impl Compositor {
                 .unwrap_or(false);
 
             if has_content && !had_content {
-                // Tile just received content — start fade-in.
-                // Interrupt semantics mirror zone animation: start from the
-                // current opacity if a fade-out is in progress (no blank frame).
-                //
-                // Portal tiles are *displayed* through the EaseInOut curve (see
-                // `portal_tile_anim_opacity`), so the interrupted fade-in MUST be
-                // seeded from the eased (on-screen) opacity rather than the linear
-                // `current_opacity()`. Seeding from the linear value would make the
-                // new fade-in start at a different opacity than the frame just
-                // rendered, producing a visible jump. Reusing
-                // `portal_tile_anim_opacity` keeps the seed tied to the exact
-                // displayed value, so the easing curve can never drift between the
-                // two paths.
+                // Seed interrupted fade-ins from the eased opacity so there is no visual jump.
                 if transition_in_ms > 0 {
                     let new_state =
                         if let Some(existing) = self.portal_tile_anim_states.get(&tile_id) {
@@ -253,17 +241,7 @@ impl Compositor {
         self.prev_portal_tile_has_content = current;
     }
 
-    /// Return the current portal tile animation opacity for `tile_id`.
-    ///
-    /// Returns `1.0` when no animation is in progress (fully visible).
-    /// Used by tile text collection and background rendering to fade portal
-    /// tiles in/out using the token-configured duration.
-    ///
-    /// The fade is shaped by [`Easing::EaseInOut`] so portal
-    /// collapse/expand transitions accelerate and decelerate rather than ramping
-    /// linearly. Endpoints (`t=0`, `t=1`) are unchanged, so this is a motion-only
-    /// refinement: a freshly-appearing tile still starts fully transparent and a
-    /// completed transition still rests at full opacity.
+    /// Current eased portal-tile animation opacity (`1.0` when idle).
     #[inline]
     pub(crate) fn portal_tile_anim_opacity(&self, tile_id: SceneId) -> f32 {
         self.portal_tile_anim_opacity_at(tile_id, std::time::Instant::now())
@@ -284,21 +262,7 @@ impl Compositor {
             .unwrap_or(1.0)
     }
 
-    /// Update per-zone streaming word-by-word reveal state.
-    ///
-    /// Must be called once per frame (after `update_zone_animations`).
-    ///
-    /// For each zone with a `LatestWins` or `Replace` publication that has
-    /// non-empty breakpoints:
-    /// - If no reveal state exists or the current pub key doesn't match, start
-    ///   a fresh reveal from segment 0 (latest-wins cancels previous streaming).
-    /// - If reveal state exists for the current pub key, advance by one frame.
-    /// - Zones with empty breakpoints (or no StreamText) have their reveal state
-    ///   pruned so text renders at full immediately.
-    ///
-    /// - Breakpoints identify byte offsets for progressive reveal.
-    /// - Empty breakpoints → reveal all at once.
-    /// - Replacement during streaming → cancel old reveal, start new.
+    /// Update per-zone monotonic word-by-word reveal state (snaps under reduced motion / Simplified).
     pub(crate) fn update_stream_reveals(&mut self, scene: &SceneGraph) {
         self.update_stream_reveals_at(scene, std::time::Instant::now());
     }
@@ -361,47 +325,13 @@ impl Compositor {
         }
     }
 
-    /// Update per-portal-tile streaming-reveal state.
-    ///
-    /// Must be called once per frame (after `update_portal_tile_animations`),
-    /// the portal-tile analogue of [`Compositor::update_stream_reveals`].
-    ///
-    /// For each scrollable (portal) tile whose root subtree contains a markdown
-    /// content node:
-    /// - **First sight** of the tile → record a *settled* anchor so pre-existing
-    ///   content is not faded in (the whole-tile appear fade in
-    ///   `update_portal_tile_animations` already covers first appearance).
-    /// - **Unchanged** plain-text → advance any in-flight reveal by one frame.
-    /// - **Grown** plain-text (a genuine append) → start a fresh reveal that
-    ///   fades the `[common_prefix, new_len)` region in segment-by-segment.
-    /// - **Other change** (same-length edit / shrink such as caret blink or a
-    ///   head-trim) → re-anchor settled, with no fade, so same-length churn never
-    ///   re-triggers an animation.
-    ///
-    /// Plain-text is sourced from the commit-time-primed markdown cache so the
-    /// reveal's byte offsets line up exactly with the `styled_runs` the renderer
-    /// lays out. Tiles whose content node carries pixel-bearing color runs (the
-    /// legacy raw path) are skipped — their offsets index raw content, not the
-    /// stripped plain-text, so a fade cannot be aligned safely.
+    /// Update per-portal-tile markdown streaming-reveal state keyed per `(tile_id, node_id)`.
     pub(crate) fn update_portal_tile_reveals(&mut self, scene: &SceneGraph) {
-        // Phase 1: snapshot (tile_id, node_id, plain_text) for **every eligible
-        // markdown node** under every portal tile — not just the first-eligible
-        // one. Done in a separate pass so the immutable cache/scene
-        // borrow is released before we mutate `self.portal_tile_reveal_states`.
-        //
-        // Reveal state is keyed per `(tile_id, node_id)`. Keying per node (vs
-        // per tile) is what makes the tracker robust to the *first eligible*
-        // markdown node changing between frames: on a portal input tile the
-        // composer draft node's pixel-bearing color runs toggle its eligibility,
-        // so a tile-keyed tracker flips between the draft node's plain-text and
-        // the (larger) settled history node's plain-text and treats the swap as
-        // growth — spuriously word-revealing the whole history on every submit.
-        // Per-node keying diffs each node only against its own prior snapshot.
         let cache = self.markdown_cache();
         let mut current: Vec<(SceneId, SceneId, Arc<str>)> = Vec::new();
         for tile in scene.tiles.values() {
             if scene.tile_scroll_config(tile.id).is_none() {
-                continue; // not a portal/scrollable tile
+                continue;
             }
             let Some(root) = tile.root_node else {
                 continue;
@@ -409,9 +339,6 @@ impl Compositor {
             self.collect_portal_tile_plain_texts(scene, tile.id, root, &cache, &mut current);
         }
 
-        // Prune reveal states for `(tile, node)` pairs no longer present.
-        // `current` holds only a handful of nodes, so a direct membership scan
-        // avoids the per-frame heap allocation a temporary `HashSet` would cost.
         self.portal_tile_reveal_states
             .retain(|(tile_id, node_id), _| {
                 current
@@ -422,31 +349,17 @@ impl Compositor {
         for (tile_id, node_id, plain) in current {
             match self.portal_tile_reveal_states.get_mut(&(tile_id, node_id)) {
                 None => {
-                    // First sight of this node — anchor without fading
-                    // pre-existing content (a node that just became eligible,
-                    // e.g. the draft node losing its pixel runs, must NOT fade
-                    // its already-settled text in).
                     self.portal_tile_reveal_states
                         .insert((tile_id, node_id), PortalTileStreamReveal::settled(plain));
                 }
                 Some(state) => {
                     if state.plain_text.as_ref() == plain.as_ref() {
-                        // No content change — advance any in-flight reveal.
                         state.advance();
                     } else if plain.len() > state.plain_text.len() {
-                        // This node's content grew → fade in the appended
-                        // (changed-suffix) region. `common_prefix_len` locates
-                        // where the new snapshot diverges from *this same node's*
-                        // prior snapshot; everything after fades segment-by-
-                        // segment. (Transcript lines land mid-string before the
-                        // trailing composer line, so we reveal the changed suffix
-                        // rather than requiring a strict tail append.)
                         let start = common_prefix_len(state.plain_text.as_ref(), plain.as_ref());
                         let breakpoints = derive_word_breakpoints(plain.as_ref(), start);
                         *state = PortalTileStreamReveal::new(plain, start, breakpoints);
                     } else {
-                        // Same-length or shrinking change (caret blink, status
-                        // edit, head-trim) → re-anchor settled, no fade.
                         *state = PortalTileStreamReveal::settled(plain);
                     }
                 }
