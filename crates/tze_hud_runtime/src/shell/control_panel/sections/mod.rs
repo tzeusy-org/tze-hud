@@ -24,9 +24,27 @@ pub(crate) use visibility::VisibilitySection;
 /// re-reads at once; one made elsewhere shows within this.
 const RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn saved_note(has_config: bool) -> &'static str {
+    ["No config file; lasts until restart", "Saved to config"][usize::from(has_config)]
+}
+
+fn badge(
+    text: impl Into<String>,
+    tone: tze_hud_compositor::PanelTone,
+) -> tze_hud_compositor::PanelBadge {
+    tze_hud_compositor::PanelBadge {
+        text: text.into(),
+        tone,
+    }
+}
+
 /// Whether `checked` is older than [`RECHECK`]; if so, stamps it now.
 fn due(checked: &std::sync::Mutex<Option<std::time::Instant>>) -> bool {
-    let mut checked = checked.lock().unwrap_or_else(|e| e.into_inner());
+    let mut checked = lock(checked);
     let due = checked.is_none_or(|at| at.elapsed() >= RECHECK);
     if due {
         *checked = Some(std::time::Instant::now());

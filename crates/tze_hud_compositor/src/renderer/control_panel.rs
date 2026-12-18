@@ -127,6 +127,10 @@ pub struct PanelItem {
     /// The value differs from its default: a `Reset` link before the badge
     /// and control puts it back (rows only, not tiles).
     pub reset: bool,
+    /// Sub-row under an expanded disclosure, visually indented.
+    pub indent: bool,
+    /// Muted placeholder drawn inside an empty unfocused field.
+    pub placeholder: Option<String>,
 }
 
 /// The control drawn at the right of an item.
@@ -602,6 +606,28 @@ impl Painter<'_, '_> {
     /// One line of text vertically centred on `cy`, in a box `w` wide starting
     /// at `x`. Text that does not fit ends in an ellipsis.
     #[allow(clippy::too_many_arguments)]
+    fn wrap_lines(&mut self, text: &str, max_w: f32, ty: TypeStyle) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for word in text.split_whitespace() {
+            let cand = if cur.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{cur} {word}")
+            };
+            if !cur.is_empty() && self.width(&cand, ty, false) > max_w {
+                lines.push(std::mem::replace(&mut cur, word.to_owned()));
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() || lines.is_empty() {
+            lines.push(cur);
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn text(
         &mut self,
         text: &str,
@@ -753,6 +779,30 @@ impl Painter<'_, '_> {
         }
     }
 
+    fn draw(
+        &mut self,
+        t: &str,
+        r: (f32, f32, f32),
+        ty: TypeStyle,
+        c: Rgba,
+        a: Align,
+        clip: Option<PanelRect>,
+    ) {
+        self.text(t, r.0, r.1, r.2, ty, c, false, a, clip);
+    }
+
+    fn draw_m(
+        &mut self,
+        t: &str,
+        r: (f32, f32, f32),
+        ty: TypeStyle,
+        c: Rgba,
+        a: Align,
+        clip: Option<PanelRect>,
+    ) {
+        self.text(t, r.0, r.1, r.2, ty, c, true, a, clip);
+    }
+
     /// A pill badge ending at `right`; returns its left edge.
     fn badge(&mut self, badge: &PanelBadge, right: f32, cy: f32, clip: Option<PanelRect>) -> f32 {
         let s = self.style.clone();
@@ -774,17 +824,7 @@ impl Painter<'_, '_> {
             ),
         };
         self.shape(rect, h / 2.0, fill, Some((s.border_width, border)), clip);
-        self.text(
-            &badge.text,
-            rect.x,
-            cy,
-            w,
-            ty,
-            text,
-            false,
-            Align::Center,
-            clip,
-        );
+        self.draw(&badge.text, (rect.x, cy, w), ty, text, Align::Center, clip);
         rect.x
     }
 
@@ -804,25 +844,10 @@ impl Painter<'_, '_> {
         let h = (ty.line + s.space_xs).max(min_hit);
         let rect = PanelRect::new(right - w, cy - h / 2.0, w, h);
         if hovered {
-            self.shape(
-                rect,
-                s.shape_row,
-                with_alpha(s.on_surface, (s.hover_alpha * 1.5).min(0.25)),
-                None,
-                clip,
-            );
+            let tint = with_alpha(s.on_surface, (s.hover_alpha * 1.5).min(0.25));
+            self.shape(rect, s.shape_row, tint, None, clip);
         }
-        self.text(
-            "Reset",
-            rect.x,
-            cy,
-            w,
-            ty,
-            s.primary,
-            false,
-            Align::Center,
-            clip,
-        );
+        self.draw("Reset", (rect.x, cy, w), ty, s.primary, Align::Center, clip);
         self.hit(target, rect, clip);
         rect.x
     }
@@ -841,26 +866,23 @@ impl Painter<'_, '_> {
     ) {
         let s = self.style.clone();
         let rect = PanelRect::new(cx - d / 2.0, cy - d / 2.0, d, d);
-        let fill = if hovered {
-            with_alpha(s.on_surface, (s.hover_alpha * 1.5).min(0.25))
+        let a = if hovered {
+            (s.hover_alpha * 1.5).min(0.25)
         } else {
-            with_alpha(s.surface, 0.0)
+            0.0
         };
         self.shape(
             rect,
             d / 2.0,
-            fill,
+            with_alpha(s.on_surface, a),
             Some((s.border_width, s.on_surface_variant)),
             clip,
         );
-        self.text(
+        self.draw(
             glyph,
-            rect.x,
-            cy,
-            d,
+            (rect.x, cy, d),
             s.title,
             s.on_surface,
-            false,
             Align::Center,
             clip,
         );
@@ -889,7 +911,11 @@ impl Painter<'_, '_> {
             PanelControl::Field { text, caret } => {
                 let ty = s.readout;
                 let pad = s.space_s;
-                let text_w = self.width(text, ty, true) + s.ring.max(1.0);
+                let ph = (text.is_empty() && caret.is_none())
+                    .then_some(item.placeholder.as_deref())
+                    .flatten();
+                let shown = ph.unwrap_or(text.as_str());
+                let text_w = self.width(shown, ty, true) + s.ring.max(1.0);
                 let w = (text_w + pad * 2.0)
                     .max(s.space_xl * 3.0)
                     .min(max_width.max(1.0));
@@ -910,23 +936,34 @@ impl Painter<'_, '_> {
                 let Some(inner_clip) = clip.map_or(Some(inner), |c| inner.intersect(&c)) else {
                     return rect.x;
                 };
-                let caret_x = caret.map(|c| self.width(field_prefix(text, c.cursor), ty, true));
-                let scroll = caret_x.map_or(0.0, |x| {
-                    (x + s.ring.max(1.0) - inner.w)
-                        .max(0.0)
-                        .min((text_w - inner.w).max(0.0))
-                });
-                self.editable_text(
-                    text,
-                    inner.x - scroll,
-                    text_w,
-                    cy,
-                    ty,
-                    text_color,
-                    true,
-                    *caret,
-                    inner_clip,
-                );
+                if ph.is_some() {
+                    self.draw_m(
+                        shown,
+                        (inner.x, cy, inner.w),
+                        ty,
+                        muted,
+                        Align::Start,
+                        Some(inner_clip),
+                    );
+                } else {
+                    let cx = caret.map(|c| self.width(field_prefix(text, c.cursor), ty, true));
+                    let scroll = cx.map_or(0.0, |x| {
+                        (x + s.ring.max(1.0) - inner.w)
+                            .max(0.0)
+                            .min((text_w - inner.w).max(0.0))
+                    });
+                    self.editable_text(
+                        text,
+                        inner.x - scroll,
+                        text_w,
+                        cy,
+                        ty,
+                        text_color,
+                        true,
+                        *caret,
+                        inner_clip,
+                    );
+                }
                 rect.x
             }
             PanelControl::Value { text, mono } | PanelControl::ReadOnly { text, mono } => {
@@ -941,8 +978,7 @@ impl Painter<'_, '_> {
                 right - w
             }
             PanelControl::Toggle(on) => {
-                let h = s.space_xl;
-                let w = h * 5.0 / 3.0;
+                let (h, w) = (s.space_xl, s.space_xl * 5.0 / 3.0);
                 let track = PanelRect::new(right - w, cy - h / 2.0, w, h);
                 let (fill, border, knob) = if *on {
                     (s.primary_container, s.primary, s.on_primary_container)
@@ -952,13 +988,13 @@ impl Painter<'_, '_> {
                 self.shape(track, h / 2.0, fill, Some((s.border_width, border)), clip);
                 let pad = (s.space_xs - 1.0).max(1.0);
                 let d = h - pad * 2.0;
-                let knob_x = if *on {
+                let kx = if *on {
                     track.x + w - pad - d
                 } else {
                     track.x + pad
                 };
                 self.shape(
-                    PanelRect::new(knob_x, cy - d / 2.0, d, d),
+                    PanelRect::new(kx, cy - d / 2.0, d, d),
                     d / 2.0,
                     knob,
                     None,
@@ -972,43 +1008,27 @@ impl Painter<'_, '_> {
                     (self.width(text, s.body, false) + 2.0).min((max_width - arrow * 2.0).max(1.0));
                 let left = right - arrow * 2.0 - w;
                 let half = |x: f32| PanelRect::new(x, cy - arrow / 2.0, arrow, arrow);
-                let hover_fill = with_alpha(s.on_surface, (s.hover_alpha * 1.5).min(0.25));
+                let hf = with_alpha(s.on_surface, (s.hover_alpha * 1.5).min(0.25));
                 if hovered_part == Some(PanelPart::Decrement) {
-                    self.shape(half(left), s.shape_row, hover_fill, None, clip);
+                    self.shape(half(left), s.shape_row, hf, None, clip);
                 }
                 if hovered_part == Some(PanelPart::Increment) {
-                    self.shape(half(right - arrow), s.shape_row, hover_fill, None, clip);
+                    self.shape(half(right - arrow), s.shape_row, hf, None, clip);
                 }
-                self.text(
-                    "‹",
-                    left,
-                    cy,
-                    arrow,
-                    s.title,
-                    muted,
-                    false,
-                    Align::Center,
-                    clip,
-                );
-                self.text(
+                self.draw("‹", (left, cy, arrow), s.title, muted, Align::Center, clip);
+                self.draw(
                     text,
-                    left + arrow,
-                    cy,
-                    w,
+                    (left + arrow, cy, w),
                     s.body,
                     text_color,
-                    false,
                     Align::Center,
                     clip,
                 );
-                self.text(
+                self.draw(
                     "›",
-                    right - arrow,
-                    cy,
-                    arrow,
+                    (right - arrow, cy, arrow),
                     s.title,
                     muted,
-                    false,
                     Align::Center,
                     clip,
                 );
@@ -1021,23 +1041,16 @@ impl Painter<'_, '_> {
                 let w = (self.width(text, s.readout, true) + 2.0).max(d * 1.5);
                 let plus_cx = right - d / 2.0;
                 let minus_cx = right - d - s.space_xs - w - s.space_xs - d / 2.0;
-                self.round_button(
-                    "+",
-                    plus_cx,
-                    cy,
-                    d,
-                    target(PanelPart::Increment),
+                let (inc, dec) = (
                     hovered_part == Some(PanelPart::Increment),
-                    clip,
+                    hovered_part == Some(PanelPart::Decrement),
                 );
-                self.text(
+                self.round_button("+", plus_cx, cy, d, target(PanelPart::Increment), inc, clip);
+                self.draw_m(
                     text,
-                    plus_cx - d / 2.0 - s.space_xs - w,
-                    cy,
-                    w,
+                    (plus_cx - d / 2.0 - s.space_xs - w, cy, w),
                     s.readout,
                     text_color,
-                    true,
                     Align::Center,
                     clip,
                 );
@@ -1047,7 +1060,7 @@ impl Painter<'_, '_> {
                     cy,
                     d,
                     target(PanelPart::Decrement),
-                    hovered_part == Some(PanelPart::Decrement),
+                    dec,
                     clip,
                 );
                 minus_cx - d / 2.0
@@ -1067,32 +1080,25 @@ impl Painter<'_, '_> {
         clip: Option<PanelRect>,
     ) {
         let s = self.style.clone();
-        if focused {
+        if focused || hovered_part.is_some() {
+            let b = focused.then_some((s.ring, s.primary));
             self.shape(
                 rect,
                 s.shape_row,
                 with_alpha(s.on_surface, s.hover_alpha),
-                Some((s.ring, s.primary)),
-                clip,
-            );
-        } else if hovered_part.is_some() {
-            self.shape(
-                rect,
-                s.shape_row,
-                with_alpha(s.on_surface, s.hover_alpha),
-                None,
+                b,
                 clip,
             );
         }
-        let cy = rect.y + rect.h / 2.0;
-        let pad = s.space_m;
+        let (cy, pad) = (rect.y + rect.h / 2.0, s.space_m);
         let id = item.id.clone();
         let target = move |part| PanelHitTarget::Row(id.clone(), part);
+        let max_w = ((rect.w - pad * 2.0) * 0.45).max(1.0);
         let mut right = self.control(
             item,
             &target,
             rect.x + rect.w - pad,
-            ((rect.w - pad * 2.0) * 0.45).max(1.0),
+            max_w,
             cy,
             s.on_surface,
             s.on_surface_variant,
@@ -1103,25 +1109,17 @@ impl Painter<'_, '_> {
             right = self.badge(badge, right - s.space_s, cy, clip);
         }
         if item.reset {
-            right = self.reset_link(
-                right - s.space_s,
-                cy,
-                target(PanelPart::Reset),
-                hovered_part == Some(PanelPart::Reset),
-                clip,
-            );
+            let rh = hovered_part == Some(PanelPart::Reset);
+            right = self.reset_link(right - s.space_s, cy, target(PanelPart::Reset), rh, clip);
         }
         if let Some(shortcut) = &item.shortcut {
             let w = self.width(shortcut, s.label_s, true) + 2.0;
             let x = right - s.space_s - w;
-            self.text(
+            self.draw_m(
                 shortcut,
-                x,
-                cy,
-                w,
+                (x, cy, w),
                 s.label_s,
                 s.on_surface_variant,
-                true,
                 Align::End,
                 clip,
             );
@@ -1131,34 +1129,36 @@ impl Painter<'_, '_> {
             && context_w > 0.0
         {
             let x = right - s.space_l - context_w;
-            self.text(
+            self.draw(
                 context,
-                x,
-                cy,
-                context_w,
+                (x, cy, context_w),
                 s.label,
                 s.on_surface_variant,
-                false,
                 Align::Start,
                 clip,
             );
             right = x;
         }
         let mut label_x = rect.x + pad;
+        if item.indent {
+            let guide = PanelRect::new(
+                label_x + s.space_xs,
+                rect.y + s.space_xs,
+                s.border_width,
+                (rect.h - s.space_s).max(1.0),
+            );
+            self.shape(guide, 0.0, s.outline_variant, None, clip);
+            label_x += s.space_l;
+        }
         if let Some(tone) = item.status {
             let d = s.label.line / 2.0;
             let dot = PanelRect::new(label_x, cy - d / 2.0, d, d);
             let color = self.tone_color(tone);
-            match tone {
-                PanelTone::Muted => self.shape(
-                    dot,
-                    d / 2.0,
-                    with_alpha(color, 0.0),
-                    Some((s.border_width, color)),
-                    clip,
-                ),
-                _ => self.shape(dot, d / 2.0, color, None, clip),
-            }
+            let (f, b) = match tone {
+                PanelTone::Muted => (with_alpha(color, 0.0), Some((s.border_width, color))),
+                _ => (color, None),
+            };
+            self.shape(dot, d / 2.0, f, b, clip);
             label_x += d + s.space_xs;
         }
         let label_w = (right - s.space_m - label_x).max(1.0);
@@ -1170,41 +1170,32 @@ impl Painter<'_, '_> {
         match &item.detail {
             Some(detail) => {
                 let top = cy - (s.body.line + s.label.line) / 2.0;
-                self.text(
+                self.draw(
                     &item.label,
-                    label_x,
-                    top + s.body.line / 2.0,
-                    label_w,
+                    (label_x, top + s.body.line / 2.0, label_w),
                     s.body,
                     label_color,
-                    false,
                     Align::Start,
                     clip,
                 );
-                let detail_color = match item.detail_tone {
+                let dc = match item.detail_tone {
                     PanelTone::Normal => s.on_surface_variant,
                     tone => self.tone_color(tone),
                 };
-                self.text(
+                self.draw(
                     detail,
-                    label_x,
-                    top + s.body.line + s.label.line / 2.0,
-                    label_w,
+                    (label_x, top + s.body.line + s.label.line / 2.0, label_w),
                     s.label,
-                    detail_color,
-                    false,
+                    dc,
                     Align::Start,
                     clip,
                 );
             }
-            None => self.text(
+            None => self.draw(
                 &item.label,
-                label_x,
-                cy,
-                label_w,
+                (label_x, cy, label_w),
                 s.body,
                 label_color,
-                false,
                 Align::Start,
                 clip,
             ),
@@ -1227,8 +1218,7 @@ impl Painter<'_, '_> {
         hovered_part: Option<PanelPart>,
     ) {
         let s = self.style.clone();
-        let active = item.emphasis == PanelTone::Caution;
-        let (fill, border, text, muted) = if active {
+        let (fill, border, text, muted) = if item.emphasis == PanelTone::Caution {
             (
                 s.caution_container,
                 s.caution_outline,
@@ -1261,20 +1251,17 @@ impl Painter<'_, '_> {
         let cy = rect.y + rect.h / 2.0;
         let mut x = rect.x + s.space_l;
         if let PanelControl::Toggle(on) = item.control {
-            // A state dot: filled while the suppressing state is on.
             let d = s.space_s + s.space_xs / 2.0;
             let dot = PanelRect::new(x, cy - d / 2.0, d, d);
-            if on {
-                self.shape(dot, d / 2.0, s.caution, None, None);
+            let (f, b) = if on {
+                (s.caution, None)
             } else {
-                self.shape(
-                    dot,
-                    d / 2.0,
+                (
                     with_alpha(fill, 0.0),
                     Some((s.border_width, s.on_surface_variant)),
-                    None,
-                );
-            }
+                )
+            };
+            self.shape(dot, d / 2.0, f, b, None);
             x += d + s.space_m;
         }
         let target = move |part| PanelHitTarget::Tile(index, part);
@@ -1293,14 +1280,11 @@ impl Painter<'_, '_> {
             );
         } else if let Some(shortcut) = &item.shortcut {
             let w = self.width(shortcut, s.label_s, true) + 2.0;
-            self.text(
+            self.draw_m(
                 shortcut,
-                right - w,
-                cy,
-                w,
+                (right - w, cy, w),
                 s.label_s,
                 muted,
-                true,
                 Align::End,
                 None,
             );
@@ -1308,30 +1292,24 @@ impl Painter<'_, '_> {
         }
         let w = (right - s.space_s - x).max(1.0);
         let top = cy - (s.title.line + s.label.line) / 2.0;
-        self.text(
+        self.draw(
             &item.label,
-            x,
-            top + s.title.line / 2.0,
-            w,
+            (x, top + s.title.line / 2.0, w),
             s.title,
             text,
-            false,
             Align::Start,
             None,
         );
-        let detail = item.detail.as_deref().or_else(|| match &item.control {
+        let detail = item.detail.as_deref().or(match &item.control {
             PanelControl::Choice(choice) => Some(choice.as_str()),
             _ => None,
         });
         if let Some(detail) = detail {
-            self.text(
+            self.draw(
                 detail,
-                x,
-                top + s.title.line + s.label.line / 2.0,
-                w,
+                (x, top + s.title.line + s.label.line / 2.0, w),
                 s.label,
                 muted,
-                false,
                 Align::Start,
                 None,
             );
@@ -1533,11 +1511,14 @@ pub(super) fn control_panel_layout(
         }
         let rect = PanelRect::new(x, chip_y, w, chip_h);
         let cy = chip_y + chip_h / 2.0;
-        let fill = if model.hover == Some(PanelHitTarget::Chip(i)) {
-            with_alpha(s.on_surface, s.hover_alpha)
-        } else {
-            with_alpha(s.surface, 0.0)
-        };
+        let fill = with_alpha(
+            s.on_surface,
+            if model.hover == Some(PanelHitTarget::Chip(i)) {
+                s.hover_alpha
+            } else {
+                0.0
+            },
+        );
         p.shape(
             rect,
             chip_h / 2.0,
@@ -1545,27 +1526,21 @@ pub(super) fn control_panel_layout(
             Some((s.border_width, s.outline_variant)),
             None,
         );
-        p.text(
+        p.draw_m(
             &chip.key,
-            x + s.space_m,
-            cy,
-            kw + 2.0,
+            (x + s.space_m, cy, kw + 2.0),
             s.label_s,
             s.on_surface_variant,
-            true,
             Align::Start,
             None,
         );
         let title_x = x + s.space_m + kw + s.space_s;
         let title_w = (x + w - s.space_m - title_x).max(1.0);
-        p.text(
+        p.draw(
             &chip.title,
-            title_x,
-            cy,
-            title_w,
+            (title_x, cy, title_w),
             s.label,
             s.on_surface,
-            false,
             Align::Start,
             None,
         );
@@ -1581,28 +1556,22 @@ pub(super) fn control_panel_layout(
         };
         if !model.chips.is_empty() && state_x + state_w > inner_x + inner_w + 0.5 {
             chip_y += chip_h + s.space_xs;
-            p.text(
+            p.draw(
                 &model.state_line,
-                inner_x,
-                chip_y + s.label.line / 2.0,
-                inner_w,
+                (inner_x, chip_y + s.label.line / 2.0, inner_w),
                 s.label,
                 s.on_surface_variant,
-                false,
                 Align::Start,
                 None,
             );
             y = chip_y + s.label.line + s.space_l;
         } else {
-            let cy = chip_y + chip_h / 2.0;
-            p.text(
+            let w = (inner_x + inner_w - state_x).max(1.0);
+            p.draw(
                 &model.state_line,
-                state_x,
-                cy,
-                (inner_x + inner_w - state_x).max(1.0),
+                (state_x, chip_y + chip_h / 2.0, w),
                 s.label,
                 s.on_surface_variant,
-                false,
                 Align::End,
                 None,
             );
@@ -1622,14 +1591,11 @@ pub(super) fn control_panel_layout(
     let footer_cy = footer_y + footer_h / 2.0;
     let end_w = p.width(&model.hint_end, s.label, false) + 2.0;
     let end_x = inner_x + inner_w - end_w;
-    p.text(
+    p.draw(
         &model.hint_end,
-        end_x,
-        footer_cy,
-        end_w,
+        (end_x, footer_cy, end_w),
         s.label,
         s.on_surface_variant,
-        false,
         Align::End,
         None,
     );
@@ -1639,14 +1605,11 @@ pub(super) fn control_panel_layout(
         if hx + w > end_x - s.space_xl {
             break;
         }
-        p.text(
+        p.draw(
             hint,
-            hx,
-            footer_cy,
-            w,
+            (hx, footer_cy, w),
             s.label,
             s.on_surface_variant,
-            false,
             Align::Start,
             None,
         );
@@ -1654,12 +1617,7 @@ pub(super) fn control_panel_layout(
     }
 
     // ── Scrolling body ────────────────────────────────────────────────────
-    let viewport = PanelRect {
-        x: panel.x,
-        y: body_top,
-        w: panel.w,
-        h: (footer_y - body_top).max(0.0),
-    };
+    let viewport = PanelRect::new(panel.x, body_top, panel.w, (footer_y - body_top).max(0.0));
     let row_h = s.row_height();
     let head_h = s.label.line + s.space_m + s.space_xs;
     let card_pad = s.space_s;
@@ -1675,13 +1633,7 @@ pub(super) fn control_panel_layout(
     let mut empty_line: Option<&str> = None;
     // Connect: (title, subtitle) rect, text block rect and lines, status
     // line rect, banner rects; all in content coordinates.
-    let mut connect: Option<(
-        &PanelConnect,
-        PanelRect,
-        PanelRect,
-        PanelRect,
-        Vec<PanelRect>,
-    )> = None;
+    let mut connect = None;
     let content_h = match &model.body {
         PanelBody::Sections(list) => {
             let heights: Vec<f32> = list
@@ -1697,22 +1649,18 @@ pub(super) fn control_panel_layout(
             let mut col_y = vec![s.space_l; columns];
             for (i, sec) in list.iter().enumerate() {
                 let c = assignment[i];
-                let card = PanelRect {
-                    x: c as f32 * (col_w + col_gap),
-                    y: col_y[c],
-                    w: col_w,
-                    h: heights[i],
-                };
+                let card =
+                    PanelRect::new(c as f32 * (col_w + col_gap), col_y[c], col_w, heights[i]);
                 cards.push(card);
                 heads.push((
                     sec.title.clone(),
                     sec.key.clone(),
-                    PanelRect {
-                        x: card.x + card_pad,
-                        y: card.y + card_pad,
-                        w: card.w - card_pad * 2.0,
-                        h: head_h,
-                    },
+                    PanelRect::new(
+                        card.x + card_pad,
+                        card.y + card_pad,
+                        card.w - card_pad * 2.0,
+                        head_h,
+                    ),
                 ));
                 sections.push(PanelSpan {
                     id: sec.id.clone(),
@@ -1720,12 +1668,12 @@ pub(super) fn control_panel_layout(
                     bottom: card.y + card.h,
                 });
                 for (r, item) in sec.items.iter().enumerate() {
-                    let rect = PanelRect {
-                        x: card.x + card_pad,
-                        y: card.y + card_pad + head_h + r as f32 * row_h,
-                        w: card.w - card_pad * 2.0,
-                        h: row_h,
-                    };
+                    let rect = PanelRect::new(
+                        card.x + card_pad,
+                        card.y + card_pad + head_h + r as f32 * row_h,
+                        card.w - card_pad * 2.0,
+                        row_h,
+                    );
                     row_items.push((item, rect, 0.0));
                 }
                 col_y[c] += card.h + col_gap;
@@ -1733,31 +1681,31 @@ pub(super) fn control_panel_layout(
             col_y.iter().copied().fold(0.0, f32::max) - col_gap + s.space_l
         }
         PanelBody::Results { title, items } => {
-            let card = PanelRect {
-                x: 0.0,
-                y: s.space_l,
-                w: content_w,
-                h: card_pad * 2.0 + head_h + row_h * items.len() as f32,
-            };
+            let card = PanelRect::new(
+                0.0,
+                s.space_l,
+                content_w,
+                card_pad * 2.0 + head_h + row_h * items.len() as f32,
+            );
             cards.push(card);
             heads.push((
                 title.clone(),
                 None,
-                PanelRect {
-                    x: card.x + card_pad,
-                    y: card.y + card_pad,
-                    w: card.w - card_pad * 2.0,
-                    h: head_h,
-                },
+                PanelRect::new(
+                    card.x + card_pad,
+                    card.y + card_pad,
+                    card.w - card_pad * 2.0,
+                    head_h,
+                ),
             ));
             let context_w = (content_w * 0.18).clamp(0.0, 200.0 * s.body.size / 14.0);
             for (r, item) in items.iter().enumerate() {
-                let rect = PanelRect {
-                    x: card.x + card_pad,
-                    y: card.y + card_pad + head_h + r as f32 * row_h,
-                    w: card.w - card_pad * 2.0,
-                    h: row_h,
-                };
+                let rect = PanelRect::new(
+                    card.x + card_pad,
+                    card.y + card_pad + head_h + r as f32 * row_h,
+                    card.w - card_pad * 2.0,
+                    row_h,
+                );
                 row_items.push((item, rect, context_w));
             }
             card.y + card.h + s.space_l
@@ -1767,21 +1715,12 @@ pub(super) fn control_panel_layout(
             s.space_l * 2.0 + s.body.line
         }
         PanelBody::Connect(c) => {
-            let pad = s.space_m;
-            let gap = s.space_l;
+            let (pad, gap) = (s.space_m, s.space_l);
             let inner = content_w - pad * 2.0;
-            // The rows take a column; the block the rest, or the full width
-            // above them when the panel is too narrow for both.
             let side_w = (s.column_min * 1.5).min(inner);
             let stacked = inner < side_w + gap + s.column_min;
-            let head = PanelRect {
-                x: pad,
-                y: s.space_l + pad,
-                w: inner,
-                h: s.title.line.max(s.body.line),
-            };
-            let block_line = s.readout.line;
-            let block_h = block_line * c.block.len() as f32 + pad * 2.0;
+            let head = PanelRect::new(pad, s.space_l + pad, inner, s.title.line.max(s.body.line));
+            let block_h = s.readout.line * c.block.len() as f32 + pad * 2.0;
             let rows_h = row_h * c.items.len() as f32;
             let status_h = if c.status.is_some() {
                 s.body.line + s.space_s
@@ -1790,75 +1729,58 @@ pub(super) fn control_panel_layout(
             };
             let top = head.y + head.h + s.space_s;
             let (block, side_x, side_y) = if stacked {
-                let block = PanelRect {
-                    x: pad,
-                    y: top,
-                    w: inner,
-                    h: block_h,
-                };
-                (block, pad, top + block_h + gap)
+                (
+                    PanelRect::new(pad, top, inner, block_h),
+                    pad,
+                    top + block_h + gap,
+                )
             } else {
-                let block = PanelRect {
-                    x: pad,
-                    y: top,
-                    w: inner - side_w - gap,
-                    h: block_h.max(rows_h + status_h),
-                };
-                (block, pad + inner - side_w, top)
+                (
+                    PanelRect::new(
+                        pad,
+                        top,
+                        inner - side_w - gap,
+                        block_h.max(rows_h + status_h),
+                    ),
+                    pad + inner - side_w,
+                    top,
+                )
             };
             let side_w = if stacked { inner } else { side_w };
             for (r, item) in c.items.iter().enumerate() {
-                let rect = PanelRect {
-                    x: side_x,
-                    y: side_y + r as f32 * row_h,
-                    w: side_w,
-                    h: row_h,
-                };
-                row_items.push((item, rect, 0.0));
+                row_items.push((
+                    item,
+                    PanelRect::new(side_x, side_y + r as f32 * row_h, side_w, row_h),
+                    0.0,
+                ));
             }
-            let status = PanelRect {
-                x: side_x + s.space_m,
-                y: side_y + rows_h + s.space_s,
-                w: side_w - s.space_m,
-                h: s.body.line,
-            };
+            let status = PanelRect::new(
+                side_x + s.space_m,
+                side_y + rows_h + s.space_s,
+                side_w - s.space_m,
+                s.body.line,
+            );
             let body_bottom = if stacked {
                 side_y + rows_h + status_h
             } else {
                 (block.y + block.h).max(side_y + rows_h + status_h)
             };
-            let card = PanelRect {
-                x: 0.0,
-                y: s.space_l,
-                w: content_w,
-                h: body_bottom + pad - s.space_l,
-            };
+            let card = PanelRect::new(0.0, s.space_l, content_w, body_bottom + pad - s.space_l);
             cards.push(card);
             sections.push(PanelSpan {
                 id: "connect".to_owned(),
                 top: card.y,
                 bottom: card.y + card.h,
             });
-            // Banners: two to a line under the card.
-            let banner_h = s.body.line + s.space_m;
-            let banner_w = (content_w - s.space_m) / 2.0;
+            // Full-width wrapped banners under the card so warnings never clip.
+            let text_w = (content_w - s.space_m * 2.0).max(1.0);
             let mut banners = Vec::new();
             let mut y = card.y + card.h + s.space_m;
-            for (i, _) in c.banners.iter().enumerate() {
-                let x = if i % 2 == 0 {
-                    0.0
-                } else {
-                    banner_w + s.space_m
-                };
-                banners.push(PanelRect {
-                    x,
-                    y,
-                    w: banner_w,
-                    h: banner_h,
-                });
-                if i % 2 == 1 || i + 1 == c.banners.len() {
-                    y += banner_h + s.space_s;
-                }
+            for text in &c.banners {
+                let lines = p.wrap_lines(text, text_w, s.body);
+                let h = s.body.line * lines.len() as f32 + s.space_m;
+                banners.push((PanelRect::new(0.0, y, content_w, h), lines));
+                y += h + s.space_s;
             }
             connect = Some((c, head, block, status, banners));
             y + s.space_l - s.space_s
@@ -1886,25 +1808,19 @@ pub(super) fn control_panel_layout(
         let r = place(*head);
         let cy = r.y + r.h / 2.0;
         let tw = p.width(&c.title, s.title, false) + 2.0;
-        p.text(
+        p.draw(
             &c.title,
-            r.x,
-            cy,
-            tw.min(r.w),
+            (r.x, cy, tw.min(r.w)),
             s.title,
             s.on_surface,
-            false,
             Align::Start,
             clip,
         );
-        p.text(
+        p.draw(
             &c.subtitle,
-            r.x + tw + s.space_s,
-            cy,
-            (r.w - tw - s.space_s).max(0.0),
+            (r.x + tw + s.space_s, cy, (r.w - tw - s.space_s).max(0.0)),
             s.body,
             s.on_surface_variant,
-            false,
             Align::Start,
             clip,
         );
@@ -1916,16 +1832,17 @@ pub(super) fn control_panel_layout(
             Some((s.border_width, s.outline_variant)),
             clip,
         );
-        let line = s.readout.line;
+        let (line, bw) = (s.readout.line, (b.w - s.space_m * 2.0).max(1.0));
         for (i, text) in c.block.iter().enumerate() {
-            p.text(
+            p.draw_m(
                 text,
-                b.x + s.space_m,
-                b.y + s.space_m + line * (i as f32 + 0.5),
-                (b.w - s.space_m * 2.0).max(1.0),
+                (
+                    b.x + s.space_m,
+                    b.y + s.space_m + line * (i as f32 + 0.5),
+                    bw,
+                ),
                 s.readout,
                 s.on_surface,
-                true,
                 Align::Start,
                 clip,
             );
@@ -1936,19 +1853,16 @@ pub(super) fn control_panel_layout(
                 PanelTone::Normal => s.on_surface_variant,
                 tone => p.tone_color(*tone),
             };
-            p.text(
+            p.draw(
                 text,
-                r.x,
-                r.y + r.h / 2.0,
-                r.w,
+                (r.x, r.y + r.h / 2.0, r.w),
                 s.body,
                 color,
-                false,
                 Align::Start,
                 clip,
             );
         }
-        for (text, rect) in c.banners.iter().zip(banners) {
+        for (rect, lines) in banners {
             let r = place(*rect);
             p.shape(
                 r,
@@ -1957,17 +1871,21 @@ pub(super) fn control_panel_layout(
                 Some((s.border_width, s.caution_outline)),
                 clip,
             );
-            p.text(
-                text,
-                r.x + s.space_m,
-                r.y + r.h / 2.0,
-                (r.w - s.space_m * 2.0).max(1.0),
-                s.body,
-                s.on_caution_container,
-                false,
-                Align::Start,
-                clip,
-            );
+            let iw = (r.w - s.space_m * 2.0).max(1.0);
+            for (i, line) in lines.iter().enumerate() {
+                p.draw(
+                    line,
+                    (
+                        r.x + s.space_m,
+                        r.y + s.space_m / 2.0 + s.body.line * (i as f32 + 0.5),
+                        iw,
+                    ),
+                    s.body,
+                    s.on_caution_container,
+                    Align::Start,
+                    clip,
+                );
+            }
         }
     }
     for (title, key, rect) in &heads {
@@ -1976,27 +1894,22 @@ pub(super) fn control_panel_layout(
         let mut right = r.x + r.w - s.space_s;
         if let Some(key) = key {
             let w = p.width(key, s.label_s, true) + 2.0;
-            p.text(
+            p.draw_m(
                 key,
-                right - w,
-                cy,
-                w,
+                (right - w, cy, w),
                 s.label_s,
                 s.on_surface_variant,
-                true,
                 Align::End,
                 clip,
             );
             right -= w + s.space_s;
         }
-        p.text(
+        let tw = (right - r.x - s.space_s).max(1.0);
+        p.draw(
             &title.to_uppercase(),
-            r.x + s.space_s,
-            cy,
-            (right - r.x - s.space_s).max(1.0),
+            (r.x + s.space_s, cy, tw),
             s.label,
             s.on_surface_variant,
-            false,
             Align::Start,
             clip,
         );
@@ -2015,14 +1928,11 @@ pub(super) fn control_panel_layout(
         p.row(item, place(*rect), focused, hovered, *context_w, clip);
     }
     if let Some(line) = empty_line {
-        p.text(
+        p.draw(
             line,
-            inner_x,
-            viewport.y + s.space_l + s.body.line / 2.0,
-            inner_w,
+            (inner_x, viewport.y + s.space_l + s.body.line / 2.0, inner_w),
             s.body,
             s.on_surface_variant,
-            false,
             Align::Center,
             clip,
         );
@@ -2397,6 +2307,8 @@ mod tests {
             emphasis: PanelTone::Normal,
             status: None,
             reset: false,
+            indent: false,
+            placeholder: None,
         }
     }
 
@@ -2453,6 +2365,27 @@ mod tests {
         control_panel_layout(&HashMap::new(), m, w, h, &mut estimate_width)
     }
 
+    fn hit_rect(g: &ControlPanelGeometry, target: PanelHitTarget) -> PanelRect {
+        g.hits
+            .iter()
+            .find(|h| h.target == target)
+            .expect("hit")
+            .rect
+    }
+
+    fn row_hit(g: &ControlPanelGeometry, id: &str, part: PanelPart) -> PanelRect {
+        hit_rect(g, PanelHitTarget::Row(id.into(), part))
+    }
+
+    fn one_sec(id: &str, items: Vec<PanelItem>) -> ControlPanelModel {
+        model(PanelBody::Sections(vec![PanelSection {
+            id: id.into(),
+            title: id.into(),
+            key: None,
+            items,
+        }]))
+    }
+
     /// The panel spans the display minus the inset token on every side and
     /// the scrim covers the whole surface.
     #[test]
@@ -2462,19 +2395,16 @@ mod tests {
             1600.0,
             900.0,
         );
-        assert_eq!(
-            l.geometry.panel,
-            PanelRect {
-                x: 32.0,
-                y: 32.0,
-                w: 1536.0,
-                h: 836.0
-            }
-        );
+        assert_eq!(l.geometry.panel, PanelRect::new(32.0, 32.0, 1536.0, 836.0));
         assert_eq!((l.flat[0].w, l.flat[0].h), (1600.0, 900.0));
         let tokens = HashMap::from([("control_panel.inset".to_string(), "64".to_string())]);
-        let m = model(PanelBody::Sections(vec![]));
-        let l = control_panel_layout(&tokens, &m, 1600.0, 900.0, &mut estimate_width);
+        let l = control_panel_layout(
+            &tokens,
+            &model(PanelBody::Sections(vec![])),
+            1600.0,
+            900.0,
+            &mut estimate_width,
+        );
         assert_eq!(l.geometry.panel.x, 64.0);
     }
 
@@ -2487,16 +2417,9 @@ mod tests {
             m.tiles = (0..n)
                 .map(|i| item(&format!("t.{i}"), "Tile", PanelControl::Toggle(false)))
                 .collect();
-            let l = layout(&m, 1600.0, 900.0);
+            let g = layout(&m, 1600.0, 900.0).geometry;
             (0..n)
-                .map(|i| {
-                    l.geometry
-                        .hits
-                        .iter()
-                        .find(|h| h.target == PanelHitTarget::Tile(i, PanelPart::Body))
-                        .unwrap()
-                        .rect
-                })
+                .map(|i| hit_rect(&g, PanelHitTarget::Tile(i, PanelPart::Body)))
                 .collect::<Vec<_>>()
         };
         let one = tile_rects(1);
@@ -2510,11 +2433,7 @@ mod tests {
             six.windows(2)
                 .all(|p| (p[0].w - p[1].w).abs() < 0.01 && p[1].x > p[0].x)
         );
-        let right = six[5].x + six[5].w;
-        assert!(
-            right <= 1600.0 - 32.0,
-            "the row stays inside the panel: {right}"
-        );
+        assert!(six[5].x + six[5].w <= 1600.0 - 32.0);
     }
 
     /// Sections flow into as many `column.min_width` columns as fit, in
@@ -2524,7 +2443,6 @@ mod tests {
         let secs: Vec<_> = (0..6)
             .map(|i| section(&format!("s{i}"), 2 + i % 3))
             .collect();
-        let wide = layout(&model(PanelBody::Sections(secs.clone())), 1600.0, 2000.0);
         let columns = |l: &ControlPanelLayout| {
             let mut tops: Vec<f32> = l
                 .geometry
@@ -2541,10 +2459,18 @@ mod tests {
             tops.dedup();
             tops.len()
         };
-        // 1600 - 2*32 inset - 2*24 padding = 1488 = 4 columns of 360 + 3 gaps.
-        assert_eq!(columns(&wide), 4);
-        let narrow = layout(&model(PanelBody::Sections(secs)), 700.0, 2000.0);
-        assert_eq!(columns(&narrow), 1);
+        assert_eq!(
+            columns(&layout(
+                &model(PanelBody::Sections(secs.clone())),
+                1600.0,
+                2000.0
+            )),
+            4
+        );
+        assert_eq!(
+            columns(&layout(&model(PanelBody::Sections(secs)), 700.0, 2000.0)),
+            1
+        );
     }
 
     #[test]
@@ -2603,43 +2529,27 @@ mod tests {
     /// body and empty space is still the panel's.
     #[test]
     fn hits_resolve_parts_first_and_pass_through_outside() {
-        let m = model(PanelBody::Sections(vec![PanelSection {
-            id: "appearance".into(),
-            title: "Appearance".into(),
-            key: None,
-            items: vec![item(
+        let m = one_sec(
+            "appearance",
+            vec![item(
                 "appearance.zoom",
                 "Zoom",
                 PanelControl::Stepper("100%".into()),
             )],
-        }]));
+        );
         let g = layout(&m, 1600.0, 900.0).geometry;
         assert_eq!(g.hit(5.0, 5.0), None);
         assert_eq!(
             g.hit(g.panel.x + 2.0, g.panel.y + g.panel.h - 2.0),
             Some(PanelHitTarget::Panel)
         );
-        let plus = g
-            .hits
-            .iter()
-            .find(|h| {
-                h.target == PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Increment)
-            })
-            .expect("stepper + hit")
-            .rect;
+        let inc = PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Increment);
+        let plus = hit_rect(&g, inc.clone());
         assert_eq!(
             g.hit(plus.x + plus.w / 2.0, plus.y + plus.h / 2.0),
-            Some(PanelHitTarget::Row(
-                "appearance.zoom".into(),
-                PanelPart::Increment
-            ))
+            Some(inc)
         );
-        let tile = g
-            .hits
-            .iter()
-            .find(|h| h.target == PanelHitTarget::Tile(0, PanelPart::Body))
-            .unwrap()
-            .rect;
+        let tile = hit_rect(&g, PanelHitTarget::Tile(0, PanelPart::Body));
         assert_eq!(
             g.hit(tile.x + 4.0, tile.y + 4.0),
             Some(PanelHitTarget::Tile(0, PanelPart::Body))
@@ -2647,30 +2557,18 @@ mod tests {
         // Field content, selection and the steady caret stay inside the
         // value box at either panel width, even for a long Unicode draft.
         let text = "a👩‍💻e\u{301}z".repeat(80);
+        let style = PanelStyle::resolve(&HashMap::new(), 1.0);
+        let sel_fg = crate::text::rgba_to_srgb_u8(style.on_primary_container);
         for width in [700.0, 1600.0] {
             for (cursor, anchor) in [(0, 0), (text.len(), text.len()), (text.len(), 0), (2, 3)] {
-                let mut m = model(PanelBody::Sections(vec![PanelSection {
-                    id: "text".into(),
-                    title: "Text".into(),
-                    key: None,
-                    items: vec![item(
-                        "text.field",
-                        "Value",
-                        PanelControl::Field {
-                            text: text.clone(),
-                            caret: Some(PanelCaret { cursor, anchor }),
-                        },
-                    )],
-                }]));
+                let f = PanelControl::Field {
+                    text: text.clone(),
+                    caret: Some(PanelCaret { cursor, anchor }),
+                };
+                let mut m = one_sec("text", vec![item("text.field", "Value", f)]);
                 m.focus = PanelFocus::Row("text.field".into());
                 let l = layout(&m, width, 900.0);
-                let row = l
-                    .geometry
-                    .hits
-                    .iter()
-                    .find(|h| h.target == PanelHitTarget::Row("text.field".into(), PanelPart::Body))
-                    .unwrap()
-                    .rect;
+                let row = row_hit(&l.geometry, "text.field", PanelPart::Body);
                 let bands: Vec<_> = l
                     .texts
                     .iter()
@@ -2685,11 +2583,11 @@ mod tests {
                     .iter()
                     .map(|t| t.clip_pixel_x + t.clip_bounds_width)
                     .fold(f32::NEG_INFINITY, f32::max);
-                let drawn = bands[0];
-                assert!(clip_x1 - clip_x0 <= row.w * 0.45, "bounded value width");
-                assert!(clip_x0 >= row.x);
-                assert!(clip_x1 <= row.x + row.w);
-                let style = PanelStyle::resolve(&HashMap::new(), 1.0);
+                assert!(
+                    clip_x1 - clip_x0 <= row.w * 0.45
+                        && clip_x0 >= row.x
+                        && clip_x1 <= row.x + row.w
+                );
                 let caret = l
                     .shapes
                     .iter()
@@ -2701,34 +2599,27 @@ mod tests {
                             && s.rect.y + s.rect.h <= row.y + row.h
                     })
                     .expect("steady caret drawn");
-                let visible_caret = caret.clip.unwrap_or(caret.rect);
+                let vc = caret.clip.unwrap_or(caret.rect);
                 assert!(
-                    visible_caret.x >= clip_x0 - 0.01
-                        && visible_caret.x + visible_caret.w <= clip_x1 + 0.01,
-                    "caret remains visible at {cursor}: {:?}",
+                    vc.x >= clip_x0 - 0.01 && vc.x + vc.w <= clip_x1 + 0.01,
+                    "caret visible at {cursor}: {:?}",
                     caret.rect
                 );
                 if cursor == text.len() {
-                    assert!(drawn.pixel_x < clip_x0, "long draft scrolls to caret");
+                    assert!(bands[0].pixel_x < clip_x0, "long draft scrolls to caret");
                 }
                 if cursor != anchor && cursor == text.len() {
+                    assert!(l.shapes.iter().any(|s| {
+                        let v = s.clip.unwrap_or(s.rect);
+                        s.fill == style.primary_container
+                            && v.w > 0.0
+                            && v.x >= clip_x0 - 0.01
+                            && v.x + v.w <= clip_x1 + 0.01
+                            && v.y >= row.y
+                            && v.y + v.h <= row.y + row.h
+                    }));
                     assert!(
-                        l.shapes.iter().any(|s| {
-                            let visible = s.clip.unwrap_or(s.rect);
-                            s.fill == style.primary_container
-                                && visible.w > 0.0
-                                && visible.x >= clip_x0 - 0.01
-                                && visible.x + visible.w <= clip_x1 + 0.01
-                                && visible.y >= row.y
-                                && visible.y + visible.h <= row.y + row.h
-                        }),
-                        "visible selection stays inside field"
-                    );
-                    assert!(
-                        bands
-                            .iter()
-                            .any(|t| t.color
-                                == crate::text::rgba_to_srgb_u8(style.on_primary_container)),
+                        bands.iter().any(|t| t.color == sel_fg),
                         "selected text uses on_primary_container"
                     );
                 }
@@ -2747,13 +2638,7 @@ mod tests {
             m.query = query.into();
             m.search_caret = Some(PanelCaret { cursor, anchor });
             let l = layout(&m, 1000.0, 600.0);
-            let field = l
-                .geometry
-                .hits
-                .iter()
-                .find(|h| h.target == PanelHitTarget::Search)
-                .unwrap()
-                .rect;
+            let field = hit_rect(&l.geometry, PanelHitTarget::Search);
             let inside = |r: &PanelRect| r.y >= field.y && r.y + r.h <= field.y + field.h;
             let caret = l
                 .shapes
@@ -2782,133 +2667,84 @@ mod tests {
         let (start, none, text_x) = drawn(0, 0);
         let (middle, _, _) = drawn(5, 5);
         let (end, _, _) = drawn(query.len(), query.len());
-        assert!(none.is_none(), "no selection without an anchor apart");
-        assert!(start < middle && middle < end, "{start} {middle} {end}");
+        assert!(
+            none.is_none() && start < middle && middle < end,
+            "{start} {middle} {end}"
+        );
         let (caret, selection, _) = drawn(5, 0);
         let selection = selection.expect("selection drawn");
-        assert!((caret - middle).abs() < 0.01);
         assert!(
-            (selection.x - text_x).abs() <= 1.0,
-            "selection starts at the text"
+            (caret - middle).abs() < 0.01
+                && (selection.x - text_x).abs() <= 1.0
+                && (selection.x + selection.w + 1.0 - middle).abs() <= 1.0
         );
-        assert!(
-            (selection.x + selection.w + 1.0 - middle).abs() <= 1.0,
-            "selection ends at the cursor"
-        );
-        let (_, reversed, _) = drawn(0, 5);
-        assert_eq!(reversed, Some(selection), "anchor and cursor order agree");
+        assert_eq!(drawn(0, 5).1, Some(selection));
     }
 
     /// A changed row draws a `Reset` link left of its control, with its own
     /// hit; an unchanged row has none.
     #[test]
     fn a_changed_row_has_a_reset_link_beside_its_control() {
-        let zoom = |reset| PanelItem {
-            reset,
-            ..item(
-                "appearance.zoom",
-                "Zoom",
-                PanelControl::Stepper("120%".into()),
-            )
-        };
         let hits = |reset| {
-            let m = model(PanelBody::Sections(vec![PanelSection {
-                id: "appearance".into(),
-                title: "Appearance".into(),
-                key: None,
-                items: vec![zoom(reset)],
-            }]));
-            layout(&m, 1600.0, 900.0).geometry
+            let zoom = PanelItem {
+                reset,
+                ..item(
+                    "appearance.zoom",
+                    "Zoom",
+                    PanelControl::Stepper("120%".into()),
+                )
+            };
+            layout(&one_sec("appearance", vec![zoom]), 1600.0, 900.0).geometry
         };
         let reset = PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Reset);
         assert!(!hits(false).hits.iter().any(|h| h.target == reset));
         let g = hits(true);
-        let link = g
-            .hits
-            .iter()
-            .find(|h| h.target == reset)
-            .expect("reset hit")
-            .rect;
-        let minus = g
-            .hits
-            .iter()
-            .find(|h| {
-                h.target == PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Decrement)
-            })
-            .unwrap()
-            .rect;
-        assert!(
-            link.x + link.w <= minus.x,
-            "the link sits left of the stepper"
+        let link = hit_rect(&g, reset.clone());
+        let minus = hit_rect(
+            &g,
+            PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Decrement),
         );
+        assert!(link.x + link.w <= minus.x && link.w >= 24.0 && link.h >= 24.0);
         assert_eq!(
             g.hit(link.x + link.w / 2.0, link.y + link.h / 2.0),
             Some(reset)
         );
-        assert!(link.w >= 24.0 && link.h >= 24.0, "WCAG 24dp Reset hit");
 
         // Choice chevrons have >=24dp hits, hover tint, and clamped long text.
         let long = "DEL0001-VERY-LONG-EDID-DISPLAY-KEY-THAT-MUST-NOT-CRUSH-LABELS";
-        let mut m = model(PanelBody::Sections(vec![PanelSection {
-            id: "layout".into(),
-            title: "Layout".into(),
-            key: None,
-            items: vec![
+        let ro = PanelControl::ReadOnly {
+            text: long.into(),
+            mono: true,
+        };
+        let mut m = one_sec(
+            "layout",
+            vec![
                 item(
                     "layout.z",
                     "Notifications display",
                     PanelControl::Choice(long.into()),
                 ),
-                item(
-                    "layout.ro",
-                    "Window",
-                    PanelControl::ReadOnly {
-                        text: long.into(),
-                        mono: true,
-                    },
-                ),
+                item("layout.ro", "Window", ro),
             ],
-        }]));
-        m.hover = Some(PanelHitTarget::Row("layout.z".into(), PanelPart::Increment));
+        );
+        let inc_t = PanelHitTarget::Row("layout.z".into(), PanelPart::Increment);
+        m.hover = Some(inc_t.clone());
         let l = layout(&m, 900.0, 900.0);
-        let inc = l
-            .geometry
-            .hits
-            .iter()
-            .find(|h| h.target == PanelHitTarget::Row("layout.z".into(), PanelPart::Increment))
-            .unwrap()
-            .rect;
-        assert!(inc.w >= 24.0 && inc.h >= 24.0, "WCAG 24dp chevron hit");
+        let inc = hit_rect(&l.geometry, inc_t);
         assert!(
-            l.shapes.iter().any(|s| s.rect == inc && s.fill.a > 0.0),
-            "chevron hover tint"
+            inc.w >= 24.0
+                && inc.h >= 24.0
+                && l.shapes.iter().any(|s| s.rect == inc && s.fill.a > 0.0)
         );
-        let label = l
-            .texts
-            .iter()
-            .find(|t| t.text.as_ref() == "Notifications display")
-            .unwrap();
-        let row = l
-            .geometry
-            .hits
-            .iter()
-            .find(|h| h.target == PanelHitTarget::Row("layout.z".into(), PanelPart::Body))
-            .unwrap()
-            .rect;
-        assert!(
-            label.bounds_width >= row.w * 0.45,
-            "long Choice does not crush label: {}",
-            label.bounds_width
-        );
-        let ro_label = l
-            .texts
-            .iter()
-            .find(|t| t.text.as_ref() == "Window")
-            .unwrap();
-        assert!(
-            ro_label.bounds_width >= row.w * 0.45,
-            "long ReadOnly does not crush label"
-        );
+        let row = row_hit(&l.geometry, "layout.z", PanelPart::Body);
+        for name in ["Notifications display", "Window"] {
+            let lbl = l.texts.iter().find(|t| t.text.as_ref() == name).unwrap();
+            assert!(
+                lbl.bounds_width >= row.w * 0.45,
+                "{name} crushed: {}",
+                lbl.bounds_width
+            );
+        }
     }
 
     /// An override that makes text unreadable on the panel falls back to the
@@ -2916,68 +2752,66 @@ mod tests {
     #[test]
     fn illegible_color_overrides_fall_back_to_defaults() {
         let bad = HashMap::from([
-            ("color.on_surface".to_string(), "#222833".to_string()),
-            (
-                "color.surface.container.high".to_string(),
-                "#232934".to_string(),
-            ),
+            ("color.on_surface".into(), "#222833".into()),
+            ("color.surface.container.high".into(), "#232934".into()),
         ]);
         let s = PanelStyle::resolve(&bad, 1.0);
         for fill in [s.surface, s.card, s.field] {
-            assert!(contrast(s.on_surface, fill) >= MIN_TEXT_CONTRAST);
-            assert!(contrast(s.on_surface_variant, fill) >= MIN_TEXT_CONTRAST);
+            assert!(
+                contrast(s.on_surface, fill) >= MIN_TEXT_CONTRAST
+                    && contrast(s.on_surface_variant, fill) >= MIN_TEXT_CONTRAST
+            );
         }
-        // Rows sit on cards: a card override that hides text falls back too.
-        let card = HashMap::from([("color.surface.container".to_string(), "#B0B4BA".to_string())]);
-        let s = PanelStyle::resolve(&card, 1.0);
+        let s = PanelStyle::resolve(
+            &HashMap::from([("color.surface.container".into(), "#B0B4BA".into())]),
+            1.0,
+        );
         assert!(contrast(s.on_surface_variant, s.card) >= MIN_TEXT_CONTRAST);
-        // A status pair falls back on its own, leaving the rest alone.
         let caution = HashMap::from([
-            (
-                "color.on_caution.container".to_string(),
-                "#4B3B11".to_string(),
-            ),
-            ("color.on_surface".to_string(), "#FFFFFF".to_string()),
+            ("color.on_caution.container".into(), "#4B3B11".into()),
+            ("color.on_surface".into(), "#FFFFFF".into()),
         ]);
         let s = PanelStyle::resolve(&caution, 1.0);
-        assert!(contrast(s.on_caution_container, s.caution_container) >= MIN_TEXT_CONTRAST);
-        assert_eq!(s.on_surface, parse_hex_color("#FFFFFF").unwrap());
-        let good = HashMap::from([("color.on_surface".to_string(), "#FFFFFF".to_string())]);
-        let s = PanelStyle::resolve(&good, 1.0);
-        assert_eq!(s.on_surface, parse_hex_color("#FFFFFF").unwrap());
+        assert!(
+            contrast(s.on_caution_container, s.caution_container) >= MIN_TEXT_CONTRAST
+                && s.on_surface == parse_hex_color("#FFFFFF").unwrap()
+        );
+        assert_eq!(
+            PanelStyle::resolve(
+                &HashMap::from([("color.on_surface".into(), "#FFFFFF".into())]),
+                1.0
+            )
+            .on_surface,
+            parse_hex_color("#FFFFFF").unwrap()
+        );
 
-        // Blueprint Toggle ON knob, Danger badge border, scrollbar, OFF toggle, field border, stroke.border.width.
+        // Blueprint Toggle ON knob, Danger badge border, scrollbar/borders, stroke.border.width, wrapping.
         let mut bp = tze_hud_config::themes::resolve_config_tokens(&HashMap::from([
             ("theme".into(), "blueprint".into()),
             ("stroke.border.width".into(), "2".into()),
         ]));
         let bs = PanelStyle::resolve(&bp, 1.0);
-        assert!(contrast(bs.on_primary_container, bs.primary_container) >= MIN_TEXT_CONTRAST);
-        assert!(contrast(bs.on_surface_variant, bs.surface) >= 3.0);
-        assert_eq!(bs.border_width, 2.0);
+        assert!(
+            contrast(bs.on_primary_container, bs.primary_container) >= MIN_TEXT_CONTRAST
+                && contrast(bs.on_surface_variant, bs.surface) >= 3.0
+                && bs.border_width == 2.0
+        );
         let mut danger = item("a.on", "On", PanelControl::Toggle(true));
         danger.badge = Some(PanelBadge {
             text: "Failed".into(),
             tone: PanelTone::Danger,
         });
-        let m = model(PanelBody::Sections(vec![PanelSection {
-            id: "a".into(),
-            title: "A".into(),
-            key: None,
-            items: vec![danger, item("a.off", "Off", PanelControl::Toggle(false))],
-        }]));
-        let l = control_panel_layout(&bp, &m, 1280.0, 720.0, &mut estimate_width);
-        assert!(
-            l.shapes.iter().any(|sh| sh.fill == bs.on_primary_container),
-            "ON knob uses on_primary_container"
+        let sec = one_sec(
+            "a",
+            vec![danger, item("a.off", "Off", PanelControl::Toggle(false))],
         );
+        let l = control_panel_layout(&bp, &sec, 1280.0, 720.0, &mut estimate_width);
+        assert!(l.shapes.iter().any(|sh| sh.fill == bs.on_primary_container));
         assert!(
             l.shapes
                 .iter()
-                .any(|sh| sh.fill == bs.error_container && sh.border == Some((2.0, bs.error))),
-            "Danger badge border uses error + stroke.border.width"
+                .any(|sh| sh.fill == bs.error_container && sh.border == Some((2.0, bs.error)))
         );
-        // Wrap 5 tiles and 9 chips at 1280dp and 200% zoom without overflowing or collapsing state_line.
         bp.insert("runtime.px_scale".into(), "2".into());
         let mut big = model(PanelBody::Sections(vec![section("a", 2)]));
         big.tiles = (0..5)
@@ -2999,23 +2833,18 @@ mod tests {
         for (tok, sw) in [(&HashMap::new(), 1280.0), (&bp, 1920.0)] {
             let l = control_panel_layout(tok, &big, sw, 1080.0, &mut estimate_width);
             let p = l.geometry.panel;
-            for h in &l.geometry.hits {
-                assert!(
-                    h.rect.x + h.rect.w <= p.x + p.w + 0.5,
-                    "hit {:?} overflows panel",
-                    h.target
-                );
-            }
+            assert!(
+                l.geometry
+                    .hits
+                    .iter()
+                    .all(|h| h.rect.x + h.rect.w <= p.x + p.w + 0.5)
+            );
             let st = l
                 .texts
                 .iter()
                 .find(|t| t.text.as_ref() == "3 agents · 2 portals")
-                .expect("state_line drawn");
-            assert!(
-                st.bounds_width >= 100.0,
-                "state_line did not collapse: {}",
-                st.bounds_width
-            );
+                .expect("state_line");
+            assert!(st.bounds_width >= 100.0);
         }
     }
 
@@ -3088,31 +2917,20 @@ mod tests {
             status: Some(("Copied. Waiting for a to pair…".into(), PanelTone::Success)),
             banners: vec!["Tailscale isn't up".into()],
         };
-        let rows_of = |l: &ControlPanelLayout| l.geometry.rows.clone();
         let wide = layout(&model(PanelBody::Connect(card.clone())), 1600.0, 2000.0);
-        assert_eq!(rows_of(&wide).len(), 3);
-        let row_rect = |l: &ControlPanelLayout, id: &str| {
-            l.geometry
-                .hits
-                .iter()
-                .find(|h| h.target == PanelHitTarget::Row(id.into(), PanelPart::Body))
-                .expect("row hit")
-                .rect
-        };
-        let block_text = |l: &ControlPanelLayout| {
+        assert_eq!(wide.geometry.rows.len(), 3);
+        let block_y = |l: &ControlPanelLayout| {
             l.texts
                 .iter()
                 .find(|t| &*t.text == "prompt line 0")
-                .expect("prompt drawn")
+                .unwrap()
                 .clone()
         };
-        let name = row_rect(&wide, "connect.name");
-        let line = block_text(&wide);
-        assert!(name.x > line.pixel_x, "rows beside the prompt");
-        assert!(
-            name.y < line.pixel_y + 50.0,
-            "rows start level with the prompt"
+        let (name, line) = (
+            row_hit(&wide.geometry, "connect.name", PanelPart::Body),
+            block_y(&wide),
         );
+        assert!(name.x > line.pixel_x && name.y < line.pixel_y + 50.0);
         for text in [
             "Copied. Waiting for a to pair…",
             "Tailscale isn't up",
@@ -3120,10 +2938,20 @@ mod tests {
         ] {
             assert!(wide.texts.iter().any(|t| &*t.text == text), "{text} drawn");
         }
-
-        let narrow = layout(&model(PanelBody::Connect(card)), 700.0, 2000.0);
-        let name = row_rect(&narrow, "connect.name");
-        let line = block_text(&narrow);
-        assert!(name.y > line.pixel_y, "rows under the prompt");
+        let long_banner = "Windows Firewall blocks tailnet agents. Until it allows them the prompt won't work: Network above opens Remote agents.";
+        let mut narrow_card = card;
+        narrow_card.banners = vec![long_banner.into()];
+        let narrow = layout(&model(PanelBody::Connect(narrow_card)), 700.0, 2000.0);
+        assert!(
+            row_hit(&narrow.geometry, "connect.name", PanelPart::Body).y > block_y(&narrow).pixel_y
+        );
+        assert!(
+            narrow
+                .texts
+                .iter()
+                .filter(|t| long_banner.contains(t.text.as_ref()) && !t.text.is_empty())
+                .count()
+                >= 2
+        );
     }
 }

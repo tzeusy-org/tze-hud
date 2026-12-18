@@ -106,53 +106,47 @@ impl LayoutSection {
         let accepts: Vec<_> = scene.dock_types().map(|(name, _)| name).collect();
         let options = dock_clear_options(current);
         let selected = options.iter().position(|ms| *ms == current).unwrap();
-        let saved_note = if self
-            .runtime
-            .as_ref()
-            .is_some_and(|r| r.config_path.is_some())
-        {
-            "Saved to config"
-        } else {
-            "No config file; lasts until restart"
-        };
+        let saved_note = super::saved_note(
+            self.runtime
+                .as_ref()
+                .is_some_and(|r| r.config_path.is_some()),
+        );
         let roster_selected = match roster_mode {
             tze_hud_scene::dock::DockRosterMode::Collapsed => 0,
             tze_hud_scene::dock::DockRosterMode::Expanded => 1,
             tze_hud_scene::dock::DockRosterMode::Off => 2,
         };
+        let accepts_text = if accepts.is_empty() {
+            "None configured".into()
+        } else {
+            accepts.join(", ")
+        };
         Some([
             Row::new(
                 Self::DOCK_ACCEPTS,
                 "Dock accepts",
-                Control::ReadOnly {
-                    text: if accepts.is_empty() {
-                        "None configured".into()
-                    } else {
-                        accepts.join(", ")
-                    },
-                    mono: false,
-                },
+                Control::read_only(accepts_text, false),
             ),
             Row::new(
                 Self::DOCK_CLEAR,
                 "Dock clears after",
-                Control::Choice {
-                    selected,
-                    options: options
+                Control::choice(
+                    options
                         .iter()
                         .map(|ms| clear_label(Some(ms.get())))
                         .collect(),
-                },
+                    selected,
+                ),
             )
             .detail(format!("Applies on the next publish · {saved_note}"))
             .resettable(current.get() != DEFAULT_AUTO_CLEAR_MS),
             Row::new(
                 Self::DOCK_ROSTER,
-                "Session rows",
-                Control::Choice {
-                    selected: roster_selected,
-                    options: ["Collapsed", "Expanded", "Off"].map(str::to_owned).to_vec(),
-                },
+                "Dock session rows",
+                Control::choice(
+                    ["Collapsed", "Expanded", "Off"].map(str::to_owned).to_vec(),
+                    roster_selected,
+                ),
             )
             .detail(format!("Applies live · {saved_note}"))
             .keywords(&["dock", "roster", "session", "sessions", "collapse"])
@@ -210,23 +204,14 @@ impl LayoutSection {
             Row::new(
                 Self::QUESTIONS,
                 "New questions appear on",
-                Control::Choice {
-                    selected: QuestionPlacement::ALL
-                        .iter()
-                        .position(|p| *p == current)
-                        .unwrap_or(0),
-                    options: QuestionPlacement::ALL
-                        .map(|p| placement_label(p).to_owned())
-                        .to_vec(),
-                },
+                Control::choice(
+                    QuestionPlacement::ALL.map(|p| placement_label(p).to_owned()).to_vec(),
+                    QuestionPlacement::ALL.iter().position(|p| *p == current).unwrap_or(0),
+                ),
             )
             .detail(format!(
-                "Notification display: primary unless [displays] moves it · Applies to the next question · {}",
-                if control.config_path.is_some() {
-                    "Saved to config"
-                } else {
-                    "No config file; lasts until restart"
-                }
+                "Notification display: primary unless moved below · Applies to the next question · {}",
+                super::saved_note(control.config_path.is_some())
             ))
             .keywords(&["question", "monitor", "display", "placement", "where"])
             .resettable(current != QuestionPlacement::Focused),
@@ -283,11 +268,7 @@ impl LayoutSection {
     }
 
     fn saved_detail(&self) -> &'static str {
-        if self.save.is_some() {
-            "Saved to config"
-        } else {
-            "No config file; lasts until restart"
-        }
+        super::saved_note(self.save.is_some())
     }
 
     /// Apply now, then save; a failed save keeps the change for the session.
@@ -384,12 +365,40 @@ fn parse_box(text: &str, current: Option<GeometryPolicy>) -> Result<WidgetUpdate
 
 fn clear_label(ms: Option<u64>) -> String {
     match ms {
-        None => "never".to_owned(),
+        None => "Never".to_owned(),
         Some(ms) if ms % 3_600_000 == 0 => format!("{} h", ms / 3_600_000),
         Some(ms) if ms % 60_000 == 0 => format!("{} min", ms / 60_000),
         Some(ms) if ms % 1_000 == 0 => format!("{} s", ms / 1_000),
         Some(ms) => format!("{ms} ms"),
     }
+}
+
+fn zone_display_meta(zone: &str) -> (String, &'static [&'static str]) {
+    macro_rules! z {
+        ($id:literal => $name:literal) => {
+            ($id, $name, &["monitor", "display", "screen", "zones", $id])
+        };
+    }
+    const KNOWN: &[(&str, &str, &[&str])] = &[
+        z!("notification-area" => "Notifications"),
+        z!("alert-banner" => "Alert banner"),
+        z!("status-bar" => "Status bar"),
+        z!("subtitle" => "Subtitles"),
+        z!("pip" => "Picture-in-picture"),
+        z!("ambient-background" => "Ambient background"),
+        z!("dock" => "Dock"),
+    ];
+    if let Some((_, name, kw)) = KNOWN.iter().find(|(id, _, _)| *id == zone) {
+        return (format!("{name} display"), kw);
+    }
+    let mut c: Vec<char> = zone.replace('-', " ").chars().collect();
+    if let Some(f) = c.first_mut() {
+        *f = f.to_ascii_uppercase();
+    }
+    (
+        format!("{} display", c.into_iter().collect::<String>()),
+        &["monitor", "display", "screen", "zones"],
+    )
 }
 
 /// The choices, with `current` added when it is not one of them.
@@ -438,10 +447,7 @@ impl Section for LayoutSection {
                     Row::new(
                         format!("{id}{}", Self::GEOMETRY),
                         format!("{} position and size", widget.name),
-                        Control::Field {
-                            text: describe(widget.geometry),
-                            confirm: None,
-                        },
+                        Control::field(describe(widget.geometry), None),
                     )
                     .detail(format!(
                         "x, y · width×height in % of the display · {}",
@@ -450,17 +456,15 @@ impl Section for LayoutSection {
                     .keywords(&["widget", "move", "resize", "position", "size", "geometry"]),
                 );
                 let options = clear_options(widget.auto_clear_ms);
+                let sel = options
+                    .iter()
+                    .position(|o| *o == widget.auto_clear_ms)
+                    .unwrap_or(0);
                 rows.push(
                     Row::new(
                         format!("{id}{}", Self::CLEAR),
                         format!("{} clears after", widget.name),
-                        Control::Choice {
-                            selected: options
-                                .iter()
-                                .position(|o| *o == widget.auto_clear_ms)
-                                .unwrap_or(0),
-                            options: options.into_iter().map(clear_label).collect(),
-                        },
+                        Control::choice(options.into_iter().map(clear_label).collect(), sel),
                     )
                     .detail(format!(
                         "Each update stays this long unless the agent asks for less · {}",
@@ -517,25 +521,19 @@ impl Section for LayoutSection {
                     // A queued edit of a replaced row then fails closed even
                     // if a refresh ran before its background apply started.
                     let id = format!("{}{zone}.{topology}", Self::ZONE);
+                    let (label, kw) = zone_display_meta(&zone);
                     rendered.insert(id.clone(), keys);
                     rows.push(
-                        Row::new(
-                            id,
-                            format!("{zone} display"),
-                            Control::Choice { selected, options },
-                        )
-                        .detail(if self.save_display.is_some() {
-                            "Applies live · Saved to config"
-                        } else {
-                            "Applies live · No config file; lasts until restart"
-                        })
-                        .keywords(&["monitor", "display", "screen", "zones"]),
+                        Row::new(id, label, Control::choice(options, selected))
+                            .detail(format!(
+                                "Applies live · {}",
+                                super::saved_note(self.save_display.is_some())
+                            ))
+                            .keywords(kw)
+                            .resettable(selected != 0),
                     );
                 }
-                *self
-                    .display_options
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = rendered;
+                *super::lock(&self.display_options) = rendered;
             }
             rows
         })
@@ -555,13 +553,12 @@ impl Section for LayoutSection {
                 return self.apply_dock_roster(edit).await;
             }
             if let Some(zone_row) = row.strip_prefix(Self::ZONE) {
-                let Edit::Choose(index) = edit else {
-                    return Err(unsupported());
+                let index = match edit {
+                    Edit::Choose(index) => index,
+                    Edit::Reset => 0,
+                    _ => return Err(unsupported()),
                 };
-                let key = self
-                    .display_options
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let key = super::lock(&self.display_options)
                     .get(row)
                     .and_then(|options| options.get(index))
                     .cloned()
@@ -686,11 +683,7 @@ mod tests {
             row.keywords,
             ["question", "monitor", "display", "placement", "where"]
         );
-        assert!(
-            row.detail
-                .unwrap()
-                .contains("primary unless [displays] moves it")
-        );
+        assert!(row.detail.unwrap().contains("primary unless moved below"));
         assert!(!row.reset);
         let saved = || {
             tze_hud_config::runtime_section(&std::fs::read_to_string(&config).unwrap())
@@ -828,7 +821,7 @@ instance_id = "dock"
         // R10.10 S5: "Session rows" starts at Collapsed, applies live, saves to [dock] roster,
         // and Reset restores Collapsed.
         let session_rows = row(LayoutSection::DOCK_ROSTER);
-        assert_eq!(session_rows.label, "Session rows");
+        assert_eq!(session_rows.label, "Dock session rows");
         assert_eq!(
             session_rows.control,
             Control::Choice {
@@ -969,6 +962,9 @@ instance_id = "dock"
 
     #[test]
     fn a_box_is_typed_as_four_percentages() {
+        let (label, kw) = zone_display_meta("notification-area");
+        assert!(label == "Notifications display" && kw.contains(&"notification-area"));
+        assert_eq!(clear_label(None), "Never");
         let expected = WidgetUpdate::Geometry {
             x_pct: 0.04,
             y_pct: 0.08,
@@ -1026,7 +1022,7 @@ instance_id = "dock"
         assert_eq!(
             labels,
             [
-                "never", "5 s", "10 s", "30 s", "1 min", "5 min", "15 min", "1 h"
+                "Never", "5 s", "10 s", "30 s", "1 min", "5 min", "15 min", "1 h"
             ]
         );
         let custom = clear_options(Some(8_000));

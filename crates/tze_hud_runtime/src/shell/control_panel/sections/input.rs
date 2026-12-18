@@ -44,15 +44,11 @@ impl InputSection {
 
 fn registration_badge(status: &HotkeyStatus) -> Option<PanelBadge> {
     let (text, tone) = match status {
-        HotkeyStatus::NotApplicable => return None,
-        HotkeyStatus::Registered { .. } => ("registered", PanelTone::Success),
-        HotkeyStatus::Pending { .. } => ("pending", PanelTone::Caution),
-        HotkeyStatus::Failed { .. } => ("not registered", PanelTone::Danger),
+        HotkeyStatus::NotApplicable | HotkeyStatus::Registered { .. } => return None,
+        HotkeyStatus::Pending { .. } => ("Pending", PanelTone::Caution),
+        HotkeyStatus::Failed { .. } => ("Not registered", PanelTone::Danger),
     };
-    Some(PanelBadge {
-        text: text.into(),
-        tone,
-    })
+    Some(super::badge(text, tone))
 }
 
 impl Section for InputSection {
@@ -93,8 +89,7 @@ impl Section for InputSection {
                         ChordRole::Answer => (
                             "input.answer_chord",
                             "Answer chord",
-                            "Focuses the newest question, or the portal waiting for your \
-                             reply; 1–4 or Enter answers, Esc returns",
+                            "Focuses the newest question or waiting portal",
                             &[
                                 "hotkey",
                                 "shortcut",
@@ -143,18 +138,20 @@ impl Section for InputSection {
                         String::new()
                     };
                     let control = if self.chords.rebind.is_some() {
-                        Control::Field {
-                            text,
-                            confirm: None,
-                        }
+                        Control::field(text, None)
                     } else {
-                        Control::ReadOnly { text, mono: true }
+                        Control::read_only(text, true)
                     };
-                    Row::new(id, label, control)
+                    let row = Row::new(id, label, control)
                         .detail(detail)
                         .keywords(keywords)
                         .badge(registration_badge(&status))
-                        .resettable(changed && self.chords.rebind.is_some())
+                        .resettable(changed && self.chords.rebind.is_some());
+                    if !bound {
+                        row.placeholder("Unbound")
+                    } else {
+                        row
+                    }
                 })
                 .collect()
         })
@@ -241,12 +238,26 @@ mod tests {
             assert!(row.detail.unwrap().ends_with("· Lasts until restart"));
             unsaved.apply(id, Edit::Reset).await.unwrap();
         }
-        assert!(
-            !section
-                .rows()
-                .await
-                .iter()
-                .any(|r| r.id == "input.pairing_chord")
+        let rows = section.rows().await;
+        assert!(!rows.iter().any(|r| r.id == "input.pairing_chord"));
+        let mut unbound = HudChords::default();
+        unbound.unbind(ChordRole::Hide);
+        let ub = InputSection::new(ChordControl::new(unbound, None), false, None)
+            .rows()
+            .await;
+        let hide = ub.iter().find(|r| r.id == "input.hide_chord").unwrap();
+        assert_eq!(hide.placeholder.as_deref(), Some("Unbound"));
+        let b = |s| registration_badge(&s).map(|b| b.text);
+        let c = || "Ctrl+Shift+F12".to_owned();
+        assert_eq!(b(HotkeyStatus::Registered { chord: c() }), None);
+        assert_eq!(
+            b(HotkeyStatus::Pending { chord: c() }).as_deref(),
+            Some("Pending")
         );
+        let fail = HotkeyStatus::Failed {
+            chord: c(),
+            reason: "busy".into(),
+        };
+        assert_eq!(b(fail).as_deref(), Some("Not registered"));
     }
 }

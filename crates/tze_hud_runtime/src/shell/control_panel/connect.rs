@@ -164,8 +164,12 @@ pub(crate) fn prompt(
 /// that row).
 fn network(reach: &Reach, remote_row: bool) -> (String, PanelTone, Option<String>, bool) {
     if reach.remote_off {
-        let text = "Remote agents is off · Enter opens it".to_owned();
-        return (text, PanelTone::Caution, None, remote_row);
+        let text = if remote_row {
+            "Remote agents is off · Enter opens it"
+        } else {
+            "Remote agents is off"
+        };
+        return (text.to_owned(), PanelTone::Caution, None, remote_row);
     }
     if !reach.tailnet {
         return (
@@ -185,7 +189,7 @@ fn network(reach: &Reach, remote_row: bool) -> (String, PanelTone, Option<String
             PanelTone::Caution,
             Some(
                 "Windows Firewall blocks tailnet agents. Until it allows them the prompt \
-                 won't work: Network below opens Remote agents."
+                 won't work: Network above opens Remote agents."
                     .to_owned(),
             ),
             true,
@@ -346,65 +350,34 @@ impl ConnectControl {
         let (network_text, network_tone, banner, fixable) = network(&reach, remote_row);
         let banners: Vec<String> = banner.into_iter().collect();
         let rows = vec![
-            Row::new(
-                NAME,
-                "Agent name",
-                Control::Field {
-                    text: page.name.clone(),
-                    confirm: None,
-                },
-            )
-            .detail("Lower case, digits and dashes. An existing name gets a new key."),
-            Row::new(
-                CODE,
-                "One-time code",
-                Control::ReadOnly {
-                    text: code_text,
-                    mono: true,
-                },
-            )
-            .detail(code_detail),
+            Row::new(NAME, "Agent name", Control::field(page.name.clone(), None))
+                .detail("Lower case, digits and dashes. An existing name gets a new key."),
+            Row::new(CODE, "One-time code", Control::read_only(code_text, true))
+                .detail(code_detail),
             Row {
                 detail: reach.other.map(|o| format!("or {o}")),
                 ..Row::new(
                     REACH,
                     "Reachable at",
-                    Control::ReadOnly {
-                        text: reach.endpoint.to_string(),
-                        mono: true,
-                    },
+                    Control::read_only(reach.endpoint.to_string(), true),
                 )
             },
             Row::new(
                 NETWORK,
                 "Network",
                 if fixable {
-                    Control::Action { confirm: None }
+                    Control::action(None)
                 } else {
-                    Control::ReadOnly {
-                        text: String::new(),
-                        mono: false,
-                    }
+                    Control::read_only("", false)
                 },
             )
             .detail(network_text)
             .status(network_tone),
-            Row::new(
-                GRANTS,
-                "Grants",
-                Control::ReadOnly {
-                    text: String::new(),
-                    mono: false,
-                },
-            )
-            .detail("Zones, widgets and portal. Not admin."),
-            Row::new(
-                COPY,
-                "Copy prompt · Enter",
-                Control::Action { confirm: None },
-            )
-            .detail("Holds the one-time code, never a key; the HUD keeps only a hash"),
-            Row::new(NEW_CODE, "New code", Control::Action { confirm: None })
+            Row::new(GRANTS, "Grants", Control::read_only("", false))
+                .detail("Zones, widgets and portal. Not admin."),
+            Row::new(COPY, "Copy prompt · Enter", Control::action(None))
+                .detail("Holds the one-time code, never a key; the HUD keeps only a hash"),
+            Row::new(NEW_CODE, "New code", Control::action(None))
                 .detail("The current code stops working"),
         ];
         let status = page.status.as_ref().map(|status| match status {
@@ -628,28 +601,24 @@ mod tests {
         assert!(banner.contains(crate::firewall::FIX_HINT));
         // With it, the Network row links there.
         let (text, _, banner, fixable) = network(&r, true);
-        assert!(fixable);
-        assert!(text.contains("Enter opens Remote agents"));
+        assert!(fixable && text.contains("Enter opens Remote agents"));
         assert!(
             banner
                 .unwrap()
-                .contains("Network below opens Remote agents")
+                .contains("Network above opens Remote agents")
         );
         let mut off = reach("127.0.0.1:9090", false);
         off.remote_off = true;
         let (text, _, _, fixable) = network(&off, true);
         assert!(fixable && text == "Remote agents is off · Enter opens it");
+        let (text, _, _, fixable) = network(&off, false);
+        assert!(!fixable && text == "Remote agents is off");
         let down = reach("127.0.0.1:9090", false);
         let (_, _, banner, fixable) = network(&down, true);
-        assert!(banner.unwrap().starts_with("Tailscale isn't up"));
-        assert!(
-            !fixable,
-            "the firewall is not what blocks a PC without Tailscale"
-        );
+        assert!(!fixable && banner.unwrap().starts_with("Tailscale isn't up"));
     }
 
-    /// Copy replaces a spent, expired or nearly expired code before it
-    /// writes the prompt, so the agent never gets a code that cannot work.
+    /// Copy replaces a spent, expired or nearly expired code before it writes the prompt.
     #[tokio::test]
     async fn copy_issues_a_fresh_code_when_the_shown_one_cannot_work() {
         let rig = crate::pairing::tests::rig();
@@ -664,40 +633,28 @@ mod tests {
             }),
             machine: None,
         };
-        let code_in = |text: &str| {
+        let code_in = |i: usize| {
+            let text = &copied.lock().unwrap()[i];
             let at = text.find(r#""code":""#).unwrap() + 8;
             text[at..at + 6].to_owned()
         };
         let mut page = control.open();
         let shown = rig.pairing.code().unwrap().0;
         control.copy(&mut page).await;
-        assert_eq!(
-            code_in(&copied.lock().unwrap()[0]),
-            shown,
-            "a live code is kept"
-        );
+        assert_eq!(code_in(0), shown, "a live code is kept");
 
-        // Expired.
         rig.clock
             .advance(crate::pairing::CODE_TTL + Duration::from_secs(1));
         control.copy(&mut page).await;
-        let fresh = code_in(&copied.lock().unwrap()[1]);
-        assert_ne!(fresh, shown);
-        assert_eq!(
-            rig.pairing.code().unwrap().0,
-            fresh,
-            "the copied code is live"
-        );
+        let fresh = code_in(1);
+        assert!(fresh != shown && rig.pairing.code().unwrap().0 == fresh);
 
-        // Under a minute left.
         rig.clock
             .advance(crate::pairing::CODE_TTL - Duration::from_secs(30));
         control.copy(&mut page).await;
-        let renewed = code_in(&copied.lock().unwrap()[2]);
-        assert_ne!(renewed, fresh);
-        assert!(rig.pairing.code().unwrap().1 > MIN_CODE_LEFT);
+        let renewed = code_in(2);
+        assert!(renewed != fresh && rig.pairing.code().unwrap().1 > MIN_CODE_LEFT);
 
-        // Spent by an agent pairing.
         let body = serde_json::json!({"agent": page.name, "code": renewed}).to_string();
         assert_eq!(rig.pairing.pair(body.as_bytes()).status, 200);
         assert!(
@@ -709,20 +666,14 @@ mod tests {
                 .contains("paired")
         );
         control.copy(&mut page).await;
-        assert_ne!(code_in(&copied.lock().unwrap()[3]), renewed);
+        assert_ne!(code_in(3), renewed);
 
-        // Wrong guesses replace the copied code: the card says so.
         let status = |page: &ConnectPage| control.view(page, false).status.unwrap().0;
         assert!(status(&page).starts_with("Copied."));
         for _ in 0..crate::pairing::MAX_BAD_ATTEMPTS {
             rig.pairing.pair(br#"{"agent":"x","code":"000000"}"#);
         }
-        assert!(rig.pairing.code().is_ok(), "a replacement is open");
-        assert!(
-            status(&page).contains("no longer works"),
-            "{}",
-            status(&page)
-        );
+        assert!(rig.pairing.code().is_ok() && status(&page).contains("no longer works"));
     }
 
     /// A clipboard failure says so on the card instead of claiming a copy.

@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use tze_hud_scene::graph::{SceneGraph, SurfaceClasses};
 use tze_hud_scene::render_wake::RenderWakeNotifier;
 
+use tze_hud_compositor::PanelTone;
 use tze_hud_config::RuntimeUpdate;
 
 use super::super::row::{BoxFuture, Control, Edit, Row, Section};
@@ -53,8 +54,8 @@ const CLASSES: [ClassRow; 3] = [
     (
         VisibilitySection::WIDGETS,
         "Widgets",
-        "SVG widgets: gauges, progress, badges",
-        &["gauge", "progress", "badge", "svg"],
+        "Gauges, progress bars, status badges, and session dock",
+        &["gauge", "progress", "badge", "svg", "dock", "roster"],
     ),
 ];
 
@@ -130,7 +131,7 @@ impl VisibilitySection {
     }
 
     fn capture_row(runtime: &RuntimeControl, capture: &CaptureExclusion) -> Row {
-        let keywords: &'static [&'static str] = &[
+        const KW: &[&str] = &[
             "capture",
             "share",
             "screenshot",
@@ -143,16 +144,14 @@ impl VisibilitySection {
             return Row::new(
                 Self::CAPTURE,
                 "Hide from screen capture",
-                Control::ReadOnly {
-                    text: "Unavailable".into(),
-                    mono: false,
-                },
+                Control::read_only("Unavailable", false),
             )
             .detail(BELOW_FLOOR)
-            .keywords(keywords);
+            .keywords(KW);
         }
         let on = capture.is_on();
         let failed = capture.failed();
+        let has_failure = on && capture.reason() != Some("remote") && !failed.is_empty();
         let detail = if !on {
             "Keeps the HUD out of screen captures and shares".to_owned()
         } else if capture.reason() == Some("remote") {
@@ -172,7 +171,13 @@ impl VisibilitySection {
             Control::Toggle(on),
         )
         .detail(detail)
-        .keywords(keywords)
+        .detail_tone(if has_failure {
+            PanelTone::Danger
+        } else {
+            PanelTone::Normal
+        })
+        .badge(has_failure.then(|| super::badge("Failed", PanelTone::Danger)))
+        .keywords(KW)
         .resettable(on)
     }
 
@@ -223,20 +228,19 @@ impl Section for VisibilitySection {
     fn rows(&self) -> BoxFuture<'_, Vec<Row>> {
         Box::pin(async move {
             let hidden = self.hidden().await;
+            let all_hidden = hidden.portals && hidden.zones && hidden.widgets;
+            let partial = any_class_hidden(hidden) && !all_hidden;
             let mut rows = vec![
-                Row::new(
-                    Self::HIDE_ALL,
-                    "Hide all",
-                    Control::Toggle(hidden.portals && hidden.zones && hidden.widgets),
-                )
-                .detail(if any_class_hidden(hidden) {
-                    format!("{} hidden · agents keep running", hidden_names(hidden))
-                } else {
-                    "Hides every agent surface; agents keep running".to_owned()
-                })
-                .keywords(&["show", "presenting", "screen share", "clear", "declutter"])
-                .caution(any_class_hidden(hidden))
-                .resettable(any_class_hidden(hidden)),
+                Row::new(Self::HIDE_ALL, "Hide all", Control::Toggle(all_hidden))
+                    .detail(if any_class_hidden(hidden) {
+                        format!("{} hidden · agents keep running", hidden_names(hidden))
+                    } else {
+                        "Hides every agent surface; agents keep running".to_owned()
+                    })
+                    .badge(partial.then(|| super::badge("Partial", PanelTone::Caution)))
+                    .keywords(&["show", "presenting", "screen share", "clear", "declutter"])
+                    .caution(any_class_hidden(hidden))
+                    .resettable(any_class_hidden(hidden)),
             ];
             for (id, label, covers, keywords) in CLASSES {
                 let off = class_hidden(hidden, id);
@@ -339,8 +343,7 @@ mod tests {
         assert_eq!(hidden_names(SurfaceClasses::ALL), "Everything");
     }
 
-    /// A hidden class offers Reset, which shows it; Hide all's Reset shows
-    /// everything.
+    /// A hidden class offers Reset, which shows it; Hide all's Reset shows everything.
     #[tokio::test]
     async fn reset_shows_what_is_hidden() {
         let scene = Arc::new(Mutex::new(SceneGraph::new(800.0, 600.0)));
@@ -355,8 +358,18 @@ mod tests {
             .unwrap();
         let rows = resets(section.rows().await);
         let offers = |id: &str| rows.iter().find(|(r, _)| r == id).unwrap().1;
-        assert!(offers(VisibilitySection::WIDGETS) && offers(VisibilitySection::HIDE_ALL));
-        assert!(!offers(VisibilitySection::ZONES));
+        assert!(
+            offers(VisibilitySection::WIDGETS)
+                && offers(VisibilitySection::HIDE_ALL)
+                && !offers(VisibilitySection::ZONES)
+        );
+        assert_eq!(
+            section.rows().await[0]
+                .badge
+                .as_ref()
+                .map(|b| b.text.as_str()),
+            Some("Partial")
+        );
         section
             .apply(VisibilitySection::WIDGETS, Edit::Reset)
             .await
@@ -394,17 +407,15 @@ mod tests {
             "the scene still tracks its internal tile mask"
         );
         let rows = section.rows().await;
-        assert!(rows.iter().all(|r| !r.caution && !r.reset));
-        assert_eq!(rows[0].control, Control::Toggle(false));
+        assert!(
+            rows.iter().all(|r| !r.caution && !r.reset)
+                && rows[0].control == Control::Toggle(false)
+        );
         assert_eq!(
             rows[0].detail.as_deref(),
             Some("Hides every agent surface; agents keep running")
         );
-        assert_eq!(
-            section.closed_notice().await,
-            None,
-            "completed notice computation ignores only the internal tile bit"
-        );
+        assert_eq!(section.closed_notice().await, None);
     }
 
     fn capture_section(
@@ -426,25 +437,26 @@ mod tests {
                 .with_capture(Arc::clone(&capture)),
         );
         let scene = Arc::new(Mutex::new(SceneGraph::new(800.0, 600.0)));
-        let section = VisibilitySection::new(scene, RenderWakeNotifier::default())
-            .with_capture(Some(control));
-        (section, capture, dir)
+        (
+            VisibilitySection::new(scene, RenderWakeNotifier::default())
+                .with_capture(Some(control)),
+            capture,
+            dir,
+        )
     }
 
     fn capture_row(rows: &[Row]) -> Option<&Row> {
         rows.iter().find(|r| r.id == VisibilitySection::CAPTURE)
     }
 
-    /// R5.2 S4: Hide from screen capture applies live and is saved; Reset
-    /// turns it off and removes the key, so a restart starts without it.
+    /// R5.2 S4: Hide from screen capture applies live and is saved; Reset turns it off.
     #[tokio::test]
     async fn capture_switch_applies_live_saves_and_resets() {
         let (section, capture, dir) = capture_section(Some(22631));
         let config = dir.path().join("c.toml");
         let rows = section.rows().await;
         let row = capture_row(&rows).expect("a capture row on Windows");
-        assert_eq!(row.control, Control::Toggle(false));
-        assert!(!row.reset);
+        assert!(row.control == Control::Toggle(false) && !row.reset);
         assert!(row.keywords.contains(&"share") && row.keywords.contains(&"OBS"));
 
         section
@@ -452,19 +464,22 @@ mod tests {
             .await
             .unwrap();
         assert!(capture.is_on());
-        let saved = std::fs::read_to_string(&config).unwrap();
-        assert!(saved.contains("exclude_from_capture = true"), "{saved}");
+        assert!(
+            std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("exclude_from_capture = true")
+        );
         let rows = section.rows().await;
         let row = capture_row(&rows).unwrap();
-        assert_eq!(row.control, Control::Toggle(true));
-        assert!(row.reset);
-        assert!(row.detail.as_deref().unwrap().ends_with("Saved to config"));
-
-        // A remote session pauses it, and the row says why.
-        capture.set_remote(true);
-        let rows = section.rows().await;
         assert!(
-            capture_row(&rows)
+            row.control == Control::Toggle(true)
+                && row.reset
+                && row.detail.as_deref().unwrap().ends_with("Saved to config")
+        );
+
+        capture.set_remote(true);
+        assert!(
+            capture_row(&section.rows().await)
                 .unwrap()
                 .detail
                 .as_deref()
@@ -477,21 +492,25 @@ mod tests {
             .apply(VisibilitySection::CAPTURE, Edit::Reset)
             .await
             .unwrap();
-        assert!(!capture.is_on());
-        let saved = std::fs::read_to_string(&config).unwrap();
-        assert!(!saved.contains("exclude_from_capture"), "{saved}");
+        assert!(
+            !capture.is_on()
+                && !std::fs::read_to_string(&config)
+                    .unwrap()
+                    .contains("exclude_from_capture")
+        );
         assert!(!capture_row(&section.rows().await).unwrap().reset);
     }
 
-    /// R5.2 S5: below build 19041 the row is disabled with its reason and
-    /// nothing is switched; off Windows there is no row at all.
+    /// R5.2 S5: below build 19041 the row is disabled with its reason; off Windows there is no row.
     #[tokio::test]
     async fn capture_row_is_disabled_below_the_floor_and_absent_off_windows() {
         let (section, capture, _dir) = capture_section(Some(18363));
         let rows = section.rows().await;
         let row = capture_row(&rows).unwrap();
-        assert!(matches!(row.control, Control::ReadOnly { .. }));
-        assert_eq!(row.detail.as_deref(), Some(BELOW_FLOOR));
+        assert!(
+            matches!(row.control, Control::ReadOnly { .. })
+                && row.detail.as_deref() == Some(BELOW_FLOOR)
+        );
         assert_eq!(
             section
                 .apply(VisibilitySection::CAPTURE, Edit::Set(true))

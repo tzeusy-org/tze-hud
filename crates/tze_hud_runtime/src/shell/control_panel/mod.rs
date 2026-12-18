@@ -228,6 +228,14 @@ pub(crate) struct ControlPanelHandle {
     pub(crate) displays: Option<displays::DisplayControl>,
 }
 
+fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
 impl ControlPanelHandle {
     #[cfg(test)]
     pub(crate) fn clipboard_sent(&self) -> u64 {
@@ -236,23 +244,19 @@ impl ControlPanelHandle {
 
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn set_quit(&self, quit: crate::operator::handoff::Quit) {
-        *self.shared.quit.write().unwrap_or_else(|e| e.into_inner()) = Some(quit);
+        *write(&self.shared.quit) = Some(quit);
     }
 
     #[cfg(any(target_os = "windows", test, feature = "test-harness"))]
     pub(crate) fn set_answer(&self, answer: AnswerHook) {
-        *self
-            .shared
-            .answer
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(answer);
+        *write(&self.shared.answer) = Some(answer);
     }
 
     /// Only actual fields/search take native focus on a pointer press.
     /// Disclosure rows also draw as Value, so use the core's control metadata.
     pub(crate) fn accepts_text(&self, visit: NonZeroU64, target: &PanelHitTarget) -> bool {
         use tze_hud_compositor::PanelPart;
-        let guard = self.shared.model.read().unwrap_or_else(|e| e.into_inner());
+        let guard = read(&self.shared.model);
         if self.open_visit() != Some(visit) {
             return false;
         }
@@ -289,7 +293,7 @@ impl ControlPanelHandle {
     /// For the compositor thread: the model when it changed since `seen`
     /// (updating `seen`), else `None`.
     pub(crate) fn model_if_changed(&self, seen: &mut u64) -> Option<Option<PanelFrameModel>> {
-        let guard = self.shared.model.read().unwrap_or_else(|e| e.into_inner());
+        let guard = read(&self.shared.model);
         if guard.generation == *seen {
             return None;
         }
@@ -300,10 +304,7 @@ impl ControlPanelHandle {
                 .clone()
                 .zip(self.open_visit())
                 .map(|(model, visit)| {
-                    let display = guard
-                        .location
-                        .as_ref()
-                        .and_then(|location| location.display.clone());
+                    let display = guard.location.as_ref().and_then(|l| l.display.clone());
                     PanelFrameModel {
                         visit,
                         model,
@@ -314,18 +315,14 @@ impl ControlPanelHandle {
     }
 
     pub(crate) fn opening(&self) -> Option<(NonZeroU64, PanelLocation)> {
-        let guard = self.shared.model.read().unwrap_or_else(|e| e.into_inner());
+        let guard = read(&self.shared.model);
         self.open_visit().zip(guard.location.clone())
     }
 
     /// For the compositor thread: the closed-panel notice when it changed since
     /// `seen` (updating `seen`), else `None`.
     pub(crate) fn closed_notice_if_changed(&self, seen: &mut u64) -> Option<Option<PanelNotice>> {
-        let guard = self
-            .shared
-            .closed_notice
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = read(&self.shared.closed_notice);
         if guard.0 == *seen {
             return None;
         }
@@ -336,21 +333,12 @@ impl ControlPanelHandle {
     /// The closed-panel notice last published.
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn current_closed_notice(&self) -> Option<PanelNotice> {
-        self.shared
-            .closed_notice
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .1
-            .clone()
+        read(&self.shared.closed_notice).1.clone()
     }
 
     fn publish_closed_notice(&self, notice: Option<PanelNotice>) {
         {
-            let mut guard = self
-                .shared
-                .closed_notice
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = write(&self.shared.closed_notice);
             if guard.1 == notice {
                 return;
             }
@@ -369,11 +357,7 @@ impl ControlPanelHandle {
         geometry: impl FnOnce() -> ControlPanelGeometry,
     ) {
         let wants_geometry = {
-            let mut current = self
-                .shared
-                .geometry
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut current = write(&self.shared.geometry);
             if self.open_visit() != Some(visit)
                 || current
                     .as_ref()
@@ -397,15 +381,11 @@ impl ControlPanelHandle {
     fn with_geometry<T>(
         &self,
         visit: NonZeroU64,
-        read: impl FnOnce(&ControlPanelGeometry) -> T,
+        read_fn: impl FnOnce(&ControlPanelGeometry) -> T,
     ) -> Option<T> {
-        let geometry = self
-            .shared
-            .geometry
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let geometry = read(&self.shared.geometry);
         let geometry = geometry.as_ref().filter(|g| g.visit == visit)?;
-        (self.open_visit() == Some(visit)).then(|| read(&geometry.geometry))
+        (self.open_visit() == Some(visit)).then(|| read_fn(&geometry.geometry))
     }
 
     fn geometry(&self) -> Option<ControlPanelGeometry> {
@@ -432,12 +412,7 @@ impl ControlPanelHandle {
     /// The model last published (`None`: closed).
     #[cfg(any(test, feature = "test-harness"))]
     pub(crate) fn current_model(&self) -> Option<ControlPanelModel> {
-        self.shared
-            .model
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .model
-            .clone()
+        read(&self.shared.model).model.clone()
     }
 
     fn publish(
@@ -455,7 +430,7 @@ impl ControlPanelHandle {
             })
             .collect();
         {
-            let mut guard = self.shared.model.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = write(&self.shared.model);
             if guard.model == model && guard.fields == fields && guard.location == location {
                 return;
             }
@@ -464,8 +439,6 @@ impl ControlPanelHandle {
             guard.model = model;
             guard.fields = fields;
             guard.location = location;
-            // Publish the visit while holding the model lock, so readers
-            // can take its display and tray origin from the same snapshot.
             if first_model {
                 self.shared.visit.store(guard.generation, Ordering::Release);
             } else if !open {
@@ -473,11 +446,7 @@ impl ControlPanelHandle {
             }
         }
         if !open {
-            *self
-                .shared
-                .geometry
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+            *write(&self.shared.geometry) = None;
         }
         self.shared.render_wake.notify();
     }
@@ -746,19 +715,19 @@ impl PanelTask {
             // Input that arrives after the panel closed is stale.
             (_, None) => return,
             (event, Some(open)) => {
-                let geometry = self.handle.geometry();
+                let g = self.handle.geometry();
                 match event {
-                    PanelEvent::Key(key) => state::on_key(open, &self.nav, key, geometry.as_ref()),
+                    PanelEvent::Key(key) => state::on_key(open, &self.nav, key, g.as_ref()),
                     PanelEvent::Text(text) => state::on_text(open, &self.nav, &text),
                     PanelEvent::Click(target) => {
-                        state::on_click(open, &self.nav, &target, geometry.as_ref())
+                        state::on_click(open, &self.nav, &target, g.as_ref())
                     }
                     PanelEvent::Hover(target) => {
                         open.hover = target;
                         Vec::new()
                     }
                     PanelEvent::Scroll(dy) => {
-                        state::on_scroll(open, dy, geometry.as_ref());
+                        state::on_scroll(open, dy, g.as_ref());
                         Vec::new()
                     }
                     PanelEvent::WindowFocus(focused) => {
@@ -770,18 +739,12 @@ impl PanelTask {
                         Vec::new()
                     }
                     PanelEvent::Geometry => {
-                        if open.reveal
-                            && let Some(g) = &geometry
-                        {
-                            state::reveal_focus(open, g);
+                        if let Some(g) = g.filter(|_| open.reveal) {
+                            state::reveal_focus(open, &g);
                         }
                         Vec::new()
                     }
-                    PanelEvent::Chord(_)
-                    | PanelEvent::Applied { .. }
-                    | PanelEvent::Clipboard { .. } => Vec::new(),
-                    #[cfg(any(target_os = "windows", test, feature = "test-harness"))]
-                    PanelEvent::Tray(..) => Vec::new(),
+                    _ => Vec::new(),
                 }
             }
         };
@@ -813,17 +776,12 @@ impl PanelTask {
         }
         if self.open.as_ref().is_some_and(|open| open.reveal) {
             // Ask first, then look: geometry drawn in between still wakes us.
-            self.handle
-                .shared
-                .wants_geometry
-                .store(true, Ordering::Release);
+            let wants = &self.handle.shared.wants_geometry;
+            wants.store(true, Ordering::Release);
             if let (Some(open), Some(g)) = (self.open.as_mut(), self.handle.geometry())
                 && state::reveal_focus(open, &g)
             {
-                self.handle
-                    .shared
-                    .wants_geometry
-                    .store(false, Ordering::Release);
+                wants.store(false, Ordering::Release);
                 self.rebuild().await;
             }
         }
@@ -907,16 +865,8 @@ impl PanelTask {
         match command {
             TrayCommand::TogglePanel => self.on_chord(ChordRole::Panel, Some(visit)).await,
             TrayCommand::AnswerNext => {
-                let answer = self
-                    .handle
-                    .shared
-                    .answer
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let answer = read(&self.handle.shared.answer).clone();
                 match answer {
-                    // The main thread focuses the card, or opens the panel
-                    // when the question has gone.
                     Some(answer) => answer(visit),
                     None if self.open.is_none() => {
                         self.on_chord(ChordRole::Panel, Some(visit)).await
@@ -944,14 +894,7 @@ impl PanelTask {
                     .await;
             }
             TrayCommand::Quit => {
-                let quit = self
-                    .handle
-                    .shared
-                    .quit
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(quit) = quit {
+                if let Some(quit) = read(&self.handle.shared.quit).clone() {
                     quit();
                 }
             }
@@ -1179,33 +1122,25 @@ impl PanelTask {
                     // Isolated: a section that panics shows one error row
                     // and the rest of the panel (and any pause) stands.
                     let sections = Arc::clone(&self.sections);
-                    let (section_rows, summary) = tokio::spawn(async move {
+                    let (mut section_rows, summary) = tokio::spawn(async move {
                         let section = &sections[index];
                         (section.rows().await, section.summary())
                     })
                     .await
                     .unwrap_or_else(|error| {
-                        tracing::error!(
-                            section = section.id(),
-                            %error,
-                            "control panel: section rows failed"
-                        );
+                        tracing::error!(section = section.id(), %error, "control panel: section rows failed");
                         let failed = Row::new(
                             format!("{}.unavailable", section.id()),
                             "This section failed to load",
-                            row::Control::ReadOnly {
-                                text: "See the HUD log".to_owned(),
-                                mono: false,
-                            },
+                            row::Control::read_only("See the HUD log", false),
                         )
                         .caution(true);
                         (vec![failed], None)
                     });
                     summaries.extend(summary);
-                    let mut section_rows = section_rows;
                     for row in section_rows
                         .iter_mut()
-                        .filter(|r| self.busy.contains(&r.id))
+                        .filter(|r| self.busy.contains(&r.id) && !r.waiting)
                     {
                         row.detail = Some("Working… (Esc closes; this carries on)".to_owned());
                     }

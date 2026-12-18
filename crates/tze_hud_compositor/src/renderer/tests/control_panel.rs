@@ -17,6 +17,8 @@ fn item(id: &str, label: &str, control: PanelControl) -> PanelItem {
         emphasis: PanelTone::Normal,
         status: None,
         reset: false,
+        indent: false,
+        placeholder: None,
     }
 }
 
