@@ -205,11 +205,15 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tze_hud_compositor",
  "tze_hud_config",
  "tze_hud_input",
+ "tze_hud_mcp",
+ "tze_hud_portal",
  "tze_hud_runtime",
  "tze_hud_scene",
  "tze_hud_telemetry",
+ "tze_hud_widget",
 ]
 
 [[package]]
