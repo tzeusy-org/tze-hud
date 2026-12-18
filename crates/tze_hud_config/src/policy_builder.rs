@@ -61,6 +61,15 @@ fn token_font_family(tokens: &DesignTokenMap, key: &str) -> Option<FontFamily> {
 
 // ─── Token-to-RenderingPolicy mapper ──────────────────────────────────────────
 
+fn apply_motion_defaults(policy: &mut RenderingPolicy, tokens: &DesignTokenMap) {
+    if policy.transition_in_ms.is_none() {
+        policy.transition_in_ms = Some(resolve_motion_duration_ms(tokens, "motion.enter.ms"));
+    }
+    if policy.transition_out_ms.is_none() {
+        policy.transition_out_ms = Some(resolve_motion_duration_ms(tokens, "motion.exit.ms"));
+    }
+}
+
 /// Caption typography and text padding for the subtitle pill. Explicit owner
 /// policy values win. The optional whole-zone contrast backdrop is separate
 /// from the compositor's content-hugging themed pill.
@@ -112,13 +121,7 @@ fn apply_subtitle_token_defaults(policy: &mut RenderingPolicy, tokens: &DesignTo
     if policy.overflow.is_none() {
         policy.overflow = Some(TextOverflow::Ellipsis);
     }
-    // Fade transitions for subtitle publish/clear.
-    if policy.transition_in_ms.is_none() {
-        policy.transition_in_ms = Some(resolve_motion_duration_ms(tokens, "motion.enter.ms"));
-    }
-    if policy.transition_out_ms.is_none() {
-        policy.transition_out_ms = Some(resolve_motion_duration_ms(tokens, "motion.exit.ms"));
-    }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults for the `notification-area` zone to `policy`.
@@ -173,12 +176,7 @@ fn apply_notification_area_token_defaults(policy: &mut RenderingPolicy, tokens: 
     if policy.text_align.is_none() {
         policy.text_align = Some(TextAlign::Start);
     }
-    if policy.transition_in_ms.is_none() {
-        policy.transition_in_ms = Some(resolve_motion_duration_ms(tokens, "motion.enter.ms"));
-    }
-    if policy.transition_out_ms.is_none() {
-        policy.transition_out_ms = Some(resolve_motion_duration_ms(tokens, "motion.exit.ms"));
-    }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults for the `status-bar` zone to `policy`.
@@ -281,6 +279,7 @@ pub fn apply_alert_banner_token_defaults(policy: &mut RenderingPolicy, tokens: &
     if policy.text_align.is_none() {
         policy.text_align = Some(TextAlign::Start);
     }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults to `policy` for the given zone type name.
@@ -320,7 +319,7 @@ pub fn build_effective_policy(
 }
 
 /// Multiply every size field of `policy` (dp) by `scale` (px per dp).
-fn scale_policy_sizes(policy: &mut RenderingPolicy, scale: f32) {
+pub fn scale_policy_sizes(policy: &mut RenderingPolicy, scale: f32) {
     for size in [
         &mut policy.font_size_px,
         &mut policy.margin_px,
@@ -696,12 +695,11 @@ mod tests {
         let mut policy = RenderingPolicy::default();
         apply_token_defaults_for_zone("alert-banner", &mut policy, &tokens);
 
-        assert!(policy.text_color.is_some());
-        assert!(policy.font_family.is_some());
-        assert!(policy.font_size_px.is_some());
-        assert!(policy.font_weight.is_some());
-        assert!(policy.backdrop.is_some());
-        assert!(policy.backdrop_opacity.is_some());
+        assert!(policy.text_color.is_some() && policy.font_family.is_some());
+        assert!(policy.font_size_px.is_some() && policy.font_weight.is_some());
+        assert!(policy.backdrop.is_some() && policy.backdrop_opacity.is_some());
+        assert_eq!(policy.transition_in_ms, Some(resolve_motion_duration_ms(&tokens, "motion.enter.ms")));
+        assert_eq!(policy.transition_out_ms, Some(resolve_motion_duration_ms(&tokens, "motion.exit.ms")));
         // Seeded from the alert banner roles.
         assert_eq!(
             policy.font_size_px,

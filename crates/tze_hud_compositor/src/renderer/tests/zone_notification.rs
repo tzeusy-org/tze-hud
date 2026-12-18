@@ -642,9 +642,19 @@ async fn notification_actions_layout_matches_hit_regions() {
             match (index, fill) {
                 (3, None) => assert!(drawn.is_empty(), "an idle transparent action draws nothing"),
                 (2, None) => {
-                    assert_eq!(drawn.len(), 1);
-                    assert_eq!(drawn[0].color, [0.0; 4], "focused: ring only");
-                    assert_eq!(drawn[0].border.as_ref().unwrap().width, style.focus_width);
+                    let expand = style.focus_offset + style.focus_width;
+                    let ring: Vec<_> = commands
+                        .iter()
+                        .filter(|c| {
+                            (c.x - (bounds.x - expand)).abs() < 0.01
+                                && (c.y - (bounds.y - expand)).abs() < 0.01
+                                && (c.width - (bounds.width + 2.0 * expand)).abs() < 0.01
+                                && (c.height - (bounds.height + 2.0 * expand)).abs() < 0.01
+                        })
+                        .collect();
+                    assert_eq!(ring.len(), 1, "focused ring offset outward by focus.ring.offset");
+                    assert_eq!(ring[0].color, [0.0; 4], "focused: ring only");
+                    assert_eq!(ring[0].border.as_ref().unwrap().width, style.focus_width);
                 }
                 (_, Some(fill)) => {
                     assert_eq!(drawn.len(), 1);
@@ -742,13 +752,13 @@ async fn notification_actions_layout_matches_hit_regions() {
                 label(&with_hints),
                 "hint visibility cannot move or rewrap labels"
             );
-            assert_eq!(
-                with_hints
-                    .iter()
-                    .filter(|item| *item.text == (index + 1).to_string())
-                    .count(),
-                1
-            );
+            let digits: Vec<_> = with_hints
+                .iter()
+                .filter(|item| *item.text == (index + 1).to_string())
+                .collect();
+            assert_eq!(digits.len(), 1);
+            assert_eq!(digits[0].font_family, FontFamily::SystemMonospace);
+            assert!(digits[0].font_size_px < style.action_label.size);
         }
         compositor.populate_zone_hit_regions(&mut scene, 1280.0, 1080.0);
         assert_eq!(scene.overlay.zone_hit_regions, regions);
@@ -802,6 +812,10 @@ async fn notification_actions_layout_matches_hit_regions() {
             } else {
                 assert_eq!(item.color, idle.color);
             }
+            assert!(
+                !shown.iter().any(|i| i.text.trim() == "↗" && (i.pixel_y - item.pixel_y).abs() < 1.0),
+                "link mark '↗' hides during {state:?} feedback"
+            );
             assert_eq!(
                 shown.iter().filter(|item| &*item.text == labels[1]).count(),
                 1,
@@ -812,6 +826,21 @@ async fn notification_actions_layout_matches_hit_regions() {
         }
         scene.set_link_feedback(None);
     }
+    // 200% scale on 1080p: stacked 4-action slot 0 expands past 0.30*sh without clipping.
+    let mut scaled = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+    tze_hud_config::tokens::set_px_scale(&mut scaled, 2.0);
+    let mut scene = SceneGraph::new(1920.0, 1080.0);
+    scene.zone_registry = ZoneRegistry::with_defaults();
+    let z = scene.zone_registry.zones.get_mut("notification-area").unwrap();
+    z.rendering_policy = tze_hud_config::build_effective_policy("notification-area", &RenderingPolicy::default(), &scaled);
+    let actions = ["Long action label one", "Long action label two", "Long action label three", "Long action label four"]
+        .map(|l| NotificationAction { label: l.into(), callback_id: Some(l.into()), ..Default::default() }).to_vec();
+    scene.publish_to_zone("notification-area", ZoneContent::Notification(NotificationPayload { title: "Title".into(), text: "Body".into(), actions, ..Default::default() }), "t", None, None, None).unwrap();
+    compositor.set_token_map(scaled);
+    compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
+    let card = &scene.overlay.notification_geometry[0];
+    assert!(card.bounds.height > 0.30 * 1080.0 && card.actions.len() == 4);
+    assert!(card.actions[3].y + card.actions[3].height <= card.bounds.y + card.bounds.height);
 }
 
 /// a notification with actions reserves its button row in the

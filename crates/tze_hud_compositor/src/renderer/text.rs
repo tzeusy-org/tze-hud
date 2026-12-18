@@ -192,7 +192,8 @@ impl super::Compositor {
             };
             let zone_tokens = self.zone_tokens(zone_name);
             let scale = tze_hud_config::tokens::px_scale(zone_tokens);
-            let policy = &zone_def.rendering_policy;
+            let policy = self.stack_policy(&zone_def.rendering_policy, &stack);
+            let policy = policy.as_ref();
             let (zx, zy, zw, zh) =
                 self.stack_geometry(&stack, &scene.effective_zone_geometry(zone_def), sw, sh);
 
@@ -317,7 +318,8 @@ impl super::Compositor {
             let (zx, zy, zw, zh) =
                 self.stack_geometry(&stack, &scene.effective_zone_geometry(zone_def), sw, sh);
 
-            let policy = &zone_def.rendering_policy;
+            let policy = self.stack_policy(&zone_def.rendering_policy, &stack);
+            let policy = policy.as_ref();
 
             // Current animation opacity for this zone.
             let anim_opacity = if self.degradation_policy.level >= DegradationLevel::Simplified {
@@ -446,9 +448,18 @@ impl super::Compositor {
                                         effective_opacity,
                                     )
                                 };
-                                let goto = super::notification_style::go_to_control(
-                                    scene, record, &style, card,
-                                );
+                                let goto = {
+                                    let mut cache = self.notification_layouts.borrow_mut();
+                                    let fonts = cache.fallback_fonts(zone_tokens);
+                                    super::notification_style::go_to_control(
+                                        scene,
+                                        record,
+                                        &style,
+                                        card,
+                                        font_family,
+                                        fonts,
+                                    )
+                                };
                                 for band in &text_layout.bands {
                                     // A caption is secondary, like a body under a title.
                                     let band_color = if band.field == "caption"
@@ -505,6 +516,8 @@ impl super::Compositor {
                                                     width,
                                                     band.height,
                                                 ),
+                                                style.body,
+                                                style.focus_color_on(tone.fill, tone),
                                             ),
                                         );
                                     }
@@ -513,27 +526,30 @@ impl super::Compositor {
 
                                 if let Some((bounds, cue)) = goto {
                                     use tze_hud_scene::graph::overlay::GoToCue;
-                                    let label: Arc<str> = match cue {
-                                        None => "Go to".into(),
-                                        Some(GoToCue::Switching) => "Switching…".into(),
-                                        Some(GoToCue::NotFound) => "Window not found".into(),
-                                        Some(GoToCue::Ambiguous(count)) => {
-                                            format!("{count} windows match").into()
-                                        }
-                                        Some(GoToCue::Blocked) => {
-                                            "Windows blocked the switch".into()
-                                        }
+                                    let is_err = matches!(
+                                        cue,
+                                        Some(
+                                            GoToCue::NotFound
+                                                | GoToCue::Ambiguous(_)
+                                                | GoToCue::Blocked
+                                        )
+                                    );
+                                    let pad = style.action_gap;
+                                    let color = if is_err {
+                                        tone_color(style.error_text_on(tone.fill, tone.title))
+                                    } else {
+                                        tone_color(tone.body)
                                     };
                                     let mut item = Self::make_zone_text_item(
-                                        label,
-                                        bounds.x,
-                                        bounds.y,
-                                        bounds.width,
-                                        bounds.height,
+                                        Arc::from(super::notification_style::go_to_label(cue)),
+                                        bounds.x + pad,
+                                        card.y + style.padding_v,
+                                        (bounds.width - 2.0 * pad).max(1.0),
+                                        style.body.line_height,
                                         style.body.size,
                                         font_family,
                                         style.body.weight,
-                                        tone_color(tone.body),
+                                        color,
                                         tze_hud_scene::types::TextAlign::End,
                                         tze_hud_scene::types::TextOverflow::Ellipsis,
                                         oc,
@@ -596,7 +612,6 @@ impl super::Compositor {
                                 if let Some((field, draft)) = action_layout
                                     .reply_bounds(card, &action_bounds)
                                     .zip(scene.overlay.notification_reply.as_ref())
-                                    .filter(|(_, draft)| !draft.text.is_empty() || has_preedit)
                                 {
                                     let mut cache = self.notification_layouts.borrow_mut();
                                     let (r_style, geometry) =
@@ -609,8 +624,9 @@ impl super::Compositor {
                                             field,
                                             draft,
                                         );
-                                    items.push(geometry.text_item(
+                                    items.extend(geometry.text_items(
                                         draft,
+                                        has_preedit,
                                         &r_style,
                                         effective_opacity,
                                     ));
@@ -698,8 +714,9 @@ impl super::Compositor {
                                     let failed = feedback
                                         == Some(tze_hud_scene::LinkFeedbackState::Failed)
                                         || copy_feedback.is_some_and(|result| !result.succeeded);
-                                    let error_color =
-                                        failed.then(|| tone_color(style.destructive_outline()));
+                                    let error_color = failed.then(|| {
+                                        tone_color(style.action_error_color(payload, index))
+                                    });
                                     let label = |text: Arc<str>, x: f32, width: f32, align| {
                                         let mut item = Self::make_zone_text_item(
                                             text,
@@ -725,12 +742,25 @@ impl super::Compositor {
                                     if scene.overlay.notification_answer
                                         == Some(record.publication_id)
                                     {
-                                        push_label(label(
+                                        let hint = style.chord_hint;
+                                        let mut digit = Self::make_zone_text_item(
                                             Arc::from((index + 1).to_string()),
                                             b.x + action_layout.padding,
+                                            b.y + (b.height - hint.line_height) * 0.5,
                                             hint_width,
+                                            hint.line_height.max(1.0),
+                                            hint.size,
+                                            FontFamily::SystemMonospace,
+                                            hint.weight,
+                                            label_color,
                                             tze_hud_scene::types::TextAlign::Start,
-                                        ));
+                                            tze_hud_scene::types::TextOverflow::Clip,
+                                            None,
+                                            None,
+                                            effective_opacity,
+                                        );
+                                        digit.line_height_multiplier = hint.multiplier();
+                                        push_label(digit);
                                     }
                                     let mut text = label(
                                         Arc::from(match (feedback, copy_feedback) {
@@ -757,6 +787,8 @@ impl super::Compositor {
                                                 NotificationRevealField::Action(index),
                                                 &text,
                                                 b,
+                                                style.body,
+                                                style.focus_color_on(tone.fill, tone),
                                             ),
                                         );
                                     }
@@ -767,7 +799,10 @@ impl super::Compositor {
                                     // only url actions show link feedback; the split
                                     // composes either way.
                                     push_label(text);
-                                    if let Some((mark, _)) = mark {
+                                    if feedback.is_none()
+                                        && copy_feedback.is_none()
+                                        && let Some((mark, _)) = mark
+                                    {
                                         push_label(label(
                                             Arc::from(mark.as_str()),
                                             b.x + b.width - action_layout.padding - mark_width,

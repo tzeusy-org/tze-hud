@@ -1140,6 +1140,21 @@ async fn placed_questions_draw_in_a_stack_on_their_display() {
         (primary, secondary, cards, regions)
     };
 
+    let base_tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::from([(
+        "motion.enter.ms".into(),
+        "0".into(),
+    )]));
+    scene
+        .zone_registry
+        .zones
+        .get_mut("notification-area")
+        .unwrap()
+        .rendering_policy = tze_hud_config::build_effective_policy(
+        "notification-area",
+        &RenderingPolicy::default(),
+        &base_tokens,
+    );
+    compositor.set_token_map(base_tokens);
     let (primary, secondary, cards, regions) = draw(&mut compositor, &mut scene);
     // Each display stacks from the zone's top: the question tops SIDE's
     // stack, the status card MAIN's.
@@ -1168,7 +1183,15 @@ async fn placed_questions_draw_in_a_stack_on_their_display() {
     );
     assert_eq!(side_card.width, main_card.width, "same rect and scale");
 
-    // SIDE at twice the scale: its card, and only its card, grows.
+    // SIDE at twice the scale with a pre-scaled primary RenderingPolicy:
+    // text, buttons, padding and radius all scale 2x on SIDE.
+    let side_1x = scene
+        .overlay
+        .notification_geometry
+        .iter()
+        .find(|card| card.bounds.x >= 256.0)
+        .unwrap()
+        .clone();
     let mut tokens = compositor.token_map.clone();
     tze_hud_config::tokens::set_zone_px_scale(
         &mut tokens,
@@ -1177,21 +1200,37 @@ async fn placed_questions_draw_in_a_stack_on_their_display() {
     );
     compositor.set_token_map(tokens);
     draw(&mut compositor, &mut scene);
-    let height_on = |side: bool| {
+    let card_on = |side: bool| {
         scene
             .overlay
             .notification_geometry
             .iter()
             .find(|card| (card.bounds.x >= 256.0) == side)
             .unwrap()
-            .bounds
-            .height
+            .clone()
     };
-    assert_eq!(height_on(false), main_card.height);
+    let (main_2x, side_2x) = (card_on(false), card_on(true));
+    assert!((side_2x.actions[0].height / side_1x.actions[0].height - 2.0).abs() < 0.05);
     assert!(
-        height_on(true) > side_card.height,
-        "SIDE draws at its scale"
+        ((side_2x.actions[0].x - side_2x.bounds.x) / (side_1x.actions[0].x - side_1x.bounds.x)
+            - 2.0)
+            .abs()
+            < 0.05
     );
+    let items = compositor.collect_text_items(&scene, 256.0, 256.0);
+    let main_txt = items.iter().find(|i| &*i.text == "Status").unwrap();
+    let side_txt = items.iter().find(|i| &*i.text == "Deploy?").unwrap();
+    assert!((side_txt.font_size_px / main_txt.font_size_px - 2.0).abs() < 0.05);
+    let cmds = compositor.collect_all_rounded_rect_cmds(&scene, 256.0, 256.0);
+    let radius_for = |b: Rect| {
+        cmds.content
+            .iter()
+            .chain(&cmds.chrome)
+            .find(|c| (c.x - b.x).abs() < 0.1 && (c.width - b.width).abs() < 0.1)
+            .unwrap()
+            .radius
+    };
+    assert!((radius_for(side_2x.bounds) / radius_for(main_2x.bounds) - 2.0).abs() < 0.05);
 
     // S4: focusing THIRD moves nothing; a same-key replacement stays.
     *placer.0.lock().unwrap() = Some("THIRD".into());

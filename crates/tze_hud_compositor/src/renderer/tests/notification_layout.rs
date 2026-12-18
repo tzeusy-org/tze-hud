@@ -1984,8 +1984,14 @@ async fn go_to_uses_existing_caption_geometry_and_draws_local_cues() {
             .find(|item| &*item.text == "test folder")
             .unwrap();
         assert_eq!(goto.pixel_y, caption.pixel_y);
-        assert_eq!(goto.color, caption.color);
-        assert_eq!(goto.pixel_x + goto.bounds_width, bounds.x + bounds.width);
+        if cue.is_none() {
+            assert_eq!(goto.color, caption.color);
+        } else {
+            assert_ne!(goto.color, caption.color, "failure cue uses semantic error color");
+        }
+        assert!(bounds.width >= 24.0 && bounds.height >= 24.0, "Go to >= 24dp hit target");
+        let pad = super::super::notification_style::dp(&compositor.token_map, "space.xs");
+        assert!((goto.pixel_x + goto.bounds_width - (bounds.x + bounds.width - pad)).abs() < 0.01);
         let measured = compositor
             .text_rasterizer
             .as_mut()
@@ -2268,6 +2274,29 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
     assert!(caret.x + caret.width <= field.x + field.width);
 
     let pixels = surface.read_pixels(&compositor.device);
+    let reply_texts = compositor.collect_text_items(&scene, WIDTH as f32, HEIGHT as f32);
+    assert!(reply_texts.iter().any(|t| t.text.as_ref() == "280/280"), "at-capacity byte counter shown");
+    let reply_cmds = compositor.collect_all_rounded_rect_cmds(&scene, WIDTH as f32, HEIGHT as f32).chrome;
+    let field_cmd = reply_cmds.iter().find(|c| (c.x - field.x).abs() < 0.1 && (c.y - field.y).abs() < 0.1).unwrap();
+    assert!(field_cmd.radius > 0.0 && field_cmd.border.is_some(), "reply field has shape.s corners and border");
+    scene.set_notification_reply_view(Some(NotificationReplyView {
+        publication_id: action.publication_id,
+        action_index: 0,
+        cursor_byte: 0,
+        selection_anchor: 0,
+        text: String::new(),
+        at_capacity: false,
+    }));
+    let empty_texts = compositor.collect_text_items(&scene, WIDTH as f32, HEIGHT as f32);
+    assert!(empty_texts.iter().any(|t| t.text.as_ref() == "Type a reply…"), "empty reply shows placeholder");
+    scene.set_notification_reply_view(Some(NotificationReplyView {
+        publication_id: action.publication_id,
+        action_index: 0,
+        cursor_byte: tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES,
+        selection_anchor: tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES,
+        text: "W".repeat(tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES),
+        at_capacity: true,
+    }));
     let contains = |pixels: &[u8], rect: Rect, color: fn(&[u8]) -> bool| {
         let x_range = rect.x.ceil() as usize..(rect.x + rect.width).floor() as usize;
         (rect.y.ceil() as usize..(rect.y + rect.height).floor() as usize).any(|y| {

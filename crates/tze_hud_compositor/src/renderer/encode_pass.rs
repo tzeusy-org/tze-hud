@@ -61,18 +61,7 @@ impl super::Compositor {
     /// alpha is correct.
     #[inline]
     pub(super) fn gpu_color(&self, rgba: Rgba) -> [f32; 4] {
-        let rgba = simplify_flat_alpha(rgba.to_array(), self.degradation_policy.level);
-        if self.overlay_mode {
-            let a = rgba[3];
-            [
-                srgb_to_linear(linear_to_srgb(rgba[0]) * a),
-                srgb_to_linear(linear_to_srgb(rgba[1]) * a),
-                srgb_to_linear(linear_to_srgb(rgba[2]) * a),
-                a,
-            ]
-        } else {
-            rgba
-        }
+        self.gpu_color_raw(rgba.to_array())
     }
 
     /// Same as [`gpu_color`] but for raw `[f32; 4]` arrays (assumed linear).
@@ -284,48 +273,57 @@ impl super::Compositor {
         signature_current
     }
 
-    /// A card control (dismiss or action): `fill` (if any) in `shape.s`
-    /// corners, outlined only by the focus ring while focused; `opacity` is
-    /// the slot fade.
-    /// `None` for an idle borderless control: nothing to draw.
-    fn card_control_cmd(
+    /// Emit fill and outward-offset contrast-guarded focus ring for a card control.
+    #[allow(clippy::too_many_arguments)]
+    fn push_card_control_cmds(
         &self,
+        out: &mut Vec<crate::pipeline::RoundedRectDrawCmd>,
         bounds: Rect,
         state: ChromeLocalState,
         fill: Option<Rgba>,
         style: &NotificationStyle,
+        tone: super::notification_style::NotificationTone,
         opacity: f32,
-    ) -> Option<crate::pipeline::RoundedRectDrawCmd> {
-        if fill.is_none() && !state.focused {
-            return None;
-        }
+    ) {
         let radius = style
             .control_radius
             .min(bounds.width * 0.5)
             .min(bounds.height * 0.5)
             .max(0.0);
-        let border = state.focused.then(|| {
-            let mut ring = style.focus_color();
-            ring.a *= opacity;
-            RoundedRectBorder {
-                width: style.focus_width,
-                color: self.gpu_color(ring),
-            }
-        });
-        let color = fill.map_or([0.0; 4], |mut fill| {
+        if let Some(mut fill) = fill {
             fill.a *= opacity;
-            self.gpu_color(fill)
-        });
-        Some(crate::pipeline::RoundedRectDrawCmd {
-            x: bounds.x,
-            y: bounds.y,
-            width: bounds.width,
-            height: bounds.height,
-            radius,
-            color,
-            border,
-            clip: None,
-        })
+            out.push(RoundedRectDrawCmd {
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width,
+                height: bounds.height,
+                radius,
+                color: self.gpu_color(fill),
+                border: None,
+                clip: None,
+            });
+        }
+        if state.focused && style.focus_width > 0.0 {
+            let expand = style.focus_offset + style.focus_width;
+            let ring_rect = Rect::new(
+                bounds.x - expand,
+                bounds.y - expand,
+                bounds.width + 2.0 * expand,
+                bounds.height + 2.0 * expand,
+            );
+            let ring_r = (style.control_radius + expand)
+                .min(ring_rect.width * 0.5)
+                .min(ring_rect.height * 0.5)
+                .max(0.0);
+            let ring_bg = if style.focus_offset > 0.0 {
+                tone.fill
+            } else {
+                fill.unwrap_or(tone.fill)
+            };
+            let mut ring = style.focus_color_on(ring_bg, tone);
+            ring.a *= opacity;
+            out.push(self.border_only_cmd(ring_rect, ring_r, style.focus_width, ring));
+        }
     }
 
     /// Collect all zone draw commands for the SDF pipeline in a single pass,
@@ -372,7 +370,8 @@ impl super::Compositor {
                 None => continue,
             };
             let zone_tokens = self.zone_tokens(zone_name);
-            let policy = &zone_def.rendering_policy;
+            let policy = self.stack_policy(&zone_def.rendering_policy, &stack);
+            let policy = policy.as_ref();
             // Backdrop drawn by the SDF pass (else by the flat pass, square).
             let sdf_radius = match policy.backdrop_radius {
                 Some(r) if r > 0.0 && !degraded => Some(r),
@@ -502,6 +501,7 @@ impl super::Compositor {
                                 mark,
                             ));
                         }
+                        let tone = style.tone(payload.urgency);
                         // Dismiss: a borderless × that takes a state layer.
                         if pushed {
                             let b = dismiss_bounds(
@@ -514,29 +514,44 @@ impl super::Compositor {
                             let state = chrome_state(notification_dismiss_interaction_id(
                                 zone_name, record,
                             ));
-                            out.extend(self.card_control_cmd(
+                            self.push_card_control_cmds(
+                                out,
                                 b,
                                 state,
                                 style.control_fill(state, None),
                                 &style,
+                                tone,
                                 opacity,
-                            ));
+                            );
                         }
-                        if let Some((bounds, _)) =
-                            super::notification_style::go_to_control(scene, record, &style, slot)
-                        {
+                        let font_family = policy.font_family.unwrap_or(FontFamily::SystemSansSerif);
+                        let goto = {
+                            let mut cache = self.notification_layouts.borrow_mut();
+                            let fonts = cache.fallback_fonts(zone_tokens);
+                            super::notification_style::go_to_control(
+                                scene,
+                                record,
+                                &style,
+                                slot,
+                                font_family,
+                                fonts,
+                            )
+                        };
+                        if let Some((bounds, _)) = goto {
                             let state = chrome_state(
                                 super::hit_regions::notification_go_to_interaction_id(
                                     zone_name, record,
                                 ),
                             );
-                            out.extend(self.card_control_cmd(
+                            self.push_card_control_cmds(
+                                out,
                                 bounds,
                                 state,
                                 style.control_fill(state, None),
                                 &style,
+                                tone,
                                 opacity,
-                            ));
+                            );
                         }
                         // Action buttons: at exactly the bounds
                         // `populate_notification_hit_regions` registers; labels
@@ -582,29 +597,38 @@ impl super::Compositor {
                                     .max(0.0);
                                 out.push(self.border_only_cmd(b, radius, style.hairline, outline));
                             }
-                            out.extend(self.card_control_cmd(
+                            self.push_card_control_cmds(
+                                out,
                                 b,
                                 state,
                                 style.control_fill(state, style.action_fill(payload, index)),
                                 &style,
+                                tone,
                                 opacity,
-                            ));
-                            if let Some(fill) = self.notification_hold_fill(scene, &id)
-                                && let Some(mut sweep) = self.card_control_cmd(
-                                    b,
-                                    state,
-                                    Some(style.hold_fill(payload.urgency)),
-                                    &style,
-                                    opacity,
-                                )
-                            {
-                                sweep.clip = Some(RoundedRectClip {
+                            );
+                            if let Some(fill) = self.notification_hold_fill(scene, &id) {
+                                let mut hold = style.hold_fill(payload.urgency);
+                                hold.a *= opacity;
+                                let radius = style
+                                    .control_radius
+                                    .min(b.width * 0.5)
+                                    .min(b.height * 0.5)
+                                    .max(0.0);
+                                out.push(RoundedRectDrawCmd {
                                     x: b.x,
                                     y: b.y,
-                                    width: b.width * fill,
+                                    width: b.width,
                                     height: b.height,
+                                    radius,
+                                    color: self.gpu_color(hold),
+                                    border: None,
+                                    clip: Some(RoundedRectClip {
+                                        x: b.x,
+                                        y: b.y,
+                                        width: b.width * fill,
+                                        height: b.height,
+                                    }),
                                 });
-                                out.push(sweep);
                             }
                         }
                     }

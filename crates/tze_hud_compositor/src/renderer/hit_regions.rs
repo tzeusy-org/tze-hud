@@ -482,7 +482,8 @@ fn populate_notification_hit_regions_in(
             continue;
         }
 
-        let policy = &zone_def.rendering_policy;
+        let policy = super::policy_for_stack(&zone_def.rendering_policy, token_map, stack);
+        let policy = policy.as_ref();
         let zone_tokens = tze_hud_config::tokens::for_zone(token_map, &stack.token_key());
         let (zx, zy, zw, zh) = super::stack_geometry_in(
             layout,
@@ -524,8 +525,20 @@ fn populate_notification_hit_regions_in(
                 &zone_tokens,
                 policy,
             );
-            let goto = super::notification_style::go_to_control(scene, record, &style, card)
-                .map(|(rect, _)| rect);
+            let font_family = policy.font_family.unwrap_or(FontFamily::SystemSansSerif);
+            let goto = {
+                let mut cache = layouts.borrow_mut();
+                let fonts = cache.fallback_fonts(&zone_tokens);
+                super::notification_style::go_to_control(
+                    scene,
+                    record,
+                    &style,
+                    card,
+                    font_family,
+                    fonts,
+                )
+                .map(|(rect, _)| rect)
+            };
             let goto_id = goto.map(|_| notification_go_to_interaction_id(zone_name, record));
             let action_layout = layouts
                 .borrow_mut()

@@ -112,7 +112,8 @@ impl Compositor {
             let (x, y, w, h) =
                 self.stack_geometry(&stack, &scene.effective_zone_geometry(zone_def), sw, sh);
 
-            let policy = &zone_def.rendering_policy;
+            let policy = self.stack_policy(&zone_def.rendering_policy, &stack);
+            let policy = policy.as_ref();
 
             // Zones with backdrop_radius use the SDF rounded-rect pipeline instead.
             // Skip flat-rect backdrop emission for those zones; collect_all_rounded_rect_cmds
@@ -590,6 +591,8 @@ impl Compositor {
                 continue;
             };
             let tokens = tze_hud_config::tokens::for_zone(&self.token_map, &stack.token_key());
+            let policy = super::policy_for_stack(&zone.rendering_policy, &self.token_map, &stack);
+            let policy = policy.as_ref();
             let (_, _, width, _) = super::stack_geometry_in(
                 &self.display_layout,
                 &stack,
@@ -601,7 +604,7 @@ impl Compositor {
             // draw consumer. Priming at zone width would immediately discard
             // this live-font descriptor for a narrower fallback layout.
             let width = if is_alert_banner_zone(name) {
-                let style = NotificationStyle::for_zone(name, &tokens, &zone.rendering_policy);
+                let style = NotificationStyle::for_zone(name, &tokens, policy);
                 (width - 2.0 * style.margin).max(1.0)
             } else {
                 width
@@ -611,20 +614,15 @@ impl Compositor {
                     &tokens,
                     name,
                     record,
-                    &zone.rendering_policy,
+                    policy,
                     width,
                     Some(rasterizer.font_system_mut()),
                 );
                 if let Some(reply) = &scene.overlay.notification_reply
                     && reply.publication_id == record.publication_id
                 {
-                    let card_style =
-                        NotificationStyle::for_zone(name, &tokens, &zone.rendering_policy);
-                    let r_style = super::notification_reply::reply_style(
-                        name,
-                        &tokens,
-                        &zone.rendering_policy,
-                    );
+                    let card_style = NotificationStyle::for_zone(name, &tokens, policy);
+                    let r_style = super::notification_reply::reply_style(name, &tokens, policy);
                     let clip_w = ((width - 2.0 * card_style.padding_h).max(1.0)
                         - 2.0 * r_style.chrome.content_inset_px)
                         .max(1.0);
@@ -831,6 +829,10 @@ impl Compositor {
                 .zip(slot_heights.last())
                 .map_or(0.0, |(offset, h)| offset + h)
         } else {
+            let first_bottom = slot_offsets
+                .first()
+                .zip(slot_heights.first())
+                .map_or(0.0, |(offset, h)| offset + h);
             let open_field_bottom = scene
                 .overlay
                 .notification_reply
@@ -841,7 +843,7 @@ impl Compositor {
                         .position(|record| record.publication_id == reply.publication_id)
                 })
                 .map_or(0.0, |index| slot_offsets[index] + slot_heights[index]);
-            zh.max(open_field_bottom).min(usable_zone_h)
+            zh.max(first_bottom).max(open_field_bottom).min(usable_zone_h)
         };
 
         super::ZoneSlotLayout {
