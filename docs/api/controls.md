@@ -18,58 +18,40 @@ with an `error` naming both keys; set `hide_hotkey` to bind one):
 | Ctrl+Shift+F9 | `answer_hotkey` | Focus the newest unanswered question with callback actions, or else the composer of the portal waiting for a reply |
 | Ctrl+Shift+F8 | `hide_hotkey` | Hide all, or show all when everything is hidden, from any app; the panel and pause stay as they are |
 
-Windows also has one notification-area **tray icon**, even when no agent
-content is showing. Click it, or select it with Win+B and Enter: while a
-question card is drawn, agents are running and zones are shown, this focuses
-the newest question (as the answer chord does) and afterwards returns focus to
-the app that was in front; otherwise it toggles the control panel. If the
-question goes before the click lands, the panel opens. The app in front is one
-look at the click: the first window, top to bottom, that is visible, not
-minimised or cloaked, not topmost, not a tool window, unowned, not the HUD's
-and not the taskbar or desktop; with none, Windows keeps focus. Its native
-context menu offers **Answer next question** (default) while a click would
-answer, then **Open panel** (otherwise the default), **Pause agents** /
-**Resume agents**, **Hide all** / **Show all**, and **Quit**; each item shows
-its chord, when one is bound, beside it. Every item supports keyboard
-navigation. Pause opens the panel and suspends
-agents; Resume closes it and resumes them. These commands run on the network
-runtime like global chords, independently of the window event loop or agents.
-Quit uses the normal clean shutdown path, without confirmation; relaunch
-through Win+R `tze_hud` when installed, or its executable.
-Windows overlays use the tool-window style to stay out of Alt+Tab and ignore
-close requests such as Alt+F4. Use **Quit** from the tray.
+Windows has one notification-area **tray icon** even with no agent content.
+Left-click (or Win+B + Enter) focuses the newest drawn question when agents are
+running and zones are shown, returning focus afterwards to the prior foreground
+window (topmost visible, unminimized, uncloaked, non-topmost, non-tool, unowned,
+non-HUD, non-taskbar/desktop window at the click); otherwise it toggles the
+panel (including if the question vanished before the click). Its keyboard-navigable
+context menu offers **Answer next question** (default when clickable to answer),
+**Open panel** (else default), **Pause/Resume agents**, **Hide/Show all**, and
+**Quit**, with bound chords beside each item. Pause/Resume/Hide/Quit run on the
+network runtime independently of the window loop; Quit shuts down cleanly
+without confirmation (relaunch via Win+R `tze_hud` or the executable). Overlays
+use tool-window style to stay out of Alt+Tab and ignore Alt+F4; use tray **Quit**.
 
-The glyph shows paused, hidden, questions waiting, or normal, in that priority.
-Its contrast follows the Windows taskbar's light/dark setting rather than the
-HUD theme. The two-line tooltip reports question count (or Paused / Everything
-hidden), followed by " · click to answer" while a left click would answer, and the names of agents connected or showing something, as in the
-panel header. On installed Windows dev builds, [confirmed release lag](../operations/windows-install.md#update)
-adds **Dev update available** before the agent names and a matching badge
-on **System → Install update**. It leaves the glyph and click action unchanged.
-Long names are ellipsized within the shell's UTF-16 limit.
-Windows 11 initially places new icons in overflow; pin this one through
-**Settings > Personalization > Taskbar > Other system tray icons**.
+The glyph reflects paused > hidden > questions waiting > normal, matching
+taskbar light/dark contrast. Its two-line tooltip shows question count (or
+Paused / Everything hidden), " · click to answer" when applicable, then
+[confirmed dev release lag](../operations/windows-install.md#update)
+(**Dev update available**, matching the **System → Install update** badge,
+leaving glyph/click unchanged), and active agent names ellipsized to the shell's
+UTF-16 limit. Pin from Windows 11 overflow via **Settings > Personalization >
+Taskbar > Other system tray icons**.
 
-`/admin/status` reports `tray` with `registered`, `glyph`, `tooltip`,
-`click` (`answer` or `panel`: what a left click does now), `all_hidden`,
-`hidden_notice` (the pill's text, or null when no pill shows)
-and native test identity, plus `session_locked` (locked or disconnected) and
-`owner_away` (`{"away": bool, "locked": bool, "remote": bool, "display": "on"|"dimmed"|"off"}`).
-`tray` and `owner_away` are null and `session_locked` is false off Windows.
-Failed watcher creation leaves `registered` and `session_locked` false and
-`owner_away` clear (`away: false`, `display: "on"`); a missing icon can
-therefore be distinguished from overflow. Explorer restart re-adds the icon; an
-unsuccessful registration is logged and retried at the next Explorer restart.
-WTS lock, unlock and console/remote connection events plus power broadcasts
-(`GUID_CONSOLE_DISPLAY_STATE` off/on/dimmed and `PBT_APMSUSPEND`/`PBT_APMRESUME*`)
-update `session_locked` and `owner_away` without polling and drive away-aware
-answer windows (holding unpresented answer-window cards and freezing visible
-ones until the owner returns; explicit-TTL and action-less cards keep their own
-schedule).
-
-`/admin/status` reports the normalized display name of the open control
-panel as `panel_display` (for example, `"DISPLAY3"`). It is `null` when
-the panel is closed or no overlay display is known.
+`/admin/status` reports `tray` (`registered`, `glyph`, `tooltip`, `click`:
+`answer`|`panel`, `all_hidden`, `hidden_notice`, native test identity),
+`session_locked` (locked/disconnected), `owner_away` (`away`, `locked`, `remote`,
+`display`: `on`|`dimmed`|`off`), and `panel_display` (normalized display name
+like `"DISPLAY3"`, or `null`). `tray` and `owner_away` are `null` and
+`session_locked` is `false` off Windows. Failed watcher creation leaves
+`registered`/`session_locked` false and `owner_away` clear (`away: false`,
+`display: "on"`). Explorer restart re-registers the icon. WTS lock/session and
+power broadcasts (`GUID_CONSOLE_DISPLAY_STATE`, `PBT_APMSUSPEND`/`PBT_APMRESUME*`)
+update state without polling and drive away-aware answer windows (holding
+unpresented and freezing visible answer-window cards until return; explicit-TTL
+and action-less cards keep their schedule).
 
 A global chord takes its keys from every other app while the HUD runs, so the
 defaults are F-key chords; rebind one that clashes (Ctrl+Shift+F10 is also
@@ -143,29 +125,23 @@ a URL digit uses the same two-second per-action limit, leaves the card visible,
 and finishes the keyboard visit. A replaced or expired card cannot redirect a
 held key to a different card or the composer.
 
-**Conversation drawer.** Drag the centered grip above the tabs to move the
-drawer. Pick a project tab to resume its draft. The chevron advances to the
-next conversation. With the portal focused, Alt+I returns to the composer,
-Ctrl+K or Ctrl+PageDown cycles forward, and Ctrl+Shift+K or Ctrl+PageUp
-cycles back. Enter sends and Shift+Enter inserts a newline. The composer
-sits below the shared chronological transcript. A preview of the previous
-speaker appears when the latest exchange is estimated to overflow.
+**Conversation drawer.** Drag the centered grip above the tabs to move; resize
+from the lower right (top-left fixed). Pick a tab to resume its draft; the
+chevron advances conversations. With the portal focused, Alt+I focuses the
+composer, Ctrl+K / Ctrl+PageDown cycles forward, Ctrl+Shift+K / Ctrl+PageUp
+cycles back, Enter sends, and Shift+Enter inserts a newline. The composer sits
+below the shared chronological transcript; a previous-speaker preview appears
+when the latest exchange overflows. Use Aa for text size, compact spacing, fill,
+restore and reset; Minus collapses to the tab row (select a tab to expand);
+hover × hides the drawer until fresh output. An unread dot marks tabs with new
+output, and the transcript tracks its own unread count while reading older lines.
 
-Use Aa for text size, compact spacing, fill, restore and reset. Resize from
-the lower right to keep the top left fixed. Minus leaves the tab row visible.
-Select a tab to expand it. The hover × hides the drawer until fresh output.
-The unread dot marks a tab with new output. The transcript has its own
-unread count while reading older messages.
-
-Esc unwinds one layer at a time: it leaves nested card/control focus, clears an
-OUTPUT selection or link/Copy focus, or collapses a composer selection before
-the outer Esc leaves the HUD. Esc never changes a composer draft: the text is
-kept and returns when that composer is focused again. Each composer keeps its
-own unsent draft, shown as text without a caret while unfocused, until it is
-sent or its portal is cleared or reclaimed. In settings it cancels an edit/section or clears search
-before closing. An answer-chord visit entered from another app uses Esc to
-leave without answering. Key repeats, text and matching releases from a card
-activation stay local; native focus returns after the activation key releases.
+Esc unwinds one layer at a time (nested card/control focus → OUTPUT selection /
+link / Copy focus → composer selection → outer exit; in settings: edit/section →
+search → close) without clearing unsent composer drafts (shown without a caret
+when unfocused until sent, cleared, or reclaimed). Answer-chord visits use Esc
+to leave without answering; key repeats, text and matching releases from card
+activation stay local, and native focus returns after key release.
 
 The control panel opens on the foreground window's monitor at that display's
 scale. If the HUD or desktop is in front, or there is no foreground window,
@@ -314,40 +290,23 @@ the code. Esc goes back to the sections. While the card is up, the system card
 stays away, even for a code replaced after wrong guesses; once it is left, a
 replacement shows on the system card again.
 
-The Network card shows the MCP and gRPC ports and Remote agents. A port is
-typed in place (the first key replaces it, Enter saves, Esc cancels). In
-search results, click the field or press Enter on it to start editing; the
-caret and row hint show that typing will replace its value. Automatic result
-focus keeps typing in search. Saving or cancelling retains the search;
-Esc again clears it. Port changes are saved to `[runtime]`; it applies at the next start, so the row shows
-"Restart to apply" and the running port, and Restart now counts it.
-Changing the MCP port means paired agents must use the new one, so a
-changed value asks first (the first Enter shows the warning, the second
-saves). Remote agents decides whether the HUD listens on the tailnet
-(`[runtime] remote_agents`, default on; the key is written only as `false`).
-Its switch shows the setting in effect, never the firewall verdict. Off
-applies at once: both ports stop listening on every Tailscale address, open
-tailnet connections end (resident gRPC streams disconnect and their sessions
-end; a pending MCP request returns), new tailnet connects are refused within a
-second, and only agents on this PC can connect. Loopback agents are untouched,
-firewall policy is not changed (a helper-owned `tze_hud (tailnet)` rule stays),
-nothing prompts, and content remote MCP agents already published stays until
-its TTL (clear it from Agents). Off also cuts remote `/admin` access until the
-switch is on again. On asks first ("Let agents on your tailnet connect?
-Windows may ask for administrator approval."), binds every current Tailscale
-address on both ports, then reads the firewall: only when it blocks tailnet
-agents does the elevated `--allow-remote` helper run (one UAC prompt). If the
-prompt is declined or the helper fails, listening stays on, the row shows the
-block with the helper's reason until the next firewall read, and a separate
-Allow through Windows Firewall row runs the helper again; nothing retries by
-itself. The detail says: only agents on this PC can connect (off); checking
-Windows Firewall; tailnet agents can connect (by tze_hud's rule, "allowed by"
-another rule's name, or "Windows Firewall doesn't filter them"); Windows
-Firewall blocks tailnet agents; waiting for administrator approval; firewall
-state unknown; or On · Tailscale isn't up. When the save fails, the switch
-applies until the HUD restarts and the detail says it was not saved. Restart
-and update handoff keep the saved setting. `--allow-remote` /
-`--disallow-remote` only edit the firewall and never change the setting.
+The Network card manages MCP/gRPC ports and Remote agents. Ports edit in place
+(first key replaces, Enter saves, Esc cancels; in search results click or Enter
+to edit while automatic result focus keeps typing in search; saving/cancelling
+keeps search, second Esc clears it). Port edits save to `[runtime]` for next
+restart ("Restart to apply"); changing the MCP port asks first. Remote agents
+(`[runtime] remote_agents`, default on; written only as `false`) shows the
+configured state, never the firewall verdict. Off takes effect immediately:
+tailnet listeners close, tailnet gRPC streams end, pending MCP calls return,
+remote `/admin` closes, loopback stays unaffected, firewall rules stay intact,
+and existing remote MCP content keeps its TTL. On asks first, binds Tailscale
+addresses, reads the firewall, and runs elevated `--allow-remote` (one UAC
+prompt) only if blocked; on decline/failure, listening stays on with a separate
+Allow through Windows Firewall row (no auto-retry). Status details distinguish
+off, checking, allowed (by `tze_hud`, another rule, or unfiltered), blocked,
+waiting for UAC, unknown, and Tailscale down. Save failures remain session-only;
+restart/update handoff preserves saved state; `--allow-remote`/`--disallow-remote`
+edit only the firewall.
 
 The Diagnostics card sets the log file's level, zone outlines and the frame
 rate cap (choices from 30 to 240; `[runtime] fps` takes 1-240). Each applies at once and is saved to `[runtime]`; when the
