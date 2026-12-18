@@ -72,6 +72,7 @@ pub(super) fn panel_key(
             match code {
                 KeyCode::KeyA => return Some(PanelKey::SelectAll),
                 KeyCode::KeyC => return Some(PanelKey::Copy),
+                KeyCode::KeyF => return Some(PanelKey::Find),
                 KeyCode::KeyX => return Some(PanelKey::Cut),
                 KeyCode::KeyV => return Some(PanelKey::Paste),
                 KeyCode::Minus | KeyCode::NumpadSubtract => return Some(PanelKey::ZoomOut),
@@ -544,6 +545,14 @@ mod tests {
                 ModifiersState::CONTROL
             ),
             Some(PanelKey::ZoomOut)
+        );
+        assert_eq!(
+            key(
+                KeyCode::KeyF,
+                Key::Character("f".into()),
+                ModifiersState::CONTROL
+            ),
+            Some(PanelKey::Find)
         );
         assert_eq!(key(KeyCode::KeyH, Key::Character("h".into()), none), None);
         assert_eq!(

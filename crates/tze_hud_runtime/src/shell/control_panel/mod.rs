@@ -749,10 +749,7 @@ impl PanelTask {
                 let geometry = self.handle.geometry();
                 match event {
                     PanelEvent::Key(key) => state::on_key(open, &self.nav, key, geometry.as_ref()),
-                    PanelEvent::Text(text) => {
-                        state::on_text(open, &self.nav, &text);
-                        Vec::new()
-                    }
+                    PanelEvent::Text(text) => state::on_text(open, &self.nav, &text),
                     PanelEvent::Click(target) => {
                         state::on_click(open, &self.nav, &target, geometry.as_ref())
                     }
@@ -1144,6 +1141,9 @@ impl PanelTask {
     /// the edit set) and show a failure on its row.
     fn applied(&mut self, row: &str, result: Result<(), String>) {
         let (old, new) = self.changes.remove(row).unwrap_or_default();
+        if let Some(open) = self.open.as_mut() {
+            open.applied(row, result.is_ok());
+        }
         match result {
             Ok(()) => tracing::info!(row, old, new, "control panel: applied"),
             Err(message) => {

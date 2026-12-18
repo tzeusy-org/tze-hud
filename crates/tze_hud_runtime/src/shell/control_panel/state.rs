@@ -255,6 +255,8 @@ pub(crate) struct Open {
     /// A local field draft. Enter submits it as [`Edit::Text`]; Esc or
     /// moving away drops it. Connect's name remains its existing local form.
     pub editing: Option<FieldEdit>,
+    /// The field draft last submitted with Enter, restored if validation fails.
+    submitted: Option<FieldEdit>,
     /// Explicit field selection (click or Enter), distinct from search's
     /// automatic result focus and from the replacement text not yet typed.
     selected_field: Option<String>,
@@ -283,6 +285,7 @@ impl Open {
             typing_search: false,
             connect: None,
             editing: None,
+            submitted: None,
             selected_field: None,
             preview: None,
             reveal: false,
@@ -303,11 +306,24 @@ impl Open {
     pub(super) fn show_connect(&mut self, page: ConnectPage) {
         self.connect = Some(page);
         self.editing = None;
+        self.submitted = None;
         self.selected_field = None;
         self.clear_search();
         self.confirming = None;
         self.scroll = 0.0;
         self.focus = PanelFocus::Row(connect::NAME.to_owned());
+    }
+
+    /// Record whether the last field submission succeeded; on validation
+    /// failure, restore the user's draft selected in place for inline correction.
+    pub(crate) fn applied(&mut self, row: &str, ok: bool) {
+        let Some(mut edit) = self.submitted.take().filter(|e| e.row == row) else {
+            return;
+        };
+        if !ok && self.editing.is_none() && self.focus == PanelFocus::Row(row.to_owned()) {
+            edit.draft.select_all();
+            self.editing = Some(edit);
+        }
     }
 
     /// The row id behind the focus (a row, or a tile's row).
@@ -453,18 +469,25 @@ fn item_for(row: &Row, open: &Open, context: Option<&str>) -> PanelItem {
         item.detail = Some("Preview · Enter keeps it · Esc restores".to_owned());
         item.detail_tone = PanelTone::Normal;
     }
-    if open.selected_field.as_deref() == Some(&row.id) {
-        item.detail = Some("Type to replace · Esc cancels".to_owned());
+    let field_hint = if open.editing.as_ref().is_some_and(|e| e.row == row.id) {
+        Some("Enter saves · Esc cancels")
+    } else if open.selected_field.as_deref() == Some(&row.id) {
+        Some("Type to replace · Esc cancels")
+    } else {
+        None
+    };
+    if let Some(hint) = field_hint.filter(|_| row.id != connect::NAME) {
+        item.detail = Some(match &row.detail {
+            Some(d) => format!("{hint} · {d}"),
+            None => hint.to_owned(),
+        });
+        item.detail_tone = PanelTone::Normal;
     }
     if let Some((id, message)) = &open.error
         && *id == row.id
     {
         item.detail = Some(message.clone());
         item.detail_tone = PanelTone::Danger;
-    }
-    if open.editing.as_ref().is_some_and(|edit| edit.row == row.id) {
-        item.detail = Some("Enter saves · Esc cancels".to_owned());
-        item.detail_tone = PanelTone::Normal;
     }
     if open
         .editing
@@ -584,6 +607,12 @@ pub(crate) fn build(
             // Stepper tiles show the keys under the label; the right side
             // holds the − value + buttons.
             item.detail = item.shortcut.take();
+        } else if let PanelControl::Choice(choice) = &item.control {
+            item.detail = Some(if open.preview.as_deref() == Some(&row.id) {
+                format!("{choice} · Enter keeps · Esc restores")
+            } else {
+                choice.clone()
+            });
         }
         nav.tiles.push(row.id.clone());
         nav.tile_controls.push(row.control.clone());
@@ -591,7 +620,7 @@ pub(crate) fn build(
     }
 
     let listed: Vec<&SectionRows> = sections.iter().filter(|s| !s.rows.is_empty()).collect();
-    let chips = listed
+    let chips: Vec<_> = listed
         .iter()
         .enumerate()
         .filter(|(i, _)| *i < 9)
@@ -672,6 +701,23 @@ pub(crate) fn build(
         open.confirming = None;
     }
 
+    let enter_hint = if open.editing.is_some() {
+        "Enter save"
+    } else if open.confirming.is_some() {
+        "Enter confirm"
+    } else if open.preview.is_some() {
+        "Enter keep"
+    } else {
+        match open.focused_row(&nav).and_then(|id| nav.control(id)) {
+            Some(Control::Field { .. }) => "Enter edit",
+            Some(Control::Toggle(_) | Control::Grant { .. }) => "Enter toggle",
+            Some(Control::Disclosure { open: true, .. }) => "Enter collapse",
+            Some(Control::Disclosure { open: false, .. }) => "Enter expand",
+            Some(Control::Choice { .. }) => "Enter cycle",
+            Some(Control::Action { .. }) => "Enter run",
+            _ => "Enter select",
+        }
+    };
     let mut hints: Vec<String> = [
         if open.editing.is_some() || open.selected_field.is_some() {
             "Type value"
@@ -681,15 +727,19 @@ pub(crate) fn build(
         "↑↓ move",
         "Tab next section",
         "←→ change",
-        "Enter act",
+        enter_hint,
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
-    if !nav.sections.is_empty() && query.is_empty() {
-        hints.push("Alt+1–9 jump".into());
+    if query.is_empty() {
+        match chips.len() {
+            0 => {}
+            1 => hints.push("Alt+1 jump".into()),
+            n => hints.push(format!("Alt+1–{n} jump")),
+        }
     }
-    if query.is_empty()
+    if !search_typing(open)
         && open.editing.is_none()
         && open.selected_field.is_none()
         && open
@@ -805,6 +855,7 @@ pub(crate) enum PanelKey {
     SelectHome,
     SelectEnd,
     SelectAll,
+    Find,
     Copy,
     Cut,
     Paste,
@@ -1029,6 +1080,16 @@ pub(crate) fn on_key(
         PanelFocus::Row(id) => nav.row_index(id),
         _ => None,
     };
+    if key == PanelKey::Find {
+        open.editing = None;
+        open.submitted = None;
+        open.selected_field = None;
+        open.confirming = None;
+        open.typing_search = false;
+        open.focus = PanelFocus::Search;
+        open.search.select_all();
+        return Vec::new();
+    }
     if !matches!(key, PanelKey::Enter | PanelKey::Space | PanelKey::Escape) {
         open.confirming = None;
     }
@@ -1085,9 +1146,11 @@ pub(crate) fn on_key(
     match key {
         PanelKey::Escape => {
             let selected = open.selected_field.take().is_some();
+            open.submitted = None;
             if open.editing.take().is_some() || selected {
-                // Cancelling the edit cancels its confirmation too.
+                // Cancelling the edit cancels its confirmation and error too.
                 open.confirming = None;
+                open.error = None;
             } else if !open.query().is_empty() {
                 open.clear_search();
                 // On Connect, back to the name the card asks for.
@@ -1137,11 +1200,6 @@ pub(crate) fn on_key(
             };
             match open.focus.clone() {
                 PanelFocus::Tile(i) => {
-                    let id = nav.tiles[i].clone();
-                    // Steppers step; elsewhere Left/Right move between tiles.
-                    if matches!(nav.control(&id), Some(Control::Stepper { .. })) {
-                        return act(open, nav, &id, gesture, By::Key);
-                    }
                     let last = nav.tiles.len().saturating_sub(1);
                     open.focus = PanelFocus::Tile(if gesture == Gesture::Left {
                         i.saturating_sub(1)
@@ -1225,17 +1283,16 @@ pub(crate) fn on_key(
         }
         PanelKey::Enter | PanelKey::Space => match open.focus.clone() {
             _ if key == PanelKey::Space && open.typing_search && !open.query().is_empty() => {
-                on_text(open, nav, " ")
+                return on_text(open, nav, " ");
             }
-            PanelFocus::Search if key == PanelKey::Space => on_text(open, nav, " "),
+            PanelFocus::Search if key == PanelKey::Space => return on_text(open, nav, " "),
             PanelFocus::Row(_) if key == PanelKey::Space && typing_name(open) => {
-                on_text(open, nav, " ")
+                return on_text(open, nav, " ");
             }
             PanelFocus::Row(id)
-                if key == PanelKey::Space
-                    && matches!(nav.control(&id), Some(Control::Field { .. })) =>
+                if key == PanelKey::Space && open.editing.as_ref().is_some_and(|e| e.row == id) =>
             {
-                on_text(open, nav, " ")
+                return on_text(open, nav, " ");
             }
             PanelFocus::Search => {
                 if !open.query().is_empty()
@@ -1251,7 +1308,12 @@ pub(crate) fn on_key(
                 if let Some(keep) = keep_preview(open, &id) {
                     return keep;
                 }
-                return act(open, nav, &id, Gesture::Activate, By::Key);
+                let gesture = if matches!(nav.control(&id), Some(Control::Stepper { .. })) {
+                    Gesture::Right
+                } else {
+                    Gesture::Activate
+                };
+                return act(open, nav, &id, gesture, By::Key);
             }
             PanelFocus::Row(id) => {
                 if let Some(editing) = open.editing.take() {
@@ -1271,6 +1333,7 @@ pub(crate) fn on_key(
                             open.confirming = Some(id);
                             return Vec::new();
                         }
+                        open.submitted = Some(editing);
                         open.confirming = None;
                         open.selected_field = None;
                         open.error = None;
@@ -1296,7 +1359,7 @@ pub(crate) fn on_key(
             // never reset a row the owner did not pick.
             if open.editing.is_none()
                 && open.selected_field.is_none()
-                && open.query().is_empty()
+                && !search_typing(open)
                 && let Some(id) = open.focused_row(nav).map(str::to_owned)
             {
                 return reset(open, nav, &id);
@@ -1321,6 +1384,7 @@ pub(crate) fn on_key(
         | PanelKey::SelectHome
         | PanelKey::SelectEnd
         | PanelKey::SelectAll
+        | PanelKey::Find
         | PanelKey::Copy
         | PanelKey::Cut
         | PanelKey::Paste => {}
@@ -1386,6 +1450,7 @@ fn reset(open: &mut Open, nav: &Nav, id: &str) -> Vec<Effect> {
     }
     open.confirming = None;
     open.editing = None;
+    open.submitted = None;
     open.selected_field = None;
     open.error = None;
     if open.preview.as_deref() == Some(id) {
@@ -1475,8 +1540,14 @@ fn field_key(open: &mut Open, nav: &Nav, key: PanelKey) -> Option<Vec<Effect>> {
         return Some(effects);
     }
     match key {
-        Backspace => edit.change(ComposerDraft::backspace),
-        Delete => edit.change(ComposerDraft::delete_forward),
+        Backspace => {
+            edit.change(ComposerDraft::backspace);
+            open.error = None;
+        }
+        Delete => {
+            edit.change(ComposerDraft::delete_forward);
+            open.error = None;
+        }
         Copy | Cut => {
             let text = edit.draft.selected_text().to_owned();
             if !text.is_empty() {
@@ -1562,8 +1633,18 @@ pub(crate) fn on_paste(open: &mut Open, nav: &Nav, target: &ClipTarget, text: &s
     }
 }
 
-/// Typed text goes to an eligible local field, else to the search query.
-pub(crate) fn on_text(open: &mut Open, nav: &Nav, text: &str) {
+/// Typed text goes to a stepper tile's −/+, an eligible local field, else the search query.
+pub(crate) fn on_text(open: &mut Open, nav: &Nav, text: &str) -> Vec<Effect> {
+    if let PanelFocus::Tile(i) = open.focus
+        && let Some(id) = nav.tiles.get(i).cloned()
+        && matches!(nav.control(&id), Some(Control::Stepper { .. }))
+    {
+        match text {
+            "-" | "−" => return act(open, nav, &id, Gesture::Left, By::Key),
+            "+" | "=" => return act(open, nav, &id, Gesture::Right, By::Key),
+            _ => {}
+        }
+    }
     let typed: String = if typing_name(open) {
         text.chars().filter_map(connect::name_character).collect()
     } else {
@@ -1578,16 +1659,17 @@ pub(crate) fn on_text(open: &mut Open, nav: &Nav, text: &str) {
             .collect()
     };
     if typed.is_empty() {
-        return;
+        return Vec::new();
     }
     if let Some(edit) = field_edit(open, nav) {
         edit.change(|draft| draft.insert(&typed));
         open.confirming = None;
+        open.error = None;
         sync_name(open);
-        return;
+        return Vec::new();
     }
     if open.query().is_empty() && typed.trim().is_empty() {
-        return;
+        return Vec::new();
     }
     if !search_typing(open) {
         // Typing from an explicitly chosen row appends, whatever the search
@@ -1597,6 +1679,7 @@ pub(crate) fn on_text(open: &mut Open, nav: &Nav, text: &str) {
     open.editing = None;
     open.selected_field = None;
     edit_search(open, |draft| draft.insert(&typed));
+    Vec::new()
 }
 
 /// Whether typing and the search's editing keys go to the search text: its
@@ -2258,6 +2341,58 @@ mod tests {
                 Edit::Text("x".repeat(MAX_DRAFT_BYTES - 1))
             )
         );
+        // Failed validation preserves the draft selected in place with error visible; Space on unselected Field selects without wiping; Ctrl+F focuses Search.
+        let mut hint_secs = vec![SectionRows {
+            id: "network",
+            title: "Network",
+            rows: vec![
+                Row::new(
+                    "network.mcp_port",
+                    "MCP port",
+                    Control::Field {
+                        text: "9090".into(),
+                        confirm: None,
+                    },
+                )
+                .detail("0–65535"),
+            ],
+        }];
+        let mut open = Open::new(PANEL);
+        open.focus = PanelFocus::Row("network.mcp_port".into());
+        let (_, nav) = built_with(&mut open, &hint_secs);
+        assert_eq!(
+            on_key(&mut open, &nav, PanelKey::Space, None),
+            apply("network.mcp_port", Edit::Activate)
+        );
+        assert!(
+            open.editing.is_none() && open.selected_field.as_deref() == Some("network.mcp_port")
+        );
+        on_text(&mut open, &nav, "bad");
+        let (m, nav) = built_with(&mut open, &hint_secs);
+        let PanelBody::Sections(c) = &m.body else {
+            unreachable!()
+        };
+        assert_eq!(
+            c[0].items[0].detail.as_deref(),
+            Some("Enter saves · Esc cancels · 0–65535")
+        );
+        assert_eq!(
+            on_key(&mut open, &nav, PanelKey::Enter, None),
+            apply("network.mcp_port", Edit::Text("bad".into()))
+        );
+        open.error = Some(("network.mcp_port".into(), "Invalid port".into()));
+        open.applied("network.mcp_port", false);
+        let (m, nav) = built_with(&mut open, &hint_secs);
+        let PanelBody::Sections(c) = &m.body else {
+            unreachable!()
+        };
+        assert!(
+            matches!(&c[0].items[0].control, PanelControl::Field { text, caret: Some(_) } if text == "bad")
+        );
+        assert_eq!(c[0].items[0].detail.as_deref(), Some("Invalid port"));
+        assert!(on_key(&mut open, &nav, PanelKey::Find, None).is_empty());
+        assert_eq!(open.focus, PanelFocus::Search);
+        hint_secs.clear();
     }
 
     /// Empty sections are not listed; chips and Alt keys follow the listed
@@ -2278,7 +2413,74 @@ mod tests {
         assert_eq!(nav.tiles, ["agents.pause"]);
         assert_eq!(model.tiles[0].shortcut.as_deref(), Some("Ctrl+Shift+F12"));
         assert_eq!(nav.sections, [0, 2]);
+        assert!(model.hints.contains(&"Alt+1–2 jump".to_owned()));
+        assert!(!model.hints.contains(&"Enter act".to_owned()));
         assert_eq!(model.hint_end, "Esc close");
+
+        // All 5 quick tiles traverse with Left/Right past Zoom; -/+/Enter step Zoom; Theme tile shows theme name.
+        let five = vec![
+            SectionRows {
+                id: "visibility",
+                title: "Visibility",
+                rows: vec![toggle("visibility.hide_all", false)],
+            },
+            SectionRows {
+                id: "agents",
+                title: "Agents",
+                rows: vec![
+                    toggle("agents.pause", false),
+                    Row::new(
+                        "agents.connect",
+                        "Connect an agent",
+                        Control::Action { confirm: None },
+                    ),
+                ],
+            },
+            SectionRows {
+                id: "appearance",
+                title: "Appearance",
+                rows: vec![
+                    Row::new(
+                        "appearance.zoom",
+                        "Zoom",
+                        Control::Stepper {
+                            text: "100%".into(),
+                        },
+                    ),
+                    Row::new(
+                        "appearance.theme",
+                        "Theme",
+                        Control::Choice {
+                            options: vec!["Tonal Glass".into(), "Blueprint".into()],
+                            selected: 0,
+                        },
+                    )
+                    .previews(),
+                ],
+            },
+        ];
+        let mut o = Open::new(PANEL);
+        let (m, n) = built_with(&mut o, &five);
+        assert_eq!(m.tiles.len(), 5);
+        assert_eq!(m.tiles[3].detail.as_deref(), Some("Tonal Glass"));
+        o.focus = PanelFocus::Tile(0);
+        for i in 1..5 {
+            assert!(on_key(&mut o, &n, PanelKey::Right, None).is_empty());
+            assert_eq!(o.focus, PanelFocus::Tile(i));
+        }
+        o.focus = PanelFocus::Tile(2);
+        assert_eq!(
+            on_text(&mut o, &n, "-"),
+            apply("appearance.zoom", Edit::Step(-1))
+        );
+        assert_eq!(
+            on_text(&mut o, &n, "+"),
+            apply("appearance.zoom", Edit::Step(1))
+        );
+        assert_eq!(
+            on_key(&mut o, &n, PanelKey::Enter, None),
+            apply("appearance.zoom", Edit::Step(1))
+        );
     }
 
     /// The keyboard walks search → tiles → rows in reading order and back.
@@ -3049,13 +3251,19 @@ mod tests {
             Some(("look.font", "Seg"))
         );
         // Nor in the search: type-to-search focused a result the owner did
-        // not pick.
+        // not pick. Once explicitly selected with Down, Delete resets it even with the query active.
         open.editing = None;
         open.focus = PanelFocus::Search;
         on_text(&mut open, &nav, "zoom");
         let (_, nav) = built_with(&mut open, &field_sections);
         assert_eq!(open.focus, PanelFocus::Row("look.zoom".into()));
         assert!(on_key(&mut open, &nav, PanelKey::Delete, None).is_empty());
+        open.focus = PanelFocus::Search;
+        on_key(&mut open, &nav, PanelKey::Down, None);
+        assert_eq!(
+            on_key(&mut open, &nav, PanelKey::Delete, None),
+            apply("look.zoom", Edit::Reset)
+        );
 
         for query in ["", "font"] {
             let mut open = Open::new(PANEL);
