@@ -746,18 +746,48 @@ fn build_dock_roster_12_sessions_scene() -> (SceneGraph, SceneId) {
     (scene, tab_id)
 }
 
-fn make_plain_text_50k() -> String {
-    let mut out = String::with_capacity(52 * 1024);
-    for i in 0..560usize {
+fn make_plain_text_64k() -> String {
+    let mut out = String::with_capacity(66 * 1024);
+    for i in 0..608usize {
         out.push_str(&format!(
-            "2026-12-18T18:00:{:02}.{:03}Z INFO worker::pipeline frame={:05} stage=commit nodes=48 dirty=true latency_us={}\n",
+            "2026-12-18T18:00:{:02}.{:03}Z INFO worker::pipeline frame={:05} stage=commit nodes=48 dirty=true latency-us={}\n",
             i % 60,
             (i * 17) % 1000,
             i,
             120 + (i * 13) % 340
         ));
     }
+    assert!(
+        (62 * 1024..=68 * 1024).contains(&out.len()),
+        "expected ~64 KiB plain text fixture, got {} bytes",
+        out.len()
+    );
+    assert!(
+        !out.contains('_') && !out.contains('*') && !out.contains('`'),
+        "plain text fixture must not contain markdown delimiter characters"
+    );
     out
+}
+
+fn resolved_theme_token_map() -> HashMap<String, String> {
+    let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+    for required in [
+        "portal.transcript.code_background",
+        "portal.transcript.code_text",
+        "portal.transcript.link_color",
+        "portal.divider.color",
+        "color.primary",
+        "color.success",
+        "color.caution",
+        "color.on_surface.variant",
+        "color.on_primary.container",
+    ] {
+        assert!(
+            tokens.contains_key(required),
+            "resolved theme token map missing required key {required}"
+        );
+    }
+    tokens
 }
 
 fn make_rich_markdown_doc() -> String {
@@ -928,6 +958,10 @@ const ALL_BENCHMARKS: &[BenchEntry] = &[
     },
     BenchEntry {
         name: "compositor/widget_plan_rasterize_warm",
+        gpu: false,
+    },
+    BenchEntry {
+        name: "compositor/widget_plan_cache_hit",
         gpu: false,
     },
     BenchEntry {
@@ -1206,7 +1240,7 @@ fn run_cpu_benchmark(name: &str, cfg: &CliConfig) -> BenchStats {
         }
 
         "compositor/markdown_parse_plain_64k" => {
-            let plain_text = make_plain_text_50k();
+            let plain_text = make_plain_text_64k();
             let tokens = MarkdownTokens::default();
             run_bench(name, cfg, || {
                 let mut cache = MarkdownCache::new();
@@ -1217,7 +1251,23 @@ fn run_cpu_benchmark(name: &str, cfg: &CliConfig) -> BenchStats {
 
         "compositor/markdown_parse_rich_code" => {
             let rich_md = make_rich_markdown_doc();
-            let tokens = MarkdownTokens::default();
+            let token_map = resolved_theme_token_map();
+            let tokens = MarkdownTokens::from_token_map(&token_map);
+            let mut verify_cache = MarkdownCache::new();
+            let sample = verify_cache.prime(&rich_md, &tokens);
+            assert!(
+                sample
+                    .spans
+                    .iter()
+                    .any(|s| s.attr.background_color.is_some()),
+                "expected rich markdown parse to emit code spans with background_color"
+            );
+            assert!(
+                sample.spans.iter().any(|s| s.attr.monospace
+                    && s.attr.color.is_some()
+                    && s.attr.color != tokens.code_color),
+                "expected rich markdown parse to emit syntax-highlighted code spans"
+            );
             run_bench(name, cfg, || {
                 let mut cache = MarkdownCache::new();
                 let parsed = cache.prime(black_box(&rich_md), black_box(&tokens));
@@ -1244,15 +1294,63 @@ fn run_cpu_benchmark(name: &str, cfg: &CliConfig) -> BenchStats {
         "compositor/widget_plan_rasterize_warm" => {
             let compiled = compile_text_bound_widget_plan();
             clear_widget_raster_caches();
-            let primed = rasterize_widget_render_plan(
-                &compiled.plan,
-                &compiled.constraints,
-                &compiled.params,
-                320,
-                96,
-            )
-            .expect("warm prime");
-            black_box(primed.data().len());
+            // Pre-prime twice so 2-hit admission populates the static base layer
+            // cache and text-mask caches for the constant labels.
+            for _ in 0..2 {
+                let primed = rasterize_widget_render_plan(
+                    &compiled.plan,
+                    &compiled.constraints,
+                    &compiled.params,
+                    320,
+                    96,
+                )
+                .expect("warm prime");
+                black_box(primed.data().len());
+            }
+            // Cycle across 512 distinct `level` values (> RASTER_CACHE_ADMISSION_MAX_KEYS
+            // = 256 and > COMPOSED_WIDGET_CACHE_MAX_ENTRIES = 64) with constant `label`
+            // so every timed iteration misses composed/bound caches and runs warm
+            // retained-plan rasterization + cached text-mask blitting.
+            let param_variants: Vec<HashMap<String, WidgetParameterValue>> = (0..512usize)
+                .map(|i| {
+                    let mut p = compiled.params.clone();
+                    let level = 0.001 + (i as f32) * (0.998 / 511.0);
+                    p.insert("level".to_owned(), WidgetParameterValue::F32(level));
+                    p
+                })
+                .collect();
+            let mut step = 0usize;
+            run_bench(name, cfg, || {
+                let params = &param_variants[step % param_variants.len()];
+                let pixmap = rasterize_widget_render_plan(
+                    black_box(&compiled.plan),
+                    black_box(&compiled.constraints),
+                    black_box(params),
+                    320,
+                    96,
+                )
+                .expect("warm retained-plan rasterization");
+                black_box(pixmap.data().len());
+                step = step.wrapping_add(1);
+            })
+        }
+
+        "compositor/widget_plan_cache_hit" => {
+            let compiled = compile_text_bound_widget_plan();
+            clear_widget_raster_caches();
+            // Pre-prime twice so 2-hit admission inserts the composed widget into
+            // `composed_widget_cache`; timed iterations measure the cache-hit clone.
+            for _ in 0..2 {
+                let primed = rasterize_widget_render_plan(
+                    &compiled.plan,
+                    &compiled.constraints,
+                    &compiled.params,
+                    320,
+                    96,
+                )
+                .expect("cache-hit prime");
+                black_box(primed.data().len());
+            }
             run_bench(name, cfg, || {
                 let pixmap = rasterize_widget_render_plan(
                     black_box(&compiled.plan),
@@ -1261,7 +1359,7 @@ fn run_cpu_benchmark(name: &str, cfg: &CliConfig) -> BenchStats {
                     320,
                     96,
                 )
-                .expect("warm widget rasterization");
+                .expect("composed cache hit");
                 black_box(pixmap.data().len());
             })
         }
@@ -1619,6 +1717,25 @@ fn run_gpu_benchmarks(names: &[&str], cfg: &CliConfig) -> Vec<BenchStats> {
         )
         .expect("publish secondary subtitle");
 
+    let token_map = resolved_theme_token_map();
+    let md_tokens = MarkdownTokens::from_token_map(&token_map);
+    let mut verify_cache = MarkdownCache::new();
+    let sample_md = make_rich_markdown_doc();
+    let parsed_sample = verify_cache.prime(&sample_md, &md_tokens);
+    assert!(
+        parsed_sample
+            .spans
+            .iter()
+            .any(|s| s.attr.background_color.is_some()),
+        "expected GPU portal theme tokens to populate code background_color"
+    );
+    assert!(
+        parsed_sample.spans.iter().any(|s| s.attr.monospace
+            && s.attr.color.is_some()
+            && s.attr.color != md_tokens.code_color),
+        "expected GPU portal theme tokens to populate syntax colors"
+    );
+    compositor.set_token_map(token_map);
     compositor.prime_markdown_cache(&scene);
     compositor.prime_truncation_cache(&scene);
 
@@ -1779,36 +1896,37 @@ fn main() {
         return;
     }
 
+    #[cfg(not(feature = "headless"))]
+    if cfg.include_gpu {
+        eprintln!(
+            "error: --include-gpu requires building with `--features headless` \
+             (cannot run {} GPU/frame benchmarks without it).",
+            ALL_BENCHMARKS.iter().filter(|e| e.gpu).count()
+        );
+        std::process::exit(2);
+    }
+
     let cpu_names: Vec<&str> = ALL_BENCHMARKS
         .iter()
         .filter(|e| !e.gpu && matches_filter(e.name, &cfg))
         .map(|e| e.name)
         .collect();
+    #[cfg(feature = "headless")]
     let gpu_names: Vec<&str> = ALL_BENCHMARKS
         .iter()
         .filter(|e| e.gpu && matches_filter(e.name, &cfg))
         .map(|e| e.name)
         .collect();
 
-    let mut results = Vec::with_capacity(cpu_names.len() + gpu_names.len());
+    let mut results = Vec::with_capacity(cpu_names.len() + 4);
     for &name in &cpu_names {
         results.push(run_cpu_benchmark(name, &cfg));
     }
 
     if cfg.include_gpu {
+        #[cfg(feature = "headless")]
         if !gpu_names.is_empty() {
-            #[cfg(feature = "headless")]
-            {
-                results.extend(run_gpu_benchmarks(&gpu_names, &cfg));
-            }
-            #[cfg(not(feature = "headless"))]
-            {
-                eprintln!(
-                    "warning: --include-gpu requested, but benchmark was built without \
-                     `--features headless`; skipping {} GPU/frame benchmarks.",
-                    gpu_names.len()
-                );
-            }
+            results.extend(run_gpu_benchmarks(&gpu_names, &cfg));
         }
     } else {
         eprintln!(
