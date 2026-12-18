@@ -300,7 +300,16 @@ impl Compositor {
     /// - Empty breakpoints → reveal all at once.
     /// - Replacement during streaming → cancel old reveal, start new.
     pub(crate) fn update_stream_reveals(&mut self, scene: &SceneGraph) {
-        // Collect zones whose latest publish has breakpoints.
+        self.update_stream_reveals_at(scene, std::time::Instant::now());
+    }
+
+    pub(crate) fn update_stream_reveals_at(&mut self, scene: &SceneGraph, now: std::time::Instant) {
+        if self.degradation_policy.level >= DegradationLevel::Simplified
+            || tze_hud_config::tokens::os_reduce_motion(&self.token_map)
+        {
+            self.stream_reveal_states.clear();
+            return;
+        }
         let mut active_keys: HashMap<String, PubKey> = HashMap::new();
 
         for (zone_name, publishes) in &scene.zone_registry.active_publishes {
@@ -311,7 +320,6 @@ impl Compositor {
                 Some(z) => z,
                 None => continue,
             };
-            // Only LatestWins/Replace zones get streaming reveal (single occupant).
             if !matches!(
                 zone_def.contention_policy,
                 ContentionPolicy::LatestWins | ContentionPolicy::Replace
@@ -319,39 +327,36 @@ impl Compositor {
                 continue;
             }
             let latest = &publishes[publishes.len() - 1];
-            // Only StreamText with non-empty breakpoints gets progressive reveal.
             if !matches!(&latest.content, ZoneContent::StreamText(_))
                 || latest.breakpoints.is_empty()
             {
                 continue;
             }
-            let pub_key: PubKey = latest.publication_id;
-            active_keys.insert(zone_name.clone(), pub_key);
+            active_keys.insert(zone_name.clone(), latest.publication_id);
         }
 
-        // Prune reveal states for zones no longer streaming.
         self.stream_reveal_states
             .retain(|zone_name, _| active_keys.contains_key(zone_name));
 
-        // Update or create reveal states.
         for (zone_name, pub_key) in &active_keys {
             let publishes = match scene.zone_registry.active_publishes.get(zone_name) {
                 Some(p) if !p.is_empty() => p,
                 _ => continue,
             };
             let latest = &publishes[publishes.len() - 1];
-
-            let state = self.stream_reveal_states.get(zone_name);
-            let need_reset = state.map(|s| &s.pub_key != pub_key).unwrap_or(true);
+            let need_reset = self
+                .stream_reveal_states
+                .get(zone_name)
+                .map(|s| &s.pub_key != pub_key)
+                .unwrap_or(true);
 
             if need_reset {
-                // New publication (latest-wins replaced) or first reveal — start fresh.
-                let new_state = StreamRevealState::new(*pub_key, latest.breakpoints.clone());
+                let new_state =
+                    StreamRevealState::new_at(*pub_key, latest.breakpoints.clone(), now);
                 self.stream_reveal_states
                     .insert(zone_name.clone(), new_state);
             } else if let Some(state) = self.stream_reveal_states.get_mut(zone_name) {
-                // Advance existing reveal by one frame.
-                state.advance();
+                state.advance_at(now);
             }
         }
     }

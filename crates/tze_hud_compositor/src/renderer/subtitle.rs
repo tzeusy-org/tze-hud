@@ -1,33 +1,15 @@
 //! Content-hugging subtitle geometry, shared by text, backdrop and drag bounds.
 //! Measure the committed publication's viewport once with the rasterizer's fonts.
 //! Reveal frames reuse those bounds, so the pill does not breathe as words appear.
+use super::notification_style::{color, number};
 use crate::text::{TextItem, apply_opacity_to_color, rgba_to_srgb_u8};
 use std::sync::Arc;
-use tze_hud_config::tokens::{CANONICAL_TOKENS, DesignTokenMap, parse_numeric, px_scale};
+use tze_hud_config::tokens::{DesignTokenMap, px_scale};
 use tze_hud_scene::types::*;
 
-fn canonical(key: &str) -> &'static str {
-    CANONICAL_TOKENS
-        .iter()
-        .find(|t| t.key == key)
-        .unwrap_or_else(|| panic!("subtitle token {key} must be canonical"))
-        .default_value
-}
-fn number(tokens: &DesignTokenMap, key: &str) -> f32 {
-    tokens
-        .get(key)
-        .and_then(|v| parse_numeric(v))
-        .filter(|v| *v >= 0.0)
-        .or_else(|| parse_numeric(canonical(key)))
-        .expect("canonical subtitle number")
-}
-fn color(tokens: &DesignTokenMap, key: &str) -> Rgba {
-    tokens
-        .get(key)
-        .and_then(|v| super::token_colors::parse_hex_color(v))
-        .or_else(|| super::token_colors::parse_hex_color(canonical(key)))
-        .expect("canonical subtitle color")
-}
+/// Minimum line capacity before ellipsizing so scaled multi-line captions
+/// expand upward instead of clipping against the fixed 0.10*sh zone box.
+const MIN_SUBTITLE_LINES: f32 = 3.0;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SubtitleStyle {
     pub fill: Rgba,
@@ -156,6 +138,7 @@ impl SubtitleLayout {
 struct Inputs {
     text: String,
     zone: Rect,
+    display_top: f32,
     style: SubtitleStyle,
 }
 pub(super) struct SubtitleLayoutCache {
@@ -186,6 +169,7 @@ impl SubtitleLayoutCache {
         &mut self,
         text: &str,
         zone: Rect,
+        display_top: f32,
         tokens: &DesignTokenMap,
         policy: &RenderingPolicy,
         fonts: &mut glyphon::FontSystem,
@@ -195,6 +179,7 @@ impl SubtitleLayoutCache {
         if let Some((previous, layout, from_actual)) = &self.entry
             && previous.text == text
             && previous.zone == zone
+            && previous.display_top == display_top
             && previous.style.same_metrics(&style)
             && (!actual || *from_actual)
         {
@@ -207,16 +192,19 @@ impl SubtitleLayoutCache {
         } else {
             zone.width
         };
+        let zone_bottom = zone.y + zone.height;
+        let max_pill_h = (zone_bottom - display_top).max(zone.height).max(0.0);
         let pad_h = style.padding_h.min(outer_width.max(0.0) * 0.5);
-        let pad_v = style.padding_v.min(zone.height.max(0.0) * 0.5);
+        let pad_v = style.padding_v.min(max_pill_h * 0.5);
         let cap = (outer_width - pad_h * 2.0).max(f32::EPSILON);
-        let item = style.text_item(text, Rect::new(0.0, 0.0, cap, zone.height), 1.0, tokens);
         let line = style.line_height.max(f32::EPSILON);
-        let available = (zone.height - pad_v * 2.0).max(0.0);
-        // Pill measurement runs before truncation. Apply the same configured
-        // whole-source-line window before either shape, including tail anchoring.
-        // Keep at least one line for tiny/empty content boxes so invisible
-        // multiline publications do not fall back to unwindowed measurement.
+        let max_text_h = (max_pill_h - pad_v * 2.0).max(0.0);
+        let zone_lines = ((zone.height - pad_v * 2.0) / line).floor();
+        let max_lines = zone_lines.max(MIN_SUBTITLE_LINES);
+        let available = (max_lines * line)
+            .min((max_text_h / line).floor().max(1.0) * line)
+            .min(max_text_h);
+        let item = style.text_item(text, Rect::new(0.0, 0.0, cap, available.max(line)), 1.0, tokens);
         let measured = crate::overflow::viewport_adjacent_input(
             text,
             available.max(line),
@@ -252,14 +240,14 @@ impl SubtitleLayoutCache {
         );
         buffer.shape_until_scroll(fonts, false);
         self.shapes += 2;
-        let height = (buffer.layout_runs().count() as f32 * line)
-            .min((available / line).floor().max(1.0) * line)
-            .min(available);
+        let height = (buffer.layout_runs().count().max(1) as f32 * line).min(available);
+        let pill_h = height + pad_v * 2.0;
+        let pill_y = (zone_bottom - pill_h).max(display_top);
         let rect = Rect::new(
             zone.x + (zone.width - width - pad_h * 2.0) * 0.5,
-            zone.y,
+            pill_y,
             width + pad_h * 2.0,
-            height + pad_v * 2.0,
+            pill_h,
         );
         let layout = SubtitleLayout {
             rect,
@@ -270,6 +258,7 @@ impl SubtitleLayoutCache {
             Inputs {
                 text: text.to_owned(),
                 zone,
+                display_top,
                 style: layout.style.clone(),
             },
             layout.clone(),
@@ -279,6 +268,11 @@ impl SubtitleLayoutCache {
     }
 }
 impl super::Compositor {
+    fn subtitle_display_top(&self) -> f32 {
+        self.display_layout
+            .zone_display_rect("subtitle")
+            .map_or(0.0, |r| r.y)
+    }
     pub(super) fn subtitle_layout(
         &self,
         name: &str,
@@ -289,11 +283,13 @@ impl super::Compositor {
         if name != "subtitle" || text.is_empty() || zone.width <= 0.0 || zone.height <= 0.0 {
             return None;
         }
+        let display_top = self.subtitle_display_top();
         let tokens = self.zone_tokens(name);
         let style = SubtitleStyle::resolve(tokens, policy);
         if let Some((previous, layout, _)) = &self.subtitle_layouts.borrow().entry
             && previous.text == text
             && previous.zone == zone
+            && previous.display_top == display_top
             && previous.style.same_metrics(&style)
         {
             let mut layout = layout.clone();
@@ -304,6 +300,7 @@ impl super::Compositor {
         Some(self.subtitle_layouts.borrow_mut().resolve(
             text,
             zone,
+            display_top,
             tokens,
             policy,
             fonts.fallback_fonts(tokens),
@@ -334,11 +331,13 @@ impl super::Compositor {
         }
         let (x, y, w, h) =
             self.zone_geometry("subtitle", &scene.effective_zone_geometry(zone), sw, sh);
+        let display_top = self.subtitle_display_top();
         let tokens = tze_hud_config::tokens::for_zone(&self.token_map, "subtitle");
         if let Some(rasterizer) = self.text_rasterizer.as_mut() {
             self.subtitle_layouts.borrow_mut().resolve(
                 text,
                 Rect::new(x, y, w, h),
+                display_top,
                 &tokens,
                 &zone.rendering_policy,
                 rasterizer.font_system_mut(),

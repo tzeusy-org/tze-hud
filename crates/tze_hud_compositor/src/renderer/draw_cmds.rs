@@ -474,54 +474,38 @@ impl PublicationAnimationState {
     }
 }
 
-/// How many frames to display each breakpoint segment before advancing.
-///
-/// At 60fps, 10 frames ≈ 167ms dwell per word — comfortably perceptible as
-/// word-by-word reveal without feeling sluggish.
+/// How many frames to display each portal-tile reveal segment before advancing.
 pub(super) const STREAM_REVEAL_FRAMES_PER_SEGMENT: u32 = 10;
 
-/// Per-zone streaming reveal state.
-///
-/// Tracks progressive text reveal for `StreamText` publications that include
-/// breakpoints.  Each frame, `advance()` is called; when the dwell counter
-/// reaches [`STREAM_REVEAL_FRAMES_PER_SEGMENT`] the compositor moves to the
-/// next breakpoint.
-///
-/// The `pub_key` ties this state to a specific publication.  When the
-/// latest-wins publication changes, the old state is discarded and a new one
-/// starts from breakpoint index 0.
+/// Monotonic dwell duration per zone stream-reveal segment (~10 frames @ 60fps).
+pub(super) const STREAM_REVEAL_SEGMENT_MS: u64 = 167;
+
+/// Per-zone streaming reveal state driven by monotonic elapsed milliseconds.
 pub(crate) struct StreamRevealState {
-    /// The publication this state tracks.
     pub(crate) pub_key: PubKey,
-    /// Byte-offset breakpoints copied from the publication record.
-    /// Expected to be non-decreasing (callers should validate before constructing),
-    /// but not enforced here — the compositor is safe regardless of order.
     pub(crate) breakpoints: Vec<usize>,
-    /// Index into `breakpoints` of the currently-visible segment boundary.
-    /// A value of `breakpoints.len()` means the full text is visible.
     pub(crate) segment_idx: usize,
-    /// Frame counter within the current segment.
-    pub(crate) frames_in_segment: u32,
+    pub(crate) started_at: std::time::Instant,
 }
 
 impl StreamRevealState {
-    /// Create reveal state for a new publication.
-    ///
-    /// Accepts `Vec<u64>` breakpoints (wire format from `ZonePublishRecord`) and
-    /// converts to `Vec<usize>` for internal indexing arithmetic.
     pub(crate) fn new(pub_key: PubKey, breakpoints: Vec<u64>) -> Self {
+        Self::new_at(pub_key, breakpoints, std::time::Instant::now())
+    }
+
+    pub(crate) fn new_at(
+        pub_key: PubKey,
+        breakpoints: Vec<u64>,
+        now: std::time::Instant,
+    ) -> Self {
         Self {
             pub_key,
             breakpoints: breakpoints.into_iter().map(|b| b as usize).collect(),
             segment_idx: 0,
-            frames_in_segment: 0,
+            started_at: now,
         }
     }
 
-    /// Return the byte offset up to which text should be visible this frame.
-    ///
-    /// Returns `usize::MAX` (reveal all) when no breakpoints are set or all
-    /// segments have been revealed.
     pub(crate) fn visible_byte_offset(&self) -> usize {
         if self.breakpoints.is_empty() || self.segment_idx >= self.breakpoints.len() {
             usize::MAX
@@ -530,29 +514,18 @@ impl StreamRevealState {
         }
     }
 
-    /// Whether more breakpoint segments remain to be revealed.
-    ///
-    /// `true` while the word-by-word reveal is still progressing; `false` once
-    /// every segment is visible (or there are no breakpoints). The idle render
-    /// gate treats an in-progress reveal as a reason to keep
-    /// rendering so the animation never freezes mid-reveal.
     #[inline]
     pub(crate) fn is_revealing(&self) -> bool {
         self.segment_idx < self.breakpoints.len()
     }
 
-    /// Advance the reveal state by one frame.
-    ///
-    /// Returns `true` if the reveal is still in progress (more segments remain).
-    pub(crate) fn advance(&mut self) -> bool {
+    pub(crate) fn advance_at(&mut self, now: std::time::Instant) -> bool {
         if self.segment_idx >= self.breakpoints.len() {
-            return false; // already fully revealed
+            return false;
         }
-        self.frames_in_segment += 1;
-        if self.frames_in_segment >= STREAM_REVEAL_FRAMES_PER_SEGMENT {
-            self.frames_in_segment = 0;
-            self.segment_idx += 1;
-        }
+        let elapsed_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        self.segment_idx = (elapsed_ms / STREAM_REVEAL_SEGMENT_MS)
+            .min(self.breakpoints.len() as u64) as usize;
         self.segment_idx < self.breakpoints.len()
     }
 }
@@ -767,22 +740,16 @@ mod tests {
         let none = StreamRevealState::new(key, vec![]);
         assert!(!none.is_revealing());
 
-        // Two segments → in flight until both are revealed.
-        let mut s = StreamRevealState::new(key, vec![3, 6]);
-        assert!(
-            s.is_revealing(),
-            "fresh multi-segment reveal must be in flight"
-        );
-        // Advance through every dwell frame until fully revealed.
-        let mut frames = 0;
-        while s.advance() {
-            frames += 1;
-            assert!(frames < 1000, "reveal never completed");
-        }
-        assert!(
-            !s.is_revealing(),
-            "a fully-revealed stream must no longer be in flight"
-        );
+        // Two segments → in flight until monotonic time reaches both boundaries.
+        let t0 = std::time::Instant::now();
+        let mut s = StreamRevealState::new_at(key, vec![3, 6], t0);
+        assert!(s.is_revealing(), "fresh multi-segment reveal must be in flight");
+        assert!(s.advance_at(t0 + std::time::Duration::from_millis(STREAM_REVEAL_SEGMENT_MS - 1)));
+        assert_eq!(s.visible_byte_offset(), 3);
+        assert!(s.advance_at(t0 + std::time::Duration::from_millis(STREAM_REVEAL_SEGMENT_MS)));
+        assert_eq!(s.visible_byte_offset(), 6);
+        assert!(!s.advance_at(t0 + std::time::Duration::from_millis(2 * STREAM_REVEAL_SEGMENT_MS)));
+        assert!(!s.is_revealing(), "a fully-revealed stream must no longer be in flight");
     }
 
     #[test]

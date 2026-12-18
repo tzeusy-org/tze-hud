@@ -1120,13 +1120,18 @@ fn test_stream_reveal_advance_progresses_breakpoints() {
         "empty breakpoints must reveal all text immediately"
     );
 
-    let mut state = StreamRevealState::new(SceneId::new(), vec![3, 9, 15]);
+    let t0 = std::time::Instant::now();
+    let mut state = StreamRevealState::new_at(SceneId::new(), vec![3, 9, 15], t0);
     assert_eq!(state.visible_byte_offset(), 3, "initially at breakpoint 0");
+    // Repeated frames at the same instant do not advance.
+    for _ in 0..20 {
+        state.advance_at(t0);
+    }
+    assert_eq!(state.visible_byte_offset(), 3, "monotonic time, not frame count");
 
     for (segment, expected_offset) in [9, 15, usize::MAX].into_iter().enumerate() {
-        for _ in 0..STREAM_REVEAL_FRAMES_PER_SEGMENT {
-            state.advance();
-        }
+        let at = t0 + std::time::Duration::from_millis((segment as u64 + 1) * STREAM_REVEAL_SEGMENT_MS);
+        state.advance_at(at);
         assert_eq!(
             state.visible_byte_offset(),
             expected_offset,
@@ -1155,23 +1160,21 @@ async fn test_update_stream_reveals_resets_on_new_publish() {
     };
 
     let mut scene = subtitle_scene("streaming reset test", RenderingPolicy::default());
+    let t0 = std::time::Instant::now();
     publish(&mut scene, "The quick brown fox", vec![3, 9, 15]);
-    compositor.update_stream_reveals(&scene);
+    compositor.update_stream_reveals_at(&scene, t0);
 
     let reveal = compositor
         .stream_reveal_states
         .get("subtitle")
         .expect("stream_reveal_states must have an entry for subtitle");
-    assert_eq!(
-        reveal.breakpoints,
-        vec![3, 9, 15],
-        "breakpoints must match the publish record"
-    );
+    assert_eq!(reveal.breakpoints, vec![3, 9, 15]);
     assert_eq!(reveal.segment_idx, 0, "reveal starts at segment 0");
 
-    for _ in 0..(STREAM_REVEAL_FRAMES_PER_SEGMENT + 1) {
-        compositor.update_stream_reveals(&scene);
-    }
+    compositor.update_stream_reveals_at(
+        &scene,
+        t0 + std::time::Duration::from_millis(STREAM_REVEAL_SEGMENT_MS + 1),
+    );
     let partial_idx = compositor
         .stream_reveal_states
         .get("subtitle")
@@ -1179,8 +1182,23 @@ async fn test_update_stream_reveals_resets_on_new_publish() {
         .unwrap_or(0);
     assert!(partial_idx > 0, "reveal should have advanced beyond 0");
 
+    // Reduced motion and Simplified degradation snap stream reveal immediately.
+    compositor.set_token_map(HashMap::from([(
+        tze_hud_config::tokens::OS_REDUCE_MOTION_KEY.into(),
+        "true".into(),
+    )]));
+    compositor.update_stream_reveals_at(&scene, t0);
+    assert!(compositor.stream_reveal_states.is_empty());
+    assert_eq!(&*compositor.collect_text_items(&scene, 1280.0, 720.0)[0].text, "The quick brown fox");
+    compositor.set_token_map(HashMap::new());
+    compositor.degradation_policy.level = DegradationLevel::Simplified;
+    compositor.update_stream_reveals_at(&scene, t0);
+    assert!(compositor.stream_reveal_states.is_empty());
+    assert_eq!(&*compositor.collect_text_items(&scene, 1280.0, 720.0)[0].text, "The quick brown fox");
+    compositor.degradation_policy.level = DegradationLevel::Nominal;
+
     publish(&mut scene, "New content streaming", vec![4, 12]);
-    compositor.update_stream_reveals(&scene);
+    compositor.update_stream_reveals_at(&scene, t0);
 
     let new_reveal = compositor.stream_reveal_states.get("subtitle").unwrap();
     assert_eq!(

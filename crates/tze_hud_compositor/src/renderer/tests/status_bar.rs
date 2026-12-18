@@ -208,6 +208,13 @@ async fn status_bar_card_hugs_rows_and_is_bottom_anchored() {
         (1..40).contains(&card.entries.len()),
         "hide suffix that cannot fit"
     );
+    // Every emitted trailing entry must hold at least key + value ellipses (no 1-4px slivers).
+    let last = card.entries.last().unwrap();
+    assert!(
+        last.width >= card.style.gap + 10.0,
+        "trailing status entry width {} must not be a sliver",
+        last.width
+    );
     assert!(
         card.entries
             .iter()
@@ -401,6 +408,7 @@ async fn status_bar_long_value_is_ellipsized_not_wrapped() {
     let mut tokens = compositor.token_map.clone();
     tokens.insert("color.surface.container.low".into(), "#336699".into());
     tokens.insert("opacity.surface".into(), "1.0".into());
+    tokens.insert("motion.enter.ms".into(), "0".into());
     compositor.set_token_map(tokens.clone());
     let mut policy = RenderingPolicy {
         backdrop: None,

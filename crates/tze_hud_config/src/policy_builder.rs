@@ -228,6 +228,7 @@ fn apply_status_bar_token_defaults(policy: &mut RenderingPolicy, tokens: &Design
     if policy.overflow.is_none() {
         policy.overflow = Some(TextOverflow::Ellipsis);
     }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults for the `alert-banner` zone to `policy`.
@@ -671,22 +672,14 @@ mod tests {
 
         // A card on the theme's tonal surface, values in primary text.
         assert_eq!(policy.text_color, token_color(&tokens, "color.on_surface"));
-        assert!(policy.font_family.is_some());
-        assert!(policy.font_size_px.is_some());
-        assert_eq!(
-            policy.backdrop,
-            token_color(&tokens, "color.surface.container.low")
-        );
-        assert_eq!(
-            policy.backdrop_opacity,
-            token_f32(&tokens, "opacity.surface")
-        );
+        assert!(policy.font_family.is_some() && policy.font_size_px.is_some());
+        assert_eq!(policy.backdrop, token_color(&tokens, "color.surface.container.low"));
+        assert_eq!(policy.backdrop_opacity, token_f32(&tokens, "opacity.surface"));
         assert_eq!(policy.backdrop_radius, token_f32(&tokens, "shape.full"));
-        assert_eq!(
-            policy.margin_horizontal,
-            token_f32(&tokens, "space.status.horizontal")
-        );
+        assert_eq!(policy.margin_horizontal, token_f32(&tokens, "space.status.horizontal"));
         assert_eq!(policy.overflow, Some(TextOverflow::Ellipsis));
+        assert_eq!(policy.transition_in_ms, Some(resolve_motion_duration_ms(&tokens, "motion.enter.ms")));
+        assert_eq!(policy.transition_out_ms, Some(resolve_motion_duration_ms(&tokens, "motion.exit.ms")));
     }
 
     #[test]

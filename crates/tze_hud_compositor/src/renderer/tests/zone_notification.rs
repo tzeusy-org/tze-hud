@@ -137,7 +137,12 @@ async fn test_zone_subtitle_pill_layout_and_streaming() {
                         .abs()
                         < 0.001
                 );
-                assert!(pill.rect.width <= zone_rect.width && pill.rect.height <= zone_rect.height);
+                assert!(pill.rect.width <= zone_rect.width && pill.rect.y >= 0.0);
+                assert!(
+                    (pill.rect.y + pill.rect.height - (zone_rect.y + zone_rect.height)).abs()
+                        < 0.01,
+                    "subtitle pill must anchor to zone bottom (space.subtitle.bottom)"
+                );
                 assert!(item.pixel_x >= pill.rect.x && item.pixel_y >= pill.rect.y);
                 assert!(item.pixel_x + item.bounds_width <= pill.rect.x + pill.rect.width + 0.001);
                 assert!(
@@ -248,6 +253,21 @@ async fn test_zone_subtitle_pill_layout_and_streaming() {
             overridden.rect.width <= 600.0 * scale + 0.5,
             "saved size.subtitle.max_width override must keep priority"
         );
+    }
+    // 225%-300% effective scale on 1080p: single-line sits at bottom, multi-line grows upward unclipped.
+    for scale in [2.25_f32, 3.0_f32] {
+        let mut tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+        tze_hud_config::tokens::set_px_scale(&mut tokens, f64::from(scale));
+        compositor.set_token_map(tokens.clone());
+        let policy = tze_hud_config::build_effective_policy("subtitle", &RenderingPolicy::default(), &tokens);
+        let zone_rect = Rect::new(192.0, 972.0 - 108.0, 1536.0, 108.0);
+        let single = compositor.subtitle_layout("subtitle", "One line", &policy, zone_rect).unwrap();
+        let multi = compositor.subtitle_layout("subtitle", "Line one\nLine two", &policy, zone_rect).unwrap();
+        let line_h = tokens["type.caption.display.line_height"].parse::<f32>().unwrap() * scale;
+        assert!((single.rect.y + single.rect.height - (zone_rect.y + zone_rect.height)).abs() < 0.01);
+        assert!(single.content.height >= line_h - 0.1, "scale={scale}: single line unclipped");
+        assert!(multi.rect.y < single.rect.y && multi.content.height >= 2.0 * line_h - 0.1);
+        assert!((multi.rect.y + multi.rect.height - (zone_rect.y + zone_rect.height)).abs() < 0.01);
     }
 
     let tokens =

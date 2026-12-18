@@ -903,8 +903,12 @@ impl super::Compositor {
                                 // The reveal state truncates the visible text to a
                                 // byte offset (breakpoint boundary).  When no reveal
                                 // state exists, the full text is rendered immediately.
-                                let visible_text: &str = if let Some(state) =
-                                    self.stream_reveal_states.get(zone_name)
+                                let snap_reveal = self.degradation_policy.level
+                                    >= DegradationLevel::Simplified
+                                    || tze_hud_config::tokens::os_reduce_motion(zone_tokens);
+                                let visible_text: &str = if let Some(state) = (!snap_reveal)
+                                    .then(|| self.stream_reveal_states.get(zone_name))
+                                    .flatten()
                                 {
                                     let offset = state.visible_byte_offset();
                                     if offset == usize::MAX {
