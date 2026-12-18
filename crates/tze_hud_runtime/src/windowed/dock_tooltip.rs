@@ -655,9 +655,8 @@ mod tests {
         );
         scene.certify_dock_passive_column("PRIMARY", display);
         let column = scene.dock_passive_column().unwrap().clone();
-        let bounds = scene.dock_roster_view().unwrap().rows[0]
-            .caption_rect
-            .unwrap();
+        let row = &scene.dock_roster_view().unwrap().rows[0];
+        let (bounds, row_bounds) = (row.caption_rect.unwrap(), row.row_rect.unwrap());
         let dwell = std::time::Duration::from_millis(180);
         let two_hours_later = 1_000_000 + 2 * 3_600 * 1_000;
         let blocked_four_min_ago = tze_hud_scene::dock::DockScopePresence {
@@ -671,6 +670,7 @@ mod tests {
             namespace: Arc::from(ns),
             label: Arc::from("very-long-session-label"),
             bounds,
+            row_bounds,
             waiting: true,
             reported: Some(blocked_four_min_ago),
             unread: 3,
@@ -698,6 +698,7 @@ mod tests {
         // 2 hours after last_call_ms, computed at hover dwell expiry without redrawing.
         assert!(hover.expire_dwell(start + dwell, Some(display), two_hours_later));
         let request = hover.output.load_full().unwrap();
+        assert_eq!(request.target.band(column.column), row_bounds);
         assert_eq!(
             request.target.text(),
             "very-long-session-label\nwaiting · blocked: permission 4 min · 3 unread\nlast call 2 h ago"

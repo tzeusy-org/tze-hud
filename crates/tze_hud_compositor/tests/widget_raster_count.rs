@@ -50,6 +50,28 @@ fn register_builtin_countdown_dock(compositor: &mut Compositor, scene: &mut Scen
     kind
 }
 
+fn dock_metrics(row_height: f32, caption_width: f32, gap: f32) -> DockMetrics {
+    DockMetrics {
+        row_height,
+        caption_width,
+        gap,
+    }
+}
+
+fn dock_projection(
+    target: &str,
+    layout: DockLayout,
+    pixels_per_dp: f32,
+    aspect_ratios: Vec<(String, f64)>,
+) -> Option<DockProjection> {
+    Some(DockProjection {
+        target: Some(target.into()),
+        layout,
+        pixels_per_dp,
+        aspect_ratios,
+    })
+}
+
 fn token_rgb(key: &str) -> [u8; 3] {
     let value = &tokens()[key];
     let hex = value.strip_prefix('#').expect("hex color token");
@@ -246,11 +268,7 @@ async fn dock_presentation_selects_and_retires_its_own_raster() {
     let layout = DockLayout::new(
         Rect::new(0.0, 0.0, 512.0, 256.0),
         1,
-        DockMetrics {
-            row_height: 64.0,
-            caption_width: 32.0,
-            gap: 8.0,
-        },
+        dock_metrics(64.0, 32.0, 8.0),
         [2.0],
     );
     scene.configure_dock(vec![kind.clone()], layout, NonZeroU64::new(10_000).unwrap());
@@ -403,11 +421,7 @@ async fn builtin_compact_countdown_keeps_standalone_pixels_and_timer_cadence() {
         DockLayout::new(
             Rect::new(0.0, 0.0, 640.0, 248.0),
             2,
-            DockMetrics {
-                row_height: 52.0,
-                caption_width: 96.0,
-                gap: 8.0,
-            },
+            dock_metrics(52.0, 96.0, 8.0),
             [160.0 / 52.0],
         ),
         NonZeroU64::new(10_000).unwrap(),
@@ -622,23 +636,15 @@ async fn dock_draws_only_on_its_accepted_display_and_parks_overflow() {
     let accepts = [gauge.clone(), countdown.clone()];
     let project = |scene: &mut SceneGraph, display: &DisplayRect, rows| {
         let aspect_ratios = vec![(gauge.clone(), 2.0), (countdown.clone(), 160.0 / 52.0)];
+        let layout = DockLayout::new(
+            display.rect,
+            rows,
+            dock_metrics(52.0, 32.0, 8.0),
+            aspect_ratios.iter().map(|(_, ratio)| *ratio),
+        );
         assert!(scene.set_dock_projection(
             &accepts,
-            Some(DockProjection {
-                target: Some(display.name.clone()),
-                layout: DockLayout::new(
-                    display.rect,
-                    rows,
-                    DockMetrics {
-                        row_height: 52.0,
-                        caption_width: 32.0,
-                        gap: 8.0
-                    },
-                    aspect_ratios.iter().map(|(_, ratio)| *ratio),
-                ),
-                pixels_per_dp: 1.0,
-                aspect_ratios,
-            }),
+            dock_projection(&display.name, layout, 1.0, aspect_ratios),
             NonZeroU64::new(10_000).unwrap(),
         ));
     };
@@ -1004,11 +1010,11 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
         let layout = DockLayout::new(
             display,
             32,
-            DockMetrics {
-                row_height: size(ROW_HEIGHT_TOKEN) * scale,
-                caption_width: size(CAPTION_WIDTH_TOKEN) * scale,
-                gap: size("space.s") * scale,
-            },
+            dock_metrics(
+                size(ROW_HEIGHT_TOKEN) * scale,
+                size(CAPTION_WIDTH_TOKEN) * scale,
+                size("space.s") * scale,
+            ),
             aspects.iter().map(|(_, aspect)| *aspect),
         );
         assert_eq!(layout.capacity, capacity, "{name} at scale {scale}");
@@ -1037,12 +1043,7 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
         let before_projection = registry(&scene);
         assert!(scene.set_dock_projection(
             &accepts,
-            Some(DockProjection {
-                target: Some(name.into()),
-                layout,
-                pixels_per_dp: scale,
-                aspect_ratios: aspects.to_vec(),
-            }),
+            dock_projection(name, layout, scale, aspects.to_vec()),
             NonZeroU64::new(DEFAULT_AUTO_CLEAR_MS).unwrap(),
         ));
         assert_eq!(registry(&scene), before_projection);
@@ -2081,26 +2082,12 @@ async fn dock_session_caption_follows_only_its_accepted_display() {
         &Default::default(),
     ));
     let project = |scene: &mut SceneGraph, display: &DisplayRect| {
-        let layout = DockLayout::new(
-            display.rect,
-            2,
-            DockMetrics {
-                row_height: 52.0,
-                caption_width: 112.0,
-                gap: 8.0,
-            },
-            [2.0],
-        );
+        let layout = DockLayout::new(display.rect, 2, dock_metrics(52.0, 112.0, 8.0), [2.0]);
         assert_eq!(layout.scale, 0.75);
         assert_eq!(layout.caption(0).width, 84.0);
         assert!(scene.set_dock_projection(
             std::slice::from_ref(&gauge),
-            Some(DockProjection {
-                target: Some(display.name.clone()),
-                layout,
-                pixels_per_dp: 1.5,
-                aspect_ratios: vec![(gauge.clone(), 2.0)],
-            }),
+            dock_projection(&display.name, layout, 1.5, vec![(gauge.clone(), 2.0)]),
             NonZeroU64::new(10_000).unwrap(),
         ));
     };
@@ -2452,24 +2439,10 @@ async fn progress_dock_hover_targets_follow_only_successful_placed_rasters() {
     };
     let projection = |scene: &mut SceneGraph, display| {
         let aspect = 320.0 / 50.0;
-        let layout = DockLayout::new(
-            display,
-            2,
-            DockMetrics {
-                row_height: 52.0,
-                caption_width: 96.0,
-                gap: 8.0,
-            },
-            [aspect],
-        );
+        let layout = DockLayout::new(display, 2, dock_metrics(52.0, 96.0, 8.0), [aspect]);
         scene.set_dock_projection(
             std::slice::from_ref(&kind),
-            Some(DockProjection {
-                target: Some("SELECTED".into()),
-                layout,
-                pixels_per_dp: 1.0,
-                aspect_ratios: vec![(kind.clone(), aspect)],
-            }),
+            dock_projection("SELECTED", layout, 1.0, vec![(kind.clone(), aspect)]),
             NonZeroU64::new(30_000).unwrap(),
         );
     };
@@ -2741,16 +2714,7 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
         height: 360,
         primary: false,
     };
-    let layout = DockLayout::new(
-        display,
-        4,
-        DockMetrics {
-            row_height: 52.0,
-            caption_width: 80.0,
-            gap: 8.0,
-        },
-        [160.0 / 52.0],
-    );
+    let layout = DockLayout::new(display, 4, dock_metrics(52.0, 80.0, 8.0), [160.0 / 52.0]);
     gpu.compositor.set_display_layout(DisplayLayout::new(
         vec![
             DisplayRect {
@@ -2773,12 +2737,7 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
     ));
     scene.set_dock_projection(
         std::slice::from_ref(&kind),
-        Some(DockProjection {
-            target: Some("SELECTED".into()),
-            layout,
-            pixels_per_dp: 1.0,
-            aspect_ratios: vec![(kind.clone(), 160.0 / 52.0)],
-        }),
+        dock_projection("SELECTED", layout, 1.0, vec![(kind.clone(), 160.0 / 52.0)]),
         NonZeroU64::new(30_000).unwrap(),
     );
     let publish = |scene: &mut SceneGraph, scope, label| {
@@ -3065,25 +3024,11 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         &mut scene,
         bundle!("progress-bar", ["track.svg", "fill.svg"]),
     );
-    let layout = DockLayout::new(
-        display,
-        16,
-        DockMetrics {
-            row_height: 52.0,
-            caption_width: 96.0,
-            gap: 8.0,
-        },
-        [100.0 / 52.0],
-    )
-    .with_roster_metrics(28.0, 10.0);
+    let layout = DockLayout::new(display, 16, dock_metrics(52.0, 96.0, 8.0), [100.0 / 52.0])
+        .with_roster_metrics(28.0, 10.0);
     scene.set_dock_projection(
         std::slice::from_ref(&bar),
-        Some(DockProjection {
-            target: Some("PRIMARY".into()),
-            layout,
-            pixels_per_dp: 1.0,
-            aspect_ratios: vec![(bar.clone(), 100.0 / 52.0)],
-        }),
+        dock_projection("PRIMARY", layout, 1.0, vec![(bar.clone(), 100.0 / 52.0)]),
         std::num::NonZeroU64::new(60_000).unwrap(),
     );
     scene.set_dock_roster_enabled(true);
