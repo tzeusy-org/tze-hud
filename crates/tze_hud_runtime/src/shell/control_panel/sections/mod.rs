@@ -18,6 +18,8 @@ pub(crate) use layout::LayoutSection;
 pub(crate) use network::NetworkSection;
 pub(crate) use system::SystemSection;
 pub(crate) use visibility::VisibilitySection;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use visibility::hidden_names;
 
 /// How often an open panel re-reads outside state that is costly to read
 /// (Windows Firewall rules, the registry). A change made from the panel

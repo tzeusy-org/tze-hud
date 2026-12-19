@@ -3116,6 +3116,7 @@ impl WindowedRuntime {
             Arc::new(crate::pairing::Pairing::system(
                 Arc::clone(&agent_store),
                 system_card.clone(),
+                cfg.mcp_port,
                 cfg.grpc_port,
                 live.remote_agents.clone(),
             ))

@@ -40,6 +40,8 @@ pub(crate) struct SystemCard {
     pub code: String,
     /// `http://<addr>/mcp`, the `/pair` reply's `mcp`; `None` while unbound.
     pub mcp_url: Option<String>,
+    /// Configured MCP port shown in the unbound fallback (defaults to 9090 if 0).
+    pub mcp_port: u16,
     /// Caution text for a blocked firewall verdict.
     pub warning: Option<String>,
     /// Assigned by [`SystemCardHandle::set`]; in-place transforms keep it.
@@ -70,7 +72,13 @@ impl SystemCard {
                 "valid for {} minutes",
                 crate::pairing::CODE_TTL.as_secs() / 60
             );
-            let address = self.mcp_url.as_deref().unwrap_or("this machine, port 9090");
+            let port = if self.mcp_port > 0 {
+                self.mcp_port
+            } else {
+                9090
+            };
+            let fallback = format!("this machine, port {port}");
+            let address = self.mcp_url.as_deref().unwrap_or(&fallback);
             model.lines = [self.code.as_str(), address, &validity]
                 .into_iter()
                 .chain(self.warning.as_deref())
@@ -176,6 +184,12 @@ impl SystemCardHandle {
         }
     }
 
+    fn slot_r(&self) -> std::sync::RwLockReadGuard<'_, Option<SystemCard>> {
+        self.slot.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn slot_w(&self) -> std::sync::RwLockWriteGuard<'_, Option<SystemCard>> {
+        self.slot.write().unwrap_or_else(|e| e.into_inner())
+    }
     fn local(&self) -> MutexGuard<'_, Local> {
         self.local.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -197,7 +211,7 @@ impl SystemCardHandle {
             local.generations
         };
         let generation = card.generation;
-        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.slot_w();
         if !replace && slot.is_some() {
             return 0;
         }
@@ -214,13 +228,7 @@ impl SystemCardHandle {
         expected: &SystemCard,
         transform: impl FnOnce(&SystemCard) -> Option<SystemCard>,
     ) -> bool {
-        self.transform_current(|current| {
-            if current == expected {
-                transform(current)
-            } else {
-                None
-            }
-        })
+        self.transform_current(|cur| (cur == expected).then(|| transform(cur)).flatten())
     }
 
     /// Transform the exact current card atomically. Notify only after a changed
@@ -229,11 +237,8 @@ impl SystemCardHandle {
         &self,
         transform: impl FnOnce(&SystemCard) -> Option<SystemCard>,
     ) -> bool {
-        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
-        let Some(current) = slot.as_ref() else {
-            return false;
-        };
-        let Some(new) = transform(current).filter(|new| new != current) else {
+        let mut slot = self.slot_w();
+        let Some(new) = slot.as_ref().and_then(|c| transform(c).filter(|n| n != c)) else {
             return false;
         };
         *slot = Some(new);
@@ -245,7 +250,7 @@ impl SystemCardHandle {
     /// Remove the card if it is a `kind` card, leaving other cards (an
     /// update toast) alone.
     pub(crate) fn clear_kind(&self, kind: SystemCardKind) {
-        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.slot_w();
         if slot.as_ref().is_some_and(|c| c.kind == kind) {
             *slot = None;
             drop(slot);
@@ -255,13 +260,7 @@ impl SystemCardHandle {
 
     /// Remove the card, waking the render loop only if one was showing.
     pub(crate) fn clear(&self) {
-        let had = self
-            .slot
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .is_some();
-        if had {
+        if self.slot_w().take().is_some() {
             self.render_wake.notify();
         }
     }
@@ -269,7 +268,7 @@ impl SystemCardHandle {
     /// Resolve the card for this loop iteration. An expired card or feedback
     /// is dropped here, so each deadline is reported until it passes, once.
     pub(crate) fn frame_state(&self, now_wall_us: u64) -> SystemCardFrame {
-        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.slot_w();
         if slot
             .as_ref()
             .and_then(|c| c.expires_at_wall_us)
@@ -295,58 +294,45 @@ impl SystemCardHandle {
         }
     }
 
-    /// Record what the compositor drew for `generation` (`None`: nothing
-    /// a pointer can hit).
     pub(crate) fn set_geometry(&self, generation: u64, geometry: Option<SystemCardGeometry>) {
-        self.local().geometry = geometry.map(|geometry| (generation, geometry));
+        self.local().geometry = geometry.map(|g| (generation, g));
     }
 
-    /// Redraw the card (its chord hint is read per frame).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))] // global chords are Windows-only
     pub(crate) fn repaint(&self) {
-        if self
-            .slot
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
+        if self.slot_r().is_some() {
             self.render_wake.notify();
         }
     }
 
-    /// The control rect drawn for `generation`, if any.
     pub(crate) fn control_rect(&self, generation: u64, control: Control) -> Option<PanelRect> {
         let local = self.local();
-        let (_, geometry) = local.geometry.as_ref().filter(|(g, _)| *g == generation)?;
-        let (_, rect) = geometry.controls.iter().find(|(c, _)| *c == control)?;
-        Some(*rect)
+        let (_, g) = local.geometry.as_ref().filter(|(g, _)| *g == generation)?;
+        g.controls
+            .iter()
+            .find(|(c, _)| *c == control)
+            .map(|(_, r)| *r)
     }
 
-    /// A pairing card is up: raw motion must flip capture on over it.
     pub(crate) fn shows_pairing(&self) -> bool {
-        let slot = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref()
+        self.slot_r()
+            .as_ref()
             .is_some_and(|c| c.kind == SystemCardKind::Pairing)
     }
 
-    /// The drawn pairing card at surface-local `(x, y)`. Geometry drawn for
-    /// another generation passes through.
     pub(crate) fn hit(&self, x: f32, y: f32) -> Option<CardHit> {
-        let slot = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        let generation = slot.as_ref()?.generation;
+        let generation = self.slot_r().as_ref()?.generation;
         let local = self.local();
-        let (drawn, geometry) = local.geometry.as_ref()?;
-        let control = geometry.hit(x, y).filter(|_| *drawn == generation)?;
+        let (drawn, g) = local.geometry.as_ref()?;
+        let control = g.hit(x, y).filter(|_| *drawn == generation)?;
         Some(CardHit {
             generation,
             control,
         })
     }
 
-    /// The text `control` copies while `generation` is still showing: the
-    /// code or the MCP URL, never anything else.
     pub(crate) fn copy_text(&self, generation: u64, control: Control) -> Option<String> {
-        let slot = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        let slot = self.slot_r();
         let card = slot.as_ref().filter(|c| c.generation == generation)?;
         match control {
             Control::Code => Some(card.code.clone()),
@@ -393,7 +379,7 @@ impl SystemCardHandle {
     /// Admin-only `/admin/status` `system_card`: kind, generation, drawn
     /// rects and feedback. Never the code, the URL or any other text.
     pub(crate) fn status_json(&self) -> Value {
-        let slot = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        let slot = self.slot_r();
         let Some(card) = slot.as_ref() else {
             return Value::Null;
         };
@@ -444,10 +430,11 @@ mod tests {
     fn pairing_card() -> SystemCard {
         SystemCard {
             kind: SystemCardKind::Pairing,
-            title: "Pair an agent".into(),
+            title: "Connect an agent".into(),
             host: Some("hud-example".into()),
             code: CODE.into(),
             mcp_url: Some(MCP.into()),
+            mcp_port: 9090,
             ..SystemCard::default()
         }
     }
@@ -499,7 +486,7 @@ mod tests {
             .await;
         let status = handle.status_json().to_string();
         for out in [&snapshot_json, &surfaces, &published, &status] {
-            for secret in [CODE, MCP, "Pair an agent", "hud-example"] {
+            for secret in [CODE, MCP, "Connect an agent", "hud-example"] {
                 assert!(!out.contains(secret), "{secret} in {out}");
             }
         }
@@ -604,10 +591,11 @@ mod tests {
         handle.chord_hint = || Some("Ctrl+Shift+F10: Connect an agent from the keyboard".into());
         handle.set(SystemCard {
             mcp_url: None,
+            mcp_port: 19090,
             ..pairing_card()
         });
         let model = handle.frame_state(0).model.unwrap();
-        assert_eq!(model.lines[1], "this machine, port 9090");
+        assert_eq!(model.lines[1], "this machine, port 19090");
         let controls: Vec<_> = model.controls.iter().map(|c| c.control).collect();
         assert_eq!(controls, [Control::Code, Control::Close]);
         assert!(model.hint.unwrap().starts_with("Ctrl+Shift+F10"));

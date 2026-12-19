@@ -63,6 +63,8 @@ pub(crate) use row::Section;
 pub(crate) use runtime::RuntimeControl;
 #[cfg(test)]
 pub(crate) use sections::InputSection;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use sections::hidden_names;
 pub(crate) use state::PanelKey;
 
 use crate::threads::ShutdownToken;
@@ -78,6 +80,8 @@ pub(crate) enum TrayCommand {
     /// open the panel.
     AnswerNext,
     OpenPanel,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    ClosePanel,
     Pause,
     Resume,
     HideAll,
@@ -115,9 +119,10 @@ pub(crate) struct PanelLocation {
 #[cfg(any(target_os = "windows", test))]
 impl TrayCommand {
     /// Menu ids name commands, not positions; 0 is "dismissed".
-    const MENU: [Self; 7] = [
+    const MENU: [Self; 8] = [
         Self::AnswerNext,
         Self::OpenPanel,
+        Self::ClosePanel,
         Self::Pause,
         Self::Resume,
         Self::HideAll,
@@ -483,22 +488,24 @@ pub(crate) struct ControlPanelDeps {
 
 /// The sections every HUD shows, in display order.
 pub(crate) fn default_sections(deps: &ControlPanelDeps) -> Vec<Box<dyn Section>> {
+    let rt = &deps.runtime;
+    let write_tokens = rt.as_ref().and_then(|r| r.write_tokens.clone());
     let mut sections: Vec<Box<dyn Section>> = vec![
         Box::new(sections::AgentsSection::new(
             deps.pause.clone(),
             deps.agents.clone(),
             deps.connect.is_some(),
-            deps.runtime.clone(),
+            rt.clone(),
         )),
         Box::new(
             sections::VisibilitySection::new(Arc::clone(&deps.scene), deps.render_wake.clone())
-                .with_capture(deps.runtime.clone()),
+                .with_capture(rt.clone()),
         ),
     ];
-    if let Some(appearance) = &deps.appearance {
+    if let Some(app) = &deps.appearance {
         sections.push(Box::new(sections::AppearanceSection::new(
-            Arc::clone(appearance),
-            deps.runtime.as_ref().and_then(|r| r.write_tokens.clone()),
+            Arc::clone(app),
+            write_tokens.clone(),
         )));
     }
     sections.extend::<[Box<dyn Section>; 2]>([
@@ -506,32 +513,31 @@ pub(crate) fn default_sections(deps: &ControlPanelDeps) -> Vec<Box<dyn Section>>
             sections::LayoutSection::new(
                 Arc::clone(&deps.scene),
                 deps.render_wake.clone(),
-                deps.runtime.as_ref().and_then(|r| r.write_widget.clone()),
-                deps.runtime.as_ref().map(|r| r.displays.clone()),
-                deps.runtime.as_ref().and_then(|r| r.write_display.clone()),
+                rt.as_ref().and_then(|r| r.write_widget.clone()),
+                rt.as_ref().map(|r| r.displays.clone()),
+                rt.as_ref().and_then(|r| r.write_display.clone()),
                 deps.main_wake.clone(),
             )
-            .with_runtime(deps.runtime.clone())
+            .with_runtime(rt.clone())
             .with_appearance(deps.appearance.clone()),
         ),
         Box::new(sections::InputSection::new(
             deps.chords.clone(),
             deps.pairing.is_some(),
-            deps.runtime
-                .as_ref()
+            rt.as_ref()
                 .filter(|r| r.config_path.is_some())
                 .map(|r| r.write.clone()),
         )),
     ]);
-    if let Some(runtime) = &deps.runtime {
-        sections.push(Box::new(sections::NetworkSection::new(runtime.clone())));
-        sections.push(Box::new(sections::DiagnosticsSection::new(runtime.clone())));
+    if let Some(rt) = rt {
+        sections.push(Box::new(sections::NetworkSection::new(rt.clone())));
+        sections.push(Box::new(sections::DiagnosticsSection::new(rt.clone())));
     }
-    sections.push(Box::new(sections::SystemSection::new(deps.runtime.clone())));
-    if let Some(appearance) = &deps.appearance {
+    sections.push(Box::new(sections::SystemSection::new(rt.clone())));
+    if let Some(app) = &deps.appearance {
         sections.push(Box::new(sections::TokensSection::new(
-            Arc::clone(appearance),
-            deps.runtime.as_ref().and_then(|r| r.write_tokens.clone()),
+            Arc::clone(app),
+            write_tokens,
         )));
     }
     sections
@@ -685,69 +691,59 @@ impl PendingClipboard {
 }
 
 impl PanelTask {
-    async fn handle(&mut self, event: PanelEvent) {
-        let effects = match (event, self.open.as_mut()) {
-            (PanelEvent::Clipboard { id, result }, _) => {
-                self.finish_clipboard(id, result);
+    fn handle_open(&mut self, event: PanelEvent) -> Vec<Effect> {
+        let Some(open) = self.open.as_mut() else {
+            return Vec::new();
+        };
+        let g = self.handle.geometry();
+        match event {
+            PanelEvent::Key(key) => state::on_key(open, &self.nav, key, g.as_ref()),
+            PanelEvent::Text(text) => state::on_text(open, &self.nav, &text),
+            PanelEvent::Click(target) => state::on_click(open, &self.nav, &target, g.as_ref()),
+            PanelEvent::Hover(target) => {
+                open.hover = target;
                 Vec::new()
             }
-            (PanelEvent::Applied { row, result }, _) => {
+            PanelEvent::Scroll(dy) => {
+                state::on_scroll(open, dy, g.as_ref());
+                Vec::new()
+            }
+            PanelEvent::WindowFocus(focused) => {
+                open.focus_refused = !focused;
+                Vec::new()
+            }
+            PanelEvent::Geometry => {
+                if let Some(g) = g.filter(|_| open.reveal) {
+                    state::reveal_focus(open, &g);
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    async fn handle(&mut self, event: PanelEvent) {
+        let mut effects = Vec::new();
+        match event {
+            PanelEvent::Clipboard { id, result } => self.finish_clipboard(id, result),
+            PanelEvent::Applied { row, result } => {
                 self.busy.remove(&row);
                 self.applied(&row, result);
                 let next = self.after_busy.get_mut(&row).and_then(|q| q.pop_front());
                 if self.after_busy.get(&row).is_some_and(|q| q.is_empty()) {
                     self.after_busy.remove(&row);
                 }
-                match next {
-                    Some(edit) => vec![Effect::Apply { row, edit }],
-                    None => Vec::new(),
+                if let Some(edit) = next {
+                    effects.push(Effect::Apply { row, edit });
                 }
             }
             #[cfg(any(target_os = "windows", test, feature = "test-harness"))]
-            (PanelEvent::Tray(command, visit), _) => {
-                self.on_tray(command, visit).await;
-                Vec::new()
-            }
-            (PanelEvent::Chord(role), _) => {
-                self.on_chord(role, None).await;
-                Vec::new()
-            }
-            // Input that arrives after the panel closed is stale.
-            (_, None) => return,
-            (event, Some(open)) => {
-                let g = self.handle.geometry();
-                match event {
-                    PanelEvent::Key(key) => state::on_key(open, &self.nav, key, g.as_ref()),
-                    PanelEvent::Text(text) => state::on_text(open, &self.nav, &text),
-                    PanelEvent::Click(target) => {
-                        state::on_click(open, &self.nav, &target, g.as_ref())
-                    }
-                    PanelEvent::Hover(target) => {
-                        open.hover = target;
-                        Vec::new()
-                    }
-                    PanelEvent::Scroll(dy) => {
-                        state::on_scroll(open, dy, g.as_ref());
-                        Vec::new()
-                    }
-                    PanelEvent::WindowFocus(focused) => {
-                        open.focus_refused = !focused;
-                        Vec::new()
-                    }
-                    PanelEvent::Refresh => {
-                        self.refresh().await;
-                        Vec::new()
-                    }
-                    PanelEvent::Geometry => {
-                        if let Some(g) = g.filter(|_| open.reveal) {
-                            state::reveal_focus(open, &g);
-                        }
-                        Vec::new()
-                    }
-                    _ => Vec::new(),
-                }
-            }
-        };
+            PanelEvent::Tray(command, visit) => self.on_tray(command, visit).await,
+            PanelEvent::Chord(role) => self.on_chord(role, None).await,
+            _ if self.open.is_none() => return,
+            PanelEvent::Refresh => self.refresh().await,
+            event => effects = self.handle_open(event),
+        }
         for effect in effects {
             match effect {
                 Effect::Close => self.close().await,
@@ -877,6 +873,11 @@ impl PanelTask {
             TrayCommand::OpenPanel => {
                 if self.open.is_none() {
                     self.on_chord(ChordRole::Panel, Some(visit)).await;
+                }
+            }
+            TrayCommand::ClosePanel => {
+                if self.open.is_some() {
+                    self.close().await;
                 }
             }
             TrayCommand::Pause => {
@@ -1226,24 +1227,11 @@ fn reopen_hint(
     pause: &crate::operator::status::HotkeyStatus,
     chords: &HudChords,
 ) -> String {
-    use crate::operator::status::HotkeyStatus;
-    if matches!(panel, HotkeyStatus::Failed { .. }) && matches!(pause, HotkeyStatus::Failed { .. })
-    {
-        "Tray → Open panel".to_owned()
-    } else {
-        reopen_chord(panel, chords).to_string()
-    }
-}
-
-/// The chord that opens the panel: the panel chord, or the pause chord when
-/// Windows refused the panel chord.
-fn reopen_chord(
-    panel_chord: &crate::operator::status::HotkeyStatus,
-    chords: &HudChords,
-) -> tze_hud_scene::config::Hotkey {
-    match panel_chord {
-        crate::operator::status::HotkeyStatus::Failed { .. } => chords.pause,
-        _ => chords.panel,
+    use crate::operator::status::HotkeyStatus::Failed;
+    match (panel, pause) {
+        (Failed { .. }, Failed { .. }) => "Tray → Open panel".into(),
+        (Failed { .. }, _) => format!("Open panel: {}", chords.pause),
+        _ => format!("Open panel: {}", chords.panel),
     }
 }
 
@@ -1252,24 +1240,24 @@ mod tests {
     use super::*;
     use crate::operator::status::HotkeyStatus;
 
-    /// The closed-panel notice names the panel chord, or the pause chord when
-    /// Windows refused the panel chord (CP-6).
+    /// The closed-panel notice names the panel chord, falls back to the pause
+    /// chord when refused, and names the tray when both chords failed (CP-6).
     #[test]
     fn reopen_chord_falls_back_to_the_pause_chord() {
         let chords = HudChords::default();
+        let ok = HotkeyStatus::NotApplicable;
         let failed = HotkeyStatus::Failed {
             chord: chords.panel.to_string(),
             reason: "in use".into(),
         };
-        assert_eq!(reopen_chord(&failed, &chords), chords.pause);
         assert_eq!(reopen_hint(&failed, &failed, &chords), "Tray → Open panel");
         assert_eq!(
-            reopen_hint(&failed, &HotkeyStatus::NotApplicable, &chords),
-            chords.pause.to_string()
+            reopen_hint(&failed, &ok, &chords),
+            format!("Open panel: {}", chords.pause)
         );
         assert_eq!(
-            reopen_chord(&HotkeyStatus::NotApplicable, &chords),
-            chords.panel
+            reopen_hint(&ok, &ok, &chords),
+            format!("Open panel: {}", chords.panel)
         );
     }
 }

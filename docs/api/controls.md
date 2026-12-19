@@ -25,15 +25,16 @@ window (topmost visible, unminimized, uncloaked, non-topmost, non-tool, unowned,
 non-HUD, non-taskbar/desktop window at the click); otherwise it toggles the
 panel (including if the question vanished before the click). Its keyboard-navigable
 context menu offers **Answer next question** (default when clickable to answer),
-**Open panel** (else default), **Pause/Resume agents**, **Hide/Show all**, and
-**Quit**, with bound chords beside each item. Pause/Resume/Hide/Quit run on the
+**Open panel** (**Close panel** when open; else default), **Pause/Resume agents**,
+**Hide/Show all**, and a separator before **Quit**, with bound chords beside each item. Pause/Resume/Hide/Quit run on the
 network runtime independently of the window loop; Quit shuts down cleanly
 without confirmation (relaunch via Win+R `tze_hud` or the executable). Overlays
 use tool-window style to stay out of Alt+Tab and ignore Alt+F4; use tray **Quit**.
 
 The glyph reflects paused > hidden > questions waiting > normal, matching
-taskbar light/dark contrast. Its two-line tooltip shows question count (or
-Paused / Everything hidden), " · click to answer" when applicable, then
+taskbar light/dark contrast (with a diagonal slash for Hidden and corner
+cutouts behind Waiting/Paused badges). Its two-line tooltip shows question
+count (or Paused / what is hidden), " · click to answer" when applicable, then
 [confirmed dev release lag](../operations/windows-install.md#update)
 (**Dev update available**, matching the **System → Install update** badge,
 leaving glyph/click unchanged), and active agent names ellipsized to the shell's
@@ -152,7 +153,8 @@ and chooses again on reopening. The hidden-content pill and pairing system
 card use the primary.
 
 The full-width pane contains a search field, quick-action tiles, and section
-cards that scroll vertically. Its header line counts the agents connected or showing
+cards that scroll vertically. Its header line prepends "Paused" in caution color while safe mode is active
+(and on the Connect an agent subtitle), counts the agents connected or showing
 something and what they hold ("3 agents · 2 portals · 5 zones · 1 widget")
 and says "restart pending" while a saved setting waits for a
 restart (Restart now is in System, Alt+8). The panel takes keyboard focus on
@@ -203,10 +205,11 @@ The Visibility card hides portals, zones or widgets for
 the session; the Hide all tile (Alt+H) hides all of them and, when everything
 is hidden, shows it all again. Hidden content is not drawn and takes no input
 or focus; agents keep their leases and publications and are not told. While
-anything is hidden and the panel is closed, a pill at the bottom right of the
-primary display says what is hidden and which chord opens the panel (the
-pause chord when Windows refused the panel chord, or Tray → Open panel when
-both chords are refused). A restart shows everything. The hide chord and the
+anything is hidden and the panel is closed, a caution-styled pill at the bottom
+right of the primary display (clear of the taskbar and status-bar) says what is
+hidden and how to open the panel ("Open panel: <chord>", using the pause chord
+when Windows refused the panel chord, or Tray → Open panel when both chords are
+refused). A restart shows everything. The hide chord and the
 tray's Hide all / Show all make the same edit as the tile, with the panel open
 or closed; the pill is always kept.
 

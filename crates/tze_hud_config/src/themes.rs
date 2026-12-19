@@ -227,6 +227,29 @@ mod tests {
             .collect()
     }
 
+    fn opaque_rgb(value: &str) -> [f64; 3] {
+        let hex = value.trim().strip_prefix('#').unwrap();
+        assert_eq!(hex.len(), 6, "{value} must be opaque #RRGGBB");
+        [0, 2, 4].map(|i| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0)
+    }
+
+    fn linearize(c: f64) -> f64 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(ch: [f64; 3]) -> f64 {
+        0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+    }
+
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
     #[test]
     fn builtin_themes_are_valid() {
         for (name, src) in BUILTIN_THEMES {
@@ -307,47 +330,23 @@ mod tests {
                     "color.on_surface.variant",
                 ),
             ];
-            let rgb = |value: &str| {
-                let hex = value.trim().strip_prefix('#').unwrap();
-                assert_eq!(hex.len(), 6, "settled foreground/background must be opaque");
-                [0, 2, 4]
-                    .map(|i| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0)
-            };
-            let linearize = |channel: f64| {
-                if channel <= 0.04045 {
-                    channel / 12.92
-                } else {
-                    ((channel + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            let luminance = |channels: [f64; 3]| {
-                0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
-            };
-            let contrast = |foreground: [f64; 3], background: [f64; 3]| {
-                let a = luminance(foreground);
-                let b = luminance(background);
-                (a.max(b) + 0.05) / (a.min(b) + 0.05)
-            };
             for (name, _) in BUILTIN_THEMES {
                 let theme = builtin_theme(name).unwrap();
                 let selected = resolve_config_tokens(&tokens(&[(THEME_KEY, name)]));
-                // Every portal color but the two selections maps to a theme role. No
-                // theme role is a selection highlight (hover opacity is a state layer,
-                // too faint to show a selection), so both keep the portal default
-                // (hud-ljhku.2 added the transcript selection, which follows the composer's).
                 assert_eq!(role_colors.len() + 2, PORTAL_COLOR_KEYS.len());
                 for (key, role) in role_colors {
                     assert_eq!(theme[key], theme[role], "{name}: {key} must use {role}");
                     assert_eq!(selected[key], theme[key], "{name} must supply {key}");
                 }
-                assert!(
-                    !theme.contains_key(portal_tokens::PORTAL_TOKEN_COMPOSER_SELECTION_COLOR),
-                    "{name} must leave composer selection to the portal default"
-                );
-                assert!(
-                    !theme.contains_key(portal_tokens::PORTAL_TOKEN_TRANSCRIPT_SELECTION_COLOR),
-                    "{name} must leave transcript selection to the portal default"
-                );
+                for sel in [
+                    portal_tokens::PORTAL_TOKEN_COMPOSER_SELECTION_COLOR,
+                    portal_tokens::PORTAL_TOKEN_TRANSCRIPT_SELECTION_COLOR,
+                ] {
+                    assert!(
+                        !theme.contains_key(sel),
+                        "{name} must leave {sel} to portal default"
+                    );
+                }
                 let part = portal_tokens::resolve_portal_tokens(&selected);
                 assert_eq!(
                     part.frame_background,
@@ -367,61 +366,41 @@ mod tests {
                     part.frame_opacity,
                     portal_tokens::PortalPartTokens::default().frame_opacity
                 );
-                for background_key in [
+                for bg_key in [
                     "portal.frame.background",
                     "portal.transcript.background",
                     "portal.composer.background",
                 ] {
-                    let explicit = resolve_config_tokens(&tokens(&[
-                        (THEME_KEY, name),
-                        (background_key, "#abcdef"),
-                    ]));
+                    let explicit =
+                        resolve_config_tokens(&tokens(&[(THEME_KEY, name), (bg_key, "#abcdef")]));
                     assert_eq!(
-                        explicit[background_key], "#abcdef",
+                        explicit[bg_key], "#abcdef",
                         "explicit config wins over {name}"
                     );
                 }
-                for (foreground, background) in [
-                    (
-                        "portal.transcript.text_color",
-                        "portal.transcript.background",
-                    ),
-                    (
-                        "portal.transcript.system_color",
-                        "portal.transcript.background",
-                    ),
-                    (
-                        "portal.transcript.link_color",
-                        "portal.transcript.background",
-                    ),
-                    ("portal.timestamp.color", "portal.transcript.background"),
-                    (
-                        "portal.awaiting_reply.color",
-                        "portal.transcript.background",
-                    ),
-                    (
-                        "portal.connecting_marker.color",
-                        "portal.transcript.background",
-                    ),
-                    ("portal.activity_cue.color", "portal.transcript.background"),
-                    (
-                        "portal.delivery.inflight_color",
-                        "portal.transcript.background",
-                    ),
-                    (
-                        "portal.delivery.delivered_color",
-                        "portal.transcript.background",
-                    ),
-                    (
-                        "portal.delivery.failed_color",
-                        "portal.transcript.background",
-                    ),
-                    ("portal.stale_marker.color", "portal.transcript.background"),
-                    (
-                        "portal.disconnect_badge.color",
-                        "portal.transcript.background",
-                    ),
-                    ("portal.empty_state.color", "portal.transcript.background"),
+                let tx = "portal.transcript.background";
+                for fg in [
+                    "portal.transcript.text_color",
+                    "portal.transcript.system_color",
+                    "portal.transcript.link_color",
+                    "portal.timestamp.color",
+                    "portal.awaiting_reply.color",
+                    "portal.connecting_marker.color",
+                    "portal.activity_cue.color",
+                    "portal.delivery.inflight_color",
+                    "portal.delivery.delivered_color",
+                    "portal.delivery.failed_color",
+                    "portal.stale_marker.color",
+                    "portal.disconnect_badge.color",
+                    "portal.empty_state.color",
+                ] {
+                    let ratio = contrast(
+                        opaque_rgb(&selected[fg]).map(linearize),
+                        opaque_rgb(&selected[tx]).map(linearize),
+                    );
+                    assert!(ratio >= 4.5, "{name}: {fg}/{tx} contrast {ratio}");
+                }
+                for (fg, bg) in [
                     (
                         "portal.transcript.dim_text_color",
                         "portal.transcript.dim_background",
@@ -446,36 +425,29 @@ mod tests {
                     ),
                 ] {
                     let ratio = contrast(
-                        rgb(&selected[foreground]).map(linearize),
-                        rgb(&selected[background]).map(linearize),
+                        opaque_rgb(&selected[fg]).map(linearize),
+                        opaque_rgb(&selected[bg]).map(linearize),
                     );
-                    assert!(
-                        ratio >= 4.5,
-                        "{name}: {foreground}/{background} contrast {ratio}"
-                    );
+                    assert!(ratio >= 4.5, "{name}: {fg}/{bg} contrast {ratio}");
                 }
-                // White is the brightest desktop under the retained 0.98 frame;
-                // opaque child panes do not inherit this alpha. Test normal and
-                // degraded header fills separately, including the repeated fill.
                 let opacity = f64::from(part.frame_opacity);
-                let frame = rgb(&selected["portal.frame.background"]).map(linearize);
+                let frame = opaque_rgb(&selected["portal.frame.background"]).map(linearize);
                 for header in [
                     "portal.frame.background",
                     "portal.transcript.dim_background",
                 ] {
-                    let header_rgb = rgb(&selected[header]).map(linearize);
+                    let hrgb = opaque_rgb(&selected[header]).map(linearize);
                     for repeated in [false, true] {
                         let under = if repeated {
                             std::array::from_fn(|i| frame[i] * opacity + 1.0 - opacity)
                         } else {
                             [1.0; 3]
                         };
-                        let background = std::array::from_fn(|i| {
-                            header_rgb[i] * opacity + under[i] * (1.0 - opacity)
-                        });
+                        let bg =
+                            std::array::from_fn(|i| hrgb[i] * opacity + under[i] * (1.0 - opacity));
                         let ratio = contrast(
-                            rgb(&selected["portal.header.text_color"]).map(linearize),
-                            background,
+                            opaque_rgb(&selected["portal.header.text_color"]).map(linearize),
+                            bg,
                         );
                         assert!(
                             ratio >= 4.5,
@@ -566,40 +538,27 @@ mod tests {
         ] {
             assert_eq!(selected[key], blueprint[key], "Blueprint must supply {key}");
         }
-        let rgb = |key: &str| {
-            let hex = selected[key].trim().strip_prefix('#').unwrap();
-            assert_eq!(hex.len(), 6, "{key} must be opaque for this card");
-            [0, 2, 4].map(|i| f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0)
-        };
-        let linearize = |channel: f64| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let luminance =
-            |channels: [f64; 3]| 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
-        let highest = rgb("color.surface.container.highest");
-        let layer = rgb("color.on_surface");
-        let text = luminance(rgb("color.on_surface.variant").map(linearize));
+        let (highest, layer) = (
+            opaque_rgb(&selected["color.surface.container.highest"]),
+            opaque_rgb(&selected["color.on_surface"]),
+        );
+        let text = opaque_rgb(&selected["color.on_surface.variant"]).map(linearize);
         let hover = selected["state.hover.opacity"].parse::<f64>().unwrap();
         assert!((0.0..=1.0).contains(&hover));
-        for (space, highest, layer) in [
+        for (space, hi, lay) in [
             ("sRGB", highest, layer),
             ("linear-light", highest.map(linearize), layer.map(linearize)),
         ] {
-            let hovered: [f64; 3] =
-                std::array::from_fn(|i| highest[i] * (1.0 - hover) + layer[i] * hover);
-            let background = luminance(if space == "sRGB" {
+            let hovered: [f64; 3] = std::array::from_fn(|i| hi[i] * (1.0 - hover) + lay[i] * hover);
+            let bg = if space == "sRGB" {
                 hovered.map(linearize)
             } else {
                 hovered
-            });
-            let contrast = (text.max(background) + 0.05) / (text.min(background) + 0.05);
+            };
+            let cr = contrast(text, bg);
             assert!(
-                contrast >= 4.5,
-                "Blueprint opaque hovered highest/variant contrast in {space}: {contrast}"
+                cr >= 4.5,
+                "Blueprint opaque hovered highest/variant contrast in {space}: {cr}"
             );
         }
     }
@@ -645,6 +604,48 @@ mod tests {
                     assert_eq!(resolved[t.key], theme[t.key], "{name}: {} fell back", t.key);
                 }
             }
+            // Cross-theme tile-key parity: semantic palette fills + >= 24 dp close button.
+            for (k, role) in [
+                (
+                    "color.tile.background.text_markdown",
+                    "color.surface.container.high",
+                ),
+                (
+                    "color.tile.background.default",
+                    "color.surface.container.high",
+                ),
+                (
+                    "color.tile.background.static_image",
+                    "color.surface.container",
+                ),
+                ("tile.disconnect_badge.color", "color.caution"),
+                (
+                    "tile.disconnect_badge.label_background",
+                    "color.caution.container",
+                ),
+                (
+                    "tile.disconnect_badge.label_color",
+                    "color.on_caution.container",
+                ),
+            ] {
+                assert_eq!(
+                    theme.get(k),
+                    Some(&theme[role]),
+                    "{name}: {k} must match {role}"
+                );
+            }
+            for k in [
+                "tile.disconnect_badge.label_size_px",
+                "tile.disconnect_badge.label_weight",
+                "tile.disconnect_badge.label_padding_px",
+                "tile.close_button.margin_px",
+            ] {
+                assert!(theme.contains_key(k), "{name} misses {k}");
+            }
+            assert!(
+                theme["tile.close_button.size_px"].parse::<f32>().unwrap() >= 24.0,
+                "{name}"
+            );
         }
 
         let classic = builtin_theme("classic").unwrap();
@@ -722,21 +723,6 @@ mod tests {
             "Classic's legacy card inset"
         );
 
-        // Opaque declared text/fill pairs only: no wallpaper, state layer or
-        // user override is certified by these unrounded contrast assertions.
-        let luminance = |key: &str| {
-            let color = crate::tokens::parse_color_hex(&classic[key]).unwrap();
-            assert_eq!(color.a, 1.0, "{key} must be opaque for this text pair");
-            let linear = |component: f32| {
-                let c = f64::from(component);
-                if c <= 0.04045 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
-        };
         for (foreground, background) in [
             ("color.on_surface", "color.surface"),
             ("color.on_surface", "color.surface.container.low"),
@@ -756,9 +742,10 @@ mod tests {
             ("color.on_caution.container", "color.caution.container"),
             ("color.on_error.container", "color.error.container"),
         ] {
-            let a = luminance(foreground);
-            let b = luminance(background);
-            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            let ratio = contrast(
+                opaque_rgb(&classic[foreground]).map(linearize),
+                opaque_rgb(&classic[background]).map(linearize),
+            );
             assert!(
                 ratio >= 4.5,
                 "Classic {foreground} on {background}: {ratio}"
@@ -883,19 +870,21 @@ mod tests {
             assert_ne!(classic[key], config[key]);
             assert_eq!(resolved[key], config[key]);
         }
+        let sub = |t: &DesignTokenMap| {
+            crate::policy_builder::build_effective_policy("subtitle", &Default::default(), t)
+        };
         for (theme, enter, exit) in [
             ("tonal-glass", 180, 120),
             ("classic", 150, 100),
             ("blueprint", 200, 100),
         ] {
             let resolved = resolve_config_tokens(&tokens(&[("theme", theme)]));
-            let policy = crate::policy_builder::build_effective_policy(
-                "subtitle",
-                &tze_hud_scene::types::RenderingPolicy::default(),
-                &resolved,
+            let policy = sub(&resolved);
+            assert_eq!(
+                (policy.transition_in_ms, policy.transition_out_ms),
+                (Some(enter), Some(exit)),
+                "{theme}"
             );
-            assert_eq!(policy.transition_in_ms, Some(enter), "{theme}");
-            assert_eq!(policy.transition_out_ms, Some(exit), "{theme}");
             assert_eq!(
                 crate::tokens::resolve_motion_duration_ms(&resolved, "motion.state.ms"),
                 100
@@ -906,13 +895,11 @@ mod tests {
                 ("motion.exit.ms", "0"),
                 ("motion.state.ms", "250"),
             ]));
-            let policy = crate::policy_builder::build_effective_policy(
-                "subtitle",
-                &tze_hud_scene::types::RenderingPolicy::default(),
-                &overridden,
+            let policy = sub(&overridden);
+            assert_eq!(
+                (policy.transition_in_ms, policy.transition_out_ms),
+                (Some(275), Some(0))
             );
-            assert_eq!(policy.transition_in_ms, Some(275));
-            assert_eq!(policy.transition_out_ms, Some(0));
             assert_eq!(
                 crate::tokens::resolve_motion_duration_ms(&overridden, "motion.state.ms"),
                 250
@@ -929,12 +916,13 @@ mod tests {
         let mut errors = Vec::new();
         validate_theme(&raw, &mut errors);
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].code, ConfigErrorCode::UnknownTheme);
-        assert_eq!(errors[0].field_path, "design_tokens.theme");
+        assert_eq!(
+            (&errors[0].code, errors[0].field_path.as_str()),
+            (&ConfigErrorCode::UnknownTheme, "design_tokens.theme")
+        );
         for name in builtin_theme_names() {
             assert!(errors[0].hint.contains(name), "{}", errors[0].hint);
         }
-        // Startup resolution still succeeds on the default.
         let resolved = resolve_config_tokens(&raw.design_tokens.unwrap().0);
         assert_eq!(
             resolved["color.surface"],
@@ -947,11 +935,14 @@ mod tests {
         let mut errors = Vec::new();
         validate_theme(&RawConfig::default(), &mut errors);
         for name in builtin_theme_names() {
-            let raw = RawConfig {
-                design_tokens: Some(RawDesignTokens(tokens(&[("theme", name)]))),
-                ..RawConfig::default()
-            };
-            validate_theme(&raw, &mut errors);
+            let dt = Some(RawDesignTokens(tokens(&[("theme", name)])));
+            validate_theme(
+                &RawConfig {
+                    design_tokens: dt,
+                    ..RawConfig::default()
+                },
+                &mut errors,
+            );
         }
         assert!(errors.is_empty(), "{errors:?}");
     }
