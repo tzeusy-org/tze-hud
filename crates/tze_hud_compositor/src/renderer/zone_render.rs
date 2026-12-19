@@ -523,7 +523,12 @@ impl Compositor {
                     && reply.publication_id == record.publication_id
                 {
                     let card_style = NotificationStyle::for_zone(name, &tokens, policy);
-                    let r_style = super::notification_reply::reply_style(name, &tokens, policy);
+                    let urgency = match &record.content {
+                        ZoneContent::Notification(n) => n.urgency,
+                        _ => 1,
+                    };
+                    let r_style =
+                        super::notification_reply::reply_style(name, &tokens, policy, urgency);
                     let clip_w = ((width - 2.0 * card_style.padding_h).max(1.0)
                         - 2.0 * r_style.chrome.content_inset_px)
                         .max(1.0);
@@ -669,10 +674,12 @@ impl Compositor {
                         r.publication_id == record.publication_id
                             && r.action_index < actions.heights.len()
                     }) {
-                        let r_style =
-                            super::notification_reply::reply_style(zone_name, token_map, policy);
+                        let r_style = super::notification_reply::reply_style(
+                            zone_name, token_map, policy, n.urgency,
+                        );
                         let line_h = r_style.text.line_height.max(1.0);
                         let inset = r_style.chrome.content_inset_px;
+                        let counter_h = r_style.counter_reserve(reply);
                         let clip_w =
                             ((card_w - 2.0 * actions.inset).max(1.0) - 2.0 * inset).max(1.0);
                         let (displayed_text, _, _, _) = super::notification_reply::displayed_reply(
@@ -692,12 +699,14 @@ impl Compositor {
                             + actions.rows_height()
                             + actions.gap
                             + line_h
+                            + counter_h
                             + 2.0 * inset;
-                        let fit = ((avail - base_card_h - actions.gap - 2.0 * inset) / line_h)
+                        let fit = ((avail - base_card_h - actions.gap - counter_h - 2.0 * inset)
+                            / line_h)
                             .floor()
                             .clamp(1.0, max_rows as f32) as usize;
                         let visible_rows = total_rows.clamp(1, max_rows).min(fit).max(1);
-                        let field_h = visible_rows as f32 * line_h + 2.0 * inset;
+                        let field_h = visible_rows as f32 * line_h + counter_h + 2.0 * inset;
                         reply_field = Some((record.publication_id, visible_rows, field_h));
                         (base_card_h + actions.gap + field_h)
                             .min(avail.max(min_card_h))

@@ -1693,24 +1693,12 @@ async fn go_to_uses_existing_caption_geometry_and_draws_local_cues() {
     compositor.set_token_map(HashMap::from([("motion.enter.ms".into(), "0".into())]));
     let mut scene =
         SceneGraph::new_with_clock(1024.0, 720.0, Arc::new(tze_hud_scene::TestClock::new(1000)));
-    scene.register_zone(ZoneDefinition {
-        id: SceneId::new(),
-        name: "notification-area".into(),
-        description: "session caption control".into(),
-        geometry_policy: GeometryPolicy::Relative {
-            x_pct: 0.1,
-            y_pct: 0.1,
-            width_pct: 0.24,
-            height_pct: 0.7,
-        },
-        accepted_media_types: vec![ZoneMediaType::ShortTextWithIcon],
-        rendering_policy: RenderingPolicy::default(),
-        contention_policy: ContentionPolicy::Stack { max_depth: 2 },
-        max_publishers: 2,
-        auto_clear_ms: None,
-        ephemeral: false,
-        layer_attachment: LayerAttachment::Chrome,
-    });
+    register_notif_zone(
+        &mut scene,
+        (0.1, 0.24, 0.7),
+        RenderingPolicy::default(),
+        None,
+    );
     let session = tze_hud_scene::scope::scoped_namespace("claude", "s1");
     scene.set_scoped_session_label(
         &session,
@@ -1723,13 +1711,10 @@ async fn go_to_uses_existing_caption_geometry_and_draws_local_cues() {
         .publish_to_zone(
             "notification-area",
             ZoneContent::Notification(NotificationPayload {
-                progress: None,
                 title: "Question".into(),
                 text: "Body".into(),
-                icon: String::new(),
                 urgency: 1,
-                ttl_ms: None,
-                actions: vec![],
+                ..Default::default()
             }),
             &session,
             None,
@@ -1857,6 +1842,19 @@ async fn go_to_uses_existing_caption_geometry_and_draws_local_cues() {
         previous_pixels,
         "the control draws token-resolved hover fill"
     );
+    // Captioned cards partition Go to and Dismiss vertically at split_y with >=24dp targets.
+    for theme in ["tonal-glass", "blueprint", "classic"] {
+        let mut t = tze_hud_config::themes::builtin_theme(theme).unwrap();
+        t.insert("motion.enter.ms".into(), "0".into());
+        compositor.set_token_map(t);
+        compositor.populate_zone_hit_regions(&mut scene, 1024.0, 720.0);
+        let c = &scene.overlay.notification_geometry[0];
+        let g = c.goto.unwrap();
+        assert!(!g.intersects(&c.close), "{theme}: {g:?} vs {:?}", c.close);
+        assert!(
+            g.width >= 24.0 && g.height >= 24.0 && c.close.width >= 24.0 && c.close.height >= 24.0
+        );
+    }
 }
 
 /// A caption longer than the column ellipsizes on its one line; the title,
@@ -2096,13 +2094,15 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
     };
     let policy = scene.zone_registry.zones[ZONE].rendering_policy.clone();
     let r_style =
-        super::super::notification_reply::reply_style(ZONE, &compositor.token_map, &policy);
+        super::super::notification_reply::reply_style(ZONE, &compositor.token_map, &policy, 1);
     close(cards[0].actions[0].y, action.bounds.y);
     assert!(field.y > action.bounds.y + action.bounds.height);
-    // REQ-card-reply-wrap-003 / 004: 280 'W's wrap past 4 rows, cap at 4 rows, caret on row 4.
+    // REQ-card-reply-wrap-003 / 004: 280 'W's wrap past 4 rows, cap at 4 rows + counter strip.
     close(
         field.height,
-        4.0 * r_style.text.line_height + 2.0 * r_style.chrome.content_inset_px,
+        4.0 * r_style.text.line_height
+            + r_style.counter.line_height
+            + 2.0 * r_style.chrome.content_inset_px,
     );
     let added = cards[0].bounds.height - initial[0].bounds.height;
     assert!(added > field.height);
@@ -2114,10 +2114,36 @@ async fn notification_reply_draws_inline_with_a_clipped_draft_and_token_colors()
 
     let pixels = surface.read_pixels(&compositor.device);
     let reply_texts = compositor.collect_text_items(&scene, WIDTH as f32, HEIGHT as f32);
-    assert!(
-        reply_texts.iter().any(|t| t.text.as_ref() == "280/280"),
-        "at-capacity byte counter shown"
+    let counter_item = reply_texts
+        .iter()
+        .find(|t| t.text.as_ref() == "280/280")
+        .expect("at-capacity byte counter shown");
+    let counter_box = Rect::new(
+        counter_item.pixel_x,
+        counter_item.pixel_y,
+        counter_item.bounds_width,
+        counter_item.bounds_height,
     );
+    {
+        let mut cache = compositor.notification_layouts.borrow_mut();
+        let (_, geom) = super::super::notification_reply::resolve_reply_geometry(
+            &mut cache,
+            &scene,
+            (ZONE, 1),
+            &compositor.token_map,
+            &policy,
+            field,
+            scene.overlay.notification_reply.as_ref().unwrap(),
+        );
+        assert!(
+            !counter_box.intersects(&geom.clip),
+            "counter disjoint from draft clip"
+        );
+        assert!(
+            !counter_box.intersects(&geom.scroll_thumb.unwrap()),
+            "counter disjoint from scroll thumb"
+        );
+    }
     let reply_cmds = compositor
         .collect_all_rounded_rect_cmds(&scene, WIDTH as f32, HEIGHT as f32)
         .chrome;
@@ -2343,7 +2369,7 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
     for scale in [1.0_f32, 1.5, 2.0] {
         let mut tokens = tonal.clone();
         tze_hud_config::tokens::set_px_scale(&mut tokens, scale.into());
-        let s = reply_style("notification-area", &tokens, &policy);
+        let s = reply_style("notification-area", &tokens, &policy, 1);
         close(s.text.size, 14.0 * scale);
         close(s.text.line_height, 20.0 * scale);
         close(s.chrome.content_inset_px, 6.0 * scale);
@@ -2355,15 +2381,25 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
         ("classic", 13.5, 18.9),
     ] {
         let tokens = tze_hud_config::themes::builtin_theme(name).unwrap();
-        let r = reply_style("notification-area", &tokens, &policy);
         let card = super::super::notification_style::NotificationStyle::for_zone(
             "notification-area",
             &tokens,
             &policy,
         );
-        close(r.text.size, exp_size);
-        close(r.text.line_height, exp_lh);
-        assert!(r.text.size <= card.body.size + 0.01 && r.text.weight == card.body.weight);
+        for urgency in 0..=3 {
+            let r = reply_style("notification-area", &tokens, &policy, urgency);
+            let tone = card.tone(urgency);
+            let ratio = super::super::control_panel::contrast(r.focus_color, tone.fill);
+            assert!(
+                ratio >= 3.0,
+                "{name} u={urgency}: reply focus contrast {ratio:.2}"
+            );
+            if urgency == 1 {
+                close(r.text.size, exp_size);
+                close(r.text.line_height, exp_lh);
+                assert!(r.text.size <= card.body.size + 0.01 && r.text.weight == card.body.weight);
+            }
+        }
     }
 
     let mut scene = SceneGraph::new(1024.0, 720.0);
@@ -2431,8 +2467,12 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
     );
 
     let tokens = HashMap::new();
-    let r_style = reply_style("notification-area", &tokens, &policy);
-    let (lh, inset) = (r_style.text.line_height, r_style.chrome.content_inset_px);
+    let r_style = reply_style("notification-area", &tokens, &policy, 1);
+    let (lh, ch, inset) = (
+        r_style.text.line_height,
+        r_style.counter.line_height,
+        r_style.chrome.content_inset_px,
+    );
     populate(&mut scene, 1024.0, 720.0, &tokens);
     let g1 = scene.overlay.notification_geometry.clone();
     let (h1, btn_y, lower_y1) = (
@@ -2445,7 +2485,7 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
     let (_, geom1) = super::super::notification_reply::resolve_reply_geometry(
         &mut cache,
         &scene,
-        "notification-area",
+        ("notification-area", 1),
         &tokens,
         &policy,
         g1[0].reply.unwrap(),
@@ -2453,11 +2493,11 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
     );
     assert!(geom1.scroll_thumb.is_none());
 
-    // Unbroken token wraps past 4 rows -> height caps at 4, Reply button stationary, lower reflows.
+    // Unbroken token wraps past 4 rows -> height caps at 4 + counter strip, lower reflows.
     set_draft(&mut scene, top_id, &"X".repeat(220));
     populate(&mut scene, 1024.0, 720.0, &tokens);
     let g4 = scene.overlay.notification_geometry.clone();
-    close(g4[0].reply.unwrap().height, 4.0 * lh + 2.0 * inset);
+    close(g4[0].reply.unwrap().height, 4.0 * lh + ch + 2.0 * inset);
     close(g4[0].actions[0].y, btn_y);
     close(
         g4[1].bounds.y - lower_y1,
@@ -2467,7 +2507,7 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
     let (_, geom4) = super::super::notification_reply::resolve_reply_geometry(
         &mut cache,
         &scene,
-        "notification-area",
+        ("notification-area", 1),
         &tokens,
         &policy,
         g4[0].reply.unwrap(),
@@ -2484,7 +2524,7 @@ fn notification_reply_dpi_theme_growth_scroll_reflow_and_clamp() {
     let (s2, g2) = super::super::notification_reply::resolve_reply_geometry(
         &mut cache,
         &scene,
-        "notification-area",
+        ("notification-area", 1),
         &tok2,
         &policy,
         field4,

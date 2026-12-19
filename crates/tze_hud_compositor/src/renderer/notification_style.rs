@@ -690,8 +690,12 @@ pub(super) fn go_to_control(
         .max(style.min_hit_target)
         .min(card.height)
         .max(1.0);
+    let split_y = card.y + style.padding_v + style.body.line_height;
     let cy = card.y + style.padding_v + style.body.line_height * 0.5;
-    let y = (cy - height * 0.5).clamp(card.y, (card.y + card.height - height).max(card.y));
+    let max_y = (split_y - height)
+        .min(card.y + card.height - height)
+        .max(card.y);
+    let y = (cy - height * 0.5).clamp(card.y, max_y);
     Some((
         Rect::new(
             card.x + card.width - style.padding_h - width,
@@ -720,6 +724,11 @@ pub(super) fn dismiss_bounds(
     let w = size.min(card.width).max(1.0);
     let h = size.min(card.height).max(1.0);
     let x = (cx - w * 0.5).clamp(card.x, (card.x + card.width - w).max(card.x));
-    let y = (cy - h * 0.5).clamp(card.y, (card.y + card.height - h).max(card.y));
+    let min_y = if style.caption(caption).is_some() {
+        (card.y + top).min((card.y + card.height - h).max(card.y))
+    } else {
+        card.y
+    };
+    let y = (cy - h * 0.5).clamp(min_y, (card.y + card.height - h).max(min_y));
     Rect::new(x, y, w, h)
 }

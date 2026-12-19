@@ -542,7 +542,7 @@ fn populate_notification_hit_regions_in(
                     let (r_style, geom) = super::notification_reply::resolve_reply_geometry(
                         &mut cache,
                         scene,
-                        zone_name,
+                        (zone_name, n_payload.urgency),
                         &zone_tokens,
                         policy,
                         field,

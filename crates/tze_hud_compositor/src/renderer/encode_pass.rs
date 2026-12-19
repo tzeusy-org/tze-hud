@@ -524,7 +524,7 @@ impl super::Compositor {
                                 super::notification_reply::resolve_reply_geometry(
                                     &mut cache,
                                     scene,
-                                    zone_name,
+                                    (zone_name, payload.urgency),
                                     zone_tokens,
                                     policy,
                                     field,

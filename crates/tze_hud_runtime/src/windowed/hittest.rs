@@ -1481,37 +1481,45 @@ mod tests {
             }
             app.tick_context_menu_auto_dismiss();
         }
-        // Hover pauses the 3s auto-dismiss and updates chrome_states; Esc dismisses immediately.
-        {
-            let shared = app.state.shared_state.try_lock().unwrap();
-            let mut scene = shared.scene.try_lock().unwrap();
-            scene.overlay.drag_handle_context_menu =
-                Some(tze_hud_scene::DragHandleContextMenuState {
-                    element_id: zone_id,
-                    anchor_x: 20.0,
-                    anchor_y: 20.0,
-                    shown_at_ns: 0,
-                    reset_button_rect: Some(Rect::new(20.0, 20.0, 120.0, 32.0)),
-                    viewport: None,
-                    px_scale: None,
-                });
-        }
+        // Hover pauses 3s auto-dismiss, pointer-leave grants fresh 3s grace, and Esc works without active_tab.
+        let menu_state = |app: &WinitApp| {
+            let s = app.state.shared_state.try_lock().unwrap();
+            let g = s.scene.try_lock().unwrap();
+            let id = tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID;
+            (
+                g.overlay.drag_handle_context_menu.is_some(),
+                g.overlay.chrome_states.get(id).is_some_and(|c| c.hovered),
+            )
+        };
+        app.state
+            .shared_state
+            .try_lock()
+            .unwrap()
+            .scene
+            .try_lock()
+            .unwrap()
+            .overlay
+            .drag_handle_context_menu = Some(tze_hud_scene::DragHandleContextMenuState {
+            element_id: zone_id,
+            anchor_x: 20.0,
+            anchor_y: 20.0,
+            shown_at_ns: 0,
+            reset_button_rect: Some(Rect::new(20.0, 20.0, 120.0, 32.0)),
+            viewport: None,
+            px_scale: None,
+        });
         app.state.context_menu_open = true;
         (app.state.cursor_x, app.state.cursor_y) = (40.0, 30.0);
         app.tick_context_menu_auto_dismiss();
-        {
-            let shared = app.state.shared_state.try_lock().unwrap();
-            let scene = shared.scene.try_lock().unwrap();
-            assert!(scene.overlay.drag_handle_context_menu.is_some());
-            let id = tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID;
-            assert!(
-                scene
-                    .overlay
-                    .chrome_states
-                    .get(id)
-                    .is_some_and(|s| s.hovered)
-            );
-        }
+        assert_eq!(menu_state(&app), (true, true));
+        // Simulate >3s elapsed while hovered, then pointer leaves: stays open with fresh grace.
+        app.state.context_menu_last_hovered_ns = 0;
+        (app.state.cursor_x, app.state.cursor_y) = (400.0, 400.0);
+        app.tick_context_menu_auto_dismiss();
+        assert_eq!(menu_state(&app), (true, false));
+        assert!(app.state.context_menu_last_hovered_ns > 0);
+        // Esc dismisses open context menu even when active_tab is None.
+        *app.state.active_tab_mirror.lock().unwrap() = None;
         app.dispatch_key_down_event(&tze_hud_input::RawKeyDownEvent {
             key_code: "Escape".into(),
             key: "Escape".into(),
@@ -1519,16 +1527,7 @@ mod tests {
             repeat: false,
             timestamp_mono_us: tze_hud_scene::MonoUs(0),
         });
-        let shared = app.state.shared_state.try_lock().unwrap();
-        assert!(
-            shared
-                .scene
-                .try_lock()
-                .unwrap()
-                .overlay
-                .drag_handle_context_menu
-                .is_none()
-        );
+        assert_eq!(menu_state(&app), (false, false));
     }
 
     #[test]

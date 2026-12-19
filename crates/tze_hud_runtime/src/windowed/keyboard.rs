@@ -552,6 +552,27 @@ impl WinitApp {
             Ok(false) => {}
         }
 
+        // Esc dismisses an open drag-handle context menu before tab/notification routing.
+        if is_escape_key(&raw.key, &raw.key_code)
+            && !(raw.modifiers.ctrl || raw.modifiers.alt || raw.modifiers.meta)
+            && (self.state.context_menu_open
+                || self
+                    .state
+                    .pipeline
+                    .hit_test_snapshot
+                    .load()
+                    .context_menu
+                    .is_some())
+        {
+            self.state.context_menu_open = true;
+            self.cancel_context_menu();
+            self.tick_context_menu_auto_dismiss();
+            self.state
+                .consumed_command_keydowns
+                .insert(keyboard_key_identity(&raw.key_code, &raw.key));
+            return;
+        }
+
         // No active tab → nothing else to route to. Drop after global shell
         // handling, which must not depend on a focused content tab.
         let Some(tab_id) = active_tab else {
@@ -672,27 +693,6 @@ impl WinitApp {
                 );
                 return;
             }
-        }
-
-        // Esc dismisses an open drag-handle context menu before outer focus return.
-        if is_escape_key(&raw.key, &raw.key_code)
-            && !(raw.modifiers.ctrl || raw.modifiers.alt || raw.modifiers.meta)
-            && (self.state.context_menu_open
-                || self
-                    .state
-                    .pipeline
-                    .hit_test_snapshot
-                    .load()
-                    .context_menu
-                    .is_some())
-        {
-            self.state.context_menu_open = true;
-            self.cancel_context_menu();
-            self.tick_context_menu_auto_dismiss();
-            self.state
-                .consumed_command_keydowns
-                .insert(keyboard_key_identity(&raw.key_code, &raw.key));
-            return;
         }
 
         match self.route_notification_key(raw, active_tab) {

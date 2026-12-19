@@ -54,15 +54,26 @@ pub(super) struct ReplyStyle {
     pub(super) scroll_thumb_opacity: f32,
 }
 
+impl ReplyStyle {
+    pub(super) fn counter_reserve(&self, draft: &NotificationReplyView) -> f32 {
+        if draft.at_capacity || draft.text.len() >= NOTIFICATION_REPLY_COUNTER_THRESHOLD {
+            self.counter.line_height.max(1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 pub(super) fn reply_style(
     zone_name: &str,
     tokens: &HashMap<String, String>,
     policy: &RenderingPolicy,
+    urgency: u32,
 ) -> ReplyStyle {
     let card = NotificationStyle::for_zone(zone_name, tokens, policy);
     let chrome = resolve_composer_overlay_tokens(tokens);
     let bg = tze_hud_scene::Rgba::new(chrome.bg_r, chrome.bg_g, chrome.bg_b, 1.0);
-    let tone = card.tone(1);
+    let tone = card.tone(urgency);
     let inset = card.hairline;
     let placeholder_rgba = best_contrast(
         bg,
@@ -133,6 +144,7 @@ pub(super) fn displayed_reply(
 
 pub(super) struct ReplyLayoutGeometry {
     pub(super) clip: Rect,
+    pub(super) counter_rect: Option<Rect>,
     pub(super) total_rows: usize,
     pub(super) visible_rows: usize,
     pub(super) first_visible_row: usize,
@@ -146,21 +158,25 @@ pub(super) struct ReplyLayoutGeometry {
 pub(super) fn resolve_reply_geometry(
     cache: &mut NotificationLayoutCache,
     scene: &SceneGraph,
-    zone_name: &str,
+    (zone_name, urgency): (&str, u32),
     tokens: &HashMap<String, String>,
     policy: &RenderingPolicy,
     field: Rect,
     draft: &NotificationReplyView,
 ) -> (ReplyStyle, ReplyLayoutGeometry) {
-    let style = reply_style(zone_name, tokens, policy);
+    let style = reply_style(zone_name, tokens, policy, urgency);
     let inset = style.chrome.content_inset_px;
     let line_height = style.text.line_height.max(1.0);
+    let inner_h = (field.height - inset * 2.0).max(1.0);
+    let counter_band = style.counter_reserve(draft).min((inner_h - 1.0).max(0.0));
     let clip = Rect::new(
         field.x + inset,
         field.y + inset,
         (field.width - inset * 2.0).max(1.0),
-        (field.height - inset * 2.0).max(1.0),
+        (inner_h - counter_band).max(1.0),
     );
+    let counter_rect = (counter_band > 0.0)
+        .then(|| Rect::new(clip.x, clip.y + clip.height, clip.width, counter_band));
     let visible_rows = ((clip.height / line_height) + 0.01).floor().max(1.0) as usize;
     let (text, cursor_byte, selection_anchor, preedit_range) =
         displayed_reply(draft, scene.overlay.notification_reply_preedit.as_ref());
@@ -247,6 +263,7 @@ pub(super) fn resolve_reply_geometry(
     );
     let geom = ReplyLayoutGeometry {
         clip,
+        counter_rect,
         total_rows,
         visible_rows,
         first_visible_row: first_row,
@@ -273,7 +290,7 @@ pub(super) fn layout_snapshot(
         .clone();
     raw_layout.input_box = Some(tze_hud_input::ComposerInputBoxGeometry {
         box_top: 0.0,
-        box_height: field.height,
+        box_height: geom.clip.height + 2.0 * style.chrome.content_inset_px,
         row0_top: style.chrome.content_inset_px - geom.first_visible_row as f32 * line_height,
         line_height,
         first_visible_row: geom.first_visible_row,
@@ -292,7 +309,7 @@ pub(super) fn layout_snapshot(
 impl ReplyLayoutGeometry {
     #[allow(clippy::too_many_arguments)]
     fn clipped_item(
-        &self,
+        clip: Rect,
         text: Arc<str>,
         y: f32,
         height: f32,
@@ -306,14 +323,14 @@ impl ReplyLayoutGeometry {
     ) -> TextItem {
         TextItem {
             text,
-            pixel_x: self.clip.x,
+            pixel_x: clip.x,
             pixel_y: y,
-            bounds_width: self.clip.width,
+            bounds_width: clip.width,
             bounds_height: height,
-            clip_pixel_x: self.clip.x,
-            clip_pixel_y: self.clip.y,
-            clip_bounds_width: self.clip.width,
-            clip_bounds_height: self.clip.height,
+            clip_pixel_x: clip.x,
+            clip_pixel_y: clip.y,
+            clip_bounds_width: clip.width,
+            clip_bounds_height: clip.height,
             font_size_px: role.size,
             font_family,
             font_weight: role.weight,
@@ -340,7 +357,8 @@ impl ReplyLayoutGeometry {
         let mut out = Vec::with_capacity(2);
         let line_height = style.text.line_height.max(1.0);
         if draft.text.is_empty() && !has_preedit {
-            out.push(self.clipped_item(
+            out.push(Self::clipped_item(
+                self.clip,
                 Arc::from(NOTIFICATION_REPLY_PLACEHOLDER),
                 self.clip.y,
                 line_height.min(self.clip.height),
@@ -368,7 +386,8 @@ impl ReplyLayoutGeometry {
             }]),
             None => Box::new([]),
         };
-        out.push(self.clipped_item(
+        out.push(Self::clipped_item(
+            self.clip,
             Arc::from(self.text.as_str()),
             self.clip.y - self.first_visible_row as f32 * line_height,
             (self.total_rows as f32 * line_height).max(self.clip.height),
@@ -380,21 +399,21 @@ impl ReplyLayoutGeometry {
             opacity,
             styled_runs,
         ));
-        if draft.at_capacity || draft.text.len() >= NOTIFICATION_REPLY_COUNTER_THRESHOLD {
-            let counter_h = style.counter.line_height.max(1.0).min(self.clip.height);
+        if let Some(band) = self.counter_rect {
             let color = if draft.at_capacity {
                 style.at_capacity_color
             } else {
                 style.placeholder_color
             };
-            out.push(self.clipped_item(
+            out.push(Self::clipped_item(
+                band,
                 Arc::from(format!(
                     "{}/{}",
                     draft.text.len(),
                     tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES
                 )),
-                self.clip.y + (self.clip.height - counter_h).max(0.0),
-                counter_h,
+                band.y,
+                band.height,
                 style.counter,
                 FontFamily::SystemMonospace,
                 apply_opacity_to_color(color, opacity),

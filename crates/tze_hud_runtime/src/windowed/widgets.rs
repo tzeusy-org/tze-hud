@@ -811,6 +811,12 @@ impl WinitApp {
             {
                 let id = tze_hud_compositor::CONTEXT_MENU_RESET_INTERACTION_ID;
                 let now_ns = nanoseconds_since_start();
+                let prev = scene
+                    .overlay
+                    .chrome_states
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default();
                 let (expired, hovered, pressed) = scene
                     .overlay
                     .drag_handle_context_menu
@@ -821,7 +827,7 @@ impl WinitApp {
                                 r.contains_point(self.state.cursor_x, self.state.cursor_y)
                             });
                         let pressed = self.state.context_menu_press.is_some_and(|p| p.armed);
-                        if hovered || pressed {
+                        if hovered || pressed || prev.hovered || prev.pressed {
                             self.state.context_menu_last_hovered_ns = now_ns;
                         }
                         let anchor = m.shown_at_ns.max(self.state.context_menu_last_hovered_ns);
@@ -842,12 +848,6 @@ impl WinitApp {
                         pressed,
                         focused: false,
                     };
-                    let prev = scene
-                        .overlay
-                        .chrome_states
-                        .get(id)
-                        .copied()
-                        .unwrap_or_default();
                     if next != prev {
                         if next == Default::default() {
                             scene.overlay.chrome_states.remove(id);
