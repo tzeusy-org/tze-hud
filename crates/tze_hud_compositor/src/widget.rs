@@ -4433,7 +4433,6 @@ mod text_fit_tests {
 
     #[test]
     fn card_bundles_reveal_full_label_only_when_clipped() {
-        let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
         let s = |v: &str| WidgetParameterValue::String(v.into());
         let strip_tags = |raw: &str| {
             let mut text = String::new();
@@ -4448,76 +4447,117 @@ mod text_fit_tests {
             }
             text
         };
-        for name in ["countdown", "elapsed", "kpi", "stepper"] {
-            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../assets/widget_bundles")
-                .join(name);
-            let tze_hud_widget::loader::BundleScanResult::Ok(b) =
-                tze_hud_widget::loader::load_bundle_dir_with_tokens(&dir, &tokens)
-            else {
-                panic!("{name} bundle must load");
-            };
-            let layer = b.definition.layers[0].clone();
-            let svg = String::from_utf8(b.svg_contents[&layer.svg_file].clone()).unwrap();
-            assert!(
-                svg.contains("viewBox=\"0 0 360 76\""),
-                "{name}: card-only canvas"
-            );
-            let hover = b.definition.hover_behavior.as_ref().unwrap();
-            assert_eq!(
-                hover.trigger_rect.height_pct, 1.0,
-                "{name}: whole card hovers"
-            );
-            let prepare = |label: &str| {
-                let params: HashMap<_, _> = [
-                    ("label".to_string(), s(label)),
-                    (
-                        "tooltip_visible".to_string(),
-                        WidgetParameterValue::F32(1.0),
-                    ),
-                ]
-                .into();
-                let bound = bound_widget_svg(&svg, &layer.bindings, &HashMap::new(), &params);
-                ellipsize_clipped_svg_text(&bound, &layer.bindings, &HashMap::new(), &params)
-            };
-            let reveal_hidden = |prep: &str| {
-                let pos = prep.find("id=\"label-reveal\"").unwrap();
-                let end = pos + prep[pos..].find('>').unwrap();
-                prep[pos..end].contains("display=\"none\"")
-            };
-            let tooltip_text = |prep: &str| {
-                let pos = prep.find("id=\"tooltip-label\"").unwrap();
-                let open = prep[pos..].find('>').unwrap() + pos + 1;
-                let close = prep[open..].find("</text>").unwrap() + open;
-                strip_tags(&prep[open..close])
-            };
+        // Default body type, then a larger owner body size: the two reveal
+        // lines follow `type.body.m.line_height` and stay inside the card,
+        // whose value row the reveal box covers while it is shown.
+        for overrides in [
+            HashMap::new(),
+            HashMap::from([
+                ("type.body.m.size".to_string(), "20".to_string()),
+                ("type.body.m.line_height".to_string(), "30".to_string()),
+            ]),
+        ] {
+            let tokens = tze_hud_config::themes::resolve_config_tokens(&overrides);
+            let line_height: f32 = tokens["type.body.m.line_height"].parse().unwrap();
+            for name in ["countdown", "elapsed", "kpi", "stepper"] {
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../assets/widget_bundles")
+                    .join(name);
+                let tze_hud_widget::loader::BundleScanResult::Ok(b) =
+                    tze_hud_widget::loader::load_bundle_dir_with_tokens(&dir, &tokens)
+                else {
+                    panic!("{name} bundle must load");
+                };
+                let layer = b.definition.layers[0].clone();
+                let svg = String::from_utf8(b.svg_contents[&layer.svg_file].clone()).unwrap();
+                assert!(
+                    svg.contains("viewBox=\"0 0 360 76\""),
+                    "{name}: card-only canvas"
+                );
+                let hover = b.definition.hover_behavior.as_ref().unwrap();
+                assert_eq!(
+                    hover.trigger_rect.height_pct, 1.0,
+                    "{name}: whole card hovers"
+                );
+                let prepare = |label: &str| {
+                    let params: HashMap<_, _> = [
+                        ("label".to_string(), s(label)),
+                        (
+                            "tooltip_visible".to_string(),
+                            WidgetParameterValue::F32(1.0),
+                        ),
+                        // kpi draws its readout from `value`.
+                        ("value".to_string(), s("98.6%")),
+                    ]
+                    .into();
+                    let bound = bound_widget_svg(&svg, &layer.bindings, &HashMap::new(), &params);
+                    ellipsize_clipped_svg_text(&bound, &layer.bindings, &HashMap::new(), &params)
+                };
+                let reveal_hidden = |prep: &str| {
+                    let pos = prep.find("id=\"label-reveal\"").unwrap();
+                    let end = pos + prep[pos..].find('>').unwrap();
+                    prep[pos..end].contains("display=\"none\"")
+                };
+                let tooltip_text = |prep: &str| {
+                    let pos = prep.find("id=\"tooltip-label\"").unwrap();
+                    let open = prep[pos..].find('>').unwrap() + pos + 1;
+                    let close = prep[open..].find("</text>").unwrap() + open;
+                    strip_tags(&prep[open..close])
+                };
 
-            let long = "WWWWWWWWWWWWWWWWWWWWWWWW";
-            assert_eq!(long.len(), 24, "the label limit");
-            let prep = prepare(long);
-            assert!(
-                svg_text_extract(&prep, "label").ends_with(crate::overflow::ELLIPSIS),
-                "{name}: the visible label clips"
-            );
-            assert!(!reveal_hidden(&prep), "{name}: clipped label is revealed");
-            assert_eq!(
-                tooltip_text(&prep).replace(' ', ""),
-                long,
-                "{name}: reveal shows the whole label"
-            );
-            let tree = resvg::usvg::Tree::from_str(&prep, &widget_usvg_options()).unwrap();
-            let ext = svg_text_clip_and_extents(&tree, "tooltip-label").unwrap();
-            assert!(
-                ext.right <= 360.0 - 16.0 + 0.5,
-                "{name}: reveal stays in the card"
-            );
+                let long = "WWWWWWWWWWWWWWWWWWWWWWWW";
+                assert_eq!(long.len(), 24, "the label limit");
+                let prep = prepare(long);
+                assert!(
+                    svg_text_extract(&prep, "label").ends_with(crate::overflow::ELLIPSIS),
+                    "{name}: the visible label clips"
+                );
+                assert!(!reveal_hidden(&prep), "{name}: clipped label is revealed");
+                assert_eq!(
+                    tooltip_text(&prep).replace(' ', ""),
+                    long,
+                    "{name}: reveal shows the whole label"
+                );
+                let tree = resvg::usvg::Tree::from_str(&prep, &widget_usvg_options()).unwrap();
+                let ext = svg_text_clip_and_extents(&tree, "tooltip-label").unwrap();
+                assert!(
+                    ext.right <= 360.0 - 16.0 + 0.5,
+                    "{name}: reveal stays in the card"
+                );
+                let bbox = |id: &str| {
+                    tree.node_by_id(id)
+                        .unwrap_or_else(|| panic!("{name}: no {id}"))
+                        .abs_bounding_box()
+                };
+                let lines = bbox("tooltip-label");
+                if !overrides.is_empty() {
+                    assert!(
+                        lines.height() > line_height,
+                        "{name}: the larger label wraps to two lines"
+                    );
+                }
+                assert!(
+                    lines.bottom() <= 75.5,
+                    "{name}: two lines fit the card: {lines:?}"
+                );
+                let reveal = bbox("label-reveal-box");
+                let value = bbox(if name == "stepper" {
+                    "step-readout"
+                } else {
+                    "value"
+                });
+                assert!(
+                    reveal.top() <= value.top() && value.bottom() <= reveal.bottom(),
+                    "{name}: the reveal box covers the value row: {reveal:?} {value:?}"
+                );
 
-            let short = prepare("Build");
-            assert_eq!(svg_text_extract(&short, "label"), "Build");
-            assert!(
-                reveal_hidden(&short),
-                "{name}: a fitting label is not repeated"
-            );
+                let short = prepare("Build");
+                assert_eq!(svg_text_extract(&short, "label"), "Build");
+                assert!(
+                    reveal_hidden(&short),
+                    "{name}: a fitting label is not repeated"
+                );
+            }
         }
     }
 
@@ -4568,8 +4608,17 @@ mod text_fit_tests {
         // Same colour on the dot's rim: colour alone cannot tell them apart.
         let rim = (cx, cy - r + 1.0);
         assert_eq!(pixel(&away, rim.0, rim.1), pixel(&busy, rim.0, rim.1));
-        // The centre differs: away is a solid dot, busy carries the bar.
+        // The centre differs: away is a solid dot; busy's bar is cut out of
+        // the dot, so the translucent pill shows through exactly.
         assert_ne!(pixel(&away, cx, cy), pixel(&busy, cx, cy), "busy bar");
+        let pill = pixel(&busy, cx + r + 3.0, cy);
+        assert_eq!(pixel(&busy, cx, cy), pill, "bar matches the pill");
+        // The bar's size follows the marker radius (0.6r either side).
+        assert_eq!(pixel(&busy, cx + 0.5 * r, cy), pill);
+        assert_eq!(
+            pixel(&busy, cx, cy + 0.5 * r),
+            pixel(&away, cx, cy + 0.5 * r)
+        );
     }
 
     #[test]

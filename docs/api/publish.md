@@ -308,11 +308,14 @@ with `gone:"cleared"`.
   are available for owner configuration. A fractional count is rejected; a step above total
   fills every dot; the current dot uses primary/caution/success for active/blocked/done.
   These four draw a 360×76 dp card with no tooltip canvas. Hovering the card
-  for 180 ms reveals the full label over the card's label row (up to two
-  `type.body.m` lines) only when the visible label is clipped; a fitting label
-  is never repeated. Saved geometry from the older 360×124 canvas is read as
-  the card it drew (same top-left and width); the config file is not
-  rewritten, and the next move or resize saves the card rect.
+  for 180 ms reveals the full label over the whole card (up to two
+  `type.body.m` lines at `type.body.m.line_height`, covering the value row
+  while shown) only when the visible label is clipped; a fitting label is
+  never repeated. Saved geometry whose displayed aspect is nearer the
+  older 360×124 canvas than the card is read as the card that canvas drew:
+  the old canvas is fitted into the box as before and its top 76/124 kept, so
+  the card stays put on any display. The config file is not rewritten, and
+  the next move or resize saves the card rect.
 
   `deadline` appears in discovery as `deadline<=24h`. Send integer relative
   milliseconds 0..86400000 (`ends_in_ms` in the countdown bundle); gRPC uses

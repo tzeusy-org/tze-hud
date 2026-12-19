@@ -84,21 +84,32 @@ pub fn resolve_widget_drawn_rect(
 const LEGACY_TOOLTIP_CANVAS_ASPECT: f32 = 360.0 / 124.0;
 const LEGACY_TOOLTIP_CANVAS_TYPES: [&str; 4] = ["countdown", "elapsed", "kpi", "stepper"];
 
-/// Read saved geometry from the old tooltip canvas as the card it drew: keep
-/// the top-left and width, take the card's height. Only the drawn rect
-/// changes; the saved geometry is never rewritten, and the next drag or
+/// Read saved geometry from the old tooltip canvas as the card it drew: fit
+/// the old canvas into the box as before and keep its top card band. A box
+/// counts as old-canvas geometry when its displayed aspect is nearer (in log
+/// space) the old canvas than the current card, so geometry saved as display
+/// fractions on one panel still reads correctly on another. Only the drawn
+/// rect changes; the saved geometry is never rewritten, and the next drag or
 /// resize saves the card rect itself.
 fn legacy_card_rect(widget_type: &str, rect: Rect, natural: Option<f32>) -> Option<Rect> {
     let natural = natural.filter(|a| a.is_finite() && *a > 0.0)?;
     let legacy = LEGACY_TOOLTIP_CANVAS_ASPECT;
-    let matches = |a: f32, b: f32| (a - b).abs() <= 1e-3 * b;
+    let aspect = rect.width / rect.height;
     if !LEGACY_TOOLTIP_CANVAS_TYPES.contains(&widget_type)
-        || matches(natural, legacy)
-        || !matches(rect.width / rect.height, legacy)
+        || (natural - legacy).abs() <= ASPECT_MATCH_TOLERANCE * legacy
+        || !aspect.is_finite()
+        || aspect <= 0.0
+        || (aspect / legacy).ln().abs() >= (aspect / natural).ln().abs()
     {
         return None;
     }
-    Some(Rect::new(rect.x, rect.y, rect.width, rect.width / natural))
+    let canvas = fit_rect_to_aspect(rect, Some(legacy));
+    Some(Rect::new(
+        canvas.x,
+        canvas.y,
+        canvas.width,
+        canvas.width / natural,
+    ))
 }
 
 /// Physical pixel raster dimensions `(width, height)` for a standalone widget,
@@ -272,6 +283,21 @@ mod tests {
             );
             // The saved policy itself is untouched.
             assert_eq!(inst.geometry_override, Some(saved));
+        }
+        // The same fractions on a 1920x1200 panel draw a 270x103.3 box, 0.9x
+        // the old canvas aspect: the old canvas fitted there (270x93, centred)
+        // keeps its top 76/124 card, where the old bundle drew it.
+        for widget_type in ["countdown", "kpi"] {
+            let (reg, inst) = registry_with(widget_type, Some(card), saved);
+            let drawn = resolve_widget_drawn_rect(&reg, &inst, 1920.0, 1200.0).unwrap();
+            let (bw, bh): (f32, f32) = (540.0 / 3840.0 * 1920.0, 186.0 / 2160.0 * 1200.0);
+            assert!((bw / bh / (360.0 / 124.0) - 0.9).abs() < 1e-3);
+            let canvas_h = bw * 124.0 / 360.0;
+            let y = 216.0 / 2160.0 * 1200.0 + (bh - canvas_h) * 0.5;
+            assert!((drawn.x - 48.0).abs() < 1e-2, "{widget_type}: {drawn:?}");
+            assert!((drawn.y - y).abs() < 1e-2, "{widget_type}: {drawn:?}");
+            assert!((drawn.width - bw).abs() < 1e-2);
+            assert!((drawn.height - canvas_h * 76.0 / 124.0).abs() < 1e-2);
         }
         // Geometry saved at the new card aspect, other types, and a bundle that
         // still ships the old canvas keep the ordinary fit.

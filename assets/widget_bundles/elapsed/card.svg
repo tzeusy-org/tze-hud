@@ -8,6 +8,6 @@
 <g clip-path="url(#value-clip)"><text id="value" x="16" y="58" font-family="{{token.type.readout.family}}, monospace" font-size="{{token.type.readout.size}}" font-weight="{{token.type.readout.weight}}" fill="{{token.color.on_surface}}">0:00</text></g>
 <path id="warning" d="M 0 -6 L 6 5 L -6 5 Z" transform="translate(332 52)" fill="{{token.color.caution}}" opacity="0"/>
 <path id="error" d="M 0 -6 L 6 0 L 0 6 L -6 0 Z" transform="translate(332 52)" fill="{{token.color.error}}" opacity="0"/>
-<g id="tooltip" opacity="0"><g id="label-reveal" data-show-when-clipped="label"><rect x="0.5" y="0.5" width="359" height="43" rx="{{token.shape.m}}" fill="{{token.color.surface.container.highest}}" stroke="{{token.color.outline.variant}}" stroke-width="{{token.stroke.border.width}}"/>
-<text id="tooltip-label" x="16" y="20" data-wrap-width="328" data-wrap-lines="2" data-wrap-line-height="16" font-family="{{token.type.body.m.family}}, sans-serif" font-size="{{token.type.body.m.size}}" font-weight="{{token.type.body.m.weight}}" fill="{{token.color.on_surface}}"></text></g>
+<g id="tooltip" opacity="0"><g id="label-reveal" data-show-when-clipped="label"><rect id="label-reveal-box" x="0.5" y="0.5" width="359" height="75" rx="{{token.shape.m}}" fill="{{token.color.surface.container.highest}}" stroke="{{token.color.outline.variant}}" stroke-width="{{token.stroke.border.width}}"/>
+<text id="tooltip-label" x="16" y="{{token.type.body.m.line_height}}" data-wrap-width="328" data-wrap-lines="2" data-wrap-line-height="{{token.type.body.m.line_height}}" font-family="{{token.type.body.m.family}}, sans-serif" font-size="{{token.type.body.m.size}}" font-weight="{{token.type.body.m.weight}}" fill="{{token.color.on_surface}}"></text></g>
 </g></svg>
