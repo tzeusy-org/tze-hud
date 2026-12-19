@@ -14,6 +14,7 @@ import threading
 import pytest
 
 from test_hud_ask import ask_process, payload as ask_payload
+from test_permission_hook import PERM_HOOK, slice1_payload
 from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     AdapterProcess,
     FakeHud,
@@ -34,6 +35,7 @@ from test_hud_pair import (  # noqa: F401 - re-export hud fixture
 
 NUDGE_HOOK = SCRIPTS.parents[1] / "hud-projection" / "scripts" / "hud_nudge.py"
 nudge_process = partial(hook_process, hook=NUDGE_HOOK)
+permission_process = partial(hook_process, hook=PERM_HOOK)
 NEW_PROMPT = "1e56a5da-9641-445e-aa77-675fcbff3796"
 DEFAULTS = (
     ("Keep going", "Continue with the next step of your plan."),
@@ -254,8 +256,9 @@ def test_idle_admission_and_cancellation_are_scoped(adapter, mode):
 @pytest.mark.parametrize("mode", ["timeout", "unreadable"])
 @pytest.mark.parametrize(("start", "make_payload", "kind"), [
     (ask_process, partial(ask_payload, False), "question"),
+    (permission_process, partial(slice1_payload, "Bash", {"command": "git status"}), "permission"),
     (nudge_process, idle_payload, "nudge"),
-], ids=["question", "nudge"])
+], ids=["question", "permission", "nudge"])
 def test_unconfirmed_hook_publication_clears_its_key(adapter, monkeypatch, start, make_payload, kind, mode):
     if kind == "nudge":
         settle(adapter)
@@ -280,6 +283,8 @@ def test_unconfirmed_hook_publication_clears_its_key(adapter, monkeypatch, start
             assert clear["body"]["params"]["arguments"] == {
                 "surface": "zone:notification-area", "key": kind,
             }
+            with FakeHud.condition:
+                assert FakeHud.condition.wait_for(lambda: kind not in FakeHud.card_slots.get(scope, {}), 3)
         finally:
             release.set()
 

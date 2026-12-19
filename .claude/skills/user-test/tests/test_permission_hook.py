@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -503,27 +504,142 @@ def test_e2e_wall_clock_ceiling_clears_card_before_hook_timeout(hud):
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
-            # Run permission_hook with a short 250ms client deadline while HUD holds card for 60s.
+            # Keep the full 1s admission_deadline = min(start + 1, deadline) while
+            # capping post-admission wall time at 1.25s against the HUD's 60s TTL.
             code = (
-                "import io, json, sys; "
-                "sys.path.insert(0, sys.argv[1]); "
-                "import permission_hook, portal_hook; "
-                "orig = portal_hook.request_card; "
-                "portal_hook.request_card = lambda *a, **kw: orig(*a, **{**kw, 'timeout_ms': 250}); "
-                "sys.stdin = io.TextIOWrapper(io.BytesIO(sys.argv[2].encode())); "
-                "raise SystemExit(permission_hook.main([]))"
+                "import io, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import permission_hook, portal_hook\n"
+                "orig = portal_hook.request_card\n"
+                "seen = []\n"
+                "def wrapped(*a, **kw):\n"
+                "    res = orig(*a, **{**kw, 'timeout_ms': 1250})\n"
+                "    seen.append(res)\n"
+                "    return res\n"
+                "portal_hook.request_card = wrapped\n"
+                "sys.stdin = io.TextIOWrapper(io.BytesIO(sys.argv[2].encode()))\n"
+                "rc = permission_hook.main([])\n"
+                "assert seen == [{'end': 'expired'}], seen\n"
+                "raise SystemExit(rc)\n"
             )
             payload = json.dumps(slice1_payload("Bash", {"command": "git status"}))
             started = time.monotonic()
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 [sys.executable, "-c", code, str(HOOK_SCRIPTS), payload],
-                capture_output=True,
-                timeout=3,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 env=adapter.env,
             )
-            assert time.monotonic() - started < 2.0
-            assert_fallback(result)
+            try:
+                sibling, card = wait_card("permission")
+                out, err = proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            assert time.monotonic() - started < 4.0
+            assert (proc.returncode, out, err) == (0, b"", b"")
             clear = wait_call(lambda e: e["body"].get("params", {}).get("name") == "hud_clear")
+            assert clear["session"] == sibling
             assert clear["body"]["params"]["arguments"] == {
                 "surface": "zone:notification-area", "key": "permission",
             }
+            with FakeHud.condition:
+                assert FakeHud.condition.wait_for(
+                    lambda: "permission" not in FakeHud.card_slots.get(sibling, {}), 3
+                )
+            # A late click on the cleared card cannot approve a subsequent request.
+            deliver_card_action(sibling, "permission", "late-allow", card["content"]["actions"][0]["callback_id"])
+            follow_up = spawn_hook(slice1_payload("Bash", {"command": "echo next"}), env=adapter.env)
+            try:
+                _, next_card = wait_card("permission")
+                wait_call(lambda e: "late-allow" in e["body"].get("params", {}).get("arguments", {}).get("ack", []))
+                assert follow_up.poll() is None
+                deliver_card_action(sibling, "permission", "next-deny", next_card["content"]["actions"][1]["callback_id"])
+                out2, err2 = follow_up.communicate(timeout=3)
+            finally:
+                if follow_up.poll() is None:
+                    follow_up.kill()
+                    follow_up.wait(timeout=2)
+            assert (follow_up.returncode, err2) == (0, b"")
+            assert json.loads(out2)["hookSpecificOutput"]["decision"] == {
+                "behavior": "deny", "message": "Denied from HUD",
+            }
+
+
+@pytest.mark.parametrize("mode", ["pre-publish-timeout", "in-flight-disconnect", "in-flight-refused-keeps-incumbent"])
+def test_e2e_permission_admission_timeout_and_in_flight_disconnect(hud, mode):
+    # REQ-perm-prompt-003, REQ-perm-prompt-007
+    host, home = hud
+    assert pair(host, home).returncode == 0
+    with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
+        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+            adapter.ready()
+            if mode == "pre-publish-timeout":
+                FakeHud.modes["tze-hud-card"] = "hold"
+                proc = spawn_hook(slice1_payload("Bash", {"command": "git status"}), env=adapter.env)
+                try:
+                    wait_call(lambda e: e["body"].get("id") == "tze-hud-card")
+                    out, err = proc.communicate(timeout=3)
+                    assert (proc.returncode, out, err) == (0, b"", b"")
+                    assert not card_calls("hud_publish")
+                    assert not card_calls("hud_clear")
+                    assert not FakeHud.card_slots
+                finally:
+                    FakeHud.release.set()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                return
+            if mode == "in-flight-disconnect":
+                reached, release = threading.Event(), threading.Event()
+                FakeHud.card_publish_gate = (reached, release)
+                proc = spawn_hook(slice1_payload("Bash", {"command": "git status"}), env=adapter.env)
+                try:
+                    sibling, _ = wait_card("permission")
+                    assert reached.wait(timeout=3)
+                    proc.send_signal(signal.SIGTERM)
+                    out, err = proc.communicate(timeout=3)
+                    assert (proc.returncode, out, err) == (0, b"", b"")
+                finally:
+                    release.set()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                clear = wait_call(lambda e: e["body"].get("params", {}).get("name") == "hud_clear")
+                assert clear["session"] == sibling
+                assert clear["body"]["params"]["arguments"] == {
+                    "surface": "zone:notification-area", "key": "permission",
+                }
+                with FakeHud.condition:
+                    assert FakeHud.condition.wait_for(
+                        lambda: "permission" not in FakeHud.card_slots.get(sibling, {}), 3
+                    )
+                return
+            incumbent = spawn_hook(slice1_payload("Bash", {"command": "echo first"}), env=adapter.env)
+            try:
+                sibling, first_card = wait_card("permission")
+                first_allow = first_card["content"]["actions"][0]["callback_id"]
+                reached, release = threading.Event(), threading.Event()
+                FakeHud.card_publish_gate = (reached, release)
+                FakeHud.card_refusal = True
+                second = spawn_hook(slice1_payload("Bash", {"command": "echo second"}), env=adapter.env)
+                try:
+                    assert reached.wait(timeout=3)
+                    second.send_signal(signal.SIGTERM)
+                    out2, err2 = second.communicate(timeout=3)
+                    assert (second.returncode, out2, err2) == (0, b"", b"")
+                finally:
+                    release.set()
+                    if second.poll() is None:
+                        second.kill()
+                        second.wait(timeout=2)
+                deliver_card_action(sibling, "permission", "incumbent-allow", first_allow)
+                out1, err1 = incumbent.communicate(timeout=3)
+                assert (incumbent.returncode, err1) == (0, b"")
+                assert json.loads(out1)["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+                assert not card_calls("hud_clear")
+            finally:
+                if incumbent.poll() is None:
+                    incumbent.kill()
+                    incumbent.wait(timeout=2)

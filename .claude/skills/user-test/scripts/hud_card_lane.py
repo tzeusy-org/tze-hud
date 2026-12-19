@@ -13,7 +13,7 @@ PARENT_META_KEY = "tze.hud/parent"
 CARD_CALL_ID = "tze-hud-card"
 CARD_ADMISSION_SECONDS = 1.0
 CARD_INPUT_GRACE = 0.75
-CLEAR_ON_UNCONFIRMED = {"question", "nudge"}
+CLEAR_ON_UNCONFIRMED = {"question", "permission", "nudge"}
 
 
 @dataclass(frozen=True)
