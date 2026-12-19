@@ -8,6 +8,38 @@ struct TileHitTestCoordinates {
     scroll_y: f32,
 }
 
+enum SmallVisited {
+    Inline([SceneId; 12], usize),
+    Overflow(HashSet<SceneId>),
+}
+
+impl SmallVisited {
+    fn new() -> Self {
+        Self::Inline([SceneId::null(); 12], 0)
+    }
+
+    fn insert(&mut self, id: SceneId) -> bool {
+        match self {
+            Self::Overflow(set) => set.insert(id),
+            Self::Inline(buf, len) => {
+                if buf[..*len].contains(&id) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = id;
+                    *len += 1;
+                    true
+                } else {
+                    let mut set: HashSet<SceneId> = buf.iter().copied().collect();
+                    let inserted = set.insert(id);
+                    *self = Self::Overflow(set);
+                    inserted
+                }
+            }
+        }
+    }
+}
+
 impl SceneGraph {
     // ─── Queries ─────────────────────────────────────────────────────────
 
@@ -609,8 +641,13 @@ impl SceneGraph {
     }
 
     pub(super) fn hit_test_node(&self, node_id: SceneId, x: f32, y: f32) -> Option<SceneId> {
-        let mut visited = HashSet::new();
-        self.hit_test_node_inner(node_id, x, y, &mut visited)
+        let coords = TileHitTestCoordinates {
+            local_x: x,
+            local_y: y,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        };
+        self.hit_test_tree(node_id, None, coords, &mut SmallVisited::new())
     }
 
     /// Hit-test a tile subtree using the per-node scroll classification shared
@@ -623,82 +660,46 @@ impl SceneGraph {
         tile_id: SceneId,
         coordinates: TileHitTestCoordinates,
     ) -> Option<SceneId> {
-        let mut visited = HashSet::new();
-        self.hit_test_tile_node_inner(root_id, tile_id, coordinates, &mut visited)
+        let portal_tile = self.portal_surface(tile_id).map(|_| tile_id);
+        self.hit_test_tree(root_id, portal_tile, coordinates, &mut SmallVisited::new())
     }
 
-    fn hit_test_tile_node_inner(
+    fn hit_test_tree(
         &self,
         node_id: SceneId,
-        tile_id: SceneId,
+        portal_tile: Option<SceneId>,
         coordinates: TileHitTestCoordinates,
-        visited: &mut HashSet<SceneId>,
+        visited: &mut SmallVisited,
     ) -> Option<SceneId> {
         if !visited.insert(node_id) {
-            // Cycle detected — skip this node to avoid infinite recursion.
             #[cfg(debug_assertions)]
             eprintln!(
-                "[tze_hud_scene] cycle detected in node graph at {node_id:?} during hit_test_tile_node"
+                "[tze_hud_scene] cycle detected in node graph at {node_id:?} during hit_test"
             );
             return None;
         }
         let node = self.nodes.get(&node_id)?;
-
-        // Check children in reverse order (last child = front-most) — depth first.
         for child_id in node.children.iter().rev() {
-            if let Some(hit) =
-                self.hit_test_tile_node_inner(*child_id, tile_id, coordinates, visited)
-            {
+            if let Some(hit) = self.hit_test_tree(*child_id, portal_tile, coordinates, visited) {
                 return Some(hit);
             }
         }
-
-        // Check this node — only HitRegionNode with accepts_pointer qualifies.
         match &node.data {
             NodeData::HitRegion(hr) if hr.accepts_pointer => {
-                let (scroll_x, scroll_y) = self.node_document_scroll_offset(
-                    tile_id,
-                    node_id,
-                    (coordinates.scroll_x, coordinates.scroll_y),
-                );
-                let (node_x, node_y) = (
-                    coordinates.local_x + scroll_x,
-                    coordinates.local_y + scroll_y,
-                );
-                hr.bounds.contains_point(node_x, node_y).then_some(node_id)
-            }
-            _ => None,
-        }
-    }
-
-    fn hit_test_node_inner(
-        &self,
-        node_id: SceneId,
-        x: f32,
-        y: f32,
-        visited: &mut HashSet<SceneId>,
-    ) -> Option<SceneId> {
-        if !visited.insert(node_id) {
-            // Cycle detected — skip this node to avoid infinite recursion.
-            #[cfg(debug_assertions)]
-            eprintln!(
-                "[tze_hud_scene] cycle detected in node graph at {node_id:?} during hit_test_node"
-            );
-            return None;
-        }
-        let node = self.nodes.get(&node_id)?;
-
-        // Check children in reverse order (last child = front-most) — depth first.
-        for child_id in node.children.iter().rev() {
-            if let Some(hit) = self.hit_test_node_inner(*child_id, x, y, visited) {
-                return Some(hit);
-            }
-        }
-
-        // Check this node — only HitRegionNode with accepts_pointer qualifies.
-        match &node.data {
-            NodeData::HitRegion(hr) if hr.accepts_pointer && hr.bounds.contains_point(x, y) => {
-                Some(node_id)
+                let (scroll_x, scroll_y) = match portal_tile {
+                    Some(tid) => self.node_document_scroll_offset(
+                        tid,
+                        node_id,
+                        (coordinates.scroll_x, coordinates.scroll_y),
+                    ),
+                    None => (coordinates.scroll_x, coordinates.scroll_y),
+                };
+                hr.bounds
+                    .contains_point(
+                        coordinates.local_x + scroll_x,
+                        coordinates.local_y + scroll_y,
+                    )
+                    .then_some(node_id)
             }
             _ => None,
         }
@@ -709,7 +710,7 @@ impl SceneGraph {
     /// Uses a visited set to guard against cycles — if a cycle is detected, traversal
     /// returns early rather than recursing indefinitely.
     pub(crate) fn is_node_in_subtree(&self, root_id: SceneId, target_id: SceneId) -> bool {
-        let mut visited = HashSet::new();
+        let mut visited = SmallVisited::new();
         self.is_node_in_subtree_inner(root_id, target_id, &mut visited)
     }
 
@@ -717,7 +718,7 @@ impl SceneGraph {
         &self,
         node_id: SceneId,
         target_id: SceneId,
-        visited: &mut HashSet<SceneId>,
+        visited: &mut SmallVisited,
     ) -> bool {
         if !visited.insert(node_id) {
             // Cycle detected — stop traversal.

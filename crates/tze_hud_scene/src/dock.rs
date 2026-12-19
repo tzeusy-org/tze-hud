@@ -1,6 +1,7 @@
 //! Scene-owned dock instances and geometry for admission, presentation and pointer routing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1058,8 +1059,7 @@ enum DockRowAdmission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DockAdmission(DockRowAdmission);
 
-struct DockPublishPlan<'a> {
-    definition: &'a WidgetDefinition,
+struct DockPublishPlan {
     params: HashMap<String, WidgetParameterValue>,
     row: DockRowAdmission,
     auto_clear_ms: u64,
@@ -1153,24 +1153,12 @@ impl SceneGraph {
         let was_enabled = dock.roster_enabled();
         dock.roster_mode = mode;
         dock.roster_collapse_due_us = None;
-        match mode {
-            DockRosterMode::Off => {
-                dock.roster_expanded = false;
-                dock.pointer = None;
-                self.overlay.dock_hovered_row = None;
-            }
-            DockRosterMode::Expanded => {
-                dock.roster_expanded = true;
-                if !was_enabled {
-                    dock.pointer = None;
-                }
-            }
-            DockRosterMode::Collapsed => {
-                dock.roster_expanded = false;
-                if !was_enabled {
-                    dock.pointer = None;
-                }
-            }
+        dock.roster_expanded = mode == DockRosterMode::Expanded;
+        if mode == DockRosterMode::Off {
+            dock.pointer = None;
+            self.overlay.dock_hovered_row = None;
+        } else if !was_enabled {
+            dock.pointer = None;
         }
         self.sync_dock_roster();
         if mode == DockRosterMode::Collapsed {
@@ -1376,16 +1364,10 @@ impl SceneGraph {
         let Some(dock) = self.dock.as_ref() else {
             return false;
         };
-        if dock.roster_mode != DockRosterMode::Collapsed {
+        if dock.roster_mode != DockRosterMode::Collapsed || dock.roster_rows.is_empty() {
             let expanded = dock.roster_mode == DockRosterMode::Expanded;
             let dock = self.dock.as_mut().expect("checked");
             dock.roster_expanded = expanded;
-            dock.roster_collapse_due_us = None;
-            return false;
-        }
-        if dock.roster_rows.is_empty() {
-            let dock = self.dock.as_mut().expect("checked");
-            dock.roster_expanded = false;
             dock.roster_collapse_due_us = None;
             return false;
         }
@@ -1554,19 +1536,6 @@ impl SceneGraph {
         (row_rect, close_rect)
     }
 
-    fn widget_section_height_units(&self, dock: &DockState, projection: &DockProjection) -> f32 {
-        let max_pos = dock
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(index, row)| Self::dock_row_fits(projection, *index, row))
-            .map(|(_, row)| row.position)
-            .reduce(f32::max);
-        max_pos
-            .map_or(0.0, |pos| pos + 1.0)
-            .max(dock.roster_top_hold.unwrap_or(0.0))
-    }
-
     /// Build the current two-section roster view over live scopes, widget rows,
     /// waiting questions and portal unread counts. Returns `None` when roster is off.
     pub fn dock_roster_view(&self) -> Option<DockRosterView> {
@@ -1575,113 +1544,138 @@ impl SceneGraph {
             return None;
         }
         let projection = dock.projection.as_ref();
-        let make_row =
-            |ns: &str, section, waiting, caption_rect: Option<Rect>, row_rect, close_rect| {
-                let live = self.live_scopes.iter().find(|s| s.namespace == ns);
-                let reported = self.active_scope_presence(ns);
-                DockRosterRowView {
-                    agent: crate::scope::owner_agent(ns).to_owned(),
-                    session: self.dock_caption(ns).map(str::to_owned),
-                    section,
-                    waiting,
-                    mark: Self::resolve_row_mark(waiting, reported),
-                    reported,
-                    progress: live.and_then(|s| s.progress),
-                    unread: self.scope_unread_count(ns),
-                    drawn: caption_rect.is_some(),
-                    caption_rect,
-                    row_rect,
-                    close_rect,
-                    hue_index: live.filter(|_| dock.session_hue).and_then(|s| s.hue_index),
-                    last_call_ms: live.map(|s| Arc::clone(&s.last_call_ms)),
-                    namespace: ns.to_owned(),
+        let now_mono = self.now_monotonic_us();
+        let live_by_ns: HashMap<_, _> = self
+            .live_scopes
+            .iter()
+            .map(|s| (s.namespace.as_str(), s))
+            .collect();
+        let parent_of = |ns: &str| {
+            live_by_ns
+                .get(ns)
+                .and_then(|s| s.parent_namespace.as_deref())
+        };
+        let mut waiting_set: HashSet<&str> = HashSet::new();
+        if !self.zone_registry.active_publishes.is_empty() {
+            let (now_wall, reply_hold, away, choices) = (
+                self.now_wall_us(),
+                self.overlay.notification_reply_holding_expiry(),
+                self.owner_away(),
+                &self.overlay.notification_choices,
+            );
+            for r in self.zone_registry.active_publishes.values().flatten() {
+                if crate::graph::notification_wait::is_unanswered_question(
+                    r, choices, now_wall, reply_hold, away,
+                ) {
+                    let ns = r.publisher_namespace.as_str();
+                    waiting_set.insert(ns);
+                    waiting_set.extend(parent_of(ns));
                 }
-            };
+            }
+        }
+        let mut unread_by_ns: HashMap<&str, usize> = HashMap::new();
+        for (&tile_id, &count) in &self.overlay.tile_unread_counts {
+            if count > 0
+                && self.overlay.portal_surfaces.contains_key(&tile_id)
+                && let Some(owner) = self.portal_tile_owner(tile_id)
+            {
+                *unread_by_ns.entry(owner).or_insert(0) += count;
+                if let Some(p) = parent_of(owner).filter(|&p| p != owner) {
+                    *unread_by_ns.entry(p).or_insert(0) += count;
+                }
+            }
+        }
+        let active_presence = |ns: &str| {
+            live_by_ns
+                .get(ns)
+                .filter(|s| s.parent_namespace.is_none())
+                .and_then(|s| s.presence)
+                .filter(|p| !Self::presence_expired(*p, now_mono))
+        };
+        let make_row = |ns: &str, section, waiting, rects: Option<(Rect, Rect, Rect)>| {
+            let live = live_by_ns.get(ns).copied();
+            let reported = active_presence(ns);
+            DockRosterRowView {
+                agent: crate::scope::owner_agent(ns).to_owned(),
+                session: self.dock_caption(ns).map(str::to_owned),
+                section,
+                waiting,
+                mark: Self::resolve_row_mark(waiting, reported),
+                reported,
+                progress: live.and_then(|s| s.progress),
+                unread: unread_by_ns.get(ns).copied().unwrap_or(0),
+                drawn: rects.is_some(),
+                caption_rect: rects.map(|r| r.0),
+                row_rect: rects.map(|r| r.1),
+                close_rect: rects.map(|r| r.2),
+                hue_index: live.filter(|_| dock.session_hue).and_then(|s| s.hue_index),
+                last_call_ms: live.map(|s| Arc::clone(&s.last_call_ms)),
+                namespace: ns.to_owned(),
+            }
+        };
         let mut rows = Vec::with_capacity(dock.rows.len() + dock.roster_rows.len());
         for (index, row) in dock.rows.iter().enumerate() {
             if !row.namespace.contains(crate::scope::SCOPE_SEPARATOR) {
                 continue;
             }
-            let caption_rect = self.dock_caption_rect(index);
-            let (row_rect, close_rect) = match (projection, caption_rect) {
-                (Some(proj), Some(caption)) => {
-                    let content_right = row
+            let rects = projection
+                .zip(self.dock_caption_rect(index))
+                .map(|(proj, caption)| {
+                    let right = row
                         .widgets
                         .iter()
                         .filter_map(|w| {
-                            let x = w.x? as f32;
-                            let width = proj.widget_width(&w.widget_type)? as f32;
-                            Some(x + width)
+                            Some(w.x? as f32 + proj.widget_width(&w.widget_type)? as f32)
                         })
                         .fold(caption.x + caption.width, f32::max);
-                    let (band, close) = Self::row_close_and_band(proj, caption, content_right);
-                    (Some(band), Some(close))
-                }
-                _ => (None, None),
-            };
-            let waiting = self.scope_is_waiting(&row.namespace);
-            rows.push(make_row(
-                &row.namespace,
-                DockRowSection::Widget,
-                waiting,
-                caption_rect,
-                row_rect,
-                close_rect,
-            ));
+                    let (band, close) = Self::row_close_and_band(proj, caption, right);
+                    (caption, band, close)
+                });
+            let w = waiting_set.contains(row.namespace.as_str());
+            rows.push(make_row(&row.namespace, DockRowSection::Widget, w, rects));
         }
 
         let n = dock.roster_rows.len();
-        let (roster_top, roster_slots) = match projection {
-            Some(proj) => {
-                let units = self.widget_section_height_units(dock, proj);
-                (
-                    proj.layout.roster_top(units),
-                    proj.layout.roster_capacity_below(units),
-                )
-            }
-            None => (0.0, 0),
-        };
-        let any_folded_amber = self.any_folded_roster_row_amber();
-        let expanded = match dock.roster_mode {
-            DockRosterMode::Expanded => true,
-            DockRosterMode::Collapsed => dock.roster_expanded || any_folded_amber,
-            DockRosterMode::Off => false,
-        };
+        let (roster_top, roster_slots) = projection.map_or((0.0, 0), |proj| {
+            let units = dock
+                .drawn_widget_height_units()
+                .max(dock.roster_top_hold.unwrap_or(0.0));
+            (
+                proj.layout.roster_top(units),
+                proj.layout.roster_capacity_below(units),
+            )
+        });
+        let expanded = dock.roster_mode == DockRosterMode::Expanded
+            || (dock.roster_mode == DockRosterMode::Collapsed
+                && (dock.roster_expanded
+                    || dock.roster_rows.iter().any(|r| {
+                        waiting_set.contains(r.namespace.as_str())
+                            || matches!(
+                                active_presence(&r.namespace).map(|p| p.state),
+                                Some(DockReportedState::Blocked(_))
+                            )
+                    })));
         if !expanded {
             let mut unread_rows = 0usize;
             for slot_row in &dock.roster_rows {
-                let row = make_row(
-                    &slot_row.namespace,
-                    DockRowSection::Roster,
-                    false,
-                    None,
-                    None,
-                    None,
-                );
+                let row = make_row(&slot_row.namespace, DockRowSection::Roster, false, None);
                 unread_rows += usize::from(row.unread > 0);
                 rows.push(row);
             }
-            let summary = if n > 0 && roster_slots > 0 {
-                projection.map(|p| {
-                    let mut text = if n == 1 {
-                        "1 session".to_owned()
-                    } else {
-                        format!("{n} sessions")
-                    };
-                    if unread_rows > 0 {
-                        text.push_str(&format!(" · {unread_rows} unread"));
-                    }
-                    DockRosterSummary {
-                        text,
-                        rect: p
-                            .layout
-                            .roster_summary_at_scaled(roster_top, 0, p.pixels_per_dp),
-                        expandable: true,
-                    }
-                })
-            } else {
-                None
-            };
+            let summary = projection.filter(|_| n > 0 && roster_slots > 0).map(|p| {
+                let mut text = format!("{n} session{}", if n == 1 { "" } else { "s" });
+                if unread_rows > 0 {
+                    let _ = write!(text, " · {unread_rows} unread");
+                }
+                let rect = p
+                    .layout
+                    .roster_summary_at_scaled(roster_top, 0, p.pixels_per_dp);
+                DockRosterSummary {
+                    text,
+                    rect,
+                    expandable: true,
+                }
+            });
             return Some(DockRosterView {
                 expanded: false,
                 rows,
@@ -1691,28 +1685,26 @@ impl SceneGraph {
 
         let overflowing = n > roster_slots && roster_slots > 0;
         let drawn_limit = roster_slots - usize::from(overflowing);
-        let mut undrawn_waiting = 0usize;
-        let mut undrawn_count = 0usize;
+        let (mut undrawn_waiting, mut undrawn_count) = (0usize, 0usize);
         for (index, slot) in dock.roster_rows.iter().enumerate() {
-            let waiting = self.scope_is_waiting(&slot.namespace);
-            let visible = projection
-                .filter(|p| index < drawn_limit && (p.target.is_none() || slot.slot < drawn_limit));
-            let (caption, band, close) = if let Some(p) = visible {
-                let caption = p.layout.roster_caption_at(roster_top, slot.position);
-                let (band, close) = Self::row_close_and_band(p, caption, caption.x + caption.width);
-                (Some(caption), Some(band), Some(close))
-            } else {
+            let waiting = waiting_set.contains(slot.namespace.as_str());
+            let rects = projection
+                .filter(|p| index < drawn_limit && (p.target.is_none() || slot.slot < drawn_limit))
+                .map(|p| {
+                    let caption = p.layout.roster_caption_at(roster_top, slot.position);
+                    let (band, close) =
+                        Self::row_close_and_band(p, caption, caption.x + caption.width);
+                    (caption, band, close)
+                });
+            if rects.is_none() {
                 undrawn_count += 1;
                 undrawn_waiting += usize::from(waiting);
-                (None, None, None)
-            };
+            }
             rows.push(make_row(
                 &slot.namespace,
                 DockRowSection::Roster,
                 waiting,
-                caption,
-                band,
-                close,
+                rects,
             ));
         }
         let summary = if overflowing && undrawn_count > 0 {
@@ -1982,7 +1974,7 @@ impl SceneGraph {
         params: &HashMap<String, WidgetParameterValue>,
         namespace: &str,
         admitted: Option<DockAdmission>,
-    ) -> Result<DockPublishPlan<'_>, DockPublishError> {
+    ) -> Result<DockPublishPlan, DockPublishError> {
         let not_found = || ValidationError::WidgetNotFound {
             name: widget_type.into(),
         };
@@ -2010,7 +2002,6 @@ impl SceneGraph {
             }
         };
         Ok(DockPublishPlan {
-            definition,
             params,
             row,
             auto_clear_ms: dock.auto_clear_ms.get(),
@@ -2070,43 +2061,56 @@ impl SceneGraph {
             self.check_zone_publish_lease(namespace, lease_id)?;
         }
         let DockPublishPlan {
-            definition,
             params,
             row,
             auto_clear_ms,
         } = self.plan_dock_publish(widget_type, &params, namespace, admitted)?;
-        let definition = definition.clone();
-        let existing = self.dock_instance(namespace, widget_type).cloned();
-        let is_new = existing.is_none();
-        let mut instance = existing.unwrap_or_else(|| {
-            let (id, instance_name) = loop {
+        let existing_name = self
+            .dock_instance_name(namespace, widget_type)
+            .map(str::to_owned);
+        let now = self.now_wall_us();
+        let reg = &mut self.widget_registry;
+        let definition = &reg.definitions[widget_type];
+        let (instance_name, new_widget) = if let Some(name) = existing_name {
+            (name, None)
+        } else {
+            let (id, name) = loop {
                 let id = SceneId::new();
                 let name = format!("dock:{id}");
-                if !self.widget_registry.instances.contains_key(&name) {
+                if !reg.instances.contains_key(&name) {
                     break (id, name);
                 }
             };
-            WidgetInstance {
-                id,
-                widget_type_name: widget_type.into(),
-                tab_id: SceneId::null(),
-                geometry_override: None,
-                contention_override: Some(ContentionPolicy::LatestWins),
-                instance_name,
-                current_params: definition
-                    .parameter_schema
-                    .iter()
-                    .map(|p| (p.name.clone(), p.default_value.clone()))
-                    .collect(),
-                auto_clear_ms: None,
-            }
-        });
+            reg.instances.insert(
+                name.clone(),
+                WidgetInstance {
+                    id,
+                    widget_type_name: widget_type.into(),
+                    tab_id: SceneId::null(),
+                    geometry_override: None,
+                    contention_override: Some(ContentionPolicy::LatestWins),
+                    instance_name: name.clone(),
+                    current_params: definition
+                        .parameter_schema
+                        .iter()
+                        .map(|p| (p.name.clone(), p.default_value.clone()))
+                        .collect(),
+                    auto_clear_ms: None,
+                },
+            );
+            let w = DockWidget {
+                widget_type: widget_type.into(),
+                instance_name: name.clone(),
+                x: None,
+            };
+            (name, Some(w))
+        };
+        let instance = reg.instances.get_mut(&instance_name).expect("registered");
         // A lease handoff starts a new publication. Preserve widget identity
         // and local state but do not carry ordinary values from the old lease.
-        if self
-            .widget_registry
+        if reg
             .active_publishes
-            .get(&instance.instance_name)
+            .get(&instance_name)
             .and_then(|records| records.first())
             .is_some_and(|record| record.lease_id != lease_id)
         {
@@ -2120,10 +2124,9 @@ impl SceneGraph {
         }
         instance.auto_clear_ms = Some(auto_clear_ms);
         let id = instance.id;
-        let now = self.now_wall_us();
         let record = WidgetPublishRecord {
             ttl_paused_us: 0,
-            widget_name: instance.instance_name.clone(),
+            widget_name: instance_name,
             publisher_namespace: namespace.into(),
             params,
             published_at_wall_us: now,
@@ -2134,12 +2137,9 @@ impl SceneGraph {
             lease_id,
             publication_origin: None,
         };
-        let new_widget = is_new.then(|| DockWidget {
-            widget_type: widget_type.into(),
-            instance_name: instance.instance_name.clone(),
-            x: None,
-        });
-        self.commit_widget_publication(instance, &definition, record)?;
+        Self::commit_widget_record(instance, definition, &mut reg.active_publishes, record)?;
+        self.prune_origin_orphans();
+        self.version += 1;
         if let Some(widget) = new_widget {
             let compacted = self
                 .dock
