@@ -390,6 +390,7 @@ class DockProgressWitnessTests(unittest.TestCase):
 
     def test_real_scenario_oracles_with_mocked_native_and_transport_boundaries(self) -> None:
         screen = (400, 300)
+        fit = g.dock_progress_fit_scale(screen[0])
         frame = (50, 60, 128, 48)
         blank, card, tint = (bytes(rgb) for rgb in ([63, 63, 89, 255], [22, 26, 32, 255], [39, 43, 49, 255]))
         background = blank * 128 * 8
@@ -398,18 +399,19 @@ class DockProgressWitnessTests(unittest.TestCase):
         removed = blank * 128 * 20 + background + card * 128 * 20
         sha = "c" * 40
 
-        def status(rows, *, lit=False, b_identity="widget:b"):
+        def status(rows, *, lit=False, b_identity="widget:b", scale=fit):
             b = {"session": "dock-progress-b", "s": b_identity, "display": 0,
                  "rect": {"x": 50, "y": 88, "w": 128, "h": 20}, "tooltip_visible": False}
             a = {"session": "dock-progress-a", "s": "widget:a", "display": 0,
                  "rect": {"x": 50, "y": 60, "w": 128, "h": 20}, "tooltip_visible": lit}
             return {"pid": 4242, "sha": sha, "displays": [{"primary": True, "x": 0, "y": 0,
                     "width": screen[0], "height": screen[1]}], "window_activations": 0,
-                    "dock": {"rows": rows, "capacity": 2, "overflow": [], "scale": 1},
+                    "dock": {"rows": rows, "capacity": 2, "overflow": [], "scale": scale, "roster": {"mode": "collapsed"}},
                     "widgets": {0: [], 1: [b], 2: [a, b]}[rows]}
 
         faults = {
             "pass": None,
+            "wrong_fit": "measured fit",
             "early": "early sample was late or changed",
             "premature": "changed before its authored dwell",
             "peer_pixels": "changed the peer B card pixels",
@@ -427,7 +429,7 @@ class DockProgressWitnessTests(unittest.TestCase):
                 run.exe.write_bytes(b"pure synthetic binary identity")
                 binary_hash = hashlib.sha256(run.exe.read_bytes()).hexdigest()
                 run.hud.poll.return_value = None
-                run.settle.side_effect = [status(0), status(2)]
+                run.settle.side_effect = [status(0, scale=1.0 if fault == "wrong_fit" else fit), status(2)]
                 run.status.side_effect = [status(2, lit=True),
                                           status(1, b_identity="widget:new" if fault == "peer_identity" else "widget:b")]
                 run.inj.calls = 2
@@ -489,9 +491,14 @@ class DockProgressWitnessTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(g.ScenarioFailed, expected_failure):
                             g.scenario_dock_progress_hover(run)
-                a.end.assert_called_once_with()
-                b.end.assert_called_once_with()
-                capture.close.assert_called_once_with()
+                if fault == "wrong_fit":
+                    a.end.assert_not_called()
+                    b.end.assert_not_called()
+                    capture.close.assert_not_called()
+                else:
+                    a.end.assert_called_once_with()
+                    b.end.assert_called_once_with()
+                    capture.close.assert_called_once_with()
                 raw = (out / f"{g.DOCK_PROGRESS_SCENARIO}.json").read_text()
                 self.assertNotIn("temporary-auth", raw)
                 self.assertNotIn("widget:b", raw)
@@ -560,18 +567,24 @@ class WindowsDockProgressWitnessTests(unittest.TestCase):
             kill.assert_not_called()
             pid_alive.assert_not_called()
 
+    def test_dock_progress_fit_scale_matches_shipped_tokens(self) -> None:
+        widest_row = 136 + 8 + 52 * (320 / 50)
+        self.assertAlmostEqual(g.dock_progress_fit_scale(1024), (0.35 * 1024) / widest_row, places=9)
+        self.assertAlmostEqual(g.dock_progress_fit_scale(1280), (0.35 * 1280) / widest_row, places=9)
+        self.assertEqual(g.dock_progress_fit_scale(1920), 1.0)
+
     def test_windows_progress_requires_native_ownership_and_independent_live_state(self) -> None:
         sha = "c" * 40
         owner = {"pid": 4242, "hwnd": 111}
         screen = (1024, 768)
-        outside, inside = (10, 10), (273, 113)
-        fit = 0.35 * screen[0] / (96 + 8 + 52 * 6.4)
+        outside, inside = (10, 10), (284, 111)
+        fit = g.dock_progress_fit_scale(screen[0])
 
         def status(rows, *, a_active=False, b_active=False, peer="widget:b", present=2):
             a = {"session": "dock-progress-a", "s": "widget:a", "display": 0,
-                 "rect": {"x": 137, "y": 92, "w": 273, "h": 43}, "tooltip_visible": a_active}
+                 "rect": {"x": 159, "y": 92, "w": 250, "h": 39}, "tooltip_visible": a_active}
             b = {"session": "dock-progress-b", "s": peer, "display": 0,
-                 "rect": {"x": 137, "y": 141, "w": 273, "h": 43}, "tooltip_visible": b_active}
+                 "rect": {"x": 159, "y": 137, "w": 250, "h": 39}, "tooltip_visible": b_active}
             return {"pid": 4242, "sha": sha, "displays": [{"primary": True, "x": 0, "y": 0,
                     "width": 1024, "height": 768}], "window_activations": 0, "frames_presented": present,
                     "dock": {"rows": rows, "capacity": 2, "overflow": [], "scale": fit},
@@ -582,6 +595,7 @@ class WindowsDockProgressWitnessTests(unittest.TestCase):
             "wrong_build": "PID, build or display changed",
             "wrong_geometry": "PID, build or display changed",
             "wrong_fit": "measured capacity and fit",
+            "stale_96dp_fit": "measured capacity and fit",
             "foreign_point": "before SendInput",
             "lost_point_after_send": "before cursor arrival|verified physical cursor arrival",
             "zero_move": "submitted once in full",
@@ -619,6 +633,8 @@ class WindowsDockProgressWitnessTests(unittest.TestCase):
                     empty["displays"][0]["width"] = 1280
                 if fault == "wrong_fit":
                     empty["dock"]["scale"] = 1.0
+                if fault == "stale_96dp_fit":
+                    empty["dock"]["scale"] = 0.35 * screen[0] / (96 + 8 + 52 * 6.4)
                 run.settle.side_effect = [empty, status(2, peer="widget:a" if fault == "shared_instance" else "widget:b")]
                 hover = status(2, a_active=True, b_active=fault == "peer_lit", present=2 if fault == "no_presentation" else 3)
                 released = status(1, peer="widget:new-b" if fault == "replaced_peer" else "widget:b",
@@ -662,6 +678,7 @@ class WindowsDockProgressWitnessTests(unittest.TestCase):
                 report = json.loads(raw)
                 self.assertEqual(report["verdict"], "FAIL" if failure else "PASS")
                 if failure is None:
+                    self.assertAlmostEqual(report["dock_scale"], 0.35 * 1024 / (136 + 8 + 52 * 6.4), places=9)
                     self.assertEqual([entry["point"] for entry in report["moves"]], [list(outside), list(inside)])
                     self.assertEqual(report["hover_flags"], [True, False])
                     self.assertEqual(report["deletes"], [202, 202])
@@ -2216,6 +2233,95 @@ class ReplyLatencyPollTests(unittest.TestCase):
         self.assertIn("reply-latency-poll", g.SCENARIOS)
         self.assertNotIn("reply-latency-poll", g.TIER_W_ONLY)
         self.assertNotIn("reply-latency-poll", g.OVERLAY_SCENARIOS)
+
+    def test_scenario_reply_latency_poll_uses_perf_counter_for_both_paths(self) -> None:
+        for zero_delta in (False, True):
+            with self.subTest(zero_delta=zero_delta), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                run = mock.MagicMock()
+                run.injector = "sendinput"
+                run.out = out
+                run.timeline = []
+                run.smoke.url = "http://127.0.0.1:1/mcp"
+                run.psk = "test-psk"
+
+                perf_now = 100.0
+                portal_idx = 0
+                card_idx = 0
+                acked: list[str] = []
+                pending_card = False
+
+                def advance(dt: float) -> None:
+                    nonlocal perf_now
+                    if not zero_delta:
+                        perf_now += dt
+
+                def key(name: str) -> None:
+                    self.assertEqual(name, "Return")
+                    advance(0.0025)
+
+                def click() -> None:
+                    nonlocal pending_card
+                    pending_card = True
+                    advance(0.004)
+
+                run.inj.key.side_effect = key
+                run.inj.click.side_effect = click
+
+                session = mock.MagicMock()
+
+                def session_ok(tool: str, args: dict, **_kwargs: object) -> dict:
+                    nonlocal portal_idx, card_idx, pending_card
+                    if tool == "hud_publish":
+                        if args.get("key") == "step":
+                            return {"ok": True, "pending_input": 1 if pending_card else 0}
+                        return {"ok": True}
+                    if tool == "hud_input":
+                        if "ack" in args:
+                            acked.extend(args["ack"])
+                            pending_card = False
+                            return {"ok": True}
+                        if "wait_ms" in args:
+                            idx = portal_idx
+                            portal_idx += 1
+                            return {"items": [{"id": f"p-{idx:02d}", "text": f"poll-reply-{idx:02d}"}]}
+                        idx = card_idx
+                        card_idx += 1
+                        return {
+                            "items": [{
+                                "id": f"c-{idx:02d}",
+                                "key": f"latency-card-{idx:02d}",
+                                "action": f"latency-pick-{idx:02d}",
+                            }]
+                        }
+                    raise AssertionError(f"unexpected tool call: {tool}")
+
+                session.ok.side_effect = session_ok
+
+                with (
+                    mock.patch.object(g, "SessionSmoke", return_value=session),
+                    mock.patch.object(g.time, "monotonic", return_value=100.0),
+                    mock.patch.object(g.time, "perf_counter", side_effect=lambda: perf_now),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    if zero_delta:
+                        with self.assertRaisesRegex(g.ScenarioFailed, "portal_poll sample 0 latency bounds"):
+                            g.scenario_reply_latency_poll(run)
+                    else:
+                        g.scenario_reply_latency_poll(run)
+                session.end.assert_called_once_with()
+                if not zero_delta:
+                    self.assertEqual(
+                        acked,
+                        [f"p-{i:02d}" for i in range(10)] + [f"c-{i:02d}" for i in range(5)],
+                    )
+                    artifact = json.loads((out / "reply-latency-poll.json").read_text(encoding="utf-8"))
+                    self.assertEqual(artifact["injector"], "sendinput")
+                    self.assertEqual(artifact["portal_poll"]["n"], 10)
+                    self.assertEqual(artifact["card_publish_poll"]["n"], 5)
+                    self.assertEqual(artifact["combined"]["n"], 15)
+                    self.assertTrue(all(ms == 2.5 for ms in artifact["portal_poll"]["samples_ms"]))
+                    self.assertTrue(all(ms == 4.0 for ms in artifact["card_publish_poll"]["samples_ms"]))
 
 
 class CardReplyScenarioTests(unittest.TestCase):

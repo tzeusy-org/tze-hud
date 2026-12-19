@@ -82,6 +82,14 @@ DOCK_TOOLTIP_SCENARIO = "dock-countdown-tooltip"
 DOCK_PROGRESS_SCENARIO = "dock-progress-hover"
 DOCK_POPUP_RGB = (255, 208, 0)
 DOCK_INK_RGB = (16, 24, 48)
+# Canonical dock defaults (crates/tze_hud_config/src/tokens.rs,
+# crates/tze_hud_scene/src/types.rs::ZoneRegistry::dock_aperture,
+# crates/tze_hud_scene/src/dock.rs::DockLayout::new) and shipped 320x50 progress art.
+DOCK_APERTURE_WIDTH_PCT = 0.35
+DOCK_CAPTION_WIDTH_DP = 136
+DOCK_GAP_DP = 8
+DOCK_ROW_HEIGHT_DP = 52
+DOCK_PROGRESS_ASPECT = 320 / 50
 SETTLE_S = 5.0  # bound on any one observed transition
 # A focused composer's caret blink presents about every 530 ms, so the HUD
 # counts as settled once nothing has presented for this long (docs/api.md).
@@ -1840,6 +1848,12 @@ def scenario_dock_countdown_tooltip(run: Run) -> None:
         raise failure
 
 
+def dock_progress_fit_scale(screen_width: int) -> float:
+    """Expected DockLayout::new scale for a single progress-bar dock row at 1x scale."""
+    widest_row = DOCK_CAPTION_WIDTH_DP + DOCK_GAP_DP + DOCK_ROW_HEIGHT_DP * DOCK_PROGRESS_ASPECT
+    return min(1.0, (DOCK_APERTURE_WIDTH_PCT * screen_width) / widest_row)
+
+
 def dock_progress_entry(status: dict, caption: str) -> tuple[str, tuple[int, int, int, int], bool] | None:
     entries = status.get("widgets")
     if not isinstance(entries, list):
@@ -1870,10 +1884,11 @@ def scenario_dock_progress_hover(run: Run) -> None:
 
     captions = ("dock-progress-a", "dock-progress-b")
     outside = (10, 10)
+    fit = dock_progress_fit_scale(SCREEN[0])
     sessions: dict[int, SessionSmoke] = {}
     replies: list[int | str | None] = [None, None]
     images: dict[str, tuple[dict, bytes]] = {}
-    report: dict = {"schema": 1, "captions": captions, "publishes": []}
+    report: dict = {"schema": 1, "captions": captions, "dock_scale": fit, "publishes": []}
     capture = None
     stage = "owned startup"
     failure = None
@@ -1888,8 +1903,11 @@ def scenario_dock_progress_hover(run: Run) -> None:
                 and len(displays) == 1 and displays[0].get("primary") is True
                 and tuple(displays[0].get(k) for k in ("x", "y", "width", "height")) == (0, 0, *SCREEN),
                 "owned progress build must match the private primary root")
-        require(status.get("dock") == {"rows": rows, "capacity": 2, "overflow": [], "scale": 1},
-                "the scratch dock must draw the expected rows at full scale")
+        dock = status.get("dock") or {}
+        scale = dock.get("scale")
+        require(dock.get("rows") == rows and dock.get("capacity") == 2 and dock.get("overflow") == []
+                and type(scale) in (float, int) and abs(scale - fit) <= 0.001,
+                "the scratch dock must draw the expected rows at measured fit")
         return tuple(dock_progress_entry(status, caption) for caption in captions)
 
     def sample(point, deadline):
@@ -1934,7 +1952,7 @@ def scenario_dock_progress_hover(run: Run) -> None:
                 "both scopes need distinct inactive drawn instances")
         card_a, card_b = bounds = (a[1], b[1])
         x, y, w, h = card_a
-        require(all(inside(card) and abs(card[2] - 6.4 * card[3]) <= 7 for card in bounds)
+        require(all(inside(card) and abs(card[2] - DOCK_PROGRESS_ASPECT * card[3]) <= 7 for card in bounds)
                 and x == card_b[0] and card_a[2:] == card_b[2:] and y + h <= card_b[1],
                 "drawn progress rows must be separate, ordered, and preserve shipped geometry")
         frame = (x, y, w, card_b[1] + h - y)
@@ -2129,8 +2147,7 @@ def scenario_windows_dock_progress_hover(run: Run) -> None:
         require(hwnd is not None and WIN.system_dpi() == 96 and min(screen) > 20,
                 "Windows dock requires an owned fullscreen primary with identity scale")
         owner = {"hwnd": hwnd, "pid": run.pid}
-        # Shipped 320×50 progress art, 52dp row, 96dp caption, 8dp gap.
-        fit = min(1.0, 0.35 * screen[0] / (96 + 8 + 52 * 6.4))
+        fit = dock_progress_fit_scale(screen[0])
         require(entries(run.settle(), 0) == (None, None), "Windows dock must start with no scoped rows")
         with run.exe.open("rb") as binary:
             digest = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -2161,7 +2178,8 @@ def scenario_windows_dock_progress_hover(run: Run) -> None:
         x, y, w, h = a[1]
         bx, by, bw, bh = b[1]
         require(x == bx and (w, h) == (bw, bh) and 0 <= y < y + h <= by < by + bh <= screen[1]
-                and 0 <= x < x + w <= screen[0] and abs(h - 52 * fit) <= 1 and abs(w - 52 * fit * 6.4) <= 1
+                and 0 <= x < x + w <= screen[0] and abs(h - DOCK_ROW_HEIGHT_DP * fit) <= 1
+                and abs(w - DOCK_ROW_HEIGHT_DP * fit * DOCK_PROGRESS_ASPECT) <= 1
                 and not (x <= outside[0] < x + w and y <= outside[1] < by + bh),
                 "Windows progress quads do not match separate rows in the live primary")
         report.update(rects=[a[1], b[1]], distinct_scopes=True, distinct_instances=True)
@@ -4677,14 +4695,14 @@ def scenario_reply_latency_poll(run: Run) -> None:
             text = f"poll-reply-{i:02d}"
             run.type(text)
             run.expect(f"local echo {i}", on(portal, lambda p, n=len(text): p["input"]["draft_chars"] == n))
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.key("Return")
             got = session.ok(
                 "hud_input",
                 {"wait_ms": int(SETTLE_S * 1000), "max_items": 20},
                 timeout_s=10 + SETTLE_S,
             )
-            t1 = time.monotonic()
+            t1 = time.perf_counter()
             items = got.get("items") or []
             if len(items) != 1 or items[0].get("text") != text:
                 raise ScenarioFailed(f"portal_poll sample {i} exact reply", {"expected": text, "items": items})
@@ -4713,18 +4731,18 @@ def scenario_reply_latency_poll(run: Run) -> None:
             run.settle()
             run.point(f"{zone}/{key}/0")
             run.expect(f"hand over {key}/0", lambda st: st.get("cursor") == "hand")
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.click()
             deadline = t0 + SETTLE_S
             while True:
                 pub = session.ok("hud_publish", {"surface": portal, "key": "step", "content": f"step {i}"})
                 if pub.get("pending_input", 0) >= 1:
                     break
-                if time.monotonic() >= deadline:
+                if time.perf_counter() >= deadline:
                     raise ScenarioFailed(f"card_publish_poll sample {i} pending_input >= 1", {"publish": pub})
                 time.sleep(0.01)
             got = session.ok("hud_input", {"max_items": 20})
-            t1 = time.monotonic()
+            t1 = time.perf_counter()
             items = got.get("items") or []
             if len(items) != 1 or items[0].get("action") != cb or items[0].get("key") != key:
                 raise ScenarioFailed(f"card_publish_poll sample {i} callback item", {"expected": cb, "items": items})
@@ -4892,21 +4910,21 @@ def scenario_reply_latency_push(run: Run) -> None:
                 raise ScenarioFailed(f"portal_hook {event_name} failed", {"rc": res.returncode})
 
         def call_reply_hook(payload: bytes = b'{"tool_calls":[]}') -> tuple[dict | None, float]:
-            s0 = time.monotonic()
+            s0 = time.perf_counter()
             res = subprocess.run(
                 [sys.executable, "-I", "-S", str(reply_hook)],
                 input=payload, capture_output=True, timeout=2, env=env,
             )
-            ms = (time.monotonic() - s0) * 1000.0
+            ms = (time.perf_counter() - s0) * 1000.0
             if res.returncode != 0 or res.stderr:
                 raise ScenarioFailed("reply_hook failed", {"rc": res.returncode, "err": res.stderr.decode("utf-8", "replace")})
             return (json.loads(res.stdout) if res.stdout else None), ms
 
         def wait_push(deadline: float, label: str) -> tuple[dict, float, float]:
-            while time.monotonic() < deadline:
+            while time.perf_counter() < deadline:
                 got, hook_ms = call_reply_hook()
                 if got is not None:
-                    return got, time.monotonic(), hook_ms
+                    return got, time.perf_counter(), hook_ms
                 time.sleep(0.01)
             raise ScenarioFailed(f"{label} reply_hook timed out", {})
 
@@ -4928,7 +4946,7 @@ def scenario_reply_latency_push(run: Run) -> None:
             text = f"push-reply-{i:02d}"
             run.type(text)
             run.expect(f"push echo {i}", on(portal, lambda p, n=len(text): p["input"]["draft_chars"] == n))
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.key("Return")
             got, t1, hms = wait_push(t0 + SETTLE_S, f"portal_push {i}")
             expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {text}"
@@ -4963,7 +4981,7 @@ def scenario_reply_latency_push(run: Run) -> None:
             run.settle()
             run.point(f"{zone}/{key}/0")
             run.expect(f"hand over {key}/0", lambda st: st.get("cursor") == "hand")
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.click()
             got, t1, hms = wait_push(t0 + SETTLE_S, f"card_push {i}")
             expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={key} action={cb}: (pressed)"
@@ -4997,7 +5015,7 @@ def scenario_reply_latency_push(run: Run) -> None:
         )
         run.settle()
         run.click(f"{zone}/{dkey}/close")
-        got, _, hms = wait_push(time.monotonic() + SETTLE_S, "card_dismiss")
+        got, _, hms = wait_push(time.perf_counter() + SETTLE_S, "card_dismiss")
         expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={dkey}: (dismissed)"
         if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
             raise ScenarioFailed("card_dismiss payload mismatch", {"expected": expected, "got": got})
@@ -5015,7 +5033,7 @@ def scenario_reply_latency_push(run: Run) -> None:
         sub_got, _ = call_reply_hook(b'{"agent_id":"sub-1","tool_calls":[]}')
         if sub_got is not None:
             raise ScenarioFailed("subagent PostToolBatch received owner reply", sub_got)
-        got, _, hms = wait_push(time.monotonic() + SETTLE_S, "subagent_guard_main")
+        got, _, hms = wait_push(time.perf_counter() + SETTLE_S, "subagent_guard_main")
         expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {guard}"
         if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
             raise ScenarioFailed("subagent guard main delivery mismatch", {"expected": expected, "got": got})
