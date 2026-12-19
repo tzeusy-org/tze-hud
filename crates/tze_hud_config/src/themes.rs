@@ -525,41 +525,49 @@ mod tests {
             canonical
         );
 
-        // The intended Blueprint card is opaque highest, then ONE on_surface
-        // hover layer, then opaque variant text. Check the actual selected
-        // values in both blend spaces; no whole-surface opacity or pressed tint.
-        let blueprint = builtin_theme("blueprint").unwrap();
-        let selected = resolve_config_tokens(&tokens(&[(THEME_KEY, "blueprint")]));
-        for key in [
-            "color.surface.container.highest",
-            "color.on_surface",
-            "color.on_surface.variant",
-            "state.hover.opacity",
-        ] {
-            assert_eq!(selected[key], blueprint[key], "Blueprint must supply {key}");
-        }
-        let (highest, layer) = (
-            opaque_rgb(&selected["color.surface.container.highest"]),
-            opaque_rgb(&selected["color.on_surface"]),
-        );
-        let text = opaque_rgb(&selected["color.on_surface.variant"]).map(linearize);
-        let hover = selected["state.hover.opacity"].parse::<f64>().unwrap();
-        assert!((0.0..=1.0).contains(&hover));
-        for (space, hi, lay) in [
-            ("sRGB", highest, layer),
-            ("linear-light", highest.map(linearize), layer.map(linearize)),
-        ] {
-            let hovered: [f64; 3] = std::array::from_fn(|i| hi[i] * (1.0 - hover) + lay[i] * hover);
-            let bg = if space == "sRGB" {
-                hovered.map(linearize)
-            } else {
-                hovered
-            };
-            let cr = contrast(text, bg);
-            assert!(
-                cr >= 4.5,
-                "Blueprint opaque hovered highest/variant contrast in {space}: {cr}"
+        // The intended card is opaque highest, then ONE on_surface hover
+        // layer, then opaque variant text. Check the actual selected values in
+        // both blend spaces (the renderer blends in linear light); no
+        // whole-surface opacity or pressed tint. Classic's hover must also stay
+        // visible (hud-nyotu.14): 0.06 keeps 4.89:1, 0.08 drops to 4.26:1.
+        for (name, min_hover) in [("blueprint", 0.0), ("classic", 0.06)] {
+            let theme = builtin_theme(name).unwrap();
+            let selected = resolve_config_tokens(&tokens(&[(THEME_KEY, name)]));
+            for key in [
+                "color.surface.container.highest",
+                "color.on_surface",
+                "color.on_surface.variant",
+                "state.hover.opacity",
+            ] {
+                assert_eq!(selected[key], theme[key], "{name} must supply {key}");
+            }
+            let (highest, layer) = (
+                opaque_rgb(&selected["color.surface.container.highest"]),
+                opaque_rgb(&selected["color.on_surface"]),
             );
+            let text = opaque_rgb(&selected["color.on_surface.variant"]).map(linearize);
+            let hover = selected["state.hover.opacity"].parse::<f64>().unwrap();
+            assert!(
+                (min_hover..=1.0).contains(&hover),
+                "{name} hover opacity {hover} below visible floor {min_hover}"
+            );
+            for (space, hi, lay) in [
+                ("sRGB", highest, layer),
+                ("linear-light", highest.map(linearize), layer.map(linearize)),
+            ] {
+                let hovered: [f64; 3] =
+                    std::array::from_fn(|i| hi[i] * (1.0 - hover) + lay[i] * hover);
+                let bg = if space == "sRGB" {
+                    hovered.map(linearize)
+                } else {
+                    hovered
+                };
+                let cr = contrast(text, bg);
+                assert!(
+                    cr >= 4.5,
+                    "{name} opaque hovered highest/variant contrast in {space}: {cr}"
+                );
+            }
         }
     }
 
