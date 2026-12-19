@@ -840,14 +840,19 @@ impl PortalHub {
                 saved.idle_remaining_us = self.limits.degrade_after_us;
             }
             let before = portal.inputs.len();
-            if portal
-                .last_submitted_input_id
-                .as_ref()
-                .is_some_and(|id| ack.contains(id))
-            {
-                portal.latest_reply_acked = true;
-                portal.dirty = true;
-                changed = true;
+            if let Some(last_id) = portal.last_submitted_input_id.as_deref() {
+                let live = portal
+                    .inputs
+                    .iter()
+                    .any(|i| i.id == last_id && i.expires_us > now_us);
+                if live && ack.iter().any(|a| a == last_id) {
+                    portal.latest_reply_acked = true;
+                    portal.last_submitted_input_id = None;
+                    portal.dirty = true;
+                    changed = true;
+                } else if !live {
+                    portal.last_submitted_input_id = None;
+                }
             }
             portal
                 .inputs

@@ -1768,6 +1768,7 @@ impl WinitApp {
                         &result.hit,
                     )
                 {
+                    let prev_drawer_iid = self.focused_drawer_iid(&scene, tab);
                     let chosen = self
                         .state
                         .portal_projection_driver
@@ -1795,6 +1796,14 @@ impl WinitApp {
                             tab,
                         );
                         composer_focus_lost = true;
+                    } else if let Some(iid) = prev_drawer_iid {
+                        Self::restore_drawer_focus(
+                            &mut self.state.focus_manager,
+                            &self.state.portal_projection_driver,
+                            &scene,
+                            tab,
+                            &iid,
+                        );
                     }
                 }
                 // ── Zone interaction dispatch (local feedback first) ──────────

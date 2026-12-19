@@ -979,9 +979,15 @@ impl super::Compositor {
                         gpu,
                     );
                 }
-                for (r, gpu) in
-                    self.markdown_decoration_quads(tile, node_id, tm, ox, oy, tile_opacity, scene)
-                {
+                for (r, gpu) in self.markdown_decoration_quads(
+                    tile,
+                    node_id,
+                    tm,
+                    effective_y,
+                    (node_scroll_x, node_scroll_y),
+                    tile_opacity,
+                    scene,
+                ) {
                     push_clipped(cmds, r, 0.0, gpu);
                 }
             }

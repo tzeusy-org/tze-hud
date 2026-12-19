@@ -2570,18 +2570,15 @@ pub(crate) mod tests {
         // Single tab hides `›`, emits aligned Aa / − / × with >=24dp width at 240dp.
         scene.tiles.get_mut(&t0).unwrap().bounds = Rect::new(20., 20., 240., 360.);
         driver.drawer_action(&mut scene, DrawerAction::Settings);
+        let find_hit = |hits: &[(String, Rect, bool)], k: &str| {
+            hits.iter().find(|(id, _, _)| id == k).unwrap().1
+        };
         let hits = hit_ids(&scene, t0);
         assert!(!hits.iter().any(|(id, _, _)| id == "drawer:next"));
-        let min_b = hits
-            .iter()
-            .find(|(id, _, _)| id == "drawer:minimize")
-            .unwrap()
-            .1;
-        let cls_b = hits
-            .iter()
-            .find(|(id, _, _)| id == "drawer:close")
-            .unwrap()
-            .1;
+        let (min_b, cls_b) = (
+            find_hit(&hits, "drawer:minimize"),
+            find_hit(&hits, "drawer:close"),
+        );
         assert!(
             cls_b.width >= 24.0 && cls_b.height >= 24.0 && cls_b.x >= min_b.x + min_b.width - 0.5
         );
@@ -2608,8 +2605,15 @@ pub(crate) mod tests {
         driver.drain_inner(&mut scene, &mut processor, Some(tab), 500);
         let md = tile_markdown(&scene, t0);
         assert!(md.contains("›") && md.contains("+") && md.contains("#1"));
-        // Minimize keeps font size constant (4.3 divisor).
+        let hits10 = hit_ids(&scene, t0);
+        assert!(find_hit(&hits10, "drawer:next").width > find_hit(&hits10, "drawer:close").width);
+        // Minimize keeps font size constant (4.3 divisor) and disables composer pointer capture.
         driver.drawer_action(&mut scene, DrawerAction::Minimize);
+        let comp_id = scene.overlay.tile_composer_nodes[&t0];
+        assert!(matches!(
+            &scene.nodes[&comp_id].data,
+            NodeData::HitRegion(h) if !h.accepts_pointer && h.bounds.width == 0.0
+        ));
         let root = scene.tiles[&t0].root_node.unwrap();
         let tab_font = scene.nodes[&root]
             .children

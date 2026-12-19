@@ -205,13 +205,18 @@ impl Compositor {
                 let placed = Rect::new(view.x + r.x, view.y + r.y - scroll_y, r.width, r.height);
                 if let Some(hit) = intersect(placed, view) {
                     let pad = ring_w.max(1.0);
-                    let ring = Rect::new(
-                        (hit.x - pad).max(view.x),
-                        (hit.y - pad * 0.5).max(view.y),
-                        (hit.width + pad * 2.0).min(view.width),
-                        (hit.height + pad).min(view.height),
-                    );
-                    cmds.push(self.border_only_cmd(ring, pad, ring_w, focus));
+                    let rx = (hit.x - pad).max(view.x);
+                    let ry = (hit.y - pad * 0.5).max(view.y);
+                    let rw = (hit.x + hit.width + pad).min(view.x + view.width) - rx;
+                    let rh = (hit.y + hit.height + pad * 0.5).min(view.y + view.height) - ry;
+                    if rw > 0.0 && rh > 0.0 {
+                        cmds.push(self.border_only_cmd(
+                            Rect::new(rx, ry, rw, rh),
+                            pad,
+                            ring_w,
+                            focus,
+                        ));
+                    }
                 }
             }
         }
@@ -365,8 +370,8 @@ impl Compositor {
                     .unwrap_or(first);
                 let top = layout.rows[first].1 - scroll_y;
                 let bottom = layout.row_bottom(last) - scroll_y;
-                let h = layout.line_height.max(1.0);
-                if bottom <= 0.0 || top >= layout_view.height || top < 0.0 {
+                let h = (layout_view.height - top).min(layout.line_height.max(1.0));
+                if bottom <= 0.0 || top >= layout_view.height || top < 0.0 || h <= 0.0 {
                     return None;
                 }
                 let copy_w = decor

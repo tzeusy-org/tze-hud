@@ -452,6 +452,56 @@ impl WinitApp {
         self.dispatch_key_down_event_inner(raw, active_tab);
     }
 
+    pub(super) fn focused_drawer_iid(
+        &self,
+        scene: &tze_hud_scene::SceneGraph,
+        tab: tze_hud_scene::SceneId,
+    ) -> Option<String> {
+        let node_id = self.state.focus_manager.current_owner(tab).node_id()?;
+        match &scene.nodes.get(&node_id)?.data {
+            tze_hud_scene::NodeData::HitRegion(hr) if hr.interaction_id.starts_with("drawer:") => {
+                Some(hr.interaction_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn restore_drawer_focus(
+        fm: &mut tze_hud_input::FocusManager,
+        driver: &crate::portal::PortalDriver,
+        scene: &tze_hud_scene::SceneGraph,
+        tab: tze_hud_scene::SceneId,
+        iid: &str,
+    ) {
+        if let Some(active) = driver.active_conversation()
+            && let Some(nid) = Self::find_drawer_hit_node(scene, active, iid)
+                .or_else(|| Self::find_drawer_hit_node(scene, active, "drawer:settings"))
+        {
+            fm.focus_node_via_command(tab, active, nid, scene);
+        }
+    }
+
+    pub(super) fn find_drawer_hit_node(
+        scene: &tze_hud_scene::SceneGraph,
+        tile_id: tze_hud_scene::SceneId,
+        iid: &str,
+    ) -> Option<tze_hud_scene::SceneId> {
+        let root = scene.tiles.get(&tile_id)?.root_node?;
+        scene
+            .nodes
+            .get(&root)?
+            .children
+            .iter()
+            .copied()
+            .find(|cid| {
+                matches!(
+                    scene.nodes.get(cid).map(|n| &n.data),
+                    Some(tze_hud_scene::NodeData::HitRegion(hr))
+                        if hr.accepts_focus && hr.interaction_id == iid
+                )
+            })
+    }
+
     /// FIFO-ordered inner routing for a key-down event.
     ///
     /// Called by [`Self::dispatch_key_down_event`] (Stage-1) with the active tab
@@ -576,6 +626,7 @@ impl WinitApp {
         };
 
         if self.state.composer_preedit.is_none()
+            && self.state.answer_keyboard.focus.is_none()
             && !raw.modifiers.meta
             && let Some(id) = self.state.portal_projection_driver.active_conversation()
             && self
@@ -614,6 +665,7 @@ impl WinitApp {
                 _ => None,
             };
             let key_for_focused_drawer = action.is_none()
+                && !self.state.input_processor.is_composer_active()
                 && focused_drawer_node.is_some()
                 && !raw.modifiers.alt
                 && !raw.modifiers.ctrl
@@ -643,15 +695,7 @@ impl WinitApp {
                         return;
                     }
                     let mut moved_focus = false;
-                    let focused_drawer_iid =
-                        focused_drawer_node.and_then(|nid| match &scene.nodes.get(&nid)?.data {
-                            tze_hud_scene::NodeData::HitRegion(hr)
-                                if hr.interaction_id.starts_with("drawer:") =>
-                            {
-                                Some(hr.interaction_id.clone())
-                            }
-                            _ => None,
-                        });
+                    let focused_drawer_iid = self.focused_drawer_iid(&scene, tab_id);
                     let tab_nav = focused_drawer_iid
                         .as_deref()
                         .is_some_and(|s| s.starts_with("drawer:tab:"))
@@ -700,25 +744,6 @@ impl WinitApp {
                                 .state
                                 .portal_projection_driver
                                 .drawer_action(&mut scene, action);
-                            let find_drawer_node =
-                                |scene: &tze_hud_scene::SceneGraph,
-                                 tile_id: tze_hud_scene::SceneId,
-                                 iid: &str| {
-                                    let root = scene.tiles.get(&tile_id)?.root_node?;
-                                    scene
-                                        .nodes
-                                        .get(&root)?
-                                        .children
-                                        .iter()
-                                        .copied()
-                                        .find(|cid| {
-                                            matches!(
-                                                scene.nodes.get(cid).map(|n| &n.data),
-                                                Some(tze_hud_scene::NodeData::HitRegion(hr))
-                                                    if hr.accepts_focus && hr.interaction_id == iid
-                                            )
-                                        })
-                                };
                             if matches!(action, DrawerAction::Close | DrawerAction::Minimize) {
                                 self.state.input_processor.clear_keyboard_focus(
                                     &mut self.state.focus_manager,
@@ -727,7 +752,7 @@ impl WinitApp {
                                 );
                             } else if tab_nav
                                 && let Some(next_id) = next
-                                && let Some(nid) = find_drawer_node(
+                                && let Some(nid) = Self::find_drawer_hit_node(
                                     &scene,
                                     next_id,
                                     &format!("drawer:tab:{next_id}"),
@@ -746,15 +771,14 @@ impl WinitApp {
                                     next_id,
                                     node,
                                 );
-                            } else if let Some(iid) = focused_drawer_iid.as_deref()
-                                && let Some(active) =
-                                    self.state.portal_projection_driver.active_conversation()
-                                && let Some(nid) = find_drawer_node(&scene, active, iid)
-                                    .or_else(|| find_drawer_node(&scene, active, "drawer:settings"))
-                            {
-                                self.state
-                                    .focus_manager
-                                    .focus_node_via_command(tab_id, active, nid, &scene);
+                            } else if let Some(iid) = focused_drawer_iid.as_deref() {
+                                Self::restore_drawer_focus(
+                                    &mut self.state.focus_manager,
+                                    &self.state.portal_projection_driver,
+                                    &scene,
+                                    tab_id,
+                                    iid,
+                                );
                             }
                         }
                     }
@@ -1013,14 +1037,14 @@ impl WinitApp {
             let key_down_is_terminal =
                 matches!(outcome, tze_hud_input::ComposerOutcome::Submitted(_));
             let edited = matches!(outcome, tze_hud_input::ComposerOutcome::Edited);
-            if let tze_hud_input::ComposerOutcome::Submitted(text) = outcome
-                && let Some(tile_id) = history_tile_id
-                && !self.submit_composer_reply(tile_id, text.clone())
-                && let Some((cursor, anchor)) = prev_caret
-            {
-                self.state
-                    .input_processor
-                    .restore_composer_draft(text, cursor, anchor);
+            if let tze_hud_input::ComposerOutcome::Submitted(text) = outcome {
+                let accepted = history_tile_id
+                    .is_some_and(|tid| self.submit_composer_reply(tid, text.clone()));
+                if !accepted && let Some((cursor, anchor)) = prev_caret {
+                    self.state
+                        .input_processor
+                        .restore_composer_draft(text, cursor, anchor);
+                }
             }
             if edited
                 && let Some(tile_id) = history_tile_id
@@ -4230,48 +4254,34 @@ mod tests {
         let handle = app.state.portal_projection_driver.portal_handle();
         let (k1, k2) = (PortalKey::new("a1", "p1"), PortalKey::new("a2", "p2"));
         let now = app.state.portal_projection_driver.now_wall_us();
-        {
-            let mut hub = handle.hub.lock().unwrap();
-            hub.publish(
-                &k1,
-                Publish {
-                    text: Some("one".into()),
-                    ..Default::default()
-                },
-                now,
-            )
-            .unwrap();
-            hub.publish(
-                &k2,
-                Publish {
-                    text: Some("two".into()),
-                    ..Default::default()
-                },
-                now + 100,
-            )
-            .unwrap();
+        for (k, msg, dt) in [(&k1, "one", 0), (&k2, "two", 100)] {
+            let p = Publish {
+                text: Some(msg.into()),
+                ..Default::default()
+            };
+            handle.hub.lock().unwrap().publish(k, p, now + dt).unwrap();
         }
         app.drain_portal_projection();
-        let t1 = app
-            .state
-            .portal_projection_driver
-            .active_conversation()
-            .unwrap();
+        app.sync_portal_tile_owners();
+        let active = |a: &WinitApp| a.state.portal_projection_driver.active_conversation();
+        let t1 = active(&app).unwrap();
         let focus_drawer = |app: &mut WinitApp, tile_id: SceneId, iid: &str| {
-            let shared = app.state.shared_state.try_lock().unwrap();
-            let scene = shared.scene.try_lock().unwrap();
-            let root = scene.tiles[&tile_id].root_node.unwrap();
-            let nid = scene.nodes[&root].children.iter().copied().find(|c| {
-                matches!(&scene.nodes[c].data, tze_hud_scene::NodeData::HitRegion(h) if h.interaction_id == iid)
-            }).unwrap();
+            let shared = app.state.shared_state.clone();
+            let guard = shared.try_lock().unwrap();
+            let scene = guard.scene.try_lock().unwrap();
+            let nid = WinitApp::find_drawer_hit_node(&scene, tile_id, iid).unwrap();
             app.state
                 .focus_manager
                 .focus_node_via_command(tab_id, tile_id, nid, &scene);
         };
-        let none = KeyboardModifiers::NONE;
-        // Enter on Aa opens settings and keeps keyboard focus on drawer:settings; Esc closes it.
+        let press = |a: &mut WinitApp, k: &str| {
+            a.dispatch_key_down_event_inner(
+                &test_key_down(k, k, KeyboardModifiers::NONE),
+                Some(tab_id),
+            );
+        };
         focus_drawer(&mut app, t1, "drawer:settings");
-        app.dispatch_key_down_event_inner(&test_key_down("Enter", "Enter", none), Some(tab_id));
+        press(&mut app, "Enter");
         assert!(app.state.portal_projection_driver.drawer_settings_open());
         assert!(
             app.state
@@ -4280,26 +4290,30 @@ mod tests {
                 .node_id()
                 .is_some()
         );
-        app.dispatch_key_down_event_inner(&test_key_down("Escape", "Escape", none), Some(tab_id));
+        // Esc with active notification answer visit must NOT close the drawer Aa bar.
+        app.state.answer_keyboard.focus = Some(crate::windowed::answer_focus::AnswerFocus {
+            publication_id: SceneId::new(),
+            nested: false,
+        });
+        press(&mut app, "Escape");
+        assert!(app.state.portal_projection_driver.drawer_settings_open());
+        app.state.answer_keyboard.focus = None;
+        app.state.answer_keyboard.return_key = None;
+        app.state.notification_keydowns.clear();
+        focus_drawer(&mut app, t1, "drawer:settings");
+        press(&mut app, "Escape");
         assert!(!app.state.portal_projection_driver.drawer_settings_open());
         // ArrowRight on focused tab switches tab and keeps focus on the new active tab.
         focus_drawer(&mut app, t1, &format!("drawer:tab:{t1}"));
-        app.dispatch_key_down_event_inner(
-            &test_key_down("ArrowRight", "ArrowRight", none),
-            Some(tab_id),
-        );
-        let t2 = app
-            .state
-            .portal_projection_driver
-            .active_conversation()
-            .unwrap();
+        press(&mut app, "ArrowRight");
+        let t2 = active(&app).unwrap();
         assert_ne!(t2, t1);
         assert_eq!(
             app.state.focus_manager.current_owner(tab_id).tile_id(),
             Some(t2)
         );
-        // Rejected composer reply (NotHeld after clear) restores exact draft + caret.
-        let cnode = {
+        // Focused composer ArrowLeft moves caret without drawer hijack; rejected submit restores draft+caret.
+        {
             let shared = app.state.shared_state.try_lock().unwrap();
             let mut scene = shared.scene.try_lock().unwrap();
             let cnode = scene.overlay.tile_composer_nodes[&t2];
@@ -4310,15 +4324,23 @@ mod tests {
                 t2,
                 cnode,
             );
-            cnode
-        };
-        let _ = cnode;
+        }
         app.state
             .input_processor
             .route_character_to_composer("keep me");
+        press(&mut app, "ArrowLeft");
+        assert_eq!(active(&app), Some(t2));
+        assert_eq!(
+            app.state
+                .input_processor
+                .composer_draft_snapshot()
+                .unwrap()
+                .1,
+            6
+        );
         handle.hub.lock().unwrap().clear(&k2).unwrap();
-        app.dispatch_key_down_event_inner(&test_key_down("Enter", "Enter", none), Some(tab_id));
+        press(&mut app, "Enter");
         let (text, cursor, ..) = app.state.input_processor.composer_draft_snapshot().unwrap();
-        assert_eq!((text.as_str(), cursor), ("keep me", 7));
+        assert_eq!((text.as_str(), cursor), ("keep me", 6));
     }
 }

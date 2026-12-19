@@ -153,6 +153,58 @@ pub(super) fn transcript_separator_rects(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn clip_markdown_decorations(
+    parsed: &crate::markdown::ParsedMarkdown,
+    ox: f32,
+    oy: f32,
+    width: f32,
+    line_height: f32,
+    viewport: Rect,
+    shaped: Option<&tze_hud_scene::PortalDocumentLayout>,
+    code_spec: Option<(f32, f32, [f32; 4])>,
+    sep_spec: Option<(f32, [f32; 4])>,
+) -> Vec<(Rect, [f32; 4])> {
+    let mut out = Vec::new();
+    let clip = |r| clip_rect_to_viewport(r, viewport);
+    if let Some((mx, py, color)) = code_spec {
+        let rs = transcript_code_panel_rects(
+            parsed.plain_text.as_ref(),
+            &parsed.code_panels,
+            ox,
+            oy,
+            width,
+            line_height,
+            mx,
+            py,
+            shaped,
+        );
+        out.extend(rs.into_iter().filter_map(clip).map(|c| (c, color)));
+    }
+    if let Some((th, color)) = sep_spec {
+        let rs = transcript_separator_rects_shaped(
+            parsed.plain_text.as_ref(),
+            &parsed.thematic_breaks,
+            ox,
+            oy,
+            width,
+            line_height,
+            th,
+            shaped,
+        );
+        out.extend(rs.into_iter().filter_map(clip).map(|c| (c, color)));
+    }
+    out
+}
+
+pub(super) fn clip_rect_to_viewport(r: Rect, v: Rect) -> Option<Rect> {
+    let x0 = r.x.max(v.x);
+    let y0 = r.y.max(v.y);
+    let x1 = (r.x + r.width).min(v.x + v.width);
+    let y1 = (r.y + r.height).min(v.y + v.height);
+    (x1 > x0 && y1 > y0).then_some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn transcript_separator_rects_shaped(
     plain: &str,
     breaks: &[usize],
@@ -892,23 +944,21 @@ impl Compositor {
         tile: &Tile,
         node_id: SceneId,
         tm: &TextMarkdownNode,
-        ox: f32,
-        oy: f32,
+        effective_y: f32,
+        scroll: (f32, f32),
         tile_opacity: f32,
         scene: &SceneGraph,
     ) -> Vec<(Rect, [f32; 4])> {
-        let mut out = Vec::new();
-        if self.markdown_tokens.code_background.is_none()
-            && self.markdown_tokens.separator_color.is_none()
-        {
-            return out;
+        let md = &self.markdown_tokens;
+        if md.code_background.is_none() && md.separator_color.is_none() {
+            return Vec::new();
         }
         let Some(key) = self.node_key_cache.get(&node_id) else {
-            return out;
+            return Vec::new();
         };
         let cache = self.markdown_cache();
         let Some(parsed) = cache.get_by_key(key) else {
-            return out;
+            return Vec::new();
         };
         let lh_mul = scene
             .overlay
@@ -920,45 +970,33 @@ impl Compositor {
             .portal_document_layouts
             .get(&(tile.id, PortalPartKind::Transcript))
             .filter(|l| l.node_id == node_id);
-        if let Some(code_bg) = self.markdown_tokens.code_background {
-            let spacing = resolve_tile_spacing_tokens(&self.token_map);
-            let color = self.gpu_color(Rgba {
-                a: code_bg.a * tile_opacity,
-                ..code_bg
-            });
-            for r in transcript_code_panel_rects(
-                parsed.plain_text.as_ref(),
-                &parsed.code_panels,
-                ox,
-                oy,
-                tm.bounds.width,
-                line_height,
-                spacing.code_panel_margin_x_px,
-                spacing.code_panel_pad_y_px,
-                shaped,
-            ) {
-                out.push((r, color));
-            }
-        }
-        if let Some(sep) = self.markdown_tokens.separator_color {
-            let color = self.gpu_color(Rgba {
-                a: sep.a * tile_opacity,
-                ..sep
-            });
-            for r in transcript_separator_rects_shaped(
-                parsed.plain_text.as_ref(),
-                &parsed.thematic_breaks,
-                ox,
-                oy,
-                tm.bounds.width,
-                line_height,
-                self.markdown_tokens.separator_thickness_px.max(1.0),
-                shaped,
-            ) {
-                out.push((r, color));
-            }
-        }
-        out
+        let tint = |c: Rgba| {
+            self.gpu_color(Rgba {
+                a: c.a * tile_opacity,
+                ..c
+            })
+        };
+        let code_spec = md.code_background.map(|c| {
+            let s = resolve_tile_spacing_tokens(&self.token_map);
+            (s.code_panel_margin_x_px, s.code_panel_pad_y_px, tint(c))
+        });
+        let sep_spec = md
+            .separator_color
+            .map(|c| (md.separator_thickness_px.max(1.0), tint(c)));
+        let vx = tile.bounds.x + tm.bounds.x;
+        let vy = tile.bounds.y + effective_y;
+        let vp = Rect::new(vx, vy, tm.bounds.width, tm.bounds.height);
+        clip_markdown_decorations(
+            parsed,
+            vx - scroll.0,
+            vy - scroll.1,
+            tm.bounds.width,
+            line_height,
+            vp,
+            shaped,
+            code_spec,
+            sep_spec,
+        )
     }
 
     pub(super) fn tile_close_target<'a>(&self, scene: &'a SceneGraph) -> Option<&'a Tile> {
@@ -2159,17 +2197,16 @@ impl Compositor {
                         );
                     }
                     if !sdf_owns_tree {
-                        let ox = tile.bounds.x + tm.bounds.x - scroll_x;
-                        let oy = tile.bounds.y + effective_y - scroll_y;
-                        for (rect, color) in self.markdown_decoration_quads(
+                        let quads = self.markdown_decoration_quads(
                             tile,
                             node_id,
                             tm,
-                            ox,
-                            oy,
+                            effective_y,
+                            (scroll_x, scroll_y),
                             tile_opacity,
                             scene,
-                        ) {
+                        );
+                        for (rect, color) in quads {
                             Self::append_clipped_rect_vertices(tile, rect, sw, sh, color, vertices);
                         }
                     }
@@ -2399,8 +2436,8 @@ mod unit_tests {
         CodePanelKind, CodePanelSpan, MarkdownCache, MarkdownTokens, PARSE_MARKDOWN_SUBSET_CALLS,
     };
     use crate::renderer::token_colors::{
-        linear_to_srgb, parse_hex_color, resolve_composer_overlay_tokens,
-        resolve_jump_to_latest_tokens, resolve_resize_grip_tokens, resolve_token_color,
+        parse_hex_color, resolve_composer_overlay_tokens, resolve_jump_to_latest_tokens,
+        resolve_resize_grip_tokens, resolve_token_color,
     };
     use std::collections::{HashMap, HashSet};
     use tze_hud_scene::types::{
@@ -2534,41 +2571,27 @@ mod unit_tests {
 
     #[test]
     fn composer_color_distinguishes_normal_capacity_and_placeholder() {
-        let tokens = resolve_composer_overlay_tokens(&HashMap::new());
-        let expected = |rgba: [f32; 4]| {
-            let c = [rgba[0], rgba[1], rgba[2]]
-                .map(|v| (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0 + 0.5) as u8);
-            [
-                c[0],
-                c[1],
-                c[2],
-                (rgba[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-            ]
-        };
-        let (below, at_cap) = (
-            composer_draft_base_color(&tokens, false, false),
-            composer_draft_base_color(&tokens, true, false),
-        );
-        assert_eq!(
-            below,
-            expected([tokens.text_r, tokens.text_g, tokens.text_b, tokens.text_a])
-        );
+        let t = resolve_composer_overlay_tokens(&HashMap::new());
+        let u8c = |r, g, b, a| crate::text::rgba_to_srgb_u8(Rgba::new(r, g, b, a));
+        let below = composer_draft_base_color(&t, false, false);
+        let at_cap = composer_draft_base_color(&t, true, false);
+        assert_eq!(below, u8c(t.text_r, t.text_g, t.text_b, t.text_a));
         assert_eq!(
             at_cap,
-            expected([
-                tokens.at_capacity_r,
-                tokens.at_capacity_g,
-                tokens.at_capacity_b,
-                tokens.at_capacity_a
-            ])
+            u8c(
+                t.at_capacity_r,
+                t.at_capacity_g,
+                t.at_capacity_b,
+                t.at_capacity_a
+            )
         );
         assert_ne!(below, at_cap);
         assert_eq!(
-            composer_draft_base_color(&tokens, true, true),
-            tokens.placeholder_color
+            composer_draft_base_color(&t, true, true),
+            t.placeholder_color
         );
         let bg = parse_hex_color("#0F1418").unwrap();
-        assert!((tokens.bg_r - bg.r).abs() < 1e-5 && (tokens.bg_g - bg.g).abs() < 1e-5);
+        assert!((t.bg_r - bg.r).abs() < 1e-5 && (t.bg_g - bg.g).abs() < 1e-5);
     }
 
     #[test]
@@ -2581,43 +2604,60 @@ mod unit_tests {
             node_id: SceneId::new(),
             signature: [0; 32],
             source,
-            tile_size: (200.0, 200.0),
-            font_scale: 1.0,
-            viewport: Rect::new(0.0, 0.0, 200.0, 200.0),
-            height: 120.0,
-            line_height: 20.0,
+            tile_size: (200., 200.),
+            font_scale: 1.,
+            viewport: Rect::new(0., 0., 200., 200.),
+            height: 120.,
+            line_height: 20.,
             content: plain.into(),
-            rows: vec![(0, 0.0), (8, 20.0), (14, 40.0), (15, 60.0), (21, 80.0)].into(),
+            rows: vec![(0, 0.), (8, 20.), (14, 40.), (15, 60.), (21, 80.)].into(),
             reading: Default::default(),
         };
-        let seps = transcript_separator_rects_shaped(
-            plain,
-            &[14],
-            0.0,
-            0.0,
-            200.0,
-            20.0,
-            2.0,
-            Some(&layout),
+        let s =
+            transcript_separator_rects_shaped(plain, &[14], 0., 0., 200., 20., 2., Some(&layout));
+        assert_eq!(s, vec![Rect::new(0., 49., 200., 2.)]);
+        let span = CodePanelSpan {
+            start_byte: 15,
+            end_byte: 26,
+            kind: CodePanelKind::Block,
+        };
+        let p =
+            transcript_code_panel_rects(plain, &[span], 0., 0., 200., 20., 4., 2., Some(&layout));
+        assert_eq!(p, vec![Rect::new(4., 58., 192., 64.)]);
+        // Scrolled code panels & --- separators clip to transcript viewport and drop off-screen.
+        let md_tok = MarkdownTokens {
+            code_background: Some(Rgba::new(0.1, 0.1, 0.1, 1.)),
+            separator_color: Some(Rgba::new(0.3, 0.3, 0.3, 1.)),
+            ..Default::default()
+        };
+        let md = "```\na\nb\n```\n---\n```\nc\nd\n```\n---\n";
+        let parsed = crate::markdown::parse_markdown_subset(md, &md_tok);
+        let vp = Rect::new(30., 70., 260., 60.);
+        let (cs, ss) = (
+            Some((4., 2., [0.1, 0.1, 0.1, 1.])),
+            Some((2., [0.3, 0.3, 0.3, 1.])),
         );
-        assert_eq!(seps, vec![Rect::new(0.0, 49.0, 200.0, 2.0)]);
-        let panels = transcript_code_panel_rects(
-            plain,
-            &[CodePanelSpan {
-                start_byte: 15,
-                end_byte: 26,
-                kind: CodePanelKind::Block,
-            }],
-            0.0,
-            0.0,
-            200.0,
-            20.0,
-            4.0,
-            2.0,
-            Some(&layout),
-        );
-        assert_eq!(panels, vec![Rect::new(4.0, 58.0, 192.0, 64.0)]);
-
+        for sy in [0.0_f32, 35., 90., 500.] {
+            let qs = clip_markdown_decorations(
+                &parsed,
+                vp.x,
+                vp.y - sy,
+                vp.width,
+                20.,
+                vp,
+                None,
+                cs,
+                ss,
+            );
+            assert_eq!(qs.is_empty(), sy == 500.);
+            for (r, _) in qs {
+                assert!(r.x >= vp.x && r.y >= vp.y);
+                assert!(
+                    r.x + r.width <= vp.x + vp.width + 1e-4
+                        && r.y + r.height <= vp.y + vp.height + 1e-4
+                );
+            }
+        }
         let lum = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
         let cr = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
         for name in tze_hud_config::themes::builtin_theme_names() {
@@ -2626,10 +2666,7 @@ mod unit_tests {
             let bg_l = lum(pill.color_r, pill.color_g, pill.color_b);
             for role in ["color.on_surface", "color.success", "color.error"] {
                 let fg = resolve_token_color(&map, role).unwrap();
-                assert!(
-                    cr(lum(fg.r, fg.g, fg.b), bg_l) >= 4.5,
-                    "{name} {role} failed WCAG AA"
-                );
+                assert!(cr(lum(fg.r, fg.g, fg.b), bg_l) >= 4.5, "{name} {role}");
             }
         }
     }

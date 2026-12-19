@@ -187,9 +187,17 @@ impl Drawer {
             .max(min_btn)
             .min((width * 0.55) / btn_count as f32)
             .max(min_btn);
-        let controls_w = (control * btn_count as f32).min(width);
+        let base_free = (width - (control * btn_count as f32).min(width)).max(0.0);
+        let mut count = ((base_free / (em * 9.5)).floor() as usize).clamp(1, self.tabs.len());
+        let next_w = if show_next && self.tabs.len() > count {
+            let cap = (width - control * 3.0 - em * 6.0).max(control);
+            (em * 3.2).max(control).min(cap)
+        } else {
+            control
+        };
+        let controls_w = (control * 3.0 + if show_next { next_w } else { 0.0 }).min(width);
         let free = (width - controls_w).max(0.0);
-        let count = ((free / (em * 9.5)).floor() as usize).clamp(1, self.tabs.len());
+        count = ((free / (em * 9.5)).floor() as usize).clamp(1, self.tabs.len());
         let max_first = self.tabs.len().saturating_sub(count);
         if index < self.scroll_first {
             self.scroll_first = index;
@@ -334,46 +342,35 @@ impl Drawer {
                 ));
             }
         };
-        let mut slot = 0usize;
+        let mut bx = free;
         if show_next {
-            let next_label = if hidden > 0 {
+            let lbl = if hidden > 0 {
                 format!("+{hidden} ›")
             } else {
                 "›".into()
             };
+            let r = Rect::new(bx, strip, next_w, height);
             add_btn(
                 &mut nodes,
-                Rect::new(free, strip, control, height),
+                r,
                 Next,
                 "next",
-                next_label,
+                lbl,
                 true,
                 false,
                 off_page_unread,
             );
-            slot += 1;
+            bx += next_w;
         }
+        let min_lbl = if self.minimized { "+" } else { "−" };
         for (action, id, label, active) in [
             (Settings, "settings", "Aa", self.settings),
-            (
-                Minimize,
-                "minimize",
-                if self.minimized { "+" } else { "−" },
-                false,
-            ),
+            (Minimize, "minimize", min_lbl, false),
             (Close, "close", "×", false),
         ] {
-            add_btn(
-                &mut nodes,
-                Rect::new(free + slot as f32 * control, strip, control, height),
-                action,
-                id,
-                label.into(),
-                true,
-                active,
-                false,
-            );
-            slot += 1;
+            let r = Rect::new(bx, strip, control, height);
+            add_btn(&mut nodes, r, action, id, label.into(), true, active, false);
+            bx += control;
         }
         if self.settings {
             let (bar_y, bar_h, w) = (strip + height, em * 2.5, width / 6.);
@@ -450,7 +447,8 @@ impl Drawer {
             if let Some(hit) = r.composer.as_mut() {
                 hit.accepts_focus = false;
                 hit.accepts_composer_input = false;
-                hit.bounds = Rect::new(0., strip, width, height);
+                hit.accepts_pointer = false;
+                hit.bounds = Rect::new(0., 0., 0., 0.);
             }
         }
         if let Some(header) = r

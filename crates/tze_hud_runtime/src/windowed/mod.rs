@@ -871,23 +871,26 @@ impl WinitApp {
         let retained_pointer_changed = self.drain_retained_pointer_input();
         let edge_scroll_changed = self.settle_output_edge_scroll(Instant::now());
         let link_feedback_changed = self.settle_link_feedback(Instant::now());
-        let copy_feedback_changed = self.settle_copy_feedback(Instant::now())
-            || (self
-                .state
-                .input_processor
-                .output_reading
-                .expire_copy_feedback(Instant::now())
-                && self
-                    .state
-                    .shared_state
-                    .try_lock()
-                    .ok()
-                    .and_then(|s| {
-                        let mut scene = s.scene.try_lock().ok()?;
-                        self.state.input_processor.sync_output_reading(&mut scene);
-                        Some(())
-                    })
-                    .is_some());
+        let now = Instant::now();
+        let notif_copy = self.settle_copy_feedback(now);
+        let due = self
+            .state
+            .input_processor
+            .output_reading
+            .next_copy_feedback_expiry()
+            .is_some_and(|at| now >= at);
+        let portal_copy = due
+            && self.state.shared_state.try_lock().is_ok_and(|s| {
+                s.scene.try_lock().is_ok_and(|mut scene| {
+                    let ip = &mut self.state.input_processor;
+                    let expired = ip.output_reading.expire_copy_feedback(now);
+                    if expired {
+                        ip.sync_output_reading(&mut scene);
+                    }
+                    expired
+                })
+            });
+        let copy_feedback_changed = notif_copy || portal_copy;
         let reveal_changed = self.settle_notification_reveal(Instant::now());
         let go_to_changed = self.settle_go_to(Instant::now());
         let hold_changed = self.settle_notification_hold();
