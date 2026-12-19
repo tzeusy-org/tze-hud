@@ -12,14 +12,16 @@ use tze_hud_scene::{
 use super::{
     Compositor,
     notification_layout::NotificationLayoutCache,
-    notification_style::{NotificationStyle, TextRole, dp, number},
+    notification_style::{NotificationStyle, TextRole, best_contrast, color, number},
     tile_render::composer_draft_base_color,
     token_colors::{ComposerOverlayTokens, resolve_composer_overlay_tokens, srgb_to_linear},
 };
-use crate::pipeline::RoundedRectDrawCmd;
-use crate::text::{StyledRunItem, TextItem};
+use crate::pipeline::{RoundedRectBorder, RoundedRectDrawCmd};
+use crate::text::{StyledRunItem, TextItem, apply_opacity_to_color, rgba_to_srgb_u8};
 
 pub(crate) const NOTIFICATION_REPLY_MAX_VISIBLE_ROWS: usize = 4;
+pub(crate) const NOTIFICATION_REPLY_COUNTER_THRESHOLD: usize = 220;
+const NOTIFICATION_REPLY_PLACEHOLDER: &str = "Type a reply…";
 
 #[derive(Clone, Debug)]
 pub struct NotificationReplyLayoutSnapshot {
@@ -37,23 +39,78 @@ pub type NotificationReplyVisualLayoutHandle =
 pub(super) struct ReplyStyle {
     pub(super) chrome: ComposerOverlayTokens,
     pub(super) text: TextRole,
+    pub(super) counter: TextRole,
     pub(super) font_family: FontFamily,
+    pub(super) radius: f32,
+    pub(super) border_width: f32,
+    pub(super) border_color: tze_hud_scene::Rgba,
+    pub(super) focus_width: f32,
+    pub(super) focus_offset: f32,
+    pub(super) focus_color: tze_hud_scene::Rgba,
+    pub(super) placeholder_color: [u8; 4],
+    pub(super) at_capacity_color: [u8; 4],
     pub(super) scroll_thumb_width: f32,
     pub(super) scroll_thumb_inset: f32,
     pub(super) scroll_thumb_opacity: f32,
+}
+
+impl ReplyStyle {
+    pub(super) fn counter_reserve(&self, draft: &NotificationReplyView) -> f32 {
+        if draft.at_capacity || draft.text.len() >= NOTIFICATION_REPLY_COUNTER_THRESHOLD {
+            self.counter.line_height.max(1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 pub(super) fn reply_style(
     zone_name: &str,
     tokens: &HashMap<String, String>,
     policy: &RenderingPolicy,
+    urgency: u32,
 ) -> ReplyStyle {
-    let inset = dp(tokens, "stroke.border.width");
+    let card = NotificationStyle::for_zone(zone_name, tokens, policy);
+    let chrome = resolve_composer_overlay_tokens(tokens);
+    let bg = tze_hud_scene::Rgba::new(chrome.bg_r, chrome.bg_g, chrome.bg_b, 1.0);
+    let tone = card.tone(urgency);
+    let inset = card.hairline;
+    let placeholder_rgba = best_contrast(
+        bg,
+        super::control_panel::MIN_TEXT_CONTRAST,
+        &[
+            color(tokens, "color.on_surface.variant"),
+            color(tokens, "color.on_surface"),
+        ],
+    );
+    let cap_rgba = best_contrast(
+        bg,
+        super::control_panel::MIN_TEXT_CONTRAST,
+        &[
+            tze_hud_scene::Rgba::new(
+                chrome.at_capacity_r,
+                chrome.at_capacity_g,
+                chrome.at_capacity_b,
+                1.0,
+            ),
+            color(tokens, "color.error"),
+            color(tokens, "color.on_surface"),
+        ],
+    );
     ReplyStyle {
-        chrome: resolve_composer_overlay_tokens(tokens),
-        text: NotificationStyle::for_zone(zone_name, tokens, policy).body,
+        chrome,
+        text: card.body,
+        counter: card.chord_hint,
         font_family: policy.font_family.unwrap_or(FontFamily::SystemSansSerif),
-        scroll_thumb_width: dp(tokens, "focus.ring.width").max(inset),
+        radius: card.control_radius,
+        border_width: inset,
+        border_color: best_contrast(bg, 3.0, &[color(tokens, "color.outline"), tone.title]),
+        focus_width: card.focus_width,
+        focus_offset: card.focus_offset,
+        focus_color: card.focus_color_on(tone.fill, tone),
+        placeholder_color: rgba_to_srgb_u8(placeholder_rgba),
+        at_capacity_color: rgba_to_srgb_u8(cap_rgba),
+        scroll_thumb_width: card.focus_width.max(inset),
         scroll_thumb_inset: inset,
         scroll_thumb_opacity: number(tokens, "opacity.drag.hover").clamp(0.0, 1.0),
     }
@@ -87,6 +144,7 @@ pub(super) fn displayed_reply(
 
 pub(super) struct ReplyLayoutGeometry {
     pub(super) clip: Rect,
+    pub(super) counter_rect: Option<Rect>,
     pub(super) total_rows: usize,
     pub(super) visible_rows: usize,
     pub(super) first_visible_row: usize,
@@ -100,21 +158,25 @@ pub(super) struct ReplyLayoutGeometry {
 pub(super) fn resolve_reply_geometry(
     cache: &mut NotificationLayoutCache,
     scene: &SceneGraph,
-    zone_name: &str,
+    (zone_name, urgency): (&str, u32),
     tokens: &HashMap<String, String>,
     policy: &RenderingPolicy,
     field: Rect,
     draft: &NotificationReplyView,
 ) -> (ReplyStyle, ReplyLayoutGeometry) {
-    let style = reply_style(zone_name, tokens, policy);
+    let style = reply_style(zone_name, tokens, policy, urgency);
     let inset = style.chrome.content_inset_px;
     let line_height = style.text.line_height.max(1.0);
+    let inner_h = (field.height - inset * 2.0).max(1.0);
+    let counter_band = style.counter_reserve(draft).min((inner_h - 1.0).max(0.0));
     let clip = Rect::new(
         field.x + inset,
         field.y + inset,
         (field.width - inset * 2.0).max(1.0),
-        (field.height - inset * 2.0).max(1.0),
+        (inner_h - counter_band).max(1.0),
     );
+    let counter_rect = (counter_band > 0.0)
+        .then(|| Rect::new(clip.x, clip.y + clip.height, clip.width, counter_band));
     let visible_rows = ((clip.height / line_height) + 0.01).floor().max(1.0) as usize;
     let (text, cursor_byte, selection_anchor, preedit_range) =
         displayed_reply(draft, scene.overlay.notification_reply_preedit.as_ref());
@@ -201,6 +263,7 @@ pub(super) fn resolve_reply_geometry(
     );
     let geom = ReplyLayoutGeometry {
         clip,
+        counter_rect,
         total_rows,
         visible_rows,
         first_visible_row: first_row,
@@ -227,7 +290,7 @@ pub(super) fn layout_snapshot(
         .clone();
     raw_layout.input_box = Some(tze_hud_input::ComposerInputBoxGeometry {
         box_top: 0.0,
-        box_height: field.height,
+        box_height: geom.clip.height + 2.0 * style.chrome.content_inset_px,
         row0_top: style.chrome.content_inset_px - geom.first_visible_row as f32 * line_height,
         line_height,
         first_visible_row: geom.first_visible_row,
@@ -244,13 +307,71 @@ pub(super) fn layout_snapshot(
 }
 
 impl ReplyLayoutGeometry {
-    pub(super) fn text_item(
+    #[allow(clippy::too_many_arguments)]
+    fn clipped_item(
+        clip: Rect,
+        text: Arc<str>,
+        y: f32,
+        height: f32,
+        role: TextRole,
+        font_family: FontFamily,
+        color: [u8; 4],
+        alignment: TextAlign,
+        overflow: TextOverflow,
+        opacity: f32,
+        styled_runs: Box<[StyledRunItem]>,
+    ) -> TextItem {
+        TextItem {
+            text,
+            pixel_x: clip.x,
+            pixel_y: y,
+            bounds_width: clip.width,
+            bounds_height: height,
+            clip_pixel_x: clip.x,
+            clip_pixel_y: clip.y,
+            clip_bounds_width: clip.width,
+            clip_bounds_height: clip.height,
+            font_size_px: role.size,
+            font_family,
+            font_weight: role.weight,
+            color,
+            alignment,
+            overflow,
+            outline_color: None,
+            outline_width: None,
+            opacity,
+            color_runs: Box::new([]),
+            styled_runs,
+            line_height_multiplier: role.multiplier(),
+            viewport: crate::overflow::TruncationViewport::HeadAnchored,
+        }
+    }
+
+    pub(super) fn text_items(
         &self,
         draft: &NotificationReplyView,
+        has_preedit: bool,
         style: &ReplyStyle,
         opacity: f32,
-    ) -> TextItem {
+    ) -> Vec<TextItem> {
+        let mut out = Vec::with_capacity(2);
         let line_height = style.text.line_height.max(1.0);
+        if draft.text.is_empty() && !has_preedit {
+            out.push(Self::clipped_item(
+                self.clip,
+                Arc::from(NOTIFICATION_REPLY_PLACEHOLDER),
+                self.clip.y,
+                line_height.min(self.clip.height),
+                style.text,
+                style.font_family,
+                apply_opacity_to_color(style.placeholder_color, opacity),
+                TextAlign::Start,
+                TextOverflow::Ellipsis,
+                opacity,
+                Box::new([]),
+            ));
+            return out;
+        }
         let styled_runs: Box<[StyledRunItem]> = match self.selection {
             Some((start_byte, end_byte)) => Box::new([StyledRunItem {
                 start_byte,
@@ -265,30 +386,44 @@ impl ReplyLayoutGeometry {
             }]),
             None => Box::new([]),
         };
-        TextItem {
-            text: Arc::from(self.text.as_str()),
-            pixel_x: self.clip.x,
-            pixel_y: self.clip.y - self.first_visible_row as f32 * line_height,
-            bounds_width: self.clip.width,
-            bounds_height: (self.total_rows as f32 * line_height).max(self.clip.height),
-            clip_pixel_x: self.clip.x,
-            clip_pixel_y: self.clip.y,
-            clip_bounds_width: self.clip.width,
-            clip_bounds_height: self.clip.height,
-            font_size_px: style.text.size,
-            font_family: style.font_family,
-            font_weight: style.text.weight,
-            color: composer_draft_base_color(&style.chrome, draft.at_capacity, false),
-            alignment: TextAlign::Start,
-            overflow: TextOverflow::Clip,
-            outline_color: None,
-            outline_width: None,
+        out.push(Self::clipped_item(
+            self.clip,
+            Arc::from(self.text.as_str()),
+            self.clip.y - self.first_visible_row as f32 * line_height,
+            (self.total_rows as f32 * line_height).max(self.clip.height),
+            style.text,
+            style.font_family,
+            composer_draft_base_color(&style.chrome, draft.at_capacity, false),
+            TextAlign::Start,
+            TextOverflow::Clip,
             opacity,
-            color_runs: Box::new([]),
             styled_runs,
-            line_height_multiplier: style.text.multiplier(),
-            viewport: crate::overflow::TruncationViewport::HeadAnchored,
+        ));
+        if let Some(band) = self.counter_rect {
+            let color = if draft.at_capacity {
+                style.at_capacity_color
+            } else {
+                style.placeholder_color
+            };
+            out.push(Self::clipped_item(
+                band,
+                Arc::from(format!(
+                    "{}/{}",
+                    draft.text.len(),
+                    tze_hud_scene::NOTIFICATION_REPLY_MAX_BYTES
+                )),
+                band.y,
+                band.height,
+                style.counter,
+                FontFamily::SystemMonospace,
+                apply_opacity_to_color(color, opacity),
+                TextAlign::End,
+                TextOverflow::Clip,
+                opacity,
+                Box::new([]),
+            ));
         }
+        out
     }
 }
 
@@ -309,30 +444,62 @@ impl Compositor {
                 f32::from(a) / 255.0 * alpha * opacity,
             ]
         };
-        let cmd = |rect: Rect, color, radius| RoundedRectDrawCmd {
+        let cmd = |rect: Rect, color, radius, border| RoundedRectDrawCmd {
             x: rect.x,
             y: rect.y,
             width: rect.width,
             height: rect.height,
             color: self.gpu_color_raw(color),
             radius,
-            border: None,
+            border,
             clip: None,
         };
         let c = &style.chrome;
-        let mut cmds = Vec::with_capacity(3 + geometry.preedit_underlines.len());
-        cmds.push(cmd(field, [c.bg_r, c.bg_g, c.bg_b, c.bg_a * opacity], 0.0));
+        let radius = style
+            .radius
+            .min(field.width * 0.5)
+            .min(field.height * 0.5)
+            .max(0.0);
+        let mut border_color = style.border_color;
+        border_color.a *= opacity;
+        let border = (style.border_width > 0.0).then(|| RoundedRectBorder {
+            width: style.border_width,
+            color: self.gpu_color(border_color),
+        });
+        let mut cmds = Vec::with_capacity(4 + geometry.preedit_underlines.len());
+        cmds.push(cmd(
+            field,
+            [c.bg_r, c.bg_g, c.bg_b, c.bg_a * opacity],
+            radius,
+            border,
+        ));
+        if style.focus_width > 0.0 {
+            let expand = style.focus_offset + style.focus_width;
+            let ring = Rect::new(
+                field.x - expand,
+                field.y - expand,
+                field.width + 2.0 * expand,
+                field.height + 2.0 * expand,
+            );
+            let ring_r = (radius + expand)
+                .min(ring.width * 0.5)
+                .min(ring.height * 0.5);
+            let mut fc = style.focus_color;
+            fc.a *= opacity;
+            cmds.push(self.border_only_cmd(ring, ring_r, style.focus_width, fc));
+        }
         for &u in &geometry.preedit_underlines {
-            cmds.push(cmd(u, rgba(c.preedit_underline_color, 1.0), 0.0));
+            cmds.push(cmd(u, rgba(c.preedit_underline_color, 1.0), 0.0, None));
         }
         if let Some(caret) = geometry.caret {
-            cmds.push(cmd(caret, rgba(c.caret_color, 1.0), 0.0));
+            cmds.push(cmd(caret, rgba(c.caret_color, 1.0), 0.0, None));
         }
         if let Some(thumb) = geometry.scroll_thumb {
             cmds.push(cmd(
                 thumb,
                 rgba(c.caret_color, style.scroll_thumb_opacity),
                 thumb.width * 0.5,
+                None,
             ));
         }
         cmds

@@ -19,9 +19,10 @@ use tze_hud_scene::types::*;
 
 use super::Compositor;
 use super::draw_cmds::DragHandleEntry;
-use super::token_colors::{parse_hex_color, resolve_resize_grip_tokens};
+use super::notification_style::{color as token_color, dp as token_dp, number as token_number};
+use super::token_colors::resolve_resize_grip_tokens;
 use crate::pipeline::{RectVertex, RoundedRectDrawCmd, rect_vertices};
-use tze_hud_config::tokens::{CANONICAL_TOKENS, DesignTokenMap, parse_numeric, px_scale};
+use tze_hud_config::tokens::DesignTokenMap;
 
 /// Resolved component roles. Defaults live only in the canonical token table.
 struct DragHandleStyle {
@@ -41,44 +42,21 @@ struct DragHandleStyle {
 
 impl DragHandleStyle {
     fn resolve(tokens: &DesignTokenMap) -> Self {
-        let canonical = |key| {
-            CANONICAL_TOKENS
-                .iter()
-                .find(|t| t.key == key)
-                .expect("drag role must be canonical")
-                .default_value
-        };
-        let number = |key| {
-            tokens
-                .get(key)
-                .and_then(|v| parse_numeric(v))
-                .filter(|v| *v >= 0.0)
-                .or_else(|| parse_numeric(canonical(key)))
-                .expect("canonical drag number")
-        };
-        let color = |key| {
-            tokens
-                .get(key)
-                .and_then(|v| parse_hex_color(v))
-                .or_else(|| parse_hex_color(canonical(key)))
-                .expect("canonical drag color")
-        };
-        let dp = |key| number(key) * px_scale(tokens);
-        let mut highlight = color("color.primary");
-        highlight.a *= number("opacity.drag.highlight").clamp(0.0, 1.0);
+        let mut highlight = token_color(tokens, "color.primary");
+        highlight.a *= token_number(tokens, "opacity.drag.highlight").clamp(0.0, 1.0);
         Self {
-            width: dp("size.drag.handle_width"),
-            height: dp("size.drag.handle_height"),
-            hit_height: dp("size.drag.hit_height"),
-            gap: dp("space.s"),
-            resize_target: dp("size.drag.resize_target"),
-            radius: dp("shape.full"),
-            color: color("color.on_surface.variant"),
-            hover_opacity: number("opacity.drag.hover").clamp(0.0, 1.0),
-            active_opacity: number("opacity.drag.active").clamp(0.0, 1.0),
+            width: token_dp(tokens, "size.drag.handle_width"),
+            height: token_dp(tokens, "size.drag.handle_height"),
+            hit_height: token_dp(tokens, "size.drag.hit_height"),
+            gap: token_dp(tokens, "space.s"),
+            resize_target: token_dp(tokens, "size.drag.resize_target"),
+            radius: token_dp(tokens, "shape.full"),
+            color: token_color(tokens, "color.on_surface.variant"),
+            hover_opacity: token_number(tokens, "opacity.drag.hover").clamp(0.0, 1.0),
+            active_opacity: token_number(tokens, "opacity.drag.active").clamp(0.0, 1.0),
             highlight,
-            highlight_width: dp("stroke.border.width"),
-            highlight_radius: dp("shape.l"),
+            highlight_width: token_dp(tokens, "stroke.border.width"),
+            highlight_radius: token_dp(tokens, "shape.l"),
         }
     }
 }
@@ -259,6 +237,9 @@ impl Compositor {
         let mut zone_names: Vec<_> = scene.shown_zone_publishes().map(|(name, _)| name).collect();
         zone_names.sort_unstable();
         for zone_name in zone_names {
+            if zone_name == "ambient-background" {
+                continue;
+            }
             if scene
                 .zone_registry
                 .active_publishes
@@ -379,16 +360,16 @@ impl Compositor {
             .filter(|entry| entry.resize_grip.is_none() && scene.is_drag_active(entry.element_id))
             .filter_map(|entry| {
                 let mut bounds = entry.element_bounds;
+                let mut radius = style.highlight_radius;
                 if entry.element_kind == DragHandleElementKind::Zone {
                     let zone = scene.zone_by_id(entry.element_id)?;
                     let publishes = scene.zone_registry.active_publishes.get(&zone.name)?;
+                    let zone_tokens = self.zone_tokens(&zone.name);
                     if matches!(zone.contention_policy, ContentionPolicy::Stack { .. })
                         && publishes
                             .iter()
                             .any(|p| matches!(p.content, ZoneContent::Notification(_)))
                     {
-                        // Draw the occupied envelope from the very same admitted
-                        // slots as the card/text/control passes, including gaps.
                         let slots = self.zone_slot_layout(
                             scene,
                             &zone.name,
@@ -400,14 +381,34 @@ impl Compositor {
                         let (_, card) = slots.iter_visible(bounds).last()?;
                         bounds.height = card.y + card.height - bounds.y;
                     }
+                    radius = if self.degradation_policy.level
+                        >= tze_hud_scene::DegradationLevel::Simplified
+                        || zone.name == PIP_ZONE
+                    {
+                        0.0
+                    } else if zone.name == "subtitle" {
+                        token_dp(zone_tokens, "shape.l")
+                    } else if publishes
+                        .last()
+                        .is_some_and(|p| matches!(p.content, ZoneContent::StatusBar(_)))
+                    {
+                        super::status_bar::StatusStyle::resolve(zone_tokens, &zone.rendering_policy)
+                            .radius
+                    } else if let Some(r) = zone.rendering_policy.backdrop_radius {
+                        r
+                    } else if super::token_colors::is_alert_banner_zone(&zone.name) {
+                        token_dp(zone_tokens, "shape.alert")
+                    } else {
+                        token_dp(zone_tokens, "shape.notification")
+                    };
                 }
                 Some(
                     self.border_only_cmd(
                         bounds,
-                        style
-                            .highlight_radius
+                        radius
                             .min(bounds.width * 0.5)
-                            .min(bounds.height * 0.5),
+                            .min(bounds.height * 0.5)
+                            .max(0.0),
                         style.highlight_width,
                         style.highlight,
                     ),
@@ -510,11 +511,50 @@ impl Compositor {
                     }
                 }
             }
-            let side = tokens
-                .size_px
-                .min(entry.bounds.width)
-                .min(entry.bounds.height);
-            let color = self.gpu_color_raw(tokens.mark_color(active));
+            let (side, color) = if entry.element_kind == DragHandleElementKind::Zone {
+                // PIP resize grip: semantic surface scrim + on_surface dots (>=3:1 over any media).
+                let side = token_dp(&self.token_map, "space.m")
+                    .min(entry.bounds.width)
+                    .min(entry.bounds.height);
+                let mut scrim = token_color(&self.token_map, "color.surface");
+                scrim.a = token_number(&self.token_map, "opacity.scrim").clamp(0.80, 1.0);
+                let pad = token_dp(&self.token_map, "stroke.border.width");
+                let (left, top) = corner;
+                let gx = if left {
+                    entry.bounds.x
+                } else {
+                    entry.bounds.x + entry.bounds.width - side
+                };
+                let gy = if top {
+                    entry.bounds.y
+                } else {
+                    entry.bounds.y + entry.bounds.height - side
+                };
+                let sx = (gx - pad).max(entry.bounds.x);
+                let sy = (gy - pad).max(entry.bounds.y);
+                let sw_box = (gx + side + pad).min(entry.bounds.x + entry.bounds.width) - sx;
+                let sh_box = (gy + side + pad).min(entry.bounds.y + entry.bounds.height) - sy;
+                if sw_box > 0.0 && sh_box > 0.0 {
+                    vertices.extend_from_slice(&rect_vertices(
+                        sx,
+                        sy,
+                        sw_box,
+                        sh_box,
+                        sw,
+                        sh,
+                        self.gpu_color(scrim),
+                    ));
+                }
+                let mut fg = token_color(&self.token_map, "color.on_surface");
+                fg.a = if active { 1.0 } else { 0.90 };
+                (side, self.gpu_color(fg))
+            } else {
+                let side = tokens
+                    .size_px
+                    .min(entry.bounds.width)
+                    .min(entry.bounds.height);
+                (side, self.gpu_color_raw(tokens.mark_color(active)))
+            };
             for dot in Self::resize_grip_dot_rects(entry.bounds, side, corner) {
                 if dot.width > 0.0 {
                     vertices.extend_from_slice(&rect_vertices(

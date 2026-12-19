@@ -365,8 +365,8 @@ capturing it. The row clamps to the display edges. Portal header bands
 keep their full input area and yield to header controls. Notification hover uses
 the painted stack, including gaps, rather than empty logical zone space; bodies
 remain click-through. Hover is local and repaints only on entry/exit, with no
-polling deadline or agent event. Active drag uses the semantic primary outline,
-`stroke.border.width` and `shape.l`. All sizes follow monitor scale × `ui.scale`.
+polling deadline or agent event. Active drag uses the semantic primary outline, `stroke.border.width`, and the
+dragged zone's rendered corner radius (`shape.l` for tiles). All sizes follow monitor scale × `ui.scale`.
 The pip resize target and its existing corner dot mark remain separate.
 Overlapping element bodies reveal the frontmost element's pill; this hover
 selection does not change existing grip capture precedence.
@@ -400,7 +400,7 @@ like a move, with the same Reset and restart behavior. During notification drag,
 shown (including the gaps), while the logical zone box and its movement limits
 stay unchanged. Right-click the grip for the labelled Reset to default action;
 its menu fits the originating display at that display's DPI times UI scale.
-Press and release the same menu action to restore the ordinary box. Outside
+Press and release the same menu action to restore the ordinary box. `Esc`, outside
 click, timeout, focus/capture loss or a removed/hidden target dismisses without
 activating content underneath. Restart also restores the ordinary box. Clear,
 expiry and republishing keep the session placement. Zone moves/reset do not write saved geometry or emit agent reposition events.

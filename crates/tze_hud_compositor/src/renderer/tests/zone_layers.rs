@@ -2,15 +2,11 @@ use super::*;
 
 // ── ZoneContent::StaticImage rendering ───────────────────────────────────
 
-/// render_zone_content with ZoneContent::StaticImage must emit a warm-gray
-/// placeholder quad (R≈0.3, G≈0.3, B≈0.3) regardless of the zone's policy
-/// backdrop color.
-///
-/// Full GPU texture upload (wgpu sampler pipeline) is deferred; this test
-/// confirms the placeholder path is exercised.
+/// render_zone_content with ZoneContent::StaticImage emits a themed surface
+/// placeholder quad (`color.surface.container` / `color.tile.background.static_image`).
 #[tokio::test]
 async fn test_static_image_zone_emits_warm_gray_placeholder() {
-    let (compositor, _surface) = require_gpu!(make_compositor_and_surface(1280, 720).await);
+    let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(1280, 720).await);
 
     let mut scene = SceneGraph::new(1280.0, 720.0);
     scene.register_zone(ZoneDefinition {
@@ -46,35 +42,22 @@ async fn test_static_image_zone_emits_warm_gray_placeholder() {
 
     let mut vertices: Vec<crate::pipeline::RectVertex> = Vec::new();
     compositor.render_zone_content(&scene, &mut vertices, &mut Vec::new(), 1280.0, 720.0, None);
+    assert!(!vertices.is_empty());
+    let expected = compositor.gpu_color(
+        super::super::token_colors::static_image_placeholder_color(&HashMap::new()),
+    );
+    assert_eq!(vertices[0].color, expected);
 
-    // At least one backdrop quad must be emitted.
-    assert!(
-        !vertices.is_empty(),
-        "StaticImage zone must emit backdrop vertices"
+    // Theme token `color.surface.container` drives the placeholder color.
+    let custom = HashMap::from([("color.surface.container".into(), "#445566".into())]);
+    compositor.set_token_map(custom.clone());
+    vertices.clear();
+    compositor.render_zone_content(&scene, &mut vertices, &mut Vec::new(), 1280.0, 720.0, None);
+    let expected_custom = compositor.gpu_color(
+        super::super::token_colors::static_image_placeholder_color(&custom),
     );
-
-    // The first vertex color must be warm-gray (R≈0.3, G≈0.3, B≈0.3, A≈1.0).
-    let color = vertices[0].color;
-    assert!(
-        (color[0] - 0.3).abs() < 0.01,
-        "StaticImage placeholder R must be ~0.3, got {}",
-        color[0]
-    );
-    assert!(
-        (color[1] - 0.3).abs() < 0.01,
-        "StaticImage placeholder G must be ~0.3, got {}",
-        color[1]
-    );
-    assert!(
-        (color[2] - 0.3).abs() < 0.01,
-        "StaticImage placeholder B must be ~0.3, got {}",
-        color[2]
-    );
-    assert!(
-        color[3] > 0.5,
-        "StaticImage placeholder must be substantially opaque (A > 0.5), got {}",
-        color[3]
-    );
+    assert_eq!(vertices[0].color, expected_custom);
+    assert_ne!(expected_custom, expected);
 }
 
 // ── LayerAttachment rendering order tests ─────────────────────────────────
@@ -698,189 +681,40 @@ async fn test_three_pass_ordering_independent_of_registration_order() {
     }
 }
 
-/// publication_fade_delay_ms derives the delay (delay until fade starts) from expires_at_wall_us
-/// when present (highest priority), subtracting NOTIFICATION_FADE_OUT_MS so the
-/// fade completes before the drain boundary.
-///
-/// For a 15 s warning: ttl_ms = 15_000 - 150 = 14_850.
-/// For a 30 s critical: ttl_ms = 30_000 - 150 = 29_850.
 #[test]
 fn test_publication_ttl_ms_uses_expires_at_wall_us() {
-    // Warning notification (urgency 2): published at t=0, expires at t=15s.
-    // Expected: 15_000 ms - 150 ms fade = 14_850 ms until fade starts.
-    let record_warning = ZonePublishRecord {
-        answer_window: false,
-        publication_id: SceneId::new(),
-        lease_id: None,
-        resident_raster: None,
-        publication_origin: None,
-        caption: None,
-        window_token: None,
-        display: None,
-        zone_name: "alert-banner".to_string(),
-        publisher_namespace: "agent-warn".to_string(),
-        content: ZoneContent::Notification(NotificationPayload {
-            progress: None,
-            text: "Disk space low".to_owned(),
-            icon: String::new(),
-            urgency: 2,
-            ttl_ms: None, // No per-notification TTL — urgency path sets expires_at
-            title: String::new(),
-            actions: Vec::new(),
-        }),
-        published_at_wall_us: 0,
-        merge_key: None,
-        expires_at_wall_us: Some(15_000_000), // 15 s in µs
-        content_classification: None,
-        breakpoints: Vec::new(),
-    };
-    let ttl = Compositor::publication_fade_delay_ms(
-        record_warning.expires_at_wall_us,
-        record_warning.published_at_wall_us,
-        150,
+    // 15s warning, 30s critical, published=1s/expires=16s, and held (no expiry).
+    assert_eq!(
+        Compositor::publication_fade_delay_ms(Some(15_000_000), 0, 150),
+        Some(14_850)
     );
     assert_eq!(
-        ttl,
-        Some(14_850),
-        "publication_fade_delay_ms must derive 14_850 ms (15_000 - 150 fade) for a 15s warning"
-    );
-
-    // Critical notification (urgency 3): published at t=0, expires at t=30s.
-    // Expected: 30_000 ms - 150 ms fade = 29_850 ms until fade starts.
-    let record_critical = ZonePublishRecord {
-        answer_window: false,
-        publication_id: SceneId::new(),
-        lease_id: None,
-        resident_raster: None,
-        publication_origin: None,
-        caption: None,
-        window_token: None,
-        display: None,
-        zone_name: "alert-banner".to_string(),
-        publisher_namespace: "agent-crit".to_string(),
-        content: ZoneContent::Notification(NotificationPayload {
-            progress: None,
-            text: "System failure".to_owned(),
-            icon: String::new(),
-            urgency: 3,
-            ttl_ms: None,
-            title: String::new(),
-            actions: Vec::new(),
-        }),
-        published_at_wall_us: 0,
-        merge_key: None,
-        expires_at_wall_us: Some(30_000_000), // 30 s in µs
-        content_classification: None,
-        breakpoints: Vec::new(),
-    };
-    let ttl_crit = Compositor::publication_fade_delay_ms(
-        record_critical.expires_at_wall_us,
-        record_critical.published_at_wall_us,
-        150,
+        Compositor::publication_fade_delay_ms(Some(30_000_000), 0, 150),
+        Some(29_850)
     );
     assert_eq!(
-        ttl_crit,
-        Some(29_850),
-        "publication_fade_delay_ms must derive 29_850 ms (30_000 - 150 fade) for a 30s critical"
+        Compositor::publication_fade_delay_ms(Some(16_000_000), 1_000_000, 150),
+        Some(14_850)
     );
-
-    // expires_at_wall_us takes priority over per-notification ttl_ms.
-    // published=1s, expires=16s → duration=15s → 15_000 - 150 = 14_850 ms until fade.
-    let record_both = ZonePublishRecord {
-        answer_window: false,
-        publication_id: SceneId::new(),
-        lease_id: None,
-        resident_raster: None,
-        publication_origin: None,
-        caption: None,
-        window_token: None,
-        display: None,
-        zone_name: "alert-banner".to_string(),
-        publisher_namespace: "agent-both".to_string(),
-        content: ZoneContent::Notification(NotificationPayload {
-            progress: None,
-            text: "Both set".to_owned(),
-            icon: String::new(),
-            urgency: 2,
-            ttl_ms: Some(5_000), // explicit 5 s TTL on the notification itself
-            title: String::new(),
-            actions: Vec::new(),
-        }),
-        published_at_wall_us: 1_000_000, // published at t=1s
-        merge_key: None,
-        expires_at_wall_us: Some(16_000_000), // expires at t=16s → 15 s duration
-        content_classification: None,
-        breakpoints: Vec::new(),
-    };
-    let ttl_both = Compositor::publication_fade_delay_ms(
-        record_both.expires_at_wall_us,
-        record_both.published_at_wall_us,
-        150,
-    );
-    assert_eq!(
-        ttl_both,
-        Some(14_850),
-        "publication_fade_delay_ms must prefer expires_at_wall_us over per-notification ttl_ms (14_850 ms = 15_000 - 150)"
-    );
-
-    // No expires_at: held until cleared, whatever the payload ttl_ms says.
-    let record_info = ZonePublishRecord {
-        answer_window: false,
-        publication_id: SceneId::new(),
-        lease_id: None,
-        resident_raster: None,
-        publication_origin: None,
-        caption: None,
-        window_token: None,
-        display: None,
-        zone_name: "alert-banner".to_string(),
-        publisher_namespace: "agent-info".to_string(),
-        content: ZoneContent::Notification(NotificationPayload {
-            progress: None,
-            text: "All good".to_owned(),
-            icon: String::new(),
-            urgency: 1,
-            ttl_ms: Some(8_000),
-            title: String::new(),
-            actions: Vec::new(),
-        }),
-        published_at_wall_us: 0,
-        merge_key: None,
-        expires_at_wall_us: None,
-        content_classification: None,
-        breakpoints: Vec::new(),
-    };
-    let ttl_info = Compositor::publication_fade_delay_ms(record_info.expires_at_wall_us, 0, 150);
-    assert_eq!(
-        ttl_info, None,
-        "a record with no expiry is held and has no fade delay"
-    );
+    assert_eq!(Compositor::publication_fade_delay_ms(None, 0, 150), None);
     for span in [0, 120, 275] {
         assert_eq!(
-            Compositor::publication_fade_delay_ms(record_warning.expires_at_wall_us, 0, span),
+            Compositor::publication_fade_delay_ms(Some(15_000_000), 0, span),
             Some(15_000 - u64::from(span))
         );
         assert_eq!(
-            Compositor::publication_fade_delay_ms(record_critical.expires_at_wall_us, 0, span),
+            Compositor::publication_fade_delay_ms(Some(30_000_000), 0, span),
             Some(30_000 - u64::from(span))
         );
-        assert_eq!(
-            Compositor::publication_fade_delay_ms(record_info.expires_at_wall_us, 0, span),
-            None
-        );
+        assert_eq!(Compositor::publication_fade_delay_ms(None, 0, span), None);
     }
-    let mut short = record_warning.clone();
-    short.expires_at_wall_us = Some(50_000);
     assert_eq!(
-        Compositor::publication_fade_delay_ms(short.expires_at_wall_us, 0, 120),
-        Some(0),
-        "short TTL starts fading immediately, without extending expiry"
+        Compositor::publication_fade_delay_ms(Some(50_000), 0, 120),
+        Some(0)
     );
-    short.expires_at_wall_us = Some(50_001);
     assert_eq!(
-        Compositor::publication_fade_delay_ms(short.expires_at_wall_us, 0, 0),
-        Some(51),
-        "zero span must not schedule an early sub-millisecond removal"
+        Compositor::publication_fade_delay_ms(Some(50_001), 0, 0),
+        Some(51)
     );
 }
 
@@ -1120,13 +954,23 @@ fn test_stream_reveal_advance_progresses_breakpoints() {
         "empty breakpoints must reveal all text immediately"
     );
 
-    let mut state = StreamRevealState::new(SceneId::new(), vec![3, 9, 15]);
+    let t0 = std::time::Instant::now();
+    let mut state = StreamRevealState::new_at(SceneId::new(), vec![3, 9, 15], t0);
     assert_eq!(state.visible_byte_offset(), 3, "initially at breakpoint 0");
+    // Repeated frames at the same instant do not advance.
+    for _ in 0..20 {
+        state.advance_at(t0);
+    }
+    assert_eq!(
+        state.visible_byte_offset(),
+        3,
+        "monotonic time, not frame count"
+    );
 
     for (segment, expected_offset) in [9, 15, usize::MAX].into_iter().enumerate() {
-        for _ in 0..STREAM_REVEAL_FRAMES_PER_SEGMENT {
-            state.advance();
-        }
+        let at =
+            t0 + std::time::Duration::from_millis((segment as u64 + 1) * STREAM_REVEAL_SEGMENT_MS);
+        state.advance_at(at);
         assert_eq!(
             state.visible_byte_offset(),
             expected_offset,
@@ -1155,23 +999,21 @@ async fn test_update_stream_reveals_resets_on_new_publish() {
     };
 
     let mut scene = subtitle_scene("streaming reset test", RenderingPolicy::default());
+    let t0 = std::time::Instant::now();
     publish(&mut scene, "The quick brown fox", vec![3, 9, 15]);
-    compositor.update_stream_reveals(&scene);
+    compositor.update_stream_reveals_at(&scene, t0);
 
     let reveal = compositor
         .stream_reveal_states
         .get("subtitle")
         .expect("stream_reveal_states must have an entry for subtitle");
-    assert_eq!(
-        reveal.breakpoints,
-        vec![3, 9, 15],
-        "breakpoints must match the publish record"
-    );
+    assert_eq!(reveal.breakpoints, vec![3, 9, 15]);
     assert_eq!(reveal.segment_idx, 0, "reveal starts at segment 0");
 
-    for _ in 0..(STREAM_REVEAL_FRAMES_PER_SEGMENT + 1) {
-        compositor.update_stream_reveals(&scene);
-    }
+    compositor.update_stream_reveals_at(
+        &scene,
+        t0 + std::time::Duration::from_millis(STREAM_REVEAL_SEGMENT_MS + 1),
+    );
     let partial_idx = compositor
         .stream_reveal_states
         .get("subtitle")
@@ -1179,8 +1021,29 @@ async fn test_update_stream_reveals_resets_on_new_publish() {
         .unwrap_or(0);
     assert!(partial_idx > 0, "reveal should have advanced beyond 0");
 
+    // Reduced motion and Simplified degradation snap stream reveal immediately.
+    compositor.set_token_map(HashMap::from([(
+        tze_hud_config::tokens::OS_REDUCE_MOTION_KEY.into(),
+        "true".into(),
+    )]));
+    compositor.update_stream_reveals_at(&scene, t0);
+    assert!(compositor.stream_reveal_states.is_empty());
+    assert_eq!(
+        &*compositor.collect_text_items(&scene, 1280.0, 720.0)[0].text,
+        "The quick brown fox"
+    );
+    compositor.set_token_map(HashMap::new());
+    compositor.degradation_policy.level = DegradationLevel::Simplified;
+    compositor.update_stream_reveals_at(&scene, t0);
+    assert!(compositor.stream_reveal_states.is_empty());
+    assert_eq!(
+        &*compositor.collect_text_items(&scene, 1280.0, 720.0)[0].text,
+        "The quick brown fox"
+    );
+    compositor.degradation_policy.level = DegradationLevel::Nominal;
+
     publish(&mut scene, "New content streaming", vec![4, 12]);
-    compositor.update_stream_reveals(&scene);
+    compositor.update_stream_reveals_at(&scene, t0);
 
     let new_reveal = compositor.stream_reveal_states.get("subtitle").unwrap();
     assert_eq!(

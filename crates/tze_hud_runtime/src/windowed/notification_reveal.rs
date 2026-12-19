@@ -214,7 +214,7 @@ impl WinitApp {
             let delay = self
                 .state
                 .global_tokens
-                .get("progress.hover.delay_ms")
+                .get("notification.reveal.hover.delay_ms")
                 .and_then(|value| value.trim().parse::<u32>().ok())
                 .unwrap_or(180);
             state.hover = pointer.map(|target| (target, now + Duration::from_millis(delay.into())));

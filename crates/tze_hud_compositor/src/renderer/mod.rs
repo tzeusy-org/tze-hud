@@ -982,6 +982,28 @@ impl ZoneStack<'_> {
     }
 }
 
+pub(super) fn policy_for_stack<'a>(
+    policy: &'a RenderingPolicy,
+    token_map: &HashMap<String, String>,
+    stack: &ZoneStack<'_>,
+) -> std::borrow::Cow<'a, RenderingPolicy> {
+    if stack.display.is_none() {
+        return std::borrow::Cow::Borrowed(policy);
+    }
+    let own =
+        tze_hud_config::tokens::px_scale(&tze_hud_config::tokens::for_zone(token_map, stack.name));
+    let placed = tze_hud_config::tokens::px_scale(&tze_hud_config::tokens::for_zone(
+        token_map,
+        &stack.token_key(),
+    ));
+    if own <= 0.0 || (placed - own).abs() <= f32::EPSILON {
+        return std::borrow::Cow::Borrowed(policy);
+    }
+    let mut scaled = policy.clone();
+    tze_hud_config::policy_builder::scale_policy_sizes(&mut scaled, placed / own);
+    std::borrow::Cow::Owned(scaled)
+}
+
 /// Shown zones in paint order, the notification area split per display.
 pub(crate) fn zone_stacks_in<'a>(
     layout: &crate::display::DisplayLayout,
@@ -1728,6 +1750,15 @@ impl Compositor {
             .as_ref()
             .map(|_| (stack.name.clone(), stack.token_key().into_owned()));
         StackTokens(&self.placed_stack)
+    }
+
+    /// Re-scale a pre-scaled zone `RenderingPolicy` to `stack`'s display DPI when placed on another monitor.
+    pub(super) fn stack_policy<'a>(
+        &self,
+        policy: &'a RenderingPolicy,
+        stack: &ZoneStack<'_>,
+    ) -> std::borrow::Cow<'a, RenderingPolicy> {
+        policy_for_stack(policy, &self.token_map, stack)
     }
 
     /// Shown zone stacks in paint order; see [`zone_stacks_in`].

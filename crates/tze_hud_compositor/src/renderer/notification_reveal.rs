@@ -7,12 +7,15 @@ use tze_hud_scene::graph::overlay::{
     NotificationRevealField, NotificationRevealPanel, NotificationRevealRegion,
     NotificationRevealTarget,
 };
-use tze_hud_scene::types::{FontFamily, Rect, TextAlign, TextOverflow, ZonePublishRecord};
+use tze_hud_scene::types::{FontFamily, Rect, Rgba, TextAlign, TextOverflow, ZonePublishRecord};
 
 use super::Compositor;
-use super::notification_style::{color, dp, number};
+use super::notification_style::{TextRole, color, dp, number};
 use crate::pipeline::{RoundedRectBorder, RoundedRectDrawCmd};
 use crate::text::{self, TextItem};
+
+/// Readable measure cap (dp) for full-width alert-banner reveal panels.
+const ALERT_REVEAL_MAX_WIDTH_DP: f32 = 640.0;
 
 pub(super) struct RevealCandidate {
     pub(super) region: NotificationRevealRegion,
@@ -20,9 +23,13 @@ pub(super) struct RevealCandidate {
     token_key: String,
     text: Arc<str>,
     font: FontFamily,
+    is_alert: bool,
+    body: TextRole,
+    focus_color: Rgba,
 }
 
 impl RevealCandidate {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         record: &ZonePublishRecord,
         card: Rect,
@@ -30,6 +37,8 @@ impl RevealCandidate {
         field: NotificationRevealField,
         item: &TextItem,
         bounds: Rect,
+        body: TextRole,
+        focus_color: Rgba,
     ) -> Self {
         let id = record.publication_id;
         let focus_id = match field {
@@ -56,6 +65,9 @@ impl RevealCandidate {
             token_key: token_key.to_owned(),
             text: Arc::clone(&item.text),
             font: item.font_family,
+            is_alert: super::token_colors::is_alert_banner_zone(&record.zone_name),
+            body,
+            focus_color,
         }
     }
 }
@@ -88,9 +100,8 @@ fn placement(
     min_h: f32,
 ) -> Option<Rect> {
     let (width, height) = size;
-    let x = card
-        .x
-        .clamp(display.x, display.x + (display.width - width).max(0.0));
+    let anchor_x = if width < card.width { source.x } else { card.x };
+    let x = anchor_x.clamp(display.x, display.x + (display.width - width).max(0.0));
     let edges = |anchor: Rect| {
         let bottom = (anchor.y + anchor.height + gap).max(display.y);
         let above = (anchor.y - gap).min(display.y + display.height);
@@ -199,11 +210,17 @@ impl Compositor {
         let tokens = self.zone_tokens(&candidate.token_key);
         let gap = dp(tokens, "space.xs");
         let padding = dp(tokens, "space.s");
-        let width = card.width.min(display.width);
+        let width = if candidate.is_alert {
+            card.width
+                .min(ALERT_REVEAL_MAX_WIDTH_DP * tze_hud_config::tokens::px_scale(tokens))
+        } else {
+            card.width
+        }
+        .min(display.width);
         let text_width = width - 2.0 * padding;
-        let size = text::clamp_raw_font_size(dp(tokens, "type.notification.body.size"));
-        let line = dp(tokens, "type.notification.body.line_height").max(1.0);
-        let weight = (number(tokens, "type.notification.body.weight") as u16).clamp(100, 900);
+        let size = text::clamp_raw_font_size(candidate.body.size);
+        let line = candidate.body.line_height.max(1.0);
+        let weight = candidate.body.weight.clamp(100, 900);
         let max_height = dp(tokens, "notification.reveal.max_height").min(display.height);
         let min_height = 2.0 * padding + line;
         if text_width <= 0.0 || max_height < min_height {
@@ -215,7 +232,9 @@ impl Compositor {
         let border = color(tokens, "color.outline.variant");
         let text_color = color(tokens, "color.on_surface");
         let focus_width = dp(tokens, "focus.ring.width");
-        let focus_color = color(tokens, "color.primary");
+        let focus_offset = dp(tokens, "focus.ring.offset");
+        let focus_radius = dp(tokens, "shape.s");
+        let thumb_opacity = number(tokens, "opacity.drag.hover").clamp(0.0, 1.0);
         let content_height = self
             .notification_reveal_measure
             .as_ref()
@@ -289,12 +308,17 @@ impl Compositor {
         if !matches!(request.target.field, NotificationRevealField::Action(_))
             && scene.overlay.notification_focus.as_ref() == Some(&candidate.region.focus_id)
         {
-            rects.push(self.border_only_cmd(
-                candidate.region.bounds,
-                radius,
-                focus_width,
-                focus_color,
-            ));
+            let expand = focus_offset + focus_width;
+            let src = candidate.region.bounds;
+            let left = (src.x - expand).max(card.x);
+            let top = (src.y - expand).max(card.y);
+            let right = (src.x + src.width + expand).min(card.x + card.width);
+            let bottom = (src.y + src.height + expand).min(card.y + card.height);
+            let ring = Rect::new(left, top, (right - left).max(1.0), (bottom - top).max(1.0));
+            let ring_r = (focus_radius + expand)
+                .min(ring.width * 0.5)
+                .min(ring.height * 0.5);
+            rects.push(self.border_only_cmd(ring, ring_r, focus_width, candidate.focus_color));
         }
         rects.push(RoundedRectDrawCmd {
             x: bounds.x,
@@ -309,6 +333,25 @@ impl Compositor {
             }),
             clip: None,
         });
+        if max_scroll > 0.0 && content_height > 0.0 {
+            let thumb_w = focus_width.max(stroke);
+            let thumb_h = (viewport.height * (viewport.height / content_height))
+                .max(line)
+                .min(viewport.height);
+            let frac = (request.scroll.clamp(0.0, max_scroll) / max_scroll).clamp(0.0, 1.0);
+            let mut thumb_color = text_color;
+            thumb_color.a *= thumb_opacity;
+            rects.push(RoundedRectDrawCmd {
+                x: (bounds.x + bounds.width - stroke.max(gap * 0.5) - thumb_w).max(bounds.x),
+                y: viewport.y + (viewport.height - thumb_h) * frac,
+                width: thumb_w,
+                height: thumb_h,
+                radius: thumb_w * 0.5,
+                color: self.gpu_color(thumb_color),
+                border: None,
+                clip: None,
+            });
+        }
         items.push(item);
         Some(NotificationRevealPanel {
             target: request.target,

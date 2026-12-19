@@ -61,6 +61,15 @@ fn token_font_family(tokens: &DesignTokenMap, key: &str) -> Option<FontFamily> {
 
 // ─── Token-to-RenderingPolicy mapper ──────────────────────────────────────────
 
+fn apply_motion_defaults(policy: &mut RenderingPolicy, tokens: &DesignTokenMap) {
+    if policy.transition_in_ms.is_none() {
+        policy.transition_in_ms = Some(resolve_motion_duration_ms(tokens, "motion.enter.ms"));
+    }
+    if policy.transition_out_ms.is_none() {
+        policy.transition_out_ms = Some(resolve_motion_duration_ms(tokens, "motion.exit.ms"));
+    }
+}
+
 /// Caption typography and text padding for the subtitle pill. Explicit owner
 /// policy values win. The optional whole-zone contrast backdrop is separate
 /// from the compositor's content-hugging themed pill.
@@ -112,13 +121,7 @@ fn apply_subtitle_token_defaults(policy: &mut RenderingPolicy, tokens: &DesignTo
     if policy.overflow.is_none() {
         policy.overflow = Some(TextOverflow::Ellipsis);
     }
-    // Fade transitions for subtitle publish/clear.
-    if policy.transition_in_ms.is_none() {
-        policy.transition_in_ms = Some(resolve_motion_duration_ms(tokens, "motion.enter.ms"));
-    }
-    if policy.transition_out_ms.is_none() {
-        policy.transition_out_ms = Some(resolve_motion_duration_ms(tokens, "motion.exit.ms"));
-    }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults for the `notification-area` zone to `policy`.
@@ -173,12 +176,7 @@ fn apply_notification_area_token_defaults(policy: &mut RenderingPolicy, tokens: 
     if policy.text_align.is_none() {
         policy.text_align = Some(TextAlign::Start);
     }
-    if policy.transition_in_ms.is_none() {
-        policy.transition_in_ms = Some(resolve_motion_duration_ms(tokens, "motion.enter.ms"));
-    }
-    if policy.transition_out_ms.is_none() {
-        policy.transition_out_ms = Some(resolve_motion_duration_ms(tokens, "motion.exit.ms"));
-    }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults for the `status-bar` zone to `policy`.
@@ -230,6 +228,7 @@ fn apply_status_bar_token_defaults(policy: &mut RenderingPolicy, tokens: &Design
     if policy.overflow.is_none() {
         policy.overflow = Some(TextOverflow::Ellipsis);
     }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults for the `alert-banner` zone to `policy`.
@@ -281,6 +280,7 @@ pub fn apply_alert_banner_token_defaults(policy: &mut RenderingPolicy, tokens: &
     if policy.text_align.is_none() {
         policy.text_align = Some(TextAlign::Start);
     }
+    apply_motion_defaults(policy, tokens);
 }
 
 /// Apply token-derived defaults to `policy` for the given zone type name.
@@ -320,7 +320,7 @@ pub fn build_effective_policy(
 }
 
 /// Multiply every size field of `policy` (dp) by `scale` (px per dp).
-fn scale_policy_sizes(policy: &mut RenderingPolicy, scale: f32) {
+pub fn scale_policy_sizes(policy: &mut RenderingPolicy, scale: f32) {
     for size in [
         &mut policy.font_size_px,
         &mut policy.margin_px,
@@ -666,67 +666,58 @@ mod tests {
 
     #[test]
     fn test_status_bar_token_defaults() {
-        let tokens = default_tokens();
-        let mut policy = RenderingPolicy::default();
-        apply_token_defaults_for_zone("status-bar", &mut policy, &tokens);
+        let t = default_tokens();
+        let mut p = RenderingPolicy::default();
+        apply_token_defaults_for_zone("status-bar", &mut p, &t);
+        let (f, c) = (|k| token_f32(&t, k), |k| token_color(&t, k));
 
-        // A card on the theme's tonal surface, values in primary text.
-        assert_eq!(policy.text_color, token_color(&tokens, "color.on_surface"));
-        assert!(policy.font_family.is_some());
-        assert!(policy.font_size_px.is_some());
+        assert_eq!(p.text_color, c("color.on_surface"));
+        assert!(p.font_family.is_some() && p.font_size_px.is_some());
+        assert_eq!(p.backdrop, c("color.surface.container.low"));
+        assert_eq!(p.backdrop_opacity, f("opacity.surface"));
+        assert_eq!(p.backdrop_radius, f("shape.full"));
+        assert_eq!(p.margin_horizontal, f("space.status.horizontal"));
+        assert_eq!(p.overflow, Some(TextOverflow::Ellipsis));
         assert_eq!(
-            policy.backdrop,
-            token_color(&tokens, "color.surface.container.low")
+            p.transition_in_ms,
+            Some(resolve_motion_duration_ms(&t, "motion.enter.ms"))
         );
         assert_eq!(
-            policy.backdrop_opacity,
-            token_f32(&tokens, "opacity.surface")
+            p.transition_out_ms,
+            Some(resolve_motion_duration_ms(&t, "motion.exit.ms"))
         );
-        assert_eq!(policy.backdrop_radius, token_f32(&tokens, "shape.full"));
-        assert_eq!(
-            policy.margin_horizontal,
-            token_f32(&tokens, "space.status.horizontal")
-        );
-        assert_eq!(policy.overflow, Some(TextOverflow::Ellipsis));
     }
 
     #[test]
     fn test_alert_banner_token_defaults() {
-        let tokens = default_tokens();
-        let mut policy = RenderingPolicy::default();
-        apply_token_defaults_for_zone("alert-banner", &mut policy, &tokens);
+        let t = default_tokens();
+        let mut p = RenderingPolicy::default();
+        apply_token_defaults_for_zone("alert-banner", &mut p, &t);
+        let (f, c) = (|k| token_f32(&t, k), |k| token_color(&t, k));
 
-        assert!(policy.text_color.is_some());
-        assert!(policy.font_family.is_some());
-        assert!(policy.font_size_px.is_some());
-        assert!(policy.font_weight.is_some());
-        assert!(policy.backdrop.is_some());
-        assert!(policy.backdrop_opacity.is_some());
-        // Seeded from the alert banner roles.
+        assert!(p.text_color.is_some() && p.font_family.is_some());
+        assert!(p.font_size_px.is_some() && p.font_weight.is_some());
+        assert!(p.backdrop.is_some() && p.backdrop_opacity.is_some());
         assert_eq!(
-            policy.font_size_px,
-            token_f32(&tokens, "type.alert.title.size")
+            p.transition_in_ms,
+            Some(resolve_motion_duration_ms(&t, "motion.enter.ms"))
         );
         assert_eq!(
-            policy.backdrop,
-            token_color(&tokens, "color.alert.container")
+            p.transition_out_ms,
+            Some(resolve_motion_duration_ms(&t, "motion.exit.ms"))
         );
-        assert_eq!(policy.backdrop_opacity, token_f32(&tokens, "opacity.alert"));
-        assert_eq!(policy.backdrop_radius, token_f32(&tokens, "shape.alert"));
-        assert_eq!(
-            (policy.margin_horizontal, policy.margin_vertical),
-            (
-                token_f32(&tokens, "space.alert.horizontal"),
-                token_f32(&tokens, "space.alert.vertical")
-            )
-        );
+        assert_eq!(p.font_size_px, f("type.alert.title.size"));
+        assert_eq!(p.backdrop, c("color.alert.container"));
+        assert_eq!(p.backdrop_opacity, f("opacity.alert"));
+        assert_eq!(p.backdrop_radius, f("shape.alert"));
+        assert_eq!(p.margin_horizontal, f("space.alert.horizontal"));
+        assert_eq!(p.margin_vertical, f("space.alert.vertical"));
         let mono = resolve_tokens(
             &DesignTokenMap::new(),
             &DesignTokenMap::from([("font.sans".into(), "monospace".into())]),
         );
-        let mono_policy =
-            build_effective_policy("alert-banner", &RenderingPolicy::default(), &mono);
-        assert_eq!(mono_policy.font_family, Some(FontFamily::SystemMonospace));
+        let mp = build_effective_policy("alert-banner", &RenderingPolicy::default(), &mono);
+        assert_eq!(mp.font_family, Some(FontFamily::SystemMonospace));
     }
 
     #[test]

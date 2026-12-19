@@ -1,31 +1,10 @@
 //! One measured horizontal status pill for text, dividers, icons and drag bounds.
+use super::notification_style::color;
+pub(super) use super::notification_style::number;
 use crate::text::TextItem;
 use std::collections::HashMap;
-use tze_hud_config::tokens::{CANONICAL_TOKENS, DesignTokenMap, parse_numeric, px_scale};
+use tze_hud_config::tokens::{DesignTokenMap, px_scale};
 use tze_hud_scene::types::*;
-
-fn canonical(key: &str) -> &'static str {
-    CANONICAL_TOKENS
-        .iter()
-        .find(|t| t.key == key)
-        .unwrap_or_else(|| panic!("status token {key} must be canonical"))
-        .default_value
-}
-pub(super) fn number(tokens: &DesignTokenMap, key: &str) -> f32 {
-    tokens
-        .get(key)
-        .and_then(|v| parse_numeric(v))
-        .filter(|v| *v >= 0.0)
-        .or_else(|| parse_numeric(canonical(key)))
-        .expect("canonical status number")
-}
-fn color(tokens: &DesignTokenMap, key: &str) -> Rgba {
-    tokens
-        .get(key)
-        .and_then(|v| super::token_colors::parse_hex_color(v))
-        .or_else(|| super::token_colors::parse_hex_color(canonical(key)))
-        .expect("canonical status color")
-}
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct StatusStyle {
     pub fill: Rgba,
@@ -365,6 +344,8 @@ impl StatusBarLayoutCache {
             .min(input.display.width);
         let padding = s.padding.min(width * 0.5);
         let cap = (width - padding * 2.0).max(0.0);
+        let ellipsis_w = measure(s, fonts, crate::overflow::ELLIPSIS);
+        self.shapes += 1;
         let mut shown = Vec::new();
         let mut used = 0.0;
         for (key, value) in &input.entries {
@@ -376,7 +357,8 @@ impl StatusBarLayoutCache {
                 s.entry_gap * 2.0 + s.hairline
             };
             let available = cap - used - gap;
-            if available <= inset + s.gap {
+            let min_legible = inset + s.gap + 2.0 * ellipsis_w;
+            if available <= inset + s.gap || (!shown.is_empty() && available < min_legible) {
                 break;
             }
             let shown_key = bounded(key, self.max_input_bytes);
@@ -385,6 +367,9 @@ impl StatusBarLayoutCache {
             let value_natural = measure(s, fonts, &shown_value);
             self.shapes += 2;
             let natural = inset + key_natural + s.gap + value_natural;
+            if natural > available && available < min_legible {
+                break;
+            }
             let (entry_width, key_width, value_width) =
                 entry_widths(s, inset, key_natural, value_natural, available);
             shown.push(StatusEntry {

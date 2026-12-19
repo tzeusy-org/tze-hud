@@ -79,6 +79,10 @@ async fn notification_reveal_flips_within_the_display_and_keeps_the_button_clear
             "the viewport draws a different part of the complete label"
         );
         let sources = compositor.collect_encode_sources(&scene, SIZE, SIZE, true);
+        assert!(
+            sources.affordance_rects.len() >= 2,
+            "scrollable reveal panel emits backdrop + scroll thumb"
+        );
         let item = sources
             .affordance_items
             .iter()
@@ -89,4 +93,44 @@ async fn notification_reveal_flips_within_the_display_and_keeps_the_button_clear
             assert!((item.line_height_multiplier - 28.0 / item.font_size_px).abs() < 1e-3);
         }
     }
+    // Alert reveal caps width to readable measure and uses alert body typography.
+    let mut alert_scene = SceneGraph::new(3840.0, 2160.0);
+    alert_scene.zone_registry = ZoneRegistry::with_defaults();
+    alert_scene
+        .publish_to_zone(
+            "alert-banner",
+            ZoneContent::Notification(NotificationPayload {
+                title: "A".repeat(400),
+                text: "B".repeat(400),
+                urgency: 2,
+                ..Default::default()
+            }),
+            "example",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let big_surface = crate::surface::HeadlessSurface::new(&compositor.device, 1920, 240);
+    compositor.set_token_map(tze_hud_config::themes::resolve_config_tokens(
+        &HashMap::new(),
+    ));
+    compositor.prime_markdown_cache(&alert_scene);
+    compositor.render_frame_headless(&mut alert_scene, &big_surface);
+    let src = alert_scene
+        .overlay
+        .notification_reveal_regions
+        .first()
+        .expect("long alert title/body reveals");
+    alert_scene.overlay.notification_reveal = Some(NotificationRevealRequest {
+        target: src.target,
+        scroll: 0.0,
+    });
+    compositor.render_frame_headless(&mut alert_scene, &big_surface);
+    let panel = alert_scene.overlay.notification_reveal_panel.unwrap();
+    assert!(
+        panel.bounds.width <= 640.5,
+        "alert reveal caps width: {}",
+        panel.bounds.width
+    );
 }

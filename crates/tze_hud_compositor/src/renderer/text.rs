@@ -17,48 +17,19 @@ use super::token_colors::{
 };
 use super::token_colors::{resolve_composer_overlay_tokens, resolve_transcript_max_measure_px};
 
-/// Default line-height multiplier (`font_size_px × 1.4 = line_height_px`).
-///
-/// Mirrors [`crate::markdown::MarkdownTokens::default().line_height_multiplier`]
-/// (1.4) and is used by all notification/icon-inset `TextItem` builders below so
-/// we avoid constructing a default `MarkdownTokens` struct six times per frame.
+/// Default line-height multiplier (`font_size_px × 1.4`).
 const DEFAULT_LINE_HEIGHT_MULTIPLIER: f32 = 1.4;
 
-/// Below this whole-tile opacity a tile contributes no visible text, so the
-/// text collector skips shaping/rasterizing its glyphs entirely rather than
-/// emitting fully-transparent `TextItem`s.  This mirrors the quad/backdrop path
-/// (which paints nothing at a zero-alpha tile) so a minimized tile — opacity
-/// driven to 0 by `update_tile_opacity(0.0)` — leaves NO floating glyphs on
-/// screen. Chosen well below one 8-bit alpha step (1/255 ≈ 0.0039)
-/// so any perceptible fraction still blends.
+/// Below this whole-tile opacity a tile skips text emission.
 pub(super) const TILE_TEXT_OPACITY_EPSILON: f32 = 1e-4;
 
-/// Font size of the close button's x mark relative to the button: a `×` fills
-/// about half its em, so the mark spans roughly 40% of the button.
+/// Close button glyph scale relative to button size.
 const TILE_CLOSE_GLYPH_SCALE: f32 = 0.9;
 
 // ─── Text-collection impl block ───────────────────────────────────────────────
 
 impl super::Compositor {
-    /// Build a zone-derived [`TextItem`] with the shared boilerplate filled in.
-    ///
-    /// All notification and icon-inset `TextItem` literals in
-    /// [`Self::collect_text_items`] share four constant tail fields
-    /// (`color_runs`, `styled_runs`, `line_height_multiplier`,
-    /// `viewport`) and always set `clip_*` to mirror `pixel_*` / `bounds_*`.
-    /// This builder centralises those seven fields so each call site only
-    /// supplies the twelve fields that actually vary.
-    ///
-    /// Call sites (all in `collect_text_items`):
-    /// - Stack / single-line notification (text = body, `alignment = Start`)
-    /// - Stack / two-line title line (`font_weight = notif_title_weight`)
-    /// - Stack / two-line body line (`font_size_px = body_font_size`)
-    /// - MergeByKey fallback icon-inset notification
-    /// - LatestWins/Replace icon-inset notification (identical to MergeByKey)
-    // Lint suppressed deliberately: this IS the consolidation the lint would
-    // suggest — it already absorbs seven shared fields, leaving only the
-    // twelve genuinely-varying `TextItem` fields, each a distinct primitive.
-    // Bundling them into a struct would just rename the same flat argument list.
+    /// Build a zone-derived [`TextItem`] with shared clip/run defaults.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn make_zone_text_item(
         text: Arc<str>,
@@ -102,30 +73,7 @@ impl super::Compositor {
         }
     }
 
-    /// Build a `TextItem` for `ZoneContent::StreamText`, honouring the zone's
-    /// tail-anchor opt-in.
-    ///
-    /// Delegates geometry, color, and typography to
-    /// [`TextItem::from_zone_policy`] (so all visual properties still come from
-    /// `RenderingPolicy` — no hardcoded styling), then selects the truncation
-    /// viewport:
-    ///
-    /// - `policy.stream_tail_anchored == Some(true)` →
-    ///   [`TruncationViewport::TailAnchored`]: a streaming surface shows the
-    ///   **newest** content (the tail), mirroring the transcript portal's
-    ///   follow-tail behaviour.
-    /// - otherwise → [`TruncationViewport::HeadAnchored`] (the default;
-    ///   preserves the pre-existing behaviour for all zones that have not opted
-    ///   in).
-    ///
-    /// The viewport only changes which side is truncated when overflow resolves
-    /// to [`TextOverflow::Ellipsis`]; for `Clip` it is inert.  This is the single
-    /// place the zone-vs-portal tail-anchor decision is made for StreamText, so
-    /// the per-frame item and any primed cache entry agree on `viewport` (the
-    /// truncation key includes it).
-    ///
-    /// [`TruncationViewport`]: crate::overflow::TruncationViewport
-    /// [`TextOverflow`]: tze_hud_scene::types::TextOverflow
+    /// Build a `TextItem` for `ZoneContent::StreamText`, honoring tail-anchor opt-in.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn zone_stream_text_item(
         text: &str,
@@ -144,34 +92,7 @@ impl super::Compositor {
         item
     }
 
-    /// Collect the `Ellipsis`-overflow `ZoneContent::StreamText` `TextItem`s in
-    /// the scene, plus every status-bar row (always ellipsized), for off-frame
-    /// truncation-cache priming.
-    ///
-    /// Zone StreamText items are not produced by the tile-node walk in
-    /// [`Compositor::prime_truncation_cache`], so without this pass an
-    /// overflowing streaming zone would hit the render path cold and fall back to
-    /// raw clipping (never tail- or head-anchored truncation).  This method
-    /// rebuilds the same StreamText items `collect_text_items` emits — identical
-    /// geometry, policy, and `viewport` (via [`Self::zone_stream_text_item`]) —
-    /// so the per-frame key matches the primed cache entry.
-    ///
-    /// Only `Ellipsis` items are emitted: `effective_truncation_key` returns
-    /// `None` for any other overflow, so priming them would be wasted work.
-    /// Opacity is irrelevant to the truncation key (which keys on text, geometry,
-    /// font, and viewport only), so this pass uses `1.0`.
-    ///
-    /// # Word-by-word reveal interaction
-    ///
-    /// This pass primes the **full** StreamText content.  While a
-    /// `LatestWins`/`Replace` zone is mid word-by-word reveal, the render path
-    /// keys on the partially-revealed *prefix* (`visible_text`), so the primed
-    /// full-text entry will not match until the reveal completes — those frames
-    /// fall back to raw clipping (the doctrinal arrival≠presentation graceful
-    /// path).  Once the reveal finishes (`visible_text == text`) the keys agree
-    /// and the steady-state streaming surface renders correctly anchored.  Reveal
-    /// prefixes are short and typically fit without overflow, so this is rarely
-    /// observable in practice.
+    /// Collect ellipsized zone `StreamText` and status-bar `TextItem`s for truncation priming.
     pub(super) fn collect_zone_stream_text_ellipsis_items(
         &self,
         scene: &SceneGraph,
@@ -192,7 +113,8 @@ impl super::Compositor {
             };
             let zone_tokens = self.zone_tokens(zone_name);
             let scale = tze_hud_config::tokens::px_scale(zone_tokens);
-            let policy = &zone_def.rendering_policy;
+            let policy = self.stack_policy(&zone_def.rendering_policy, &stack);
+            let policy = policy.as_ref();
             let (zx, zy, zw, zh) =
                 self.stack_geometry(&stack, &scene.effective_zone_geometry(zone_def), sw, sh);
 
@@ -317,7 +239,8 @@ impl super::Compositor {
             let (zx, zy, zw, zh) =
                 self.stack_geometry(&stack, &scene.effective_zone_geometry(zone_def), sw, sh);
 
-            let policy = &zone_def.rendering_policy;
+            let policy = self.stack_policy(&zone_def.rendering_policy, &stack);
+            let policy = policy.as_ref();
 
             // Current animation opacity for this zone.
             let anim_opacity = if self.degradation_policy.level >= DegradationLevel::Simplified {
@@ -446,9 +369,18 @@ impl super::Compositor {
                                         effective_opacity,
                                     )
                                 };
-                                let goto = super::notification_style::go_to_control(
-                                    scene, record, &style, card,
-                                );
+                                let goto = {
+                                    let mut cache = self.notification_layouts.borrow_mut();
+                                    let fonts = cache.fallback_fonts(zone_tokens);
+                                    super::notification_style::go_to_control(
+                                        scene,
+                                        record,
+                                        &style,
+                                        card,
+                                        font_family,
+                                        fonts,
+                                    )
+                                };
                                 for band in &text_layout.bands {
                                     // A caption is secondary, like a body under a title.
                                     let band_color = if band.field == "caption"
@@ -505,6 +437,8 @@ impl super::Compositor {
                                                     width,
                                                     band.height,
                                                 ),
+                                                style.body,
+                                                style.focus_color_on(tone.fill, tone),
                                             ),
                                         );
                                     }
@@ -513,27 +447,30 @@ impl super::Compositor {
 
                                 if let Some((bounds, cue)) = goto {
                                     use tze_hud_scene::graph::overlay::GoToCue;
-                                    let label: Arc<str> = match cue {
-                                        None => "Go to".into(),
-                                        Some(GoToCue::Switching) => "Switching…".into(),
-                                        Some(GoToCue::NotFound) => "Window not found".into(),
-                                        Some(GoToCue::Ambiguous(count)) => {
-                                            format!("{count} windows match").into()
-                                        }
-                                        Some(GoToCue::Blocked) => {
-                                            "Windows blocked the switch".into()
-                                        }
+                                    let is_err = matches!(
+                                        cue,
+                                        Some(
+                                            GoToCue::NotFound
+                                                | GoToCue::Ambiguous(_)
+                                                | GoToCue::Blocked
+                                        )
+                                    );
+                                    let pad = style.action_gap;
+                                    let color = if is_err {
+                                        tone_color(style.error_text_on(tone.fill, tone.title))
+                                    } else {
+                                        tone_color(tone.body)
                                     };
                                     let mut item = Self::make_zone_text_item(
-                                        label,
-                                        bounds.x,
-                                        bounds.y,
-                                        bounds.width,
-                                        bounds.height,
+                                        Arc::from(super::notification_style::go_to_label(cue)),
+                                        bounds.x + pad,
+                                        card.y + style.padding_v,
+                                        (bounds.width - 2.0 * pad).max(1.0),
+                                        style.body.line_height,
                                         style.body.size,
                                         font_family,
                                         style.body.weight,
-                                        tone_color(tone.body),
+                                        color,
                                         tze_hud_scene::types::TextAlign::End,
                                         tze_hud_scene::types::TextOverflow::Ellipsis,
                                         oc,
@@ -596,21 +533,21 @@ impl super::Compositor {
                                 if let Some((field, draft)) = action_layout
                                     .reply_bounds(card, &action_bounds)
                                     .zip(scene.overlay.notification_reply.as_ref())
-                                    .filter(|(_, draft)| !draft.text.is_empty() || has_preedit)
                                 {
                                     let mut cache = self.notification_layouts.borrow_mut();
                                     let (r_style, geometry) =
                                         super::notification_reply::resolve_reply_geometry(
                                             &mut cache,
                                             scene,
-                                            zone_name,
+                                            (zone_name, payload.urgency),
                                             zone_tokens,
                                             policy,
                                             field,
                                             draft,
                                         );
-                                    items.push(geometry.text_item(
+                                    items.extend(geometry.text_items(
                                         draft,
+                                        has_preedit,
                                         &r_style,
                                         effective_opacity,
                                     ));
@@ -698,8 +635,9 @@ impl super::Compositor {
                                     let failed = feedback
                                         == Some(tze_hud_scene::LinkFeedbackState::Failed)
                                         || copy_feedback.is_some_and(|result| !result.succeeded);
-                                    let error_color =
-                                        failed.then(|| tone_color(style.destructive_outline()));
+                                    let error_color = failed.then(|| {
+                                        tone_color(style.action_error_color(payload, index))
+                                    });
                                     let label = |text: Arc<str>, x: f32, width: f32, align| {
                                         let mut item = Self::make_zone_text_item(
                                             text,
@@ -725,12 +663,25 @@ impl super::Compositor {
                                     if scene.overlay.notification_answer
                                         == Some(record.publication_id)
                                     {
-                                        push_label(label(
+                                        let hint = style.chord_hint;
+                                        let mut digit = Self::make_zone_text_item(
                                             Arc::from((index + 1).to_string()),
                                             b.x + action_layout.padding,
+                                            b.y + (b.height - hint.line_height) * 0.5,
                                             hint_width,
+                                            hint.line_height.max(1.0),
+                                            hint.size,
+                                            FontFamily::SystemMonospace,
+                                            hint.weight,
+                                            label_color,
                                             tze_hud_scene::types::TextAlign::Start,
-                                        ));
+                                            tze_hud_scene::types::TextOverflow::Clip,
+                                            None,
+                                            None,
+                                            effective_opacity,
+                                        );
+                                        digit.line_height_multiplier = hint.multiplier();
+                                        push_label(digit);
                                     }
                                     let mut text = label(
                                         Arc::from(match (feedback, copy_feedback) {
@@ -757,6 +708,8 @@ impl super::Compositor {
                                                 NotificationRevealField::Action(index),
                                                 &text,
                                                 b,
+                                                style.body,
+                                                style.focus_color_on(tone.fill, tone),
                                             ),
                                         );
                                     }
@@ -767,7 +720,10 @@ impl super::Compositor {
                                     // only url actions show link feedback; the split
                                     // composes either way.
                                     push_label(text);
-                                    if let Some((mark, _)) = mark {
+                                    if feedback.is_none()
+                                        && copy_feedback.is_none()
+                                        && let Some((mark, _)) = mark
+                                    {
                                         push_label(label(
                                             Arc::from(mark.as_str()),
                                             b.x + b.width - action_layout.padding - mark_width,
@@ -868,8 +824,12 @@ impl super::Compositor {
                                 // The reveal state truncates the visible text to a
                                 // byte offset (breakpoint boundary).  When no reveal
                                 // state exists, the full text is rendered immediately.
-                                let visible_text: &str = if let Some(state) =
-                                    self.stream_reveal_states.get(zone_name)
+                                let snap_reveal = self.degradation_policy.level
+                                    >= DegradationLevel::Simplified
+                                    || tze_hud_config::tokens::os_reduce_motion(zone_tokens);
+                                let visible_text: &str = if let Some(state) = (!snap_reveal)
+                                    .then(|| self.stream_reveal_states.get(zone_name))
+                                    .flatten()
                                 {
                                     let offset = state.visible_byte_offset();
                                     if offset == usize::MAX {

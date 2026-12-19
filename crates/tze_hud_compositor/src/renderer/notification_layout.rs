@@ -150,6 +150,8 @@ struct LayoutInputs {
     font: FontFamily,
     size: f32,
     weight: u16,
+    hint_size: f32,
+    hint_weight: u16,
     minimum_height: f32,
     line_height: f32,
     gap: f32,
@@ -299,6 +301,8 @@ impl NotificationLayoutCache {
             font,
             size: style.action_label.size,
             weight: style.action_label.weight,
+            hint_size: style.chord_hint.size,
+            hint_weight: style.chord_hint.weight,
             minimum_height: style.action_height,
             line_height: style.action_label.line_height,
             gap: style.action_gap,
@@ -330,9 +334,9 @@ impl NotificationLayoutCache {
                 crate::text::single_line_width(
                     fonts,
                     digit,
-                    inputs.size,
-                    inputs.font,
-                    inputs.weight,
+                    inputs.hint_size,
+                    FontFamily::SystemMonospace,
+                    inputs.hint_weight,
                 )
             })
             .fold(0.0_f32, f32::max)

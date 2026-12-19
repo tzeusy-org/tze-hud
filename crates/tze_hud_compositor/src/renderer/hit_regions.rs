@@ -1,15 +1,4 @@
-//! Hit-region population methods for the compositor.
-//!
-//! ## Methods in this file
-//!
-//! - `populate_drag_handle_hit_regions_from` — populate drag-handle hit regions
-//!   from the `collect_drag_handle_entries` result a frame already holds.
-//! - `collect_context_menu` — build vertices for the drag-handle reset
-//!   context menu popup when one is showing.
-//! - `populate_zone_hit_regions` — recompute zone interaction hit regions
-//!   (dismiss and action buttons) for the current frame. Also recomputes the
-//!   runtime "jump to latest" pill hit region for scrolled-back portal tiles
-//!   via `populate_jump_to_latest_hit_regions`.
+//! Hit-region population and context-menu rendering for the compositor.
 
 use std::collections::HashMap;
 
@@ -25,7 +14,11 @@ use super::token_colors::{
     resolve_scroll_indicator_tokens, resolve_tile_close_tokens, resolve_token_color,
     tile_close_button_bounds,
 };
-use crate::pipeline::{RectVertex, rect_vertices};
+use crate::pipeline::{RoundedRectBorder, RoundedRectDrawCmd};
+
+/// Interaction id for the right-click "Reset to default" context menu item in
+/// `SceneGraph::overlay.chrome_states`.
+pub const CONTEXT_MENU_RESET_INTERACTION_ID: &str = "context-menu:reset";
 
 impl Compositor {
     /// Populate drag-handle hit regions from a `collect_drag_handle_entries`
@@ -74,7 +67,7 @@ impl Compositor {
         scene: &mut SceneGraph,
         sw: f32,
         sh: f32,
-    ) -> (Vec<RectVertex>, Vec<crate::text::TextItem>) {
+    ) -> (Vec<RoundedRectDrawCmd>, Vec<crate::text::TextItem>) {
         let Some(menu) = scene.overlay.drag_handle_context_menu.as_ref() else {
             return (Vec::new(), Vec::new());
         };
@@ -95,7 +88,7 @@ impl Compositor {
             self.token_map
                 .get(key)
                 .and_then(|s| tze_hud_config::tokens::parse_numeric(s))
-                .filter(|n| *n > 0.0)
+                .filter(|n| *n >= 0.0)
                 .unwrap_or_else(|| canonical_number(key))
         };
         let font_px = token_num("type.body.m.size") * scale;
@@ -103,8 +96,13 @@ impl Compositor {
         let weight = (token_num("type.body.m.weight") as u16).clamp(100, 900);
         let padding = token_num("space.s") * scale;
         let min_h = token_num("space.xxl") * scale;
+        let radius = if self.degradation_policy.level >= DegradationLevel::Simplified {
+            0.0
+        } else {
+            token_num("shape.s") * scale
+        };
+        let border_w = token_num("stroke.border.width") * scale;
         let Some(tr) = self.text_rasterizer.as_mut() else {
-            // A plate without its label is not an actionable menu.
             scene
                 .overlay
                 .drag_handle_context_menu
@@ -135,8 +133,30 @@ impl Compositor {
                 .or_else(|| canonical_color(key))
                 .expect("canonical context menu color")
         };
-        let background = color("color.surface.container.highest");
+        let mut background = color("color.surface.container.highest");
         let foreground = color("color.on_surface");
+        let outline = color("color.outline");
+        let local = scene
+            .overlay
+            .chrome_states
+            .get(CONTEXT_MENU_RESET_INTERACTION_ID)
+            .copied()
+            .unwrap_or_default();
+        let state_alpha = if local.pressed {
+            token_num("state.pressed.opacity").clamp(0.0, 1.0)
+        } else if local.hovered {
+            token_num("state.hover.opacity").clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if state_alpha > 0.0 {
+            background = Rgba::new(
+                background.r + (foreground.r - background.r) * state_alpha,
+                background.g + (foreground.g - background.g) * state_alpha,
+                background.b + (foreground.b - background.b) * state_alpha,
+                background.a + (1.0 - background.a) * state_alpha,
+            );
+        }
         let policy = RenderingPolicy {
             font_size_px: Some(font_px),
             font_weight: Some(weight),
@@ -165,32 +185,23 @@ impl Compositor {
             .as_mut()
             .unwrap()
             .reset_button_rect = Some(rect);
-        (
-            rect_vertices(
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                sw,
-                sh,
-                self.gpu_color_raw(background.to_array()),
-            )
-            .to_vec(),
-            vec![text],
-        )
+        let cmd = RoundedRectDrawCmd {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            radius: radius.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0),
+            color: self.gpu_color(background),
+            border: (border_w > 0.0).then(|| RoundedRectBorder {
+                width: border_w,
+                color: self.gpu_color(outline),
+            }),
+            clip: None,
+        };
+        (vec![cmd], vec![text])
     }
 
-    /// Recompute the zone interaction hit regions for the current frame:
-    /// notification dismiss and action buttons (see
-    /// [`populate_notification_hit_regions`]), then the runtime "jump to latest"
-    /// pill for scrolled-back portal tiles.
-    ///
-    /// # Called by
-    ///
-    /// Called after a frame render completes to refresh `scene.overlay.zone_hit_regions`
-    /// for the next frame's hit-testing.  This prepares `SceneGraph::hit_test` to
-    /// return `ZoneInteraction` for zone affordances based on the most recently
-    /// rendered layout.
+    /// Recompute zone interaction, jump-to-latest, tile-close, and dock hit regions.
     pub fn populate_zone_hit_regions(&self, scene: &mut SceneGraph, sw: f32, sh: f32) {
         let mut tab_order = populate_notification_hit_regions_in(
             scene,
@@ -355,33 +366,7 @@ pub fn populate_dock_hit_regions(scene: &mut SceneGraph) {
     }
 }
 
-/// Recompute the notification hit regions for the current frame.
-///
-/// Clears `scene.overlay.zone_hit_regions` then repopulates it with dismiss (×)
-/// buttons and action buttons for every visible notification slot in every
-/// Stack zone that contains `ZoneContent::Notification` publications.
-///
-/// # Layout
-///
-/// For each notification slot (heights from `Compositor::zone_slot_layout_with_tokens`, the same layout the renderer uses):
-///
-/// - **Dismiss button**: a square in the slot's title row at the padding.
-///   See `notification_style::dismiss_bounds`.
-///
-/// - **Action buttons**: a horizontal row at the bottom of the slot.
-///   See `NotificationActionLayout::bounds` (shared with the renderer);
-///   `n_actions` is capped at `MAX_NOTIFICATION_ACTIONS`.
-///
-/// Tab order within a slot: dismiss button first, then actions left-to-right.
-/// Slots follow the shared zone priority order from top to bottom, matching rendering.
-///
-/// # Called by
-///
-/// [`Compositor::populate_zone_hit_regions`] after each rendered frame. The
-/// geometry needs no GPU state, so GPU-free harnesses call it directly to make
-/// notification buttons clickable through `SceneGraph::hit_test`.
-///
-/// Returns the next free tab-order index.
+/// Recompute notification dismiss, Go to, reply, and action hit regions.
 pub fn populate_notification_hit_regions(
     scene: &mut SceneGraph,
     sw: f32,
@@ -482,7 +467,8 @@ fn populate_notification_hit_regions_in(
             continue;
         }
 
-        let policy = &zone_def.rendering_policy;
+        let policy = super::policy_for_stack(&zone_def.rendering_policy, token_map, stack);
+        let policy = policy.as_ref();
         let zone_tokens = tze_hud_config::tokens::for_zone(token_map, &stack.token_key());
         let (zx, zy, zw, zh) = super::stack_geometry_in(
             layout,
@@ -524,8 +510,20 @@ fn populate_notification_hit_regions_in(
                 &zone_tokens,
                 policy,
             );
-            let goto = super::notification_style::go_to_control(scene, record, &style, card)
-                .map(|(rect, _)| rect);
+            let font_family = policy.font_family.unwrap_or(FontFamily::SystemSansSerif);
+            let goto = {
+                let mut cache = layouts.borrow_mut();
+                let fonts = cache.fallback_fonts(&zone_tokens);
+                super::notification_style::go_to_control(
+                    scene,
+                    record,
+                    &style,
+                    card,
+                    font_family,
+                    fonts,
+                )
+                .map(|(rect, _)| rect)
+            };
             let goto_id = goto.map(|_| notification_go_to_interaction_id(zone_name, record));
             let action_layout = layouts
                 .borrow_mut()
@@ -544,7 +542,7 @@ fn populate_notification_hit_regions_in(
                     let (r_style, geom) = super::notification_reply::resolve_reply_geometry(
                         &mut cache,
                         scene,
-                        zone_name,
+                        (zone_name, n_payload.urgency),
                         &zone_tokens,
                         policy,
                         field,
@@ -611,63 +609,43 @@ fn populate_notification_hit_regions_in(
             if choice.is_some() {
                 continue;
             }
-            if let Some(bounds) = reply {
+            let mut push_hit = |bounds, kind, interaction_id| {
                 scene.overlay.zone_hit_regions.push(ZoneHitRegion {
                     zone_name: zone_name.clone(),
                     publication_id: record.publication_id,
                     published_at_wall_us: record.published_at_wall_us,
                     publisher_namespace: record.publisher_namespace.clone(),
                     bounds,
-                    kind: ZoneInteractionKind::ReplyField,
-                    interaction_id: format!("zone:{zone_name}:reply:{}", record.publication_id),
-                    tab_order,
-                });
-                tab_order += 1;
-            }
-            scene.overlay.zone_hit_regions.push(ZoneHitRegion {
-                zone_name: zone_name.clone(),
-                publication_id: record.publication_id,
-                published_at_wall_us: record.published_at_wall_us,
-                publisher_namespace: record.publisher_namespace.clone(),
-                bounds: dismiss_bounds,
-                kind: ZoneInteractionKind::Dismiss,
-                interaction_id: dismiss_id,
-                tab_order,
-            });
-            tab_order += 1;
-            if let Some((bounds, interaction_id)) = goto.zip(goto_id) {
-                scene.overlay.zone_hit_regions.push(ZoneHitRegion {
-                    zone_name: zone_name.clone(),
-                    publication_id: record.publication_id,
-                    published_at_wall_us: record.published_at_wall_us,
-                    publisher_namespace: record.publisher_namespace.clone(),
-                    bounds,
-                    kind: ZoneInteractionKind::GoTo,
+                    kind,
                     interaction_id,
                     tab_order,
                 });
                 tab_order += 1;
+            };
+            if let Some(bounds) = reply {
+                push_hit(
+                    bounds,
+                    ZoneInteractionKind::ReplyField,
+                    format!("zone:{zone_name}:reply:{}", record.publication_id),
+                );
             }
-
-            // ── Action buttons ────────────────────────────────────────────
-            let n_actions = n_payload.actions.len().min(MAX_NOTIFICATION_ACTIONS);
-            if n_actions > 0 {
-                for (index, (_action, action_bounds)) in
-                    n_payload.actions.iter().zip(action_rects).enumerate()
-                {
-                    let action_id = notification_action_interaction_id(zone_name, record, index);
-                    scene.overlay.zone_hit_regions.push(ZoneHitRegion {
-                        zone_name: zone_name.clone(),
-                        publication_id: record.publication_id,
-                        published_at_wall_us: record.published_at_wall_us,
-                        publisher_namespace: record.publisher_namespace.clone(),
-                        bounds: action_bounds,
-                        kind: ZoneInteractionKind::Action { index },
-                        interaction_id: action_id,
-                        tab_order,
-                    });
-                    tab_order += 1;
-                }
+            push_hit(dismiss_bounds, ZoneInteractionKind::Dismiss, dismiss_id);
+            if let Some((bounds, interaction_id)) = goto.zip(goto_id) {
+                push_hit(bounds, ZoneInteractionKind::GoTo, interaction_id);
+            }
+            for (index, (_action, action_bounds)) in n_payload
+                .actions
+                .iter()
+                .take(MAX_NOTIFICATION_ACTIONS)
+                .zip(action_rects)
+                .enumerate()
+            {
+                let action_id = notification_action_interaction_id(zone_name, record, index);
+                push_hit(
+                    action_bounds,
+                    ZoneInteractionKind::Action { index },
+                    action_id,
+                );
             }
         }
     }
@@ -764,6 +742,8 @@ fn prune_chrome_states(scene: &mut SceneGraph) {
                 .zone_hit_regions
                 .iter()
                 .any(|r| &r.interaction_id == k)
+            || (k == CONTEXT_MENU_RESET_INTERACTION_ID
+                && overlay.drag_handle_context_menu.is_some())
             || (widgets_shown
                 && k.strip_prefix("dock-close:")
                     .is_some_and(|ns| overlay.dock_hovered_row.as_deref() == Some(ns)))

@@ -1,21 +1,4 @@
 //! Zone rendering and zone layout methods for the compositor.
-//!
-//! ## Methods in this file
-//!
-//! **Zone rendering**:
-//! - `render_zone_content` — render backdrop quads + icon textures for all
-//!   active zone publications, respecting `RenderingPolicy` and layer filter.
-//!
-//! **Zone layout**:
-//! - `status_bar_card` — the content-hugging status-bar card rect and rows,
-//!   shared by backdrop, SDF, text, icon and drag-handle paths.
-//! - `stack_slot_height` — per-slot height for single-line Stack zones.
-//! - `zone_slot_layout` — authoritative slot-geometry computation (returns
-//!   `ZoneSlotLayout`), shared by `collect_text_items`, `render_zone_content`,
-//!   and `collect_all_rounded_rect_cmds`.
-//! - `slot_offsets` — cumulative y-offsets from per-slot heights and the
-//!   inter-card gap.
-//! - `resolve_zone_geometry` — converts a `GeometryPolicy` to pixel bounds.
 
 use std::collections::HashMap;
 
@@ -26,39 +9,57 @@ use super::Compositor;
 use super::draw_cmds::TexturedDrawCmd;
 use super::notification_style::NotificationStyle;
 use super::token_colors::{
-    STATIC_IMAGE_PLACEHOLDER_COLOR, is_alert_banner_zone, sort_alert_banner_indices,
+    is_alert_banner_zone, sort_alert_banner_indices, static_image_placeholder_color,
     zone_opacity_ceiling,
 };
 use crate::pipeline::RectVertex;
 use crate::pipeline::rect_vertices;
 
 impl Compositor {
+    /// Emit a cached static image draw cmd, or return the themed placeholder backdrop.
+    #[allow(clippy::too_many_arguments)]
+    fn static_image_or_placeholder(
+        &self,
+        record: &ZonePublishRecord,
+        resource_id: ResourceId,
+        layer: LayerAttachment,
+        rect: Rect,
+        opacity: f32,
+        zone_tokens: &HashMap<String, String>,
+        textured_cmds: &mut Vec<TexturedDrawCmd>,
+    ) -> Option<Rgba> {
+        let (source, cache) = if let Some(proof) = &record.resident_raster {
+            (
+                super::draw_cmds::ImageSource::Resident {
+                    proof: proof.clone(),
+                    layer,
+                },
+                &self.resident_image_texture_cache,
+            )
+        } else {
+            (
+                super::draw_cmds::ImageSource::Generic,
+                &self.image_texture_cache,
+            )
+        };
+        if cache.contains_key(&resource_id) {
+            textured_cmds.push(TexturedDrawCmd {
+                source,
+                resource_id,
+                x: rect.x,
+                y: rect.y,
+                w: rect.width,
+                h: rect.height,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                tint: [1.0, 1.0, 1.0, opacity],
+            });
+            None
+        } else {
+            Some(static_image_placeholder_color(zone_tokens))
+        }
+    }
+
     /// Render zone content backdrop quads driven by `RenderingPolicy`.
-    ///
-    /// For each zone with at least one active publish:
-    /// - Reads `backdrop` + `backdrop_opacity` from the zone's `RenderingPolicy`.
-    /// - For `alert-banner` zones with `Notification` content, overrides the
-    ///   backdrop color with its urgency tone from [`NotificationStyle`]
-    ///   (`color.alert.*` banner roles at `opacity.alert`).
-    /// - For other zones with `Notification` content, overrides the
-    ///   backdrop color with its urgency tone from [`NotificationStyle`]
-    ///   (card container roles at `opacity.notification`). Hairline borders,
-    ///   severity marks and controls are SDF commands from
-    ///   `collect_all_rounded_rect_cmds`.
-    /// - Applies the zone's current animation opacity (fade-in/fade-out).
-    /// - Skips the backdrop quad when `rendering_policy.backdrop` is `None`.
-    ///
-    /// ## Layer filtering
-    ///
-    /// When `only_layer` is `Some(layer)`, only zones whose `layer_attachment`
-    /// matches `layer` are rendered.  Pass `None` to render all layers (the
-    /// legacy behaviour used by unit tests that call this method directly).
-    ///
-    /// Render-frame methods call this three times to enforce the canonical
-    /// layer order: Background → (tiles) → Content → Chrome.
-    ///
-    /// No per-content-type color branching — all visual properties come from
-    /// `RenderingPolicy` fields.
     #[cfg(test)]
     pub(super) fn render_zone_content(
         &self,
@@ -112,7 +113,8 @@ impl Compositor {
             let (x, y, w, h) =
                 self.stack_geometry(&stack, &scene.effective_zone_geometry(zone_def), sw, sh);
 
-            let policy = &zone_def.rendering_policy;
+            let policy = self.stack_policy(&zone_def.rendering_policy, &stack);
+            let policy = policy.as_ref();
 
             // Zones with backdrop_radius use the SDF rounded-rect pipeline instead.
             // Skip flat-rect backdrop emission for those zones; collect_all_rounded_rect_cmds
@@ -135,22 +137,6 @@ impl Compositor {
                         .unwrap_or(1.0)
                 };
 
-            // Resolve and emit backdrop quads based on the zone's contention policy.
-            //
-            // Stack zones: each publication gets its own vertically-stacked slot.
-            //   For alert-banner: severity-descending (critical first), then
-            //   recency-descending within the same severity.
-            //   Other Stack zones: unanswered questions first, newest-first
-            //   within the question and non-question groups.
-            //   Per-slot heights are computed via Self::per_slot_heights() and may vary
-            //   by item (two-line notifications occupy a taller slot).  Dynamic zone
-            //   height for alert-banner: sum(slot_heights) — zero when empty.
-            //
-            // MergeByKey zones: one backdrop (entries are merged at the data
-            //   level). Status-bar content draws as a card hugging its rows
-            //   (`status_bar_card`), not the full zone.
-            //
-            // LatestWins / Replace: single backdrop from the most-recent publish only.
             match zone_def.contention_policy {
                 ContentionPolicy::Stack { .. } => {
                     // Slot geometry is computed once by zone_slot_layout and shared
@@ -168,65 +154,29 @@ impl Compositor {
                         // Combined opacity: zone animation × per-publication fade.
                         let combined_opacity = (anim_opacity * pub_opacity).clamp(0.0, 1.0);
 
-                        // Determine backdrop color.
-                        // Notification (card or alert banner): urgency → NotificationStyle tone
-                        //   (opacity included); its hairline, dismiss and actions are SDF
-                        //   commands (collect_all_rounded_rect_cmds)
-                        // SolidColor: always its own color
-                        // StaticImage: warm-gray placeholder quad (full GPU texture deferred)
-                        // Other: policy.backdrop
                         let is_notification_content =
                             matches!(&record.content, ZoneContent::Notification(_));
                         let backdrop_rgba: Option<Rgba> = match &record.content {
                             ZoneContent::SolidColor(rgba) => Some(*rgba),
                             ZoneContent::StaticImage(resource_id) => {
-                                // If a GPU texture is cached, emit a textured draw command
-                                // filling this publication's slot.
-                                let source = if let Some(proof) = &record.resident_raster {
-                                    super::draw_cmds::ImageSource::Resident {
-                                        proof: proof.clone(),
-                                        layer: zone_def.layer_attachment,
-                                    }
-                                } else {
-                                    super::draw_cmds::ImageSource::Generic
-                                };
-                                let cache = if record.resident_raster.is_some() {
-                                    &self.resident_image_texture_cache
-                                } else {
-                                    &self.image_texture_cache
-                                };
-                                if cache.contains_key(resource_id) {
-                                    let combined_opacity = (anim_opacity
-                                        * self.pub_opacity_at(zone_name, record, now))
-                                    .clamp(0.0, ceiling);
-                                    textured_cmds.push(TexturedDrawCmd {
-                                        source,
-                                        resource_id: *resource_id,
-                                        x,
-                                        y: slot_y,
-                                        w,
-                                        h: effective_slot_h,
-                                        uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                        tint: [1.0, 1.0, 1.0, combined_opacity],
-                                    });
-                                    None // skip the color quad
-                                } else {
-                                    // Placeholder warm-gray backdrop.
-                                    Some(STATIC_IMAGE_PLACEHOLDER_COLOR)
-                                }
+                                let img_opacity = (anim_opacity
+                                    * self.pub_opacity_at(zone_name, record, now))
+                                .clamp(0.0, ceiling);
+                                self.static_image_or_placeholder(
+                                    record,
+                                    *resource_id,
+                                    zone_def.layer_attachment,
+                                    Rect::new(x, slot_y, w, effective_slot_h),
+                                    img_opacity,
+                                    zone_tokens,
+                                    textured_cmds,
+                                )
                             }
-                            ZoneContent::Notification(n) => {
-                                // The card or banner style's urgency tone
-                                // (semantic container roles).
-                                // urgency >3 clamped to 3 (critical).
-                                // Respect policy.backdrop contract: only emit a backdrop (and
-                                // border) when a backdrop is enabled; skip entirely when None.
-                                policy.backdrop.map(|_| {
-                                    NotificationStyle::for_zone(zone_name, zone_tokens, policy)
-                                        .tone(n.urgency)
-                                        .fill
-                                })
-                            }
+                            ZoneContent::Notification(n) => policy.backdrop.map(|_| {
+                                NotificationStyle::for_zone(zone_name, zone_tokens, policy)
+                                    .tone(n.urgency)
+                                    .fill
+                            }),
                             _ => policy.backdrop,
                         };
 
@@ -333,56 +283,22 @@ impl Compositor {
                         matches!(&latest.content, ZoneContent::Notification(_));
                     let backdrop_rgba: Option<Rgba> = match &latest.content {
                         ZoneContent::SolidColor(rgba) => Some(*rgba),
-                        ZoneContent::StaticImage(resource_id) => {
-                            // If a GPU texture is cached, emit a textured draw command
-                            // filling the zone.
-                            let source = if let Some(proof) = &latest.resident_raster {
-                                super::draw_cmds::ImageSource::Resident {
-                                    proof: proof.clone(),
-                                    layer: zone_def.layer_attachment,
-                                }
-                            } else {
-                                super::draw_cmds::ImageSource::Generic
-                            };
-                            let cache = if latest.resident_raster.is_some() {
-                                &self.resident_image_texture_cache
-                            } else {
-                                &self.image_texture_cache
-                            };
-                            if cache.contains_key(resource_id) {
-                                textured_cmds.push(TexturedDrawCmd {
-                                    source,
-                                    resource_id: *resource_id,
-                                    x,
-                                    y,
-                                    w,
-                                    h,
-                                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                                    tint: [1.0, 1.0, 1.0, anim_opacity.clamp(0.0, ceiling)],
-                                });
-                                None // skip the color quad
-                            } else {
-                                // Placeholder warm-gray backdrop.
-                                Some(STATIC_IMAGE_PLACEHOLDER_COLOR)
-                            }
-                        }
+                        ZoneContent::StaticImage(resource_id) => self.static_image_or_placeholder(
+                            latest,
+                            *resource_id,
+                            zone_def.layer_attachment,
+                            Rect::new(x, y, w, h),
+                            anim_opacity.clamp(0.0, ceiling),
+                            zone_tokens,
+                            textured_cmds,
+                        ),
                         ZoneContent::StatusBar(_) => card.as_ref().map(|c| c.style.fill),
-                        ZoneContent::Notification(n) => {
-                            // The card or banner style's urgency tone
-                            // (semantic container roles).
-                            // urgency >3 clamped to 3 (critical).
-                            // Respect policy.backdrop contract: only emit a backdrop (and
-                            // border) when a backdrop is enabled; skip entirely when None.
-                            policy.backdrop.map(|_| {
-                                NotificationStyle::for_zone(zone_name, zone_tokens, policy)
-                                    .tone(n.urgency)
-                                    .fill
-                            })
-                        }
-                        _ => {
-                            // All other content: use policy.backdrop.
-                            policy.backdrop
-                        }
+                        ZoneContent::Notification(n) => policy.backdrop.map(|_| {
+                            NotificationStyle::for_zone(zone_name, zone_tokens, policy)
+                                .tone(n.urgency)
+                                .fill
+                        }),
+                        _ => policy.backdrop,
                     };
 
                     if let Some(mut rgba) = backdrop_rgba {
@@ -501,24 +417,10 @@ impl Compositor {
             }
         }
 
-        // ── Debug zone tints (--debug-zones) ─────────────────────────────────
-        // Render ALL zone boundaries with colored tints ON TOP of content
-        // backgrounds so developers can see zone geometry even when zones have
-        // opaque content.  The overall background gets a subtle black tint;
-        // each zone gets a rainbow-sampled color at low opacity.
-        //
-        // Guard: only emit debug tints when there is no layer filter (legacy
-        // single-pass test usage) or on the final Chrome pass.  The three-pass
-        // frame-render methods call this function three times; without this
-        // guard the debug overlay would be drawn 3× per frame, tripling its
-        // effective opacity.
+        // Debug zone tints (--debug-zones), emitted once on Chrome or unfiltered pass.
         let emit_debug_tints =
             self.debug_zone_tints && matches!(only_layer, None | Some(LayerAttachment::Chrome));
         if emit_debug_tints {
-            // 0.5% opacity black background tint over the full window.
-            // In overlay mode, the clear_pipeline writes RGBA directly (no
-            // GPU blending). DWM composites with premultiplied alpha, so RGB
-            // values must be pre-multiplied by alpha.
             const A: f32 = 0.001;
             vertices.extend_from_slice(&rect_vertices(
                 0.0,
@@ -590,6 +492,8 @@ impl Compositor {
                 continue;
             };
             let tokens = tze_hud_config::tokens::for_zone(&self.token_map, &stack.token_key());
+            let policy = super::policy_for_stack(&zone.rendering_policy, &self.token_map, &stack);
+            let policy = policy.as_ref();
             let (_, _, width, _) = super::stack_geometry_in(
                 &self.display_layout,
                 &stack,
@@ -601,7 +505,7 @@ impl Compositor {
             // draw consumer. Priming at zone width would immediately discard
             // this live-font descriptor for a narrower fallback layout.
             let width = if is_alert_banner_zone(name) {
-                let style = NotificationStyle::for_zone(name, &tokens, &zone.rendering_policy);
+                let style = NotificationStyle::for_zone(name, &tokens, policy);
                 (width - 2.0 * style.margin).max(1.0)
             } else {
                 width
@@ -611,20 +515,20 @@ impl Compositor {
                     &tokens,
                     name,
                     record,
-                    &zone.rendering_policy,
+                    policy,
                     width,
                     Some(rasterizer.font_system_mut()),
                 );
                 if let Some(reply) = &scene.overlay.notification_reply
                     && reply.publication_id == record.publication_id
                 {
-                    let card_style =
-                        NotificationStyle::for_zone(name, &tokens, &zone.rendering_policy);
-                    let r_style = super::notification_reply::reply_style(
-                        name,
-                        &tokens,
-                        &zone.rendering_policy,
-                    );
+                    let card_style = NotificationStyle::for_zone(name, &tokens, policy);
+                    let urgency = match &record.content {
+                        ZoneContent::Notification(n) => n.urgency,
+                        _ => 1,
+                    };
+                    let r_style =
+                        super::notification_reply::reply_style(name, &tokens, policy, urgency);
                     let clip_w = ((width - 2.0 * card_style.padding_h).max(1.0)
                         - 2.0 * r_style.chrome.content_inset_px)
                         .max(1.0);
@@ -691,20 +595,7 @@ impl Compositor {
         )
     }
 
-    /// Compute the [`ZoneSlotLayout`] for a Stack zone.
-    ///
-    /// This is the single authoritative computation for zone slot geometry.
-    /// All frame-path consumers (`collect_text_items`, `render_zone_content`,
-    /// `collect_all_rounded_rect_cmds`) call this method instead of duplicating
-    /// the slot-height/offset/ordering logic inline.
-    ///
-    /// # Parameters
-    /// - `zone_name` — used to distinguish alert-banner zones (severity sort
-    ///   + dynamic height) from regular Stack zones (question-first, fixed height).
-    /// - `publishes` — the ordered publish list for this zone.
-    /// - `policy` — the zone's `RenderingPolicy` (font metrics, margins).
-    /// - `zh` — the configured zone height in pixels, used as `effective_h` for
-    ///   non-alert-banner zones.
+    /// Authoritative [`ZoneSlotLayout`] for a Stack zone.
     pub(super) fn zone_slot_layout(
         &self,
         scene: &SceneGraph,
@@ -783,10 +674,12 @@ impl Compositor {
                         r.publication_id == record.publication_id
                             && r.action_index < actions.heights.len()
                     }) {
-                        let r_style =
-                            super::notification_reply::reply_style(zone_name, token_map, policy);
+                        let r_style = super::notification_reply::reply_style(
+                            zone_name, token_map, policy, n.urgency,
+                        );
                         let line_h = r_style.text.line_height.max(1.0);
                         let inset = r_style.chrome.content_inset_px;
+                        let counter_h = r_style.counter_reserve(reply);
                         let clip_w =
                             ((card_w - 2.0 * actions.inset).max(1.0) - 2.0 * inset).max(1.0);
                         let (displayed_text, _, _, _) = super::notification_reply::displayed_reply(
@@ -806,12 +699,14 @@ impl Compositor {
                             + actions.rows_height()
                             + actions.gap
                             + line_h
+                            + counter_h
                             + 2.0 * inset;
-                        let fit = ((avail - base_card_h - actions.gap - 2.0 * inset) / line_h)
+                        let fit = ((avail - base_card_h - actions.gap - counter_h - 2.0 * inset)
+                            / line_h)
                             .floor()
                             .clamp(1.0, max_rows as f32) as usize;
                         let visible_rows = total_rows.clamp(1, max_rows).min(fit).max(1);
-                        let field_h = visible_rows as f32 * line_h + 2.0 * inset;
+                        let field_h = visible_rows as f32 * line_h + counter_h + 2.0 * inset;
                         reply_field = Some((record.publication_id, visible_rows, field_h));
                         (base_card_h + actions.gap + field_h)
                             .min(avail.max(min_card_h))
@@ -831,6 +726,10 @@ impl Compositor {
                 .zip(slot_heights.last())
                 .map_or(0.0, |(offset, h)| offset + h)
         } else {
+            let first_bottom = slot_offsets
+                .first()
+                .zip(slot_heights.first())
+                .map_or(0.0, |(offset, h)| offset + h);
             let open_field_bottom = scene
                 .overlay
                 .notification_reply
@@ -841,7 +740,9 @@ impl Compositor {
                         .position(|record| record.publication_id == reply.publication_id)
                 })
                 .map_or(0.0, |index| slot_offsets[index] + slot_heights[index]);
-            zh.max(open_field_bottom).min(usable_zone_h)
+            zh.max(first_bottom)
+                .max(open_field_bottom)
+                .min(usable_zone_h)
         };
 
         super::ZoneSlotLayout {

@@ -137,7 +137,12 @@ async fn test_zone_subtitle_pill_layout_and_streaming() {
                         .abs()
                         < 0.001
                 );
-                assert!(pill.rect.width <= zone_rect.width && pill.rect.height <= zone_rect.height);
+                assert!(pill.rect.width <= zone_rect.width && pill.rect.y >= 0.0);
+                assert!(
+                    (pill.rect.y + pill.rect.height - (zone_rect.y + zone_rect.height)).abs()
+                        < 0.01,
+                    "subtitle pill must anchor to zone bottom (space.subtitle.bottom)"
+                );
                 assert!(item.pixel_x >= pill.rect.x && item.pixel_y >= pill.rect.y);
                 assert!(item.pixel_x + item.bounds_width <= pill.rect.x + pill.rect.width + 0.001);
                 assert!(
@@ -248,6 +253,37 @@ async fn test_zone_subtitle_pill_layout_and_streaming() {
             overridden.rect.width <= 600.0 * scale + 0.5,
             "saved size.subtitle.max_width override must keep priority"
         );
+    }
+    // 225%-300% effective scale on 1080p: single-line sits at bottom, multi-line grows upward unclipped.
+    for scale in [2.25_f32, 3.0_f32] {
+        let mut tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+        tze_hud_config::tokens::set_px_scale(&mut tokens, f64::from(scale));
+        compositor.set_token_map(tokens.clone());
+        let policy = tze_hud_config::build_effective_policy(
+            "subtitle",
+            &RenderingPolicy::default(),
+            &tokens,
+        );
+        let zone_rect = Rect::new(192.0, 972.0 - 108.0, 1536.0, 108.0);
+        let single = compositor
+            .subtitle_layout("subtitle", "One line", &policy, zone_rect)
+            .unwrap();
+        let multi = compositor
+            .subtitle_layout("subtitle", "Line one\nLine two", &policy, zone_rect)
+            .unwrap();
+        let line_h = tokens["type.caption.display.line_height"]
+            .parse::<f32>()
+            .unwrap()
+            * scale;
+        assert!(
+            (single.rect.y + single.rect.height - (zone_rect.y + zone_rect.height)).abs() < 0.01
+        );
+        assert!(
+            single.content.height >= line_h - 0.1,
+            "scale={scale}: single line unclipped"
+        );
+        assert!(multi.rect.y < single.rect.y && multi.content.height >= 2.0 * line_h - 0.1);
+        assert!((multi.rect.y + multi.rect.height - (zone_rect.y + zone_rect.height)).abs() < 0.01);
     }
 
     let tokens =
@@ -642,9 +678,23 @@ async fn notification_actions_layout_matches_hit_regions() {
             match (index, fill) {
                 (3, None) => assert!(drawn.is_empty(), "an idle transparent action draws nothing"),
                 (2, None) => {
-                    assert_eq!(drawn.len(), 1);
-                    assert_eq!(drawn[0].color, [0.0; 4], "focused: ring only");
-                    assert_eq!(drawn[0].border.as_ref().unwrap().width, style.focus_width);
+                    let expand = style.focus_offset + style.focus_width;
+                    let ring: Vec<_> = commands
+                        .iter()
+                        .filter(|c| {
+                            (c.x - (bounds.x - expand)).abs() < 0.01
+                                && (c.y - (bounds.y - expand)).abs() < 0.01
+                                && (c.width - (bounds.width + 2.0 * expand)).abs() < 0.01
+                                && (c.height - (bounds.height + 2.0 * expand)).abs() < 0.01
+                        })
+                        .collect();
+                    assert_eq!(
+                        ring.len(),
+                        1,
+                        "focused ring offset outward by focus.ring.offset"
+                    );
+                    assert_eq!(ring[0].color, [0.0; 4], "focused: ring only");
+                    assert_eq!(ring[0].border.as_ref().unwrap().width, style.focus_width);
                 }
                 (_, Some(fill)) => {
                     assert_eq!(drawn.len(), 1);
@@ -742,13 +792,13 @@ async fn notification_actions_layout_matches_hit_regions() {
                 label(&with_hints),
                 "hint visibility cannot move or rewrap labels"
             );
-            assert_eq!(
-                with_hints
-                    .iter()
-                    .filter(|item| *item.text == (index + 1).to_string())
-                    .count(),
-                1
-            );
+            let digits: Vec<_> = with_hints
+                .iter()
+                .filter(|item| *item.text == (index + 1).to_string())
+                .collect();
+            assert_eq!(digits.len(), 1);
+            assert_eq!(digits[0].font_family, FontFamily::SystemMonospace);
+            assert!(digits[0].font_size_px < style.action_label.size);
         }
         compositor.populate_zone_hit_regions(&mut scene, 1280.0, 1080.0);
         assert_eq!(scene.overlay.zone_hit_regions, regions);
@@ -802,6 +852,12 @@ async fn notification_actions_layout_matches_hit_regions() {
             } else {
                 assert_eq!(item.color, idle.color);
             }
+            assert!(
+                !shown
+                    .iter()
+                    .any(|i| i.text.trim() == "↗" && (i.pixel_y - item.pixel_y).abs() < 1.0),
+                "link mark '↗' hides during {state:?} feedback"
+            );
             assert_eq!(
                 shown.iter().filter(|item| &*item.text == labels[1]).count(),
                 1,
@@ -812,6 +868,53 @@ async fn notification_actions_layout_matches_hit_regions() {
         }
         scene.set_link_feedback(None);
     }
+    // 200% scale on 1080p: stacked 4-action slot 0 expands past 0.30*sh without clipping.
+    let mut scaled = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+    tze_hud_config::tokens::set_px_scale(&mut scaled, 2.0);
+    let mut scene = SceneGraph::new(1920.0, 1080.0);
+    scene.zone_registry = ZoneRegistry::with_defaults();
+    let z = scene
+        .zone_registry
+        .zones
+        .get_mut("notification-area")
+        .unwrap();
+    z.rendering_policy = tze_hud_config::build_effective_policy(
+        "notification-area",
+        &RenderingPolicy::default(),
+        &scaled,
+    );
+    let actions = [
+        "Long action label one",
+        "Long action label two",
+        "Long action label three",
+        "Long action label four",
+    ]
+    .map(|l| NotificationAction {
+        label: l.into(),
+        callback_id: Some(l.into()),
+        ..Default::default()
+    })
+    .to_vec();
+    scene
+        .publish_to_zone(
+            "notification-area",
+            ZoneContent::Notification(NotificationPayload {
+                title: "Title".into(),
+                text: "Body".into(),
+                actions,
+                ..Default::default()
+            }),
+            "t",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    compositor.set_token_map(scaled);
+    compositor.populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
+    let card = &scene.overlay.notification_geometry[0];
+    assert!(card.bounds.height > 0.30 * 1080.0 && card.actions.len() == 4);
+    assert!(card.actions[3].y + card.actions[3].height <= card.bounds.y + card.bounds.height);
 }
 
 /// a notification with actions reserves its button row in the

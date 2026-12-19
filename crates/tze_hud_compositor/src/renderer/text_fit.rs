@@ -140,6 +140,8 @@ impl tze_hud_scene::TextFit for TextFitMeasurer {
             ),
         };
         let zone_tokens = tze_hud_config::tokens::for_zone(tokens, &stack.token_key());
+        let policy = super::policy_for_stack(policy, tokens, &stack);
+        let policy = policy.as_ref();
         let (zx, zy, zw, zh) = super::stack_geometry_in(
             &state.layout,
             &stack,

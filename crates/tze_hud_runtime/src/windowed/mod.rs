@@ -492,6 +492,7 @@ struct WindowedRuntimeState {
     window_go_to: window_go_to::WindowGoTo,
     context_menu_press: Option<widgets::ContextMenuPress>,
     context_menu_open: bool,
+    context_menu_last_hovered_ns: u64,
     context_menu_dismiss_pending: bool,
     notification_keydowns: std::collections::HashSet<String>,
     /// Coalesced WM_HOTKEY intent; only the main thread resolves a live card.
@@ -1352,15 +1353,22 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 ));
             }
             if let Some(menu) = &scene.overlay.drag_handle_context_menu {
-                const AUTO_DISMISS_NS: u64 = 3_000_000_000;
-                let remaining_ns = menu
-                    .shown_at_ns
-                    .saturating_add(AUTO_DISMISS_NS)
-                    .saturating_sub(nanoseconds_since_start());
-                deadlines.push(Deadline::new(
-                    now + std::time::Duration::from_nanos(remaining_ns),
-                    crate::idle_efficiency::RuntimeWakeupSource::TtlDeadline,
-                ));
+                let hovered = !self.state.cursor_left_window
+                    && menu.reset_button_rect.is_some_and(|r| {
+                        r.contains_point(self.state.cursor_x, self.state.cursor_y)
+                    });
+                if !hovered && self.state.context_menu_press.is_none() {
+                    const AUTO_DISMISS_NS: u64 = 3_000_000_000;
+                    let remaining_ns = menu
+                        .shown_at_ns
+                        .max(self.state.context_menu_last_hovered_ns)
+                        .saturating_add(AUTO_DISMISS_NS)
+                        .saturating_sub(nanoseconds_since_start());
+                    deadlines.push(Deadline::new(
+                        now + std::time::Duration::from_nanos(remaining_ns),
+                        crate::idle_efficiency::RuntimeWakeupSource::TtlDeadline,
+                    ));
+                }
             }
         }
         if let Some(listen) = self.sync_cursor_entry_listening() {
@@ -3615,6 +3623,7 @@ impl WindowedRuntime {
             window_go_to: window_go_to::WindowGoTo::new(go_to_apps),
             context_menu_press: None,
             context_menu_open: false,
+            context_menu_last_hovered_ns: 0,
             context_menu_dismiss_pending: false,
             notification_keydowns: Default::default(),
             answer_keyboard,

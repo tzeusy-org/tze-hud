@@ -1,26 +1,4 @@
-//! The notification card's resolved Tonal Glass style.
-//!
-//! Every size, colour and opacity a `notification-area` card draws with comes
-//! from here, read from design tokens: the card's own roles
-//! (`color.notification.*`, `color.on_notification.*`, with titles in
-//! `color.on_surface`,
-//! `opacity.notification`, `shape.notification`, `space.notification`,
-//! `type.notification.{title,body}.*`; Tonal Glass gives them its generic
-//! surface, outline, text, corner, padding and type values, Classic its legacy
-//! card look) and generic roles for the controls: `space.xxl` actions in
-//! `shape.s` with `state.*` overlays. Urgency 2 and 3 fill with the caution
-//! and error container roles. Backdrop, SDF border, icon,
-//! text bands, dismiss and action geometry all read this one view, so drawing
-//! and hit testing cannot drift. The only literals are the canonical defaults
-//! in `tze_hud_config`, used when a token is absent.
-//!
-//! Alert banners (`alert-banner`) are the same card drawn
-//! from their own roles (`color.alert.*`, `color.on_alert.*`,
-//! `opacity.alert`, `space.alert.*`, `type.alert.*`, corners from
-//! `shape.alert` via the policy) and add an outer inset
-//! (`space.alert.margin`) and a severity mark: a ring with an `i` or `!`
-//! glyph tinted `color.severity.*` (a transparent tint draws none). A lone
-//! message line takes the title role in a banner, the body role in a card.
+//! Resolved notification-card and alert-banner styles from design tokens.
 
 use std::collections::HashMap;
 
@@ -105,8 +83,27 @@ pub(super) struct NotificationTone {
     held_label: Rgba,
 }
 
-/// Non-text contrast (WCAG 1.4.11) a hold sweep keeps against its card.
+/// Pick the first candidate meeting `min` WCAG contrast against opaque `bg`,
+/// else whichever candidate (or white/black) maximizes contrast.
+pub(super) fn best_contrast(bg: Rgba, min: f32, candidates: &[Rgba]) -> Rgba {
+    let opaque = Rgba { a: 1.0, ..bg };
+    candidates
+        .iter()
+        .copied()
+        .find(|&c| contrast(c, opaque) >= min)
+        .unwrap_or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .chain([Rgba::WHITE, Rgba::BLACK])
+                .max_by(|a, b| contrast(*a, opaque).total_cmp(&contrast(*b, opaque)))
+                .unwrap_or(Rgba::WHITE)
+        })
+}
+
+/// Non-text contrast (WCAG 1.4.11) a hold sweep or focus ring keeps.
 pub(super) const MIN_SWEEP_CONTRAST: f32 = 3.0;
+const MIN_HIT_TARGET_DP: f32 = 24.0;
 
 /// One text line role (title, body or action label).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,6 +139,11 @@ const ACTION: RoleKeys = [
     "type.body.m.size",
     "type.body.m.line_height",
     "type.label.m.weight",
+];
+const CHORD_HINT: RoleKeys = [
+    "type.label.s.size",
+    "type.label.s.line_height",
+    "type.label.s.weight",
 ];
 
 impl TextRole {
@@ -296,12 +298,13 @@ pub(super) struct NotificationStyle {
     pub(super) action_height: f32,
     pub(super) action_padding: f32,
     pub(super) action_label: TextRole,
-    /// Between side-by-side or stacked actions.
+    pub(super) chord_hint: TextRole,
     pub(super) action_gap: f32,
-    /// Between the text and the action row.
     pub(super) action_row_gap: f32,
     pub(super) control_radius: f32,
     pub(super) focus_width: f32,
+    pub(super) focus_offset: f32,
+    pub(super) min_hit_target: f32,
     hover: f32,
     pressed: f32,
     on_surface: Rgba,
@@ -356,6 +359,7 @@ impl NotificationStyle {
         }
         let body = TextRole::resolve(tokens, roles.body, factor);
         let action_label = TextRole::resolve(tokens, ACTION, factor);
+        let chord_hint = TextRole::resolve(tokens, CHORD_HINT, factor);
         let opacity = policy
             .backdrop_opacity
             .unwrap_or_else(|| number(tokens, roles.opacity))
@@ -368,6 +372,12 @@ impl NotificationStyle {
             let title = color(tokens, roles.titles[i]);
             let opaque = Rgba { a: 1.0, ..fill };
             fill.a *= opacity;
+            let (hold_fill, held_label) = if contrast(error_container, opaque) >= MIN_SWEEP_CONTRAST
+            {
+                (error_container, on_error_container)
+            } else {
+                (on_error_container, error_container)
+            };
             NotificationTone {
                 fill,
                 outline: color(tokens, roles.outlines[i]),
@@ -375,18 +385,8 @@ impl NotificationStyle {
                 destructive: Some(error)
                     .filter(|e| i <= 1 && contrast(*e, opaque) >= MIN_TEXT_CONTRAST)
                     .unwrap_or(title),
-                // The same role pair either way round, so the held label
-                // keeps the pair's text contrast.
-                hold_fill: if contrast(error_container, opaque) >= MIN_SWEEP_CONTRAST {
-                    error_container
-                } else {
-                    on_error_container
-                },
-                held_label: if contrast(error_container, opaque) >= MIN_SWEEP_CONTRAST {
-                    on_error_container
-                } else {
-                    error_container
-                },
+                hold_fill,
+                held_label,
                 body: color(tokens, roles.bodies[i]),
                 mark: roles
                     .marks
@@ -433,10 +433,13 @@ impl NotificationStyle {
             action_height: dp(tokens, "space.xxl"),
             action_padding: dp(tokens, "space.m"),
             action_label,
+            chord_hint,
             action_gap: dp(tokens, "space.xs"),
             action_row_gap: dp(tokens, "space.m"),
             control_radius: dp(tokens, "shape.s"),
             focus_width: dp(tokens, "focus.ring.width"),
+            focus_offset: dp(tokens, "focus.ring.offset"),
+            min_hit_target: MIN_HIT_TARGET_DP * px_scale(tokens),
             hover: number(tokens, "state.hover.opacity").clamp(0.0, 1.0),
             pressed: number(tokens, "state.pressed.opacity").clamp(0.0, 1.0),
             on_surface: color(tokens, "color.on_surface"),
@@ -584,11 +587,34 @@ impl NotificationStyle {
             .is_some_and(|a| a.is_destructive())
         {
             tone.destructive
-        } else if payload.urgency <= 1 {
+        } else if payload.urgency <= 1
+            && contrast(
+                self.primary,
+                Rgba {
+                    a: 1.0,
+                    ..tone.fill
+                },
+            ) >= MIN_TEXT_CONTRAST
+        {
             self.primary
         } else {
             tone.title
         }
+    }
+
+    pub(super) fn error_text_on(&self, bg: Rgba, fallback: Rgba) -> Rgba {
+        best_contrast(
+            bg,
+            MIN_TEXT_CONTRAST,
+            &[self.error, fallback, self.on_surface],
+        )
+    }
+
+    pub(super) fn action_error_color(&self, payload: &NotificationPayload, index: usize) -> Rgba {
+        let bg = self
+            .action_fill(payload, index)
+            .unwrap_or_else(|| self.tone(payload.urgency).fill);
+        self.error_text_on(bg, self.action_label_color(payload, index, false))
     }
 
     /// A destructive action's hairline outline: `color.error` on every tone.
@@ -602,9 +628,26 @@ impl NotificationStyle {
         self.tone(urgency).hold_fill
     }
 
-    /// Focus ring colour of a control.
-    pub(super) fn focus_color(&self) -> Rgba {
-        self.focus
+    /// Contrast-guarded focus ring colour (>=3:1 against `bg`).
+    pub(super) fn focus_color_on(&self, bg: Rgba, tone: NotificationTone) -> Rgba {
+        best_contrast(
+            bg,
+            MIN_SWEEP_CONTRAST,
+            &[self.focus, tone.title, self.on_surface],
+        )
+    }
+}
+
+pub(super) fn go_to_label(
+    cue: Option<tze_hud_scene::graph::overlay::GoToCue>,
+) -> std::borrow::Cow<'static, str> {
+    use tze_hud_scene::graph::overlay::GoToCue;
+    match cue {
+        None => "Go to".into(),
+        Some(GoToCue::Switching) => "Switching…".into(),
+        Some(GoToCue::NotFound) => "Window not found".into(),
+        Some(GoToCue::Ambiguous(n)) => format!("{n} windows match").into(),
+        Some(GoToCue::Blocked) => "Windows blocked the switch".into(),
     }
 }
 
@@ -614,6 +657,8 @@ pub(super) fn go_to_control(
     record: &tze_hud_scene::ZonePublishRecord,
     style: &NotificationStyle,
     card: Rect,
+    font: tze_hud_scene::types::FontFamily,
+    fonts: &mut glyphon::FontSystem,
 ) -> Option<(Rect, Option<tze_hud_scene::graph::overlay::GoToCue>)> {
     style.caption(record.caption.as_deref())?;
     if scene
@@ -630,40 +675,60 @@ pub(super) fn go_to_control(
     if !state.available {
         return None;
     }
-    // Keep the label at the same right edge. A result can borrow room from
-    // the caption for longer text without changing the row or card size.
     let row_width = (card.width - 2.0 * style.padding_h).max(1.0);
-    let width = if state.cue.is_some() {
-        (style.body.size * 15.0).min(row_width)
-    } else {
-        (style.body.size * 5.0).min(row_width * 0.5)
-    };
-    let bounds = Rect::new(
-        card.x + card.width - style.padding_h - width,
-        card.y + style.padding_v,
-        width,
-        style.body.line_height,
-    );
-    Some((bounds, state.cue))
+    let label = go_to_label(state.cue);
+    let shaped =
+        crate::text::single_line_width(fonts, &label, style.body.size, font, style.body.weight)
+            .ceil();
+    let pad = style.action_gap;
+    let width = (shaped + 2.0 * pad)
+        .max(style.min_hit_target)
+        .min(row_width);
+    let height = style
+        .body
+        .line_height
+        .max(style.min_hit_target)
+        .min(card.height)
+        .max(1.0);
+    let split_y = card.y + style.padding_v + style.body.line_height;
+    let cy = card.y + style.padding_v + style.body.line_height * 0.5;
+    let max_y = (split_y - height)
+        .min(card.y + card.height - height)
+        .max(card.y);
+    let y = (cy - height * 0.5).clamp(card.y, max_y);
+    Some((
+        Rect::new(
+            card.x + card.width - style.padding_h - width,
+            y,
+            width,
+            height,
+        ),
+        state.cue,
+    ))
 }
 
-/// Bounds of a notification's dismiss ×: the single geometry source for
-/// drawing and the hit region. It sits in the title row at the padding.
+/// Bounds of a notification's dismiss × (>=24dp scaled hit target centered on title row).
 pub(super) fn dismiss_bounds(
     zone_name: &str,
     tokens: &HashMap<String, String>,
     policy: &RenderingPolicy,
-    card: tze_hud_scene::types::Rect,
+    card: Rect,
     caption: Option<&str>,
-) -> tze_hud_scene::types::Rect {
+) -> Rect {
     let style = NotificationStyle::for_zone(zone_name, tokens, policy);
-    let size = style.dismiss_size;
-    // In the title row, below any caption.
+    let visual = style.dismiss_size;
+    let size = visual.max(style.min_hit_target);
     let top = (style.padding_v + style.caption_height(caption)).min((card.height - 1.0).max(0.0));
-    tze_hud_scene::types::Rect::new(
-        card.x + card.width - style.padding_h - size,
-        card.y + top,
-        size,
-        size.min(card.height - top).max(1.0),
-    )
+    let cx = card.x + card.width - style.padding_h - visual * 0.5;
+    let cy = card.y + top + visual * 0.5;
+    let w = size.min(card.width).max(1.0);
+    let h = size.min(card.height).max(1.0);
+    let x = (cx - w * 0.5).clamp(card.x, (card.x + card.width - w).max(card.x));
+    let min_y = if style.caption(caption).is_some() {
+        (card.y + top).min((card.y + card.height - h).max(card.y))
+    } else {
+        card.y
+    };
+    let y = (cy - h * 0.5).clamp(min_y, (card.y + card.height - h).max(min_y));
+    Rect::new(x, y, w, h)
 }

@@ -297,6 +297,53 @@ async fn alert_banner_has_distinct_severity_surfaces_and_wcag_contrast_in_all_th
                 body_ratio >= MIN_TEXT_CONTRAST,
                 "theme={theme} urgency={urgency}: alert body contrast {body_ratio:.2}:1 < {MIN_TEXT_CONTRAST}:1"
             );
+            for zone_name in ["notification-area", "alert-banner"] {
+                let s =
+                    NotificationStyle::for_zone(zone_name, &tokens, &RenderingPolicy::default());
+                let t = s.tone(urgency);
+                let op = Rgba { a: 1.0, ..t.fill };
+                assert!(
+                    contrast(s.focus_color_on(t.fill, t), op) >= 3.0,
+                    "{theme}/{zone_name}/u{urgency} focus ring"
+                );
+                let p = NotificationPayload {
+                    actions: vec![
+                        NotificationAction {
+                            label: "Ok".into(),
+                            callback_id: Some("a".into()),
+                            ..Default::default()
+                        },
+                        NotificationAction {
+                            label: "No".into(),
+                            callback_id: Some("b".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    urgency,
+                    ..Default::default()
+                };
+                for idx in [0, 1] {
+                    let abg = Rgba {
+                        a: 1.0,
+                        ..s.action_fill(&p, idx).unwrap_or(t.fill)
+                    };
+                    assert!(
+                        contrast(s.action_label_color(&p, idx, false), abg) >= MIN_TEXT_CONTRAST
+                    );
+                    assert!(contrast(s.action_error_color(&p, idx), abg) >= MIN_TEXT_CONTRAST);
+                }
+                let d = super::super::notification_style::dismiss_bounds(
+                    zone_name,
+                    &tokens,
+                    &RenderingPolicy::default(),
+                    Rect::new(0.0, 0.0, 320.0, 120.0),
+                    None,
+                );
+                assert!(
+                    d.width >= 24.0 && d.height >= 24.0,
+                    "{theme}/{zone_name} dismiss >=24dp"
+                );
+            }
             assert_ne!(
                 bg, neutral_card_fill,
                 "theme={theme} urgency={urgency}: alert banner fill must be distinct from neutral notification card"
