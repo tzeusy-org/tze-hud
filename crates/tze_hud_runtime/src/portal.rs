@@ -92,9 +92,20 @@ mod drawer;
 pub(crate) use drawer::DrawerAction;
 
 /// Centred default rect: [`DEFAULT_PORTAL_SIZE`] is logical dp, scaled by
-/// physical px per dp and clamped to the display work area.
-fn fresh_portal_bounds(scene: &SceneGraph, px_scale: f32) -> Rect {
-    let area = scene.display_area;
+/// physical px per dp and clamped to the work area. `work_area` is the
+/// primary display's taskbar-excluding area in scene px; without one (or one
+/// that misses the display) the whole display area is used.
+fn fresh_portal_bounds(scene: &SceneGraph, px_scale: f32, work_area: Option<Rect>) -> Rect {
+    let display = scene.display_area;
+    let area = work_area
+        .and_then(|work| {
+            let x = work.x.max(display.x);
+            let y = work.y.max(display.y);
+            let w = (work.x + work.width).min(display.x + display.width) - x;
+            let h = (work.y + work.height).min(display.y + display.height) - y;
+            (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
+        })
+        .unwrap_or(display);
     let width = (DEFAULT_PORTAL_SIZE.width * px_scale).min(area.width);
     let height = (DEFAULT_PORTAL_SIZE.height * px_scale).min(area.height);
     Rect::new(
@@ -278,6 +289,8 @@ pub struct PortalDriver {
     entries: HashMap<PortalKey, Binding>,
     drawer: drawer::Drawer,
     token_overrides: DesignTokenMap,
+    /// Primary display work area in scene px, when the platform reports one.
+    work_area: Option<Rect>,
 }
 
 impl PortalDriver {
@@ -287,6 +300,7 @@ impl PortalDriver {
             entries: HashMap::new(),
             drawer: drawer::Drawer::default(),
             token_overrides: DesignTokenMap::new(),
+            work_area: None,
         }
     }
 
@@ -318,6 +332,12 @@ impl PortalDriver {
             .iter()
             .find(|(_, entry)| entry.tile_scene_id == Some(tile_id))
             .map(|(key, _)| key.clone())
+    }
+
+    /// Record the primary display's taskbar-excluding work area (scene px)
+    /// that fresh portals fit into; `None` falls back to the display area.
+    pub(crate) fn set_work_area(&mut self, work_area: Option<Rect>) {
+        self.work_area = work_area;
     }
 
     /// Physical px per logical dp for the portal's display.
@@ -793,7 +813,7 @@ impl PortalDriver {
         let bounds = self
             .drawer
             .bounds(scene)
-            .unwrap_or_else(|| fresh_portal_bounds(scene, self.px_scale()));
+            .unwrap_or_else(|| fresh_portal_bounds(scene, self.px_scale(), self.work_area));
         let z_order = next_portal_z_order(scene, host_tab);
         let entry = self.entry(key);
         match scene.create_tile(host_tab, PORTAL_DRIVER_NAMESPACE, lease_id, bounds, z_order) {
@@ -1873,6 +1893,43 @@ pub(crate) mod tests {
             assert_eq!((bounds.width, bounds.height), expected, "scale {scale}");
             assert!(bounds.is_within(&scene.display_area));
             assert_eq!(bounds.x, (area.0 - expected.0) / 2.0, "centred");
+        }
+        // A taskbar-excluding work area smaller than the display bounds and
+        // centres the default; the composer stays above the taskbar.
+        for (scale, area, work, expected) in [
+            (
+                "1.5",
+                (2560.0, 1440.0),
+                Rect::new(0.0, 0.0, 2560.0, 1392.0),
+                Rect::new(200.0, 0.0, 2160.0, 1392.0),
+            ),
+            (
+                "2",
+                (3840.0, 2160.0),
+                Rect::new(0.0, 0.0, 3840.0, 2064.0),
+                Rect::new(480.0, 0.0, 2880.0, 2064.0),
+            ),
+            (
+                "1",
+                (1920.0, 1080.0),
+                Rect::new(96.0, 0.0, 1824.0, 1032.0),
+                Rect::new(288.0, 0.0, 1440.0, 1032.0),
+            ),
+        ] {
+            let mut driver = PortalDriver::new(PortalHandle::default());
+            driver.update_binding_tokens(DesignTokenMap::from([(
+                "runtime.px_scale".into(),
+                scale.into(),
+            )]));
+            driver.set_work_area(Some(work));
+            let mut scene = SceneGraph::new(area.0, area.1);
+            let tab = scene.create_tab("Main", 0).unwrap();
+            let mut processor = InputProcessor::new();
+            publish(&mut driver, "p", "hello", 100);
+            driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
+            let bounds = scene.tiles[&tile(&driver, "p")].bounds;
+            assert_eq!(bounds, expected, "scale {scale} work area");
+            assert!(bounds.is_within(&work));
         }
         let mut driver = PortalDriver::new(PortalHandle::default());
         driver.update_binding_tokens(DesignTokenMap::from([(

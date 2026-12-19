@@ -361,9 +361,10 @@ with `gone:"cleared"`.
   owner's label, and attaching after a reclaim reports `reattached: false`
   (it is that session's first attachment). Fresh expanded portals
   request 1440×1080 logical dp, scaled by the display's px per dp
-  (`runtime.px_scale`) before fitting each dimension to the work area, subject
-  to the existing scaled legibility minima. At scale 2 that is 2880×2160 px
-  before fitting. Fitting adds reading room at the same base font; compact
+  (`runtime.px_scale`) before fitting each dimension to the primary display's
+  work area and centring it there (the taskbar-excluding area on Windows; the
+  whole display elsewhere), subject to the existing scaled legibility minima.
+  At scale 2 that is 2880×2160 px before fitting. Fitting adds reading room at the same base font; compact
   portals remain 420×96. Existing live geometry and saved overrides retain
   their current ownership and are not rescaled. Owner visual acceptance of the
   portal size is still pending, separate from the portal theme migration.
