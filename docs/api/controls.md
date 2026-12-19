@@ -368,7 +368,9 @@ pill in the theme's `color.on_surface.variant` role at `opacity.drag.hover`;
 pressing or dragging uses `opacity.drag.active` and keeps the pill visible after
 the pointer leaves. A 12 dp hit row contains the small pill, separated from the
 card by `space.s` (8 dp); the continuous hover envelope includes that gap without
-capturing it. The row clamps to the display edges. Portal header bands
+capturing it. The row clamps to the display edges; a row (tile, widget or
+zone) that would land on a shown alert banner flips below its element, so the
+banner's controls keep their clicks. Portal header bands
 keep their full input area and yield to header controls. Notification hover uses
 the painted stack, including gaps, rather than empty logical zone space; bodies
 remain click-through. Hover is local and repaints only on entry/exit, with no

@@ -1792,3 +1792,114 @@ async fn owner_placed_widget_handles_hover_hairline_frozen_corner_and_exclusions
     s.overlay.owner_hidden.widgets = true;
     assert!(handles(&c, &s).is_empty());
 }
+
+/// hud-nyotu.16: an element placed flush under the top-edge alert banner
+/// keeps a reachable drag hit row that does not cover the banner. Its
+/// handle would sit above the element, inside the banner, and drag handles
+/// win hit-testing over the banner's dismiss and action controls; it flips
+/// below the element instead.
+#[tokio::test]
+async fn drag_hit_row_flips_below_an_element_flush_under_the_alert_banner() {
+    let (compositor, _surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
+    let (sw, sh) = (1280.0, 720.0);
+    let mut scene = SceneGraph::new(sw, sh);
+    scene.zone_registry = ZoneRegistry::with_defaults();
+    scene
+        .publish_to_zone(
+            "alert-banner",
+            ZoneContent::Notification(NotificationPayload {
+                text: "Service down".into(),
+                urgency: 3,
+                ..Default::default()
+            }),
+            "agent-b",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    compositor.populate_zone_hit_regions(&mut scene, sw, sh);
+    let banner = scene
+        .overlay
+        .notification_geometry
+        .iter()
+        .find(|g| g.zone_name == "alert-banner")
+        .expect("banner card")
+        .clone();
+    let dismiss = banner.close;
+    // A tile flush under the banner, centred under the banner's dismiss ×.
+    let tab = scene.create_tab("Main", 0).unwrap();
+    let lease = scene.grant_lease("agent-a", 60_000);
+    let (w, h) = (200.0, 160.0);
+    let tile_x = (dismiss.x + dismiss.width * 0.5 - w * 0.5).clamp(0.0, sw - w);
+    let tile_rect = Rect::new(tile_x, banner.bounds.y + banner.bounds.height, w, h);
+    let tile_id = scene
+        .create_tile(tab, "agent-a", lease, tile_rect, 10)
+        .unwrap();
+
+    populate_drag_handles(&compositor, &mut scene, sw, sh);
+    let handle = scene
+        .overlay
+        .drag_handle_hit_regions
+        .iter()
+        .find(|r| r.element_id == tile_id)
+        .expect("tile drag handle")
+        .clone();
+    assert!(
+        !handle.bounds.intersects(&banner.bounds),
+        "hit row {:?} covers the banner {:?}",
+        handle.bounds,
+        banner.bounds
+    );
+    assert!(
+        handle.bounds.y >= tile_rect.y + tile_rect.height,
+        "hit row flips below the element: {:?}",
+        handle.bounds
+    );
+    assert!(
+        handle.bounds.y + handle.bounds.height <= sh,
+        "stays on screen"
+    );
+
+    // The banner's dismiss still wins at its centre.
+    let (dx, dy) = (
+        dismiss.x + dismiss.width * 0.5,
+        dismiss.y + dismiss.height * 0.5,
+    );
+    match scene.hit_test(dx, dy) {
+        HitResult::ZoneInteraction {
+            kind: ZoneInteractionKind::Dismiss,
+            zone_name,
+            ..
+        } => assert_eq!(zone_name, "alert-banner"),
+        other => panic!("expected the banner's dismiss, got {other:?}"),
+    }
+    // The flipped hit row is reachable.
+    let (hx, hy) = (
+        handle.bounds.x + handle.bounds.width * 0.5,
+        handle.bounds.y + handle.bounds.height * 0.5,
+    );
+    match scene.hit_test(hx, hy) {
+        HitResult::ZoneInteraction {
+            kind: ZoneInteractionKind::DragHandle { element_id, .. },
+            ..
+        } => assert_eq!(element_id, tile_id),
+        other => panic!("expected the tile's drag handle, got {other:?}"),
+    }
+
+    // Away from the banner the handle stays above its element.
+    let free = Rect::new(tile_x, 400.0, w, h);
+    scene.tiles.get_mut(&tile_id).unwrap().bounds = free;
+    populate_drag_handles(&compositor, &mut scene, sw, sh);
+    let above = scene
+        .overlay
+        .drag_handle_hit_regions
+        .iter()
+        .find(|r| r.element_id == tile_id)
+        .unwrap();
+    assert!(
+        above.bounds.y + above.bounds.height <= free.y,
+        "{:?}",
+        above.bounds
+    );
+}

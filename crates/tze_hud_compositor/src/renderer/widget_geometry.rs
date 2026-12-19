@@ -82,12 +82,63 @@ impl Compositor {
         Rect::new(x, y, w, h)
     }
 
-    fn drag_handle_bounds(element_bounds: Rect, style: &DragHandleStyle, sw: f32, sh: f32) -> Rect {
+    /// The move hit row, centred above the element. Drag handles win
+    /// hit-testing over banner controls, so a row that would land on a
+    /// top-edge alert banner (`avoid`) flips below the element instead.
+    fn drag_handle_bounds(
+        element_bounds: Rect,
+        style: &DragHandleStyle,
+        sw: f32,
+        sh: f32,
+        avoid: &[Rect],
+    ) -> Rect {
         let w = style.width.max(1.0).min(sw.max(1.0));
         let h = style.hit_height.max(1.0).min(sh.max(1.0));
         let x = (element_bounds.x + (element_bounds.width - w) * 0.5).clamp(0.0, (sw - w).max(0.0));
-        let y = (element_bounds.y - h - style.gap).clamp(0.0, (sh - h).max(0.0));
-        Rect::new(x, y, w, h)
+        let y_max = (sh - h).max(0.0);
+        let above = Rect::new(
+            x,
+            (element_bounds.y - h - style.gap).clamp(0.0, y_max),
+            w,
+            h,
+        );
+        if !avoid.iter().any(|r| r.intersects(&above)) {
+            return above;
+        }
+        let below = element_bounds.y + element_bounds.height + style.gap;
+        Rect::new(x, below.clamp(0.0, y_max), w, h)
+    }
+
+    /// The drawn extent of each alert-banner stack (zone width, height grown
+    /// to its banners): drag hit rows keep off it.
+    fn alert_banner_rects(&self, scene: &SceneGraph, sw: f32, sh: f32) -> Vec<Rect> {
+        let Some((name, publishes)) = scene
+            .zone_registry
+            .active_publishes
+            .get_key_value("alert-banner")
+            .filter(|(_, p)| !p.is_empty())
+        else {
+            return Vec::new();
+        };
+        let Some(zone) = scene.zone_registry.zones.get(name) else {
+            return Vec::new();
+        };
+        super::zone_stacks_for(&self.display_layout, name, publishes)
+            .iter()
+            .map(|stack| {
+                let policy =
+                    super::policy_for_stack(&zone.rendering_policy, &self.token_map, stack);
+                let (x, y, w, h) = super::stack_geometry_in(
+                    &self.display_layout,
+                    stack,
+                    &scene.effective_zone_geometry(zone),
+                    sw,
+                    sh,
+                );
+                let layout = self.zone_slot_layout_for_stack(scene, stack, &policy, (y, w, h), sh);
+                Rect::new(x, y, w, layout.effective_h)
+            })
+            .collect()
     }
 
     /// The pip resize grip: a token-sized square (at most half
@@ -123,6 +174,7 @@ impl Compositor {
     ) -> Vec<DragHandleEntry> {
         let style = DragHandleStyle::resolve(&self.token_map);
         let scale = tze_hud_config::tokens::px_scale(&self.token_map);
+        let banners = self.alert_banner_rects(scene, sw, sh);
         let mut entries: Vec<DragHandleEntry> = Vec::new();
 
         // Owner-placed widgets are emitted first (paint order) so reverse-order
@@ -178,7 +230,7 @@ impl Compositor {
                 entries.push(DragHandleEntry {
                     element_id: w.id,
                     element_kind: DragHandleElementKind::Widget,
-                    bounds: Self::drag_handle_bounds(widget_bounds, &style, sw, sh),
+                    bounds: Self::drag_handle_bounds(widget_bounds, &style, sw, sh, &banners),
                     element_bounds: widget_bounds,
                     interaction_id: format!("drag-handle:{id_hex}"),
                     is_header_band: false,
@@ -222,7 +274,7 @@ impl Compositor {
                 });
                 continue;
             }
-            let bounds = Self::drag_handle_bounds(tile.bounds, &style, sw, sh);
+            let bounds = Self::drag_handle_bounds(tile.bounds, &style, sw, sh, &banners);
             entries.push(DragHandleEntry {
                 element_id: tile.id,
                 element_kind: DragHandleElementKind::Tile,
@@ -299,7 +351,13 @@ impl Compositor {
             } else {
                 element_bounds_zone
             };
-            let bounds = Self::drag_handle_bounds(element_bounds_zone, &style, sw, sh);
+            // The banner's own row keeps its place; others keep off it.
+            let avoid: &[Rect] = if super::token_colors::is_alert_banner_zone(zone_name) {
+                &[]
+            } else {
+                &banners
+            };
+            let bounds = Self::drag_handle_bounds(element_bounds_zone, &style, sw, sh, avoid);
             let id_hex = Self::scene_id_hex(zone_def.id);
             entries.push(DragHandleEntry {
                 element_id: zone_def.id,
