@@ -6,6 +6,7 @@ use crate::{
     PortalInputFeedbackState, PortalView, ProjectedPortalPresentation, ProjectionLifecycleState,
     TranscriptUnit,
 };
+use std::fmt::Write as _;
 use tze_hud_config::TimestampGranularity;
 use tze_hud_scene::types::{
     HitRegionNode, LifecycleAccent, Node, NodeData, PortalDisplayState, PortalIdentity,
@@ -146,6 +147,7 @@ impl Renderer<'_> {
         Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height)
     }
     fn surface(&self, state: &PortalView) -> PortalSurface {
+        use ProjectionLifecycleState as L;
         let full = self.bounds();
         let part = |kind, bounds| PortalPart {
             kind,
@@ -177,12 +179,8 @@ impl Renderer<'_> {
             },
             lifecycle: match state.lifecycle_state {
                 None => PortalLifecycleState::Unspecified,
-                Some(ProjectionLifecycleState::Active | ProjectionLifecycleState::Attached) => {
-                    PortalLifecycleState::Active
-                }
-                Some(
-                    ProjectionLifecycleState::Degraded | ProjectionLifecycleState::HudUnavailable,
-                ) => PortalLifecycleState::Degraded,
+                Some(L::Active | L::Attached) => PortalLifecycleState::Active,
+                Some(L::Degraded | L::HudUnavailable) => PortalLifecycleState::Degraded,
                 _ => PortalLifecycleState::Detached,
             },
             display_state: match state.presentation {
@@ -252,15 +250,13 @@ impl Renderer<'_> {
 
         let mut frame_color = self.tokens.frame_background;
         frame_color.a *= self.tokens.frame_opacity.clamp(0.0, 1.0);
-        let header_background = if state.connection_degraded {
-            self.tokens.transcript_dim_background
+        let (header_background, output_background) = if state.connection_degraded {
+            (
+                self.tokens.transcript_dim_background,
+                self.tokens.transcript_dim_background,
+            )
         } else {
-            frame_color
-        };
-        let output_background = if state.connection_degraded {
-            self.tokens.transcript_dim_background
-        } else {
-            self.tokens.transcript_background
+            (frame_color, self.tokens.transcript_background)
         };
         // The preview sits on the part boundary, outside the scrolled
         // document. It never receives link, selection or wheel hit regions.
@@ -274,9 +270,8 @@ impl Renderer<'_> {
             Some(lifecycle) => format!("{title} · {lifecycle:?}"),
             None => title.to_string(),
         };
-        if let Some(unread) = unread_indicator_line(state.unread_output_count) {
-            header_title.push_str(" · ");
-            header_title.push_str(&unread);
+        if let Some(count) = state.unread_output_count.filter(|&n| n > 0) {
+            let _ = write!(header_title, " · {count} unread");
         }
         if awaiting_reply(state) {
             header_title.push_str(" · awaiting reply");
@@ -366,11 +361,15 @@ impl Renderer<'_> {
         }
     }
 }
-fn format_wall_clock_arrival_hhmm(appended_at_wall_us: u64) -> String {
-    let seconds_of_day = (appended_at_wall_us / 1_000_000) % 86_400;
-    let hours = seconds_of_day / 3_600;
-    let minutes = (seconds_of_day % 3_600) / 60;
-    format!("{hours:02}:{minutes:02}")
+fn push_wall_clock_hhmm(out: &mut String, us: u64) {
+    let s = (us / 1_000_000) % 86_400;
+    let _ = write!(out, "{:02}:{:02}", s / 3_600, (s % 3_600) / 60);
+}
+#[cfg(test)]
+fn format_wall_clock_arrival_hhmm(us: u64) -> String {
+    let mut out = String::with_capacity(5);
+    push_wall_clock_hhmm(&mut out, us);
+    out
 }
 fn agent_activity_active(state: &PortalView, now_wall_us: u64) -> bool {
     agent_activity_clear_deadline_us(state).is_some_and(|deadline| now_wall_us <= deadline)
@@ -393,9 +392,14 @@ pub fn agent_activity_clear_deadline_us(state: &PortalView) -> Option<u64> {
 
 fn output_markdown(state: &PortalView, now_us: u64, timestamps: TimestampGranularity) -> String {
     if state.visible_transcript.is_empty() && state.input_history.is_empty() {
-        return empty_portal_markdown(state).into();
+        return if state.has_ever_connected {
+            PORTAL_EMPTY_READY_LINE
+        } else {
+            PORTAL_CONNECTING_LINE
+        }
+        .into();
     }
-    let mut content = visible_transcript_markdown(state, timestamps);
+    let mut content = transcript_markdown(state, timestamps, Some(MAX_PORTAL_MARKDOWN_BYTES));
     if agent_activity_active(state, now_us) {
         if content.trim_end().ends_with("```") || content.trim_end().ends_with("~~~") {
             content.push('\n');
@@ -407,42 +411,47 @@ fn output_markdown(state: &PortalView, now_us: u64, timestamps: TimestampGranula
         while !content.is_char_boundary(cut) {
             cut += 1;
         }
-        content.drain(..cut);
+        return content[cut..].to_owned();
     }
     content
 }
 fn collapsed_markdown(state: &PortalView) -> String {
     let title = state.display_name.as_deref().unwrap_or("Projected session");
     let mut result = format!("**{title}**\n`{}` · Collapsed · Ambient", state.portal_id);
-    if let Some(line) = unread_indicator_line(state.unread_output_count) {
-        push_line(&mut result, &line);
+    if let Some(count) = state.unread_output_count.filter(|&n| n > 0) {
+        let _ = write!(result, "\n{count} unread");
     }
     if awaiting_reply(state) {
-        push_line(&mut result, "? awaiting reply");
+        result.push_str("\n? awaiting reply");
     }
     if state.latest_viewer_delivery_state == Some(InputDeliveryState::Delivered) {
-        push_line(&mut result, "✓✓ delivered");
+        result.push_str("\n✓✓ delivered");
     }
     if state.connection_degraded {
-        push_line(&mut result, PORTAL_DISCONNECT_MARKER_LINE);
+        let _ = write!(result, "\n{PORTAL_DISCONNECT_MARKER_LINE}");
     }
     if let Some(lifecycle) = state.lifecycle_state {
-        push_line(
-            &mut result,
-            &format!("status: {} {lifecycle:?}", lifecycle_glyph(lifecycle)),
+        let _ = write!(
+            result,
+            "\nstatus: {} {lifecycle:?}",
+            lifecycle_glyph(lifecycle)
         );
     }
     if let Some(note) = &state.status_text {
-        push_line(&mut result, &format!("note: {note}"));
+        let _ = write!(result, "\nnote: {note}");
     }
     let preview = state
         .visible_transcript
         .last()
-        .map(|u| u.output_text.as_str())
-        .unwrap_or("compact projection affordance");
-    push_line(&mut result, &clamp_one_line(preview, 160));
+        .map_or("compact projection affordance", |u| u.output_text.as_str());
+    let _ = write!(result, "\n{}", clamp_one_line(preview, 160));
     let tail_start = result.len();
-    push_input_status_lines(&mut result, state);
+    if let Some(pending) = state.pending_input_count {
+        let _ = write!(result, "\npending HUD input: {pending}");
+    }
+    if let Some(feedback) = &state.last_input_feedback {
+        let _ = write!(result, "\n{}", composer_feedback_line(feedback));
+    }
     if result.len() > MAX_PORTAL_MARKDOWN_BYTES {
         let tail = result.split_off(tail_start);
         let head_budget = MAX_PORTAL_MARKDOWN_BYTES.saturating_sub(tail.len());
@@ -455,10 +464,12 @@ fn composer_line(state: &PortalView) -> String {
     if !state.interaction_enabled {
         return "Disconnected · Replies paused".into();
     }
-    if let Some(feedback) = &state.last_input_feedback {
-        if feedback.feedback_state == PortalInputFeedbackState::Rejected {
-            return composer_feedback_line(feedback);
-        }
+    if let Some(fb) = state
+        .last_input_feedback
+        .as_ref()
+        .filter(|f| f.feedback_state == PortalInputFeedbackState::Rejected)
+    {
+        return composer_feedback_line(fb);
     }
     if state.composer == ComposerStatus::AtCapacity {
         return "Message limit reached".into();
@@ -472,25 +483,14 @@ fn composer_line(state: &PortalView) -> String {
     "Alt+I to reply · Enter to send · Shift+Enter for a new line".into()
 }
 
-fn push_input_status_lines(result: &mut String, state: &PortalView) {
-    if let Some(pending) = state.pending_input_count {
-        push_line(result, &format!("pending HUD input: {pending}"));
-    }
-    if let Some(feedback) = &state.last_input_feedback {
-        push_line(result, &composer_feedback_line(feedback));
-    }
-}
-
 fn composer_feedback_line(feedback: &PortalInputFeedback) -> String {
     match feedback.feedback_state {
-        PortalInputFeedbackState::Accepted => "✓ sent".to_string(),
+        PortalInputFeedbackState::Accepted => "✓ sent".into(),
         PortalInputFeedbackState::Rejected => {
             let reason = match feedback.error_code {
-                Some(PortalError::NotHeld) => "the agent is disconnected".to_string(),
-                Some(PortalError::QueueFull) => {
-                    "too many replies waiting — try again shortly".to_string()
-                }
-                Some(PortalError::TooLarge { .. }) => "message too long".to_string(),
+                Some(PortalError::NotHeld) => "the agent is disconnected",
+                Some(PortalError::QueueFull) => "too many replies waiting — try again shortly",
+                Some(PortalError::TooLarge { .. }) => "message too long",
                 _ => clamp_one_line(&feedback.status_summary, 160),
             };
             format!("⚠ not sent — {reason}")
@@ -508,123 +508,99 @@ fn marker_runs(
     let expanded = state.presentation == ProjectedPortalPresentation::Expanded;
     let empty = state.visible_transcript.is_empty() && state.input_history.is_empty();
     let mut runs = Vec::new();
-    let mut marker = |color, offset| {
-        runs.push(TextColorRun {
-            start_byte: offset,
-            end_byte: offset,
-            color,
-        })
+    let mut push = |cond, color, offset| {
+        if cond {
+            runs.push(TextColorRun {
+                start_byte: offset,
+                end_byte: offset,
+                color,
+            });
+        }
     };
-    if state.connection_degraded {
-        marker(tokens.stale_marker_color, 0);
-    }
+    push(state.connection_degraded, tokens.stale_marker_color, 0);
     if let Some(lifecycle) = state.lifecycle_state {
-        marker(lifecycle_accent_color(lifecycle, tokens), 0);
+        push(true, lifecycle_accent_color(lifecycle, tokens), 0);
     }
-    if state.unread_output_count.unwrap_or(0) > 0 {
-        marker(tokens.unread_indicator_color, 0);
-    }
-    if expanded && unread_divider_boundary(state).is_some() {
-        marker(tokens.unread_divider_color, 0);
-    }
-    if awaiting_reply(state) {
-        marker(tokens.awaiting_reply_color, 0);
-    }
-    if expanded && empty {
-        marker(
-            if state.has_ever_connected {
-                tokens.empty_state_color
-            } else {
-                tokens.connecting_marker_color
-            },
-            0,
-        );
-    }
+    push(
+        state.unread_output_count.unwrap_or(0) > 0,
+        tokens.unread_indicator_color,
+        0,
+    );
+    push(
+        expanded && unread_divider_boundary(state).is_some(),
+        tokens.unread_divider_color,
+        0,
+    );
+    push(awaiting_reply(state), tokens.awaiting_reply_color, 0);
+    push(
+        expanded && empty,
+        if state.has_ever_connected {
+            tokens.empty_state_color
+        } else {
+            tokens.connecting_marker_color
+        },
+        0,
+    );
     if agent_activity_active(state, now_us) {
-        marker(tokens.activity_cue_color, 0);
+        push(true, tokens.activity_cue_color, 0);
         if let Ok(end) = u32::try_from(content_len) {
-            marker(tokens.streaming_cursor_color, end);
+            push(true, tokens.streaming_cursor_color, end);
         }
     }
-    if state.latest_viewer_delivery_state == Some(InputDeliveryState::Delivered) {
-        marker(tokens.delivery_delivered_color, 0);
-    }
-    if expanded && !empty && tokens.timestamp_granularity != TimestampGranularity::Off {
-        marker(tokens.timestamp_color, 0);
-    }
+    push(
+        state.latest_viewer_delivery_state == Some(InputDeliveryState::Delivered),
+        tokens.delivery_delivered_color,
+        0,
+    );
+    push(
+        expanded && !empty && tokens.timestamp_granularity != TimestampGranularity::Off,
+        tokens.timestamp_color,
+        0,
+    );
     runs.into_boxed_slice()
 }
 
-fn unread_indicator_line(unread_output_count: Option<usize>) -> Option<String> {
-    match unread_output_count {
-        Some(count) if count > 0 => Some(format!("{count} unread")),
-        _ => None,
-    }
-}
-
 fn unread_divider_boundary(state: &PortalView) -> Option<usize> {
-    let count = match state.visible_unread_output_count {
-        Some(count) if count > 0 => count,
-        _ => return None,
-    };
-    let mut agent_seen = 0usize;
-    let mut boundary = None;
-    for (index, unit) in state.visible_transcript.iter().enumerate().rev() {
-        if unit.output_kind != OutputKind::Viewer {
-            agent_seen += 1;
-            boundary = Some(index);
-            if agent_seen == count {
-                break;
-            }
-        }
-    }
-    boundary
+    let count = state.visible_unread_output_count.filter(|&c| c > 0)?;
+    state
+        .visible_transcript
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, u)| u.output_kind != OutputKind::Viewer)
+        .take(count)
+        .last()
+        .map(|(i, _)| i)
 }
 
 fn latest_turn(state: &PortalView) -> Option<&TranscriptUnit> {
-    state
-        .visible_transcript
-        .last()
-        .into_iter()
-        .chain(state.input_history.last())
-        .max_by_key(|u| u.sequence)
+    match (state.visible_transcript.last(), state.input_history.last()) {
+        (Some(a), Some(b)) => Some(if b.sequence >= a.sequence { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 fn awaiting_reply(state: &PortalView) -> bool {
     latest_turn(state).is_some_and(|unit| unit.expects_reply)
 }
 
 fn lifecycle_glyph(lifecycle: ProjectionLifecycleState) -> char {
+    use ProjectionLifecycleState as L;
     match lifecycle {
-        ProjectionLifecycleState::Active => '◆',
-        ProjectionLifecycleState::Attached => '◇',
-        ProjectionLifecycleState::Degraded | ProjectionLifecycleState::HudUnavailable => '◈',
-        ProjectionLifecycleState::Detached
-        | ProjectionLifecycleState::CleanupPending
-        | ProjectionLifecycleState::Expired => '○',
+        L::Active => '◆',
+        L::Attached => '◇',
+        L::Degraded | L::HudUnavailable => '◈',
+        L::Detached | L::CleanupPending | L::Expired => '○',
     }
 }
 
-fn lifecycle_accent_color(
-    lifecycle: ProjectionLifecycleState,
-    tokens: &PortalVisualTokens,
-) -> Rgba {
+fn lifecycle_accent_color(lifecycle: ProjectionLifecycleState, t: &PortalVisualTokens) -> Rgba {
+    use ProjectionLifecycleState as L;
     match lifecycle {
-        ProjectionLifecycleState::Active => tokens.lifecycle_active_color,
-        ProjectionLifecycleState::Attached => tokens.lifecycle_attached_color,
-        ProjectionLifecycleState::Degraded | ProjectionLifecycleState::HudUnavailable => {
-            tokens.lifecycle_attention_color
-        }
-        ProjectionLifecycleState::Detached
-        | ProjectionLifecycleState::CleanupPending
-        | ProjectionLifecycleState::Expired => tokens.lifecycle_inactive_color,
+        L::Active => t.lifecycle_active_color,
+        L::Attached => t.lifecycle_attached_color,
+        L::Degraded | L::HudUnavailable => t.lifecycle_attention_color,
+        L::Detached | L::CleanupPending | L::Expired => t.lifecycle_inactive_color,
     }
-}
-
-fn empty_portal_markdown(state: &PortalView) -> &'static str {
-    if !state.has_ever_connected {
-        return PORTAL_CONNECTING_LINE;
-    }
-    PORTAL_EMPTY_READY_LINE
 }
 
 /// Keep a short, fixed reminder of the previous speaker when the latest
@@ -667,37 +643,63 @@ fn context_preview(
 // compositor's line-based backtick and tilde fences in the render copy only.
 fn unfinished_fence(text: &str) -> Option<&str> {
     let mut open: Option<&str> = None;
-    for line in text.lines().map(str::trim) {
-        let Some(marker @ (b'`' | b'~')) = line.bytes().next() else {
+    for line in text.lines() {
+        let s = line.trim_start();
+        let b = s.as_bytes();
+        if b.len() < 3 || !matches!(b[0], b'`' | b'~') || b[1] != b[0] || b[2] != b[0] {
             continue;
-        };
-        let len = line.bytes().take_while(|&b| b == marker).count();
+        }
+        let trimmed = s.trim_end();
+        let len = trimmed.bytes().take_while(|&c| c == b[0]).count();
         if let Some(fence) = open {
-            if len == line.len() && line.starts_with(fence) {
+            if len == trimmed.len() && trimmed.starts_with(fence) {
                 open = None;
             }
-        } else if len >= 3 {
-            open = Some(&line[..len]);
+        } else {
+            open = Some(&trimmed[..len]);
         }
     }
     open
 }
 
+#[cfg(test)]
 fn visible_transcript_markdown(state: &PortalView, timestamps: TimestampGranularity) -> String {
+    transcript_markdown(state, timestamps, None)
+}
+
+fn transcript_markdown(
+    state: &PortalView,
+    timestamps: TimestampGranularity,
+    max_bytes: Option<usize>,
+) -> String {
     // Both histories share the hub's sequence. In-place revisions change
     // the time, never the sequence or position relative to local replies.
     let unread = unread_divider_boundary(state);
+    let has_input = !state.input_history.is_empty();
     let mut units: Vec<_> = state
         .visible_transcript
         .iter()
         .enumerate()
-        .map(|(index, unit)| (unit, unread == Some(index)))
-        .chain(state.input_history.iter().map(|unit| (unit, false)))
+        .map(|(i, u)| (u, unread == Some(i)))
+        .chain(state.input_history.iter().map(|u| (u, false)))
         .collect();
-    units.sort_by_key(|(unit, _)| unit.sequence);
-    let mut result = String::new();
-    let mut last_stamped_minute = None;
-    for (index, &(unit, is_unread_boundary)) in units.iter().enumerate() {
+    if !units.is_sorted_by_key(|(u, _)| u.sequence) {
+        units.sort_by_key(|(u, _)| u.sequence);
+    }
+    let mut start = 0;
+    let mut raw_bytes = 0;
+    for i in (0..units.len()).rev() {
+        raw_bytes += units[i].0.output_text.len() + if i > 0 { 5 } else { 0 };
+        if max_bytes.is_some_and(|cap| raw_bytes >= cap) {
+            start = i;
+            break;
+        }
+    }
+    let mut result = String::with_capacity(raw_bytes + (units.len() - start) * 32 + 8);
+    let mut last_stamped_minute =
+        (start > 0).then(|| units[start - 1].0.appended_at_wall_us / WALL_CLOCK_MINUTE_US);
+    for (offset, &(unit, is_unread_boundary)) in units[start..].iter().enumerate() {
+        let index = start + offset;
         if index > 0 {
             result.push_str("\n---\n");
         }
@@ -711,7 +713,7 @@ fn visible_transcript_markdown(state: &PortalView, timestamps: TimestampGranular
             TimestampGranularity::PerTurn => true,
             TimestampGranularity::Grouped => last_stamped_minute != Some(minute_bucket),
         };
-        if !state.input_history.is_empty() {
+        if has_input {
             result.push_str(match unit.output_kind {
                 OutputKind::Viewer => "**You**",
                 OutputKind::Assistant => "**Assistant**",
@@ -721,10 +723,10 @@ fn visible_transcript_markdown(state: &PortalView, timestamps: TimestampGranular
             }
         }
         if show_stamp {
-            result.push_str(&format_wall_clock_arrival_hhmm(unit.appended_at_wall_us));
+            push_wall_clock_hhmm(&mut result, unit.appended_at_wall_us);
             last_stamped_minute = Some(minute_bucket);
         }
-        if !state.input_history.is_empty() || show_stamp {
+        if has_input || show_stamp {
             result.push('\n');
         }
         result.push_str(&unit.output_text);
@@ -738,8 +740,8 @@ fn visible_transcript_markdown(state: &PortalView, timestamps: TimestampGranular
     result
 }
 
-fn clamp_one_line(text: &str, max_bytes: usize) -> String {
-    clamp_utf8(text.lines().next().unwrap_or_default(), max_bytes).to_string()
+fn clamp_one_line(text: &str, max_bytes: usize) -> &str {
+    clamp_utf8(text.lines().next().unwrap_or_default(), max_bytes)
 }
 
 fn clamp_utf8(text: &str, max_bytes: usize) -> &str {
@@ -751,13 +753,6 @@ fn clamp_utf8(text: &str, max_bytes: usize) -> &str {
         cut -= 1;
     }
     &text[..cut]
-}
-
-fn push_line(result: &mut String, line: &str) {
-    if !result.is_empty() {
-        result.push('\n');
-    }
-    result.push_str(line);
 }
 
 #[cfg(test)]
