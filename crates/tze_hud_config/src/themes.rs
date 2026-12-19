@@ -526,7 +526,7 @@ mod tests {
         );
     }
 
-    /// hud-nyotu.19: one `state.hover.opacity` layer of `color.on_surface`
+    /// One `state.hover.opacity` layer of `color.on_surface`
     /// keeps every text role >= 4.5:1, in linear light (the renderer's blend
     /// space), on every opaque surface it hovers: the intended highest card
     /// and the control panel (section cards, the panel behind its chips, and

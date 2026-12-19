@@ -2387,7 +2387,7 @@ mod tests {
         model(PanelBody::Sections(vec![s]))
     }
 
-    /// hud-nyotu.19: the panel draws `state.hover.opacity` as is (no floor,
+    /// The panel draws `state.hover.opacity` as is (no floor,
     /// no small-target boost) and exactly one hover layer under any hovered
     /// pixel, so a theme's hover contrast contract holds on the panel.
     #[test]

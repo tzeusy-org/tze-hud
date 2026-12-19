@@ -1793,7 +1793,7 @@ async fn owner_placed_widget_handles_hover_hairline_frozen_corner_and_exclusions
     assert!(handles(&c, &s).is_empty());
 }
 
-/// hud-nyotu.16: an element placed flush under the top-edge alert banner
+/// An element placed flush under the top-edge alert banner
 /// keeps a reachable drag hit row that does not cover the banner. Its
 /// handle would sit above the element, inside the banner, and drag handles
 /// win hit-testing over the banner's dismiss and action controls; it flips

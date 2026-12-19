@@ -651,7 +651,7 @@ mod tests {
         s.apply(id, edit).await.unwrap();
     }
 
-    /// hud-nyotu.15: Advanced tokens lists overrides first, then one closed
+    /// Advanced tokens lists overrides first, then one closed
     /// "Other tokens (N)" disclosure over every other canonical token; the
     /// collapsed rows still come back for search, and Set opens/closes it.
     #[tokio::test]

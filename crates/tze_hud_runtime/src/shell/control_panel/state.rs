@@ -2306,7 +2306,7 @@ mod tests {
         );
     }
 
-    /// hud-nyotu.15: rows under a closed disclosure stay out of the section
+    /// Rows under a closed disclosure stay out of the section
     /// card and the focus order, yet search still finds them; Enter and
     /// Space on the focused disclosure open it.
     #[test]
@@ -2401,7 +2401,7 @@ mod tests {
         assert!(nav.row_index("tokens.shape.s").is_some());
     }
 
-    /// hud-nyotu.15 review M1: resetting an override (Delete or its Reset
+    /// Resetting an override (Delete or its Reset
     /// link) while "Other tokens" is closed collapses the row; focus moves to
     /// that disclosure rather than back to the search field.
     #[test]

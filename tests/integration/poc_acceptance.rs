@@ -2513,6 +2513,8 @@ async fn poc_panel_appearance_restyles_live_and_saves() {
         "comments kept"
     );
 
+    // Non-overridden tokens sit under the closed "Other tokens" disclosure.
+    poc.click("tokens.all").await;
     let token = "tokens.color.on_surface";
     poc.click(token).await;
     poc.hud.panel_type("blue");
