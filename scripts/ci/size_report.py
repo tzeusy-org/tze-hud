@@ -276,7 +276,7 @@ def new_inflight_growth(policy: dict, previous: dict, targets: dict[str, Target]
     receipts = inflight_allowances(policy)
     previous_receipts = inflight_allowances(previous)
     for key, entry in previous_receipts.items():
-        if receipts.get(key) != entry:
+        if key in receipts and receipts[key] != entry:
             raise ValueError(f"{key[0]}: existing in-flight size allowance for {key[1]} must stay unchanged")
 
     added = sorted(receipts.keys() - previous_receipts.keys())
