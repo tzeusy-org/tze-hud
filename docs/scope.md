@@ -49,8 +49,10 @@ on the first flake (`hud-ljhku.16`). Other scenarios are informational.
 ### Windows experience
 
 T14 requires owner sign-off on each feature spec before implementation.
-Land agent-visible API changes sequentially. Remaining work spans
-`hud-ljhku`, `hud-ohgc9` and `hud-66nb0`.
+Land agent-visible API changes sequentially. Remaining work spans `hud-66nb0`
+and consolidated T14 owner-check checklist `hud-voaz1` (migrated from closed
+epics `hud-ljhku`, `hud-ohgc9`, `hud-rf026.2`, `hud-rf026.3`, `hud-ljhku.10`
+and `hud-ljhku.12`).
 
 - [Questions](api/publish.md) support scoped answers, short replies, links,
   copy, progress and non-default receipts. The owner accepted 77/90 tokens
@@ -114,17 +116,17 @@ This does not cover the 60-second mixed-content idle scenario.
 | Passed | Owner confirmed Focused window in Layout. Questions followed ordinary windows on primary, upper and right displays. An initial upper trial appeared on primary with foreground uncertain. A controlled repeat with the pointer elsewhere passed. Tab moved the highlight on the right. An F11 browser kept its question on the upper display. | hud-ljhku.12 |
 | Passed | Owner approved the urgency 3 tap-then-hold repeat. One hold callback arrived. Physical duration was not measured. | hud-ohgc9.6 |
 | Passed | Controlled refusal and recovery. An unheld extension returned NOT_HELD. Progress updated from 25% to 75%. A seven-second hold remained at four seconds and expired by eight. | hud-b5zr9 |
-| Failed | Owner saw both progress rows but found text slightly small and could not drag them. Individual handles are absent by design. Caption tooltip appeared about 790 px beyond ×. | hud-ljhku.10, hud-845iv, hud-4c0hs |
-| Failed | Win+B then Enter produced no visible focus cue for the owner. Icon activation unconfirmed. The card expired without an answer. | hud-ohgc9.5, hud-o9bxt |
+| Failed | Owner saw both progress rows but found text slightly small and could not drag them. Individual handles are absent by design. Caption tooltip appeared about 790 px beyond ×. | hud-voaz1, hud-845iv, hud-4c0hs |
+| Failed | Win+B then Enter produced no visible focus cue for the owner. Icon activation unconfirmed. The card expired without an answer. | hud-voaz1, hud-o9bxt |
 | Failed | [Hosted Windows](https://github.com/tzeusy-org/tze-hud/actions/runs/48960642027) at 3b1f7532 passed 36/37 fullscreen and 6/6 overlay. First portal poll measured 0.0 ms. Linux 04e112bb passed 34/34. | hud-2qm3s |
-| Awaiting owner | Roster motion, hook-driven activity and unread saturation alongside mirrored output, sibling identity and targeted wake. | hud-rf026.2, hud-rf026.3 |
+| Awaiting owner | Roster motion, hook-driven activity and unread saturation alongside mirrored output, sibling identity and targeted wake. | hud-voaz1 |
 | Awaiting owner | Choice press timing after the live answer on 847cf272. Nudge press, feedback, wake target, cancellation and dismissal. Draft suppression and two unattended expiries passed. | hud-bz9bv.3, hud-o4ixb.2 |
-| Awaiting owner | Tray labels and glyph on light and dark taskbars, undrawn question fallback. | hud-ljhku.12, hud-66nb0.3 |
-| Awaiting owner | Secondary click-through, cross-display keyboard traversal, exclusive games and presentation mode, mixed DPI changes, transparency and scanout. | hud-1pt5h, hud-ljhku.12.2, hud-670ds, hud-ximtf.10 |
-| Awaiting owner | Theme live apply, easing, density, reply cues, markdown and timestamps. Hand cursors, link feedback, 400 ms press guard, ordinary-card hold feel, 125% text. | hud-x38zn.3, hud-h51u7, hud-ohgc9 |
+| Awaiting owner | Tray labels and glyph on light and dark taskbars, undrawn question fallback. | hud-voaz1 |
+| Awaiting owner | Secondary click-through, cross-display keyboard traversal, exclusive games and presentation mode, mixed DPI changes, transparency and scanout. | hud-1pt5h, hud-voaz1, hud-670ds, hud-ximtf.10 |
+| Awaiting owner | Theme live apply, easing, density, reply cues, markdown and timestamps. Hand cursors, link feedback, 400 ms press guard, ordinary-card hold feel, 125% text. | hud-x38zn.3, hud-h51u7, hud-voaz1 |
 | Awaiting owner | Genuine five-hour usage recordings, fill, hover, caution, clear and status-line latency. Held PR review, stale-head refusal, queue and reminder require a suitable authorized PR. | hud-o4ixb.3, hud-o4ixb.5 |
-| Awaiting owner | Firewall blocked state, warning, UAC and loopback (#1830 is installed). Fresh-home pairing and isolated dev run need separate permission. Coordinate autostart, restart, Explorer recovery, Quit and updates with lifecycle work. | hud-lgb6c.3, hud-1dnk5.3, hud-1dnk5.4, hud-ljhku.12 |
-| Awaiting natural occurrence | Screen off without lock, dim, sleep with and without sign-in, RDP with monitor off, lock and user switch with a waiting question. Explicit TTLs differ from the [answer window](api/publish.md). Check focus and recovery within one second after wake. | hud-rf026.1, hud-ljhku.12, hud-1pt5h.3 |
+| Awaiting owner | Firewall blocked state, warning, UAC and loopback (#1830 is installed). Fresh-home pairing and isolated dev run need separate permission. Coordinate autostart, restart, Explorer recovery, Quit and updates with lifecycle work. | hud-lgb6c.3, hud-1dnk5.3, hud-1dnk5.4, hud-voaz1 |
+| Awaiting natural occurrence | Screen off without lock, dim, sleep with and without sign-in, RDP with monitor off, lock and user switch with a waiting question. Explicit TTLs differ from the [answer window](api/publish.md). Check focus and recovery within one second after wake. | hud-rf026.1, hud-voaz1, hud-1pt5h.3 |
 | Awaiting natural occurrence | Real 4–12 main sessions, attribution, interruptions, resource log and explicit daily verdict. HUD-day timings require hud-ywji8.1–.4 first. Keep simulated controls separate. | hud-b5zr9 |
 | Owner check pending | Native conversation drawer, draft recovery, drag opacity and mixed-DPI sizing. | hud-h51u7.8.5, hud-lirh2.13, hud-ohgc9.4 |
 | Remaining untested | TodoWrite progress (#1851) and direct row instructions (#1853) passed automated checks and require a later running build for owner observation. | hud-ywji8.20, hud-ywji8.23 |
