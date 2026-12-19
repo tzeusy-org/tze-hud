@@ -1533,12 +1533,15 @@ pub(super) fn control_panel_layout(
         p.hit(PanelHitTarget::Chip(i), rect, None);
         x += w + s.space_s;
     }
-    if !model.state_line.is_empty() {
-        let color = if model.state_line == "Paused" || model.state_line.starts_with("Paused · ") {
+    let paused_color = |t: &str| {
+        if t == "Paused" || t.starts_with("Paused · ") {
             s.caution
         } else {
             s.on_surface_variant
-        };
+        }
+    };
+    if !model.state_line.is_empty() {
+        let color = paused_color(&model.state_line);
         let state_w = p.width(&model.state_line, s.label, false) + 2.0;
         let state_x = if model.chips.is_empty() {
             inner_x
@@ -1806,7 +1809,7 @@ pub(super) fn control_panel_layout(
             &c.subtitle,
             (r.x + tw + s.space_s, cy, (r.w - tw - s.space_s).max(0.0)),
             s.body,
-            s.on_surface_variant,
+            paused_color(&c.subtitle),
             Align::Start,
             clip,
         );
@@ -2618,12 +2621,7 @@ mod tests {
                         && s.rect.y + s.rect.h <= field.y + field.h
                 })
                 .map(|s| s.rect);
-            let text_x = l
-                .texts
-                .iter()
-                .find(|t| t.text.as_ref() == query)
-                .expect("query")
-                .pixel_x;
+            let text_x = l.texts.iter().find(|t| &*t.text == query).unwrap().pixel_x;
             (caret.x, sel, text_x)
         };
         let ((start, none, text_x), (middle, _, _), (end, _, _)) =
@@ -2638,7 +2636,6 @@ mod tests {
                 && drawn(0, 5).1 == Some(sel)
         );
     }
-
     #[test]
     fn a_changed_row_has_a_reset_link_beside_its_control() {
         let hits = |reset| {
@@ -2695,7 +2692,7 @@ mod tests {
             assert!(
                 l.texts
                     .iter()
-                    .find(|t| t.text.as_ref() == name)
+                    .find(|t| &*t.text == name)
                     .unwrap()
                     .bounds_width
                     >= row.w * 0.45
@@ -2836,27 +2833,19 @@ mod tests {
                 && sz(&[("type.body.m.size", "18")], 1.0) == 18.0
         );
     }
-
     #[test]
     fn results_and_empty_bodies_lay_out() {
-        let mut found = item(
-            "input.pause",
-            "Pause chord",
-            PanelControl::ReadOnly {
-                text: "Ctrl+Shift+F12".into(),
-                mono: true,
-            },
-        );
+        let ro = PanelControl::ReadOnly {
+            text: "Ctrl+Shift+F12".into(),
+            mono: true,
+        };
+        let mut found = item("input.pause", "Pause chord", ro);
         found.context = Some("Input".into());
-        let g = layout(
-            &model(PanelBody::Results {
-                title: "1 result".into(),
-                items: vec![found],
-            }),
-            1600.0,
-            900.0,
-        )
-        .geometry;
+        let res = PanelBody::Results {
+            title: "1 result".into(),
+            items: vec![found],
+        };
+        let g = layout(&model(res), 1600.0, 900.0).geometry;
         let empty = layout(
             &model(PanelBody::Empty("No settings match “x”".into())),
             1600.0,
@@ -2871,7 +2860,6 @@ mod tests {
                     .any(|t| t.text.contains("No settings match"))
         );
     }
-
     #[test]
     fn connect_body_puts_the_rows_beside_or_under_the_prompt() {
         let mut card = PanelConnect {
@@ -2907,10 +2895,20 @@ mod tests {
             assert!(wide.texts.iter().any(|t| &*t.text == text), "{text} drawn");
         }
         let long_banner = "Windows Firewall blocks tailnet agents. Until it allows them the prompt won't work: Network above opens Remote agents.";
+        let st = PanelStyle::resolve(&HashMap::new(), 1.0);
+        let sub_color =
+            |l: &ControlPanelLayout, s: &str| l.texts.iter().find(|t| &*t.text == s).unwrap().color;
+        assert_eq!(
+            sub_color(&wide, &card.subtitle),
+            crate::text::rgba_to_srgb_u8(st.on_surface_variant)
+        );
+        card.subtitle = "Paused · Paste this into any agent session.".into();
         card.banners = vec![long_banner.into()];
-        let narrow = layout(&model(PanelBody::Connect(card)), 700.0, 2000.0);
+        let narrow = layout(&model(PanelBody::Connect(card.clone())), 700.0, 2000.0);
         assert!(
-            row_hit(&narrow.geometry, "connect.name", PanelPart::Body).y > block_y(&narrow).pixel_y
+            sub_color(&narrow, &card.subtitle) == crate::text::rgba_to_srgb_u8(st.caution)
+                && row_hit(&narrow.geometry, "connect.name", PanelPart::Body).y
+                    > block_y(&narrow).pixel_y
                 && narrow
                     .texts
                     .iter()

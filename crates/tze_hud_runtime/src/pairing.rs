@@ -1608,9 +1608,12 @@ pub(crate) mod tests {
     #[test]
     fn close_spends_only_the_shown_code_and_a_late_bind_adds_mcp_copy() {
         use tze_hud_compositor::SystemCardControl as Control;
-        let rig = rig();
+        let mut rig = rig();
+        Arc::get_mut(&mut rig.pairing).unwrap().mcp_port = 19090;
         rig.pairing.binds_lock().clear();
         rig.pairing.open();
+        assert_eq!(card_lines(&rig).unwrap().1[1], "this machine, port 19090");
+        assert_eq!(rig.pairing.reach().endpoint.port(), 19090);
         let generation = || rig.frame().generation.unwrap();
         assert_eq!(rig.card.copy_text(generation(), Control::Mcp), None);
         rig.set_binds(&["100.100.1.2:9090"]);

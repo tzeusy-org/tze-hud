@@ -552,7 +552,7 @@ impl Host {
         let mut cursor = POINT::default();
         let has_cursor = unsafe { GetCursorPos(&mut cursor) }.is_ok();
         let icon_rect = self.icon_rect();
-        let (x, y) = super::menu_anchor((cursor.x, cursor.y), icon_rect);
+        let (x, y) = super::menu_anchor(has_cursor.then_some((cursor.x, cursor.y)), icon_rect);
         let point = POINT { x, y };
         let visit = TrayVisit {
             display: (has_cursor || icon_rect.is_some())

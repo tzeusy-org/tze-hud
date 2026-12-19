@@ -541,17 +541,14 @@ pub(super) fn system_card_layout(
             (SystemCardControl::Close, _) => (super::token_colors::TILE_CLOSE_GLYPH, title, muted),
             (_, Some(false)) => {
                 let (fg, bg) = pair("color.on_error.container", "color.error.container");
-                pill(
-                    *rect,
-                    dp("shape.s"),
-                    bg,
-                    Some((dp("stroke.border.width"), color(tokens, "color.error"))),
-                );
+                let b = Some((dp("stroke.border.width"), color(tokens, "color.error")));
+                pill(*rect, dp("shape.s"), bg, b);
                 ("Copy failed", label, fg)
             }
             (_, copied) => {
                 let (fg, bg) = pair("color.on_primary.container", "color.primary.container");
-                pill(*rect, dp("shape.s"), bg, None);
+                let b = Some((dp("stroke.border.width"), color(tokens, "color.primary")));
+                pill(*rect, dp("shape.s"), bg, b);
                 (COPY_LABELS[copied.is_some() as usize], label, fg)
             }
         };
@@ -988,7 +985,8 @@ mod tests {
                         .expect("pill");
                     let fg = color(&tokens, "color.on_primary.container");
                     assert!(
-                        super::control_panel::contrast(fg, pill.fill) >= 4.5,
+                        super::control_panel::contrast(fg, pill.fill) >= 4.5
+                            && pill.border.is_some(),
                         "{theme}"
                     );
                     assert_eq!(labels[0].color, crate::text::rgba_to_srgb_u8(fg));

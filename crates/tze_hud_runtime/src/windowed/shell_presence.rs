@@ -213,18 +213,18 @@ pub(crate) fn menu_items(
     out
 }
 
-/// Anchor the popup menu at the cursor when it sits inside the tray icon rect;
-/// otherwise center on the icon rect (keyboard Win+B -> Shift+F10).
+/// Anchor at the cursor when inside the icon rect, else the icon center.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn menu_anchor(cursor: (i32, i32), icon: Option<(i32, i32, i32, i32)>) -> (i32, i32) {
-    match icon {
-        Some((l, t, r, b))
-            if r > l && b > t && !((l..=r).contains(&cursor.0) && (t..=b).contains(&cursor.1)) =>
-        {
-            (l + (r - l) / 2, t + (b - t) / 2)
-        }
-        _ => cursor,
-    }
+pub(crate) fn menu_anchor(
+    cursor: Option<(i32, i32)>,
+    icon: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32) {
+    let Some((l, t, r, b)) = icon.filter(|&(l, t, r, b)| r > l && b > t) else {
+        return cursor.unwrap_or((0, 0));
+    };
+    cursor
+        .filter(|&(x, y)| (l..=r).contains(&x) && (t..=b).contains(&y))
+        .unwrap_or((l + (r - l) / 2, t + (b - t) / 2))
 }
 
 /// One top-level window as the tray click saw it.
@@ -882,11 +882,12 @@ mod tests {
         let icon = Some((1800, 1040, 1824, 1080));
         assert_eq!(
             (
-                menu_anchor((1810, 1060), icon),
-                menu_anchor((400, 300), icon),
-                menu_anchor((400, 300), None)
+                menu_anchor(Some((1810, 1060)), icon),
+                menu_anchor(Some((400, 300)), icon),
+                menu_anchor(None, Some((0, 0, 24, 24))),
+                menu_anchor(Some((400, 300)), None),
             ),
-            ((1810, 1060), (1812, 1060), (400, 300))
+            ((1810, 1060), (1812, 1060), (12, 12), (400, 300))
         );
         let question = Inputs {
             visible_questions: 1,
@@ -1121,18 +1122,14 @@ mod tests {
                 assert!(alpha.iter().any(|&a| a > 0));
                 if state != GlyphState::Normal {
                     assert!(
-                        px16.data() != normal16.data() && alpha != normal_alpha,
-                        "{state:?}"
-                    );
-                    if state != GlyphState::Hidden {
-                        assert!(
-                            normal_alpha
+                        px16.data() != normal16.data()
+                            && alpha != normal_alpha
+                            && normal_alpha
                                 .iter()
                                 .zip(&alpha)
                                 .any(|(&b, &a)| b > 200 && a < 64),
-                            "{state:?}"
-                        );
-                    }
+                        "{state:?}"
+                    );
                 }
             }
         }
