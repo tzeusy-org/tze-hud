@@ -570,10 +570,18 @@ mod tests {
                 let bg: [f64; 3] =
                     std::array::from_fn(|i| base[i] * (1.0 - hover) + layer[i] * hover);
                 for text in texts {
+                    let cr = contrast(rgb(text), bg);
                     if OWNER_PALETTE.contains(&(name, surface, text)) {
+                        // Expires loudly: once the owner palette fix lands,
+                        // drop the exception.
+                        if cr >= 4.5 {
+                            failures.push(format!(
+                                "{name}: {text} on hovered {surface} now passes ({cr:.2}); \
+                                 remove its OWNER_PALETTE exception"
+                            ));
+                        }
                         continue;
                     }
-                    let cr = contrast(rgb(text), bg);
                     if cr < 4.5 {
                         failures.push(format!(
                             "{name}: {text} on hovered {surface} at {hover}: {cr:.2}"
