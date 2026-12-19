@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
 SCRIPT_PATH = ROOT / "scripts" / "ci" / "windows" / "run-quiescent-efficiency.ps1"
-CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+RUN_TESTS_PATH = ROOT / "tools" / "run-tests"
 JUSTFILE_PATH = ROOT / "justfile"
 
 
@@ -17,7 +17,7 @@ class QuiescentEfficiencyLaunchContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.script = SCRIPT_PATH.read_text(encoding="utf-8-sig")
-        cls.workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+        cls.run_tests = RUN_TESTS_PATH.read_text(encoding="utf-8")
         cls.justfile = JUSTFILE_PATH.read_text(encoding="utf-8")
 
     def test_applies_affinity_while_creating_the_measured_application(self) -> None:
@@ -86,12 +86,9 @@ class QuiescentEfficiencyLaunchContractTests(unittest.TestCase):
         self.assertNotIn("Write-Host $admissionText", validation[:validation.index(receipt_print)])
 
     def test_fast_ci_runs_the_startup_atomicity_contract(self) -> None:
-        # CI discovers every scripts/ci/test_*.py, this file included.
+        # The local gate runner discovers every scripts/ci/test_*.py, this file included.
         self.assertTrue(Path(__file__).name.startswith("test_"))
-        self.assertIn(
-            "python3 -m unittest discover -s scripts/ci",
-            self.workflow,
-        )
+        self.assertIn("scripts/ci", self.run_tests)
         self.assertIn(
             "python3 scripts/ci/test_run_quiescent_efficiency_script.py",
             self.justfile,

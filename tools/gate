@@ -1,0 +1,1001 @@
+#!/usr/bin/env python3
+"""Hermetic, committed-tree, offline authoritative gate for tze-hud."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+# Ensure tools/_common.py is importable without polluting working trees with __pycache__.
+sys.dont_write_bytecode = True
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from _cache import (  # noqa: E402
+    FlakyTestError,
+    NarrowingSpec,
+    collect_closure_files,
+    compute_dep_cache_key,
+    compute_test_reuse_key,
+    invalidate_gate_pass,
+    lookup_test_reuse_pass,
+    materialize_isolated_view,
+    parse_test_reuse_directives,
+    read_gate_pass,
+    record_test_reuse_outcome,
+    try_publish_dep_cache,
+    try_restore_dep_cache,
+    write_gate_pass,
+)
+from _common import (  # noqa: E402
+    GateError,
+    HostPrereqError,
+    build_curated_host_tools,
+    cache_root,
+    check_submodules_in_tree,
+    clean_git_env,
+    discover_offline_stores,
+    git_common_dir,
+    git_repo_root,
+    prepare_readonly_cargo_home,
+    read_toolchain_spec,
+    run_git,
+)
+
+
+SUMMARY_RE = re.compile(
+    r"^RUN_TESTS_SUMMARY:\s+(\d+)\s+suite\(s\),\s+0\s+failed,\s+(\d+)\s+passed,\s+0\s+skipped,\s+0\s+ignored$"
+)
+
+
+def _export_committed_tree(repo_root: Path, commit_oid: str, export_dir: Path) -> None:
+    """Export exact commit tree from git object store ignoring local config/attributes/filters."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    env = clean_git_env()
+    archive = subprocess.Popen(
+        [
+            "git",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "-c",
+            "core.symlinks=true",
+            "-c",
+            "core.attributesfile=/dev/null",
+            "archive",
+            "--format=tar",
+            commit_oid,
+        ],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+    )
+    tar_proc = subprocess.Popen(
+        ["tar", "-xf", "-", "-C", str(export_dir)],
+        env=env,
+        stdin=archive.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+    )
+    assert archive.stdout is not None
+    archive.stdout.close()
+    _, tar_err = tar_proc.communicate()
+    _, arch_err = archive.communicate()
+    if archive.returncode != 0:
+        raise GateError(f"git archive failed for {commit_oid}: {arch_err.decode('utf-8', 'replace').strip()}")
+    if tar_proc.returncode != 0:
+        raise GateError(f"tar extract failed for {commit_oid}: {tar_err.decode('utf-8', 'replace').strip()}")
+
+
+def _init_ephemeral_git_index(export_dir: Path, clean_env: dict[str, str]) -> None:
+    """Create a clean throwaway git index inside export_dir so git ls-files guards work hermetically."""
+    for cmd in (
+        ["git", "init", "-q", "-b", "gate-export"],
+        ["git", "add", "-f", "-A"],
+        [
+            "git",
+            "-c",
+            "user.name=tze-gate",
+            "-c",
+            "user.email=gate@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "gate-export",
+        ],
+    ):
+        proc = subprocess.run(
+            cmd,
+            cwd=str(export_dir),
+            env=clean_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            close_fds=True,
+        )
+        if proc.returncode != 0:
+            raise GateError(f"ephemeral git init failed ({' '.join(cmd)}): {proc.stderr.strip()}")
+
+
+def _find_shell_scripts(export_dir: Path) -> list[Path]:
+    """Find all tracked shell scripts to lint with shellcheck."""
+    scripts: list[Path] = []
+    for p in sorted(export_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel_parts = p.relative_to(export_dir).parts
+        if ".git" in rel_parts:
+            continue
+        if p.suffix == ".sh" or (rel_parts and rel_parts[0] == ".githooks"):
+            scripts.append(p)
+            continue
+        if os.access(p, os.X_OK):
+            try:
+                first_line = p.open("rb").readline(128).decode("utf-8", "replace")
+            except OSError:
+                continue
+            if first_line.startswith("#!") and ("/sh" in first_line or "bash" in first_line):
+                scripts.append(p)
+    return scripts
+
+
+def _find_python_files(export_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    for p in sorted(export_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel_parts = p.relative_to(export_dir).parts
+        if ".git" in rel_parts:
+            continue
+        if p.suffix == ".py":
+            files.append(p)
+            continue
+        if rel_parts and rel_parts[0] == "tools" and os.access(p, os.X_OK):
+            try:
+                first_line = p.open("rb").readline(128).decode("utf-8", "replace")
+            except OSError:
+                continue
+            if first_line.startswith("#!") and "python" in first_line:
+                files.append(p)
+    return files
+
+
+def _run_step(
+    name: str,
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    stdin_bytes: bytes | None = None,
+) -> tuple[str, int, str, float]:
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+    )
+    dt = time.monotonic() - t0
+    out = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
+    return name, proc.returncode, out, dt
+
+
+def _run_parallel(tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]]) -> list[tuple[str, int, str, float]]:
+    if not tasks:
+        return []
+    results: list[tuple[str, int, str, float]] = []
+    with ThreadPoolExecutor(max_workers=min(len(tasks), 6)) as pool:
+        futs = [
+            pool.submit(_run_step, name, cmd, cwd=cwd, env=env, stdin_bytes=stdin_bytes)
+            for (name, cmd, cwd, env, stdin_bytes) in tasks
+        ]
+        for fut in futs:
+            results.append(fut.result())
+    return results
+
+
+def _check_narrowed_python_tests(
+    export_dir: Path,
+    *,
+    cache_dir: Path,
+    tree_hash: str,
+    host_digest: str,
+    python_exe: Path,
+    clean_env: dict[str, str],
+    limits: dict[str, int | None],
+    no_reuse: bool,
+    tmp_root: Path,
+) -> list[str]:
+    """Run any test files declaring `# test-reuse: inputs ...` inside a physically isolated directory view."""
+    errors: list[str] = []
+    always_include = tuple(
+        rel
+        for rel in (
+            "tools/gate",
+            "tools/run-tests",
+            "tools/_common.py",
+            "tools/_cache.py",
+            "tools/host-tools.json",
+        )
+        if (export_dir / rel).is_file()
+    )
+    fixed_env = {
+        k: v
+        for k, v in clean_env.items()
+        if k not in ("HOME", "TMPDIR", "PATH", "CARGO_HOME", "PYTHONPYCACHEPREFIX")
+    }
+    canonical_limits: dict[str, int | None] = {"timeout_secs": None, "budget_secs": None}
+
+    candidate_files: list[Path] = []
+    for base_rel in ("tests", "tools/tests", "scripts/ci", "scripts/tests", ".claude/skills/user-test/tests"):
+        base = export_dir / base_rel
+        if base.is_dir():
+            candidate_files.extend(sorted(base.rglob("test_*.py")))
+
+    for path in candidate_files:
+        rel = path.relative_to(export_dir).as_posix()
+        spec = parse_test_reuse_directives(path, rel, export_dir)
+        if spec.mode != "narrowed":
+            continue
+        rel_files = collect_closure_files(export_dir, spec, always_include=always_include)
+        # Canonical key (independent of caller-lowered limits) governs sticky .fail / FLAKY.
+        canon_key = compute_test_reuse_key(
+            export_dir,
+            check_id=f"isolated-py:{rel}",
+            rel_files=rel_files,
+            host_digest=host_digest,
+            limits=canonical_limits,
+            fixed_env=fixed_env,
+        )
+        reuse_key = compute_test_reuse_key(
+            export_dir,
+            check_id=f"isolated-py:{rel}",
+            rel_files=rel_files,
+            host_digest=host_digest,
+            limits=limits,
+            fixed_env=fixed_env,
+        )
+        if not no_reuse and lookup_test_reuse_pass(cache_dir, reuse_key) is not None and not (cache_dir / "test-reuse" / f"{canon_key}.fail").is_file():
+            print(f"  [P3 REUSED] isolated-py:{rel} ({reuse_key[:12]})")
+            continue
+
+        view_dir = tmp_root / f"iso-{reuse_key[:12]}"
+        materialize_isolated_view(export_dir, rel_files, view_dir)
+        use_pytest = rel.startswith(("scripts/tests/", ".claude/skills/user-test/tests/"))
+        if use_pytest:
+            iso_cmd = [
+                str(python_exe),
+                "-m",
+                "pytest",
+                str(view_dir / rel),
+                "-q",
+                "-o",
+                "xfail_strict=true",
+                "-o",
+                f"cache_dir={tmp_root}/iso-pytest-cache",
+            ]
+        else:
+            iso_cmd = [
+                str(python_exe),
+                "-c",
+                (
+                    "import sys, unittest; "
+                    "s = unittest.TestLoader().discover(sys.argv[1], pattern=sys.argv[2]); "
+                    "r = unittest.TextTestRunner(verbosity=1).run(s); "
+                    "sys.exit(0 if (r.wasSuccessful() and r.testsRun >= 1 and not r.skipped and not r.expectedFailures) else 1)"
+                ),
+                str((view_dir / rel).parent),
+                (view_dir / rel).name,
+            ]
+        iso_timeout = limits.get("timeout_secs") or 300
+        try:
+            proc = subprocess.run(
+                iso_cmd,
+                cwd=str(view_dir),
+                env=clean_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=iso_timeout,
+                close_fds=True,
+            )
+            rc = proc.returncode
+            out_err = proc.stdout + proc.stderr
+        except subprocess.TimeoutExpired:
+            rc = 124
+            out_err = f"isolated test timed out after {iso_timeout}s"
+        passed = rc == 0
+        # Record sticky failures onto canon_key only under default timeout (stress-testing with lowered
+        # timeout must never poison canon_key), while ALWAYS checking canon_key.fail on pass to block bypasses!
+        if passed or limits.get("timeout_secs") is None:
+            record_test_reuse_outcome(
+                cache_dir,
+                key=canon_key,
+                tree_hash=tree_hash,
+                passed=passed,
+                evidence={"file": rel, "exit_code": rc},
+            )
+        if reuse_key != canon_key:
+            record_test_reuse_outcome(
+                cache_dir,
+                key=reuse_key,
+                tree_hash=tree_hash,
+                passed=passed,
+                evidence={"file": rel, "exit_code": rc},
+            )
+        if not passed:
+            errors.append(
+                f"isolated test failed for {rel} (undeclared input read or failure):\n"
+                f"{out_err[-1200:]}"
+            )
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-dep-cache", action="store_true", help="Disable dependency cache reuse")
+    parser.add_argument("--no-reuse", action="store_true", help="Disable all reuse (cold audit mode)")
+    parser.add_argument("--timeout-secs", type=int, default=None, help="Override per-suite timeout (lower only)")
+    parser.add_argument("--budget-secs", type=int, default=None, help="Override advisory budget (lower only)")
+    parser.add_argument("--repo", type=Path, default=None, help="Repository path (defaults to cwd)")
+    parser.add_argument("commit", nargs="?", default="HEAD", help="Target commit (default: HEAD)")
+    args = parser.parse_args(argv)
+
+    # Validate caller-supplied limits up front BEFORE any build or sticky failure recording!
+    if args.timeout_secs is not None and (args.timeout_secs <= 0 or args.timeout_secs > 300):
+        print(
+            f"gate: FAIL: --timeout-secs {args.timeout_secs} out of allowed gate range 1..=300",
+            file=sys.stderr,
+        )
+        return 1
+    if args.budget_secs is not None and (args.budget_secs <= 0 or args.budget_secs > 60):
+        print(
+            f"gate: FAIL: --budget-secs {args.budget_secs} out of allowed gate range 1..=60",
+            file=sys.stderr,
+        )
+        return 1
+
+    caller_env = dict(os.environ)
+    cwd = (args.repo or Path.cwd()).resolve()
+    t_start = time.monotonic()
+
+    try:
+        repo_root = git_repo_root(cwd)
+        common_dir = git_common_dir(cwd)
+
+        # 1. Refuse dirty worktrees (staged, unstaged, or untracked regardless of git config).
+        status = run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=repo_root)
+        if status.stdout:
+            raise GateError(
+                "dirty working tree refused (commit, stash, or remove all local/untracked changes before gating)"
+            )
+
+        # Resolve target commit & tree OID cleanly (GIT_NO_REPLACE_OBJECTS=1).
+        rev_c = run_git(["rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}"], cwd=repo_root, check=False)
+        if rev_c.returncode != 0:
+            raise GateError(f"cannot resolve commit '{args.commit}': {rev_c.stderr.strip()}")
+        commit_oid = rev_c.stdout.strip()
+
+        rev_t = run_git(["rev-parse", "--verify", "--end-of-options", f"{commit_oid}^{{tree}}"], cwd=repo_root)
+        tree_hash = rev_t.stdout.strip()
+
+        # Refuse git submodules in tree.
+        submodules = check_submodules_in_tree(repo_root, commit_oid)
+        if submodules:
+            raise GateError(f"git submodules are forbidden in gated trees: {', '.join(submodules)}")
+
+        with tempfile.TemporaryDirectory(prefix="tze-gate-") as tmp_root_str:
+            tmp_root = Path(tmp_root_str)
+            export_dir = tmp_root / "src"
+            ephemeral_home = tmp_root / "home"
+            ephemeral_tmp = tmp_root / "tmp"
+            curated_bin = tmp_root / "bin"
+            ephemeral_home.mkdir()
+            ephemeral_tmp.mkdir()
+
+            # Export exact committed tree from git object store.
+            _export_committed_tree(repo_root, commit_oid, export_dir)
+
+            has_cargo = (export_dir / "Cargo.toml").is_file()
+            has_pytest = any(
+                (export_dir / d).is_dir()
+                for d in (".claude/skills/user-test/tests", "scripts/tests")
+            )
+            has_gpu_crate = (export_dir / "crates/tze_hud_compositor").is_dir()
+
+            # Check committed evidence roots directly before git init (catches force-added files).
+            for forbidden_root in ("test_results", ".handoff"):
+                if (export_dir / forbidden_root).exists():
+                    raise GateError(f"committed evidence directory forbidden in tree: {forbidden_root}/")
+
+            # Discover offline dependency stores BEFORE building curated PATH so curated python3 uses venv.
+            stores = discover_offline_stores(
+                repo_root,
+                caller_env,
+                require_cargo=has_cargo,
+                require_python_deps=has_pytest,
+                require_lvp=has_gpu_crate,
+            )
+
+            # Verify host tools manifest + pinned toolchain.
+            tc_channel, _ = read_toolchain_spec(export_dir)
+            manifest_path = export_dir / "tools/host-tools.json"
+            host_tools = build_curated_host_tools(
+                manifest_path,
+                curated_bin,
+                toolchain_channel=tc_channel,
+                caller_env=caller_env,
+                python_override=stores.python_exe,
+            )
+
+            # Check tree-level pass reuse (unless --no-reuse or non-default limits).
+            c_dir = cache_root(common_dir)
+            non_default_limits = args.timeout_secs is not None or args.budget_secs is not None
+            if (
+                not args.no_reuse
+                and not non_default_limits
+                and read_gate_pass(c_dir, tree_hash, host_tools.digest) is not None
+            ):
+                print(
+                    f"gate: REUSED tree-pass {tree_hash[:12]} "
+                    f"(commit={commit_oid[:12]}, host={host_tools.digest[:12]})"
+                )
+                return 0
+
+            # Build stripped, deterministic environment (no caller env, no cache root exposure).
+            clean_env: dict[str, str] = {
+                "PATH": str(curated_bin),
+                "HOME": str(ephemeral_home),
+                "TMPDIR": str(ephemeral_tmp),
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+                "PYTHONPYCACHEPREFIX": str(tmp_root / "pycache"),
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "RUST_BACKTRACE": "1",
+                "CARGO_TERM_COLOR": "never",
+                "HEADLESS_FORCE_SOFTWARE": "1",
+                "TZE_HUD_REQUIRE_GPU": "1",
+            }
+            if stores.lvp_icd is not None:
+                clean_env["VK_ICD_FILENAMES"] = str(stores.lvp_icd)
+            if has_cargo:
+                ephemeral_cargo_home = prepare_readonly_cargo_home(
+                    stores.cargo_home, tmp_root / "cargo-home"
+                )
+                clean_env["CARGO_HOME"] = str(ephemeral_cargo_home)
+                if "mold" in host_tools.resolved:
+                    clean_env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = (
+                        "-C link-arg=-fuse-ld=mold"
+                    )
+
+            # Initialize throwaway git index inside export_dir so git ls-files guards work cleanly.
+            _init_ephemeral_git_index(export_dir, clean_env)
+
+            # Shared-host CPU job partitioning.
+            cpus = os.cpu_count() or 4
+            test_jobs = max(1, cpus // 2)
+            lint_jobs = max(1, cpus // 4)
+            target_clippy = tmp_root / "target-clippy"
+            target_tests = tmp_root / "target-tests"
+            use_dep_cache = has_cargo and not args.no_dep_cache and not args.no_reuse
+            dep_key_clippy = ""
+            dep_key_tests = ""
+            hit_clippy_dep = False
+            hit_tests_dep = False
+            if has_cargo:
+                dep_key_clippy = compute_dep_cache_key(
+                    export_dir, host_digest=host_tools.digest, profile_kind="clippy"
+                )
+                dep_key_tests = compute_dep_cache_key(
+                    export_dir, host_digest=host_tools.digest, profile_kind="tests"
+                )
+                if use_dep_cache:
+                    hit_clippy_dep = try_restore_dep_cache(c_dir, dep_key_clippy, target_clippy)
+                    if hit_clippy_dep:
+                        print(f"gate: dep-cache HIT clippy ({dep_key_clippy[:12]})")
+                    hit_tests_dep = try_restore_dep_cache(c_dir, dep_key_tests, target_tests)
+                    if hit_tests_dep:
+                        print(f"gate: dep-cache HIT tests ({dep_key_tests[:12]})")
+
+            # ── Phase 1 (parallel) ───────────────────────────────────────────
+            p1_tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]] = []
+
+            shell_scripts = _find_shell_scripts(export_dir)
+            if shell_scripts:
+                p1_tasks.append(
+                    (
+                        "shellcheck",
+                        ["shellcheck", "-S", "error", *[str(p) for p in shell_scripts]],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+
+            py_files = _find_python_files(export_dir)
+            if py_files:
+                p1_tasks.append(
+                    (
+                        "py_compile",
+                        [str(stores.python_exe), "-m", "py_compile", *[str(p) for p in py_files]],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+
+            if has_cargo:
+                p1_tasks.append(
+                    ("cargo-fmt", ["cargo", "fmt", "--all", "--check"], export_dir, clean_env, None)
+                )
+
+                clippy_env = dict(clean_env)
+                clippy_env["CARGO_TARGET_DIR"] = str(target_clippy)
+                clippy_env["CARGO_BUILD_JOBS"] = str(lint_jobs)
+                clippy_cmd = [
+                    "cargo",
+                    "clippy",
+                    "--locked",
+                    "--offline",
+                    "--workspace",
+                    "--all-targets",
+                ]
+                if (export_dir / "examples/benchmark/Cargo.toml").is_file():
+                    clippy_cmd.extend(["--features", "benchmark/headless"])
+                clippy_cmd.extend(["--", "-D", "warnings"])
+                p1_tasks.append(("cargo-clippy", clippy_cmd, export_dir, clippy_env, None))
+
+                if stores.windows_gnu_installed and (export_dir / "crates/tze_hud_runtime").is_dir():
+                    win_clippy_env = dict(clean_env)
+                    win_clippy_env["CARGO_TARGET_DIR"] = str(tmp_root / "target-clippy-win")
+                    win_clippy_env["CARGO_BUILD_JOBS"] = str(lint_jobs)
+                    win_clippy_env["CARGO_FEATURE_PURE"] = "1"
+                    p1_tasks.append(
+                        (
+                            "cargo-clippy-windows-gnu",
+                            [
+                                "cargo",
+                                "clippy",
+                                "--locked",
+                                "--offline",
+                                "-p",
+                                "tze_hud_runtime",
+                                "-p",
+                                "tze_hud_compositor",
+                                "-p",
+                                "tze_hud_config",
+                                "--target",
+                                "x86_64-pc-windows-gnu",
+                                "--",
+                                "-D",
+                                "warnings",
+                            ],
+                            export_dir,
+                            win_clippy_env,
+                            None,
+                        )
+                    )
+
+                build_env = dict(clean_env)
+                build_env["CARGO_TARGET_DIR"] = str(target_tests)
+                build_env["CARGO_BUILD_JOBS"] = str(test_jobs)
+                has_integration = (export_dir / "tests/integration/Cargo.toml").is_file()
+                has_benchmark = (export_dir / "examples/benchmark/Cargo.toml").is_file()
+                # Chain test-binary pre-builds inside one worker sharing target_tests (zero lock contention!).
+                if has_integration:
+                    build_script = (
+                        "set -euo pipefail; "
+                        "cargo nextest run --locked --offline --no-run --workspace --all-targets "
+                        "--exclude integration --features tze_hud_runtime/dev-mode; "
+                        "cargo nextest run --locked --offline --no-run -p integration --tests"
+                    )
+                    if has_benchmark:
+                        build_script += (
+                            "; cargo test --locked --offline --no-run -p benchmark "
+                            "--features headless --bin token_footprint_calibration"
+                        )
+                    p1_tasks.append(
+                        (
+                            "build-tests",
+                            ["bash", "-c", build_script],
+                            export_dir,
+                            build_env,
+                            None,
+                        )
+                    )
+                else:
+                    p1_tasks.append(
+                        (
+                            "build-tests",
+                            [
+                                "cargo",
+                                "nextest",
+                                "run",
+                                "--locked",
+                                "--offline",
+                                "--no-run",
+                                "--workspace",
+                                "--all-targets",
+                            ],
+                            export_dir,
+                            build_env,
+                            None,
+                        )
+                    )
+
+            print(f"gate: phase 1 ({len(p1_tasks)} parallel checks, commit={commit_oid[:12]})")
+            p1_results = _run_parallel(p1_tasks)
+            p1_failed = [r for r in p1_results if r[1] != 0]
+            for name, rc, out, dt in p1_results:
+                tag = "PASS" if rc == 0 else "FAIL"
+                print(f"  [P1 {tag}] {name} ({dt:.1f}s)")
+                if rc != 0:
+                    print(out[-2500:], file=sys.stderr)
+            if p1_failed:
+                invalidate_gate_pass(c_dir, tree_hash)
+                raise GateError(f"phase 1 failed: {', '.join(r[0] for r in p1_failed)}")
+
+            # Publish allowlist-sanitized external deps ONLY on cache miss (never re-copy on HIT!).
+            if use_dep_cache:
+                if not hit_clippy_dep:
+                    try_publish_dep_cache(
+                        c_dir, dep_key_clippy, target_clippy, export_dir=export_dir, env=clean_env
+                    )
+                if not hit_tests_dep:
+                    try_publish_dep_cache(
+                        c_dir, dep_key_tests, target_tests, export_dir=export_dir, env=clean_env
+                    )
+
+            # ── Phase 2 (parallel static & structural guards) ────────────────
+            p2_tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]] = []
+
+            if (export_dir / "tools/check-docs").is_file():
+                p2_tasks.append(
+                    (
+                        "check-docs",
+                        [str(stores.python_exe), str(export_dir / "tools/check-docs"), "--root", str(export_dir), "--no-git"],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+            if (export_dir / "tools/check-traceability").is_file():
+                p2_tasks.append(
+                    (
+                        "check-traceability",
+                        [str(stores.python_exe), str(export_dir / "tools/check-traceability"), "--root", str(export_dir)],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+            if (export_dir / "scripts/ci/check_host_identifiers.py").is_file():
+                p2_tasks.append(
+                    (
+                        "host-identifiers",
+                        [str(stores.python_exe), "scripts/ci/check_host_identifiers.py"],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+            if (export_dir / "scripts/ci/check_current_references.py").is_file():
+                p2_tasks.append(
+                    (
+                        "current-references",
+                        [str(stores.python_exe), "scripts/ci/check_current_references.py"],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+            if has_cargo:
+                if (export_dir / "tools/check-layers").is_file():
+                    p2_tasks.append(
+                        (
+                            "check-layers",
+                            [str(stores.python_exe), str(export_dir / "tools/check-layers"), "--root", str(export_dir)],
+                            export_dir,
+                            clean_env,
+                            None,
+                        )
+                    )
+                if (export_dir / "scripts/ci/check_dev_mode_defaults.py").is_file():
+                    meta_proc = subprocess.run(
+                        ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--no-deps"],
+                        cwd=str(export_dir),
+                        env=clean_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        close_fds=True,
+                    )
+                    if meta_proc.returncode != 0:
+                        raise GateError(f"cargo metadata failed: {meta_proc.stderr.decode('utf-8', 'replace')}")
+                    p2_tasks.append(
+                        (
+                            "dev-mode-guard",
+                            [str(stores.python_exe), "scripts/ci/check_dev_mode_defaults.py"],
+                            export_dir,
+                            clean_env,
+                            meta_proc.stdout,
+                        )
+                    )
+                if (export_dir / "deny.toml").is_file():
+                    p2_tasks.append(
+                        (
+                            "cargo-deny",
+                            ["cargo", "deny", "--offline", "--log-level", "warn", "check", "licenses", "bans", "sources"],
+                            export_dir,
+                            clean_env,
+                            None,
+                        )
+                    )
+                p2_tasks.append(
+                    ("cargo-machete", ["cargo", "machete"], export_dir, clean_env, None)
+                )
+
+            if (export_dir / "tools/check-compatibility").is_file() and (export_dir / "compatibility").is_dir():
+                p2_tasks.append(
+                    (
+                        "check-compatibility",
+                        [str(stores.python_exe), str(export_dir / "tools/check-compatibility"), "--root", str(export_dir)],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+            if (export_dir / "tools/stage").is_file() and (export_dir / "staging/synthetic-scenario.json").is_file():
+                p2_tasks.append(
+                    (
+                        "staging-replay",
+                        [
+                            str(stores.python_exe),
+                            str(export_dir / "tools/stage"),
+                            "gate",
+                            "--root",
+                            str(export_dir),
+                            "--scenario",
+                            str(export_dir / "staging/synthetic-scenario.json"),
+                        ],
+                        export_dir,
+                        clean_env,
+                        None,
+                    )
+                )
+
+            print(f"gate: phase 2 ({len(p2_tasks)} parallel guards)")
+            p2_results = _run_parallel(p2_tasks)
+            p2_failed = [r for r in p2_results if r[1] != 0]
+            for name, rc, out, dt in p2_results:
+                tag = "PASS" if rc == 0 else "FAIL"
+                print(f"  [P2 {tag}] {name} ({dt:.1f}s)")
+                if rc != 0:
+                    print(out[-2500:], file=sys.stderr)
+            if p2_failed:
+                invalidate_gate_pass(c_dir, tree_hash)
+                raise GateError(f"phase 2 failed: {', '.join(r[0] for r in p2_failed)}")
+
+            # ── Phase 3 (full test suite + hermetic test-reuse & FLAKY check) ──
+            run_tests_path = export_dir / "tools/run-tests"
+            if not run_tests_path.is_file():
+                raise GateError("missing tools/run-tests in exported tree")
+
+            limits = {"timeout_secs": args.timeout_secs, "budget_secs": args.budget_secs}
+
+            # Run any explicitly narrowed `# test-reuse: inputs ...` tests inside physically isolated views.
+            iso_errors = _check_narrowed_python_tests(
+                export_dir,
+                cache_dir=c_dir,
+                tree_hash=tree_hash,
+                host_digest=host_tools.digest,
+                python_exe=stores.python_exe,
+                clean_env=clean_env,
+                limits=limits,
+                no_reuse=args.no_reuse,
+                tmp_root=tmp_root,
+            )
+            if iso_errors:
+                invalidate_gate_pass(c_dir, tree_hash)
+                raise GateError("\n".join(iso_errors))
+
+            # Compute canonical (limit-independent) key for sticky .fail / FLAKY and limit-scoped reuse key.
+            all_rel_files = collect_closure_files(export_dir, NarrowingSpec(mode="whole-tree", inputs=()))
+            fixed_env = {
+                k: v
+                for k, v in clean_env.items()
+                if k not in ("HOME", "TMPDIR", "PATH", "CARGO_HOME", "PYTHONPYCACHEPREFIX")
+            }
+            canonical_limits: dict[str, int | None] = {"timeout_secs": None, "budget_secs": None}
+            p3_canon_key = compute_test_reuse_key(
+                export_dir,
+                check_id="phase3:full-suite",
+                rel_files=all_rel_files,
+                host_digest=host_tools.digest,
+                limits=canonical_limits,
+                fixed_env=fixed_env,
+            )
+            p3_reuse_key = compute_test_reuse_key(
+                export_dir,
+                check_id="phase3:full-suite",
+                rel_files=all_rel_files,
+                host_digest=host_tools.digest,
+                limits=limits,
+                fixed_env=fixed_env,
+            )
+
+            cached_p3 = (
+                None
+                if (args.no_reuse or (c_dir / "test-reuse" / f"{p3_canon_key}.fail").is_file())
+                else lookup_test_reuse_pass(c_dir, p3_reuse_key)
+            )
+            if cached_p3 is not None:
+                ev = cached_p3.get("evidence", {})
+                suites_count = int(ev.get("suites", 0))
+                passed_count = int(ev.get("passed", 0))
+                dt_p3 = 0.0
+                print(
+                    f"gate: phase 3 REUSED test-reuse {p3_reuse_key[:12]} "
+                    f"(suites={suites_count}, passed={passed_count})"
+                )
+            else:
+                test_env = dict(clean_env)
+                if has_cargo:
+                    test_env["CARGO_TARGET_DIR"] = str(target_tests)
+                cmd = [
+                    str(stores.python_exe),
+                    str(run_tests_path),
+                    "--root",
+                    str(export_dir),
+                    "--gate",
+                    "--no-build",
+                    "--offline",
+                    "--python-exe",
+                    str(stores.python_exe),
+                ]
+                if args.timeout_secs is not None:
+                    cmd.extend(["--timeout-secs", str(args.timeout_secs)])
+                if args.budget_secs is not None:
+                    cmd.extend(["--budget-secs", str(args.budget_secs)])
+
+                print("gate: phase 3 (tools/run-tests --gate)")
+                t_p3 = time.monotonic()
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(export_dir),
+                    env=test_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    close_fds=True,
+                )
+                dt_p3 = time.monotonic() - t_p3
+                if proc.stdout:
+                    print(proc.stdout.rstrip())
+                if proc.stderr:
+                    print(proc.stderr.rstrip(), file=sys.stderr)
+
+                # Separate host-prerequisite failures (exit 2) BEFORE sticky failure recording!
+                if proc.returncode == 2:
+                    raise HostPrereqError(f"phase 3 host prerequisite failure: {proc.stderr.strip()}")
+
+                # Strict exit-status + summary-line cross-check.
+                summary_lines = [
+                    ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("RUN_TESTS_SUMMARY:")
+                ]
+                p3_error: str | None = None
+                suites_count = 0
+                passed_count = 0
+                if proc.returncode != 0:
+                    p3_error = f"phase 3 failed: tools/run-tests exited {proc.returncode}"
+                elif len(summary_lines) != 1:
+                    p3_error = (
+                        f"phase 3 protocol error: expected exactly 1 RUN_TESTS_SUMMARY line, got {len(summary_lines)}"
+                    )
+                else:
+                    m = SUMMARY_RE.match(summary_lines[0])
+                    if not m:
+                        p3_error = f"phase 3 summary disagreement: {summary_lines[0]!r}"
+                    else:
+                        suites_count = int(m.group(1))
+                        passed_count = int(m.group(2))
+                        if suites_count < 1 or passed_count < 1:
+                            p3_error = (
+                                f"phase 3 executed zero tests/suites: suites={suites_count}, passed={passed_count}"
+                            )
+
+                if p3_error is not None:
+                    # Only poison canonical key when running at default timeout (stress-testing with
+                    # lowered --timeout-secs records against p3_reuse_key without poisoning canon_key).
+                    if args.timeout_secs is None:
+                        record_test_reuse_outcome(
+                            c_dir,
+                            key=p3_canon_key,
+                            tree_hash=tree_hash,
+                            passed=False,
+                            evidence={"error": p3_error, "exit_code": proc.returncode},
+                        )
+                    if p3_reuse_key != p3_canon_key:
+                        record_test_reuse_outcome(
+                            c_dir,
+                            key=p3_reuse_key,
+                            tree_hash=tree_hash,
+                            passed=False,
+                            evidence={"error": p3_error, "exit_code": proc.returncode},
+                        )
+                    raise GateError(p3_error)
+
+                # Atomically record pass OR detect FLAKY pass-after-fail against canonical key (even with lowered limits or --no-reuse!).
+                record_test_reuse_outcome(
+                    c_dir,
+                    key=p3_canon_key,
+                    tree_hash=tree_hash,
+                    passed=True,
+                    evidence={"suites": suites_count, "passed": passed_count},
+                )
+                if p3_reuse_key != p3_canon_key:
+                    record_test_reuse_outcome(
+                        c_dir,
+                        key=p3_reuse_key,
+                        tree_hash=tree_hash,
+                        passed=True,
+                        evidence={"suites": suites_count, "passed": passed_count},
+                    )
+
+            # Record tree-level pass marker ONLY on full canonical pass (never on non-default stress limits).
+            if not non_default_limits:
+                write_gate_pass(
+                    c_dir,
+                    tree_hash=tree_hash,
+                    commit_oid=commit_oid,
+                    host_digest=host_tools.digest,
+                    suites=suites_count,
+                    passed=passed_count,
+                )
+
+            total_dt = time.monotonic() - t_start
+            print(
+                f"gate: PASS commit={commit_oid[:12]} tree={tree_hash[:12]} "
+                f"suites={suites_count} passed={passed_count} "
+                f"test_time={dt_p3:.1f}s total={total_dt:.1f}s"
+            )
+            return 0
+
+    except FlakyTestError as exc:
+        print(f"gate: {exc}", file=sys.stderr)
+        return 1
+    except HostPrereqError as exc:
+        print(f"gate: HOST_PREREQ_ERROR: {exc}", file=sys.stderr)
+        return 2
+    except GateError as exc:
+        print(f"gate: FAIL: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"gate: INTERNAL_ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

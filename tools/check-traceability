@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Enforce specification requirement traceability (# Spec: REQ-... / // Spec: REQ-...)."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sys
+
+
+REQ_DECL_RE = re.compile(r"^\s*[-*]\s+`?(REQ-[A-Z][A-Z0-9]*-[0-9]{3})`?\s*:")
+REQ_ID_RE = re.compile(r"\bREQ-[A-Z][A-Z0-9]*-[0-9]{3}\b")
+EXEMPT_TAG_RE = re.compile(r"\[(DEFERRED|UNBUILT):\s*[^\]]+\]")
+SPEC_MARKER_RE = re.compile(r"^\s*(?:#|//(?!/))\s*Spec:(.*)$")
+
+SPEC_DOC_GLOBS = (
+    "docs/invariants.md",
+    "docs/engineering/**/*.md",
+)
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+TEST_SCAN_ROOTS = (
+    "tests",
+    "crates",
+    "app",
+    "examples",
+    "tools/tests",
+    "scripts/ci",
+    "scripts/tests",
+    ".claude/skills/user-test/tests",
+)
+
+TEST_SUFFIXES = (".rs", ".py", ".sh")
+
+
+def _is_test_source_file(rel: str) -> bool:
+    """Return True if rel is a test file (prevents citing REQ-... in production-only files)."""
+    parts = rel.split("/")
+    fname = parts[-1]
+    if parts[0] == "tests" or "tests" in parts[:-1]:
+        return True
+    if fname.startswith("test_") and fname.endswith(".py"):
+        return True
+    if fname.endswith("_tests.rs"):
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class ReqDecl:
+    req_id: str
+    source: str
+    line: int
+    exempt: str | None
+
+
+def collect_declared_requirements(root: Path) -> tuple[dict[str, ReqDecl], list[str]]:
+    decls: dict[str, ReqDecl] = {}
+    errors: list[str] = []
+    spec_files: list[Path] = []
+    for pattern in SPEC_DOC_GLOBS:
+        spec_files.extend(sorted(root.glob(pattern)))
+
+    for path in spec_files:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        fence: tuple[str, int] | None = None
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            mf = FENCE_RE.match(line)
+            if mf:
+                tok = mf.group(1)
+                if fence is None:
+                    fence = (tok[0], len(tok))
+                elif tok[0] == fence[0] and len(tok) >= fence[1] and line.strip() == tok:
+                    fence = None
+                continue
+            if fence is not None:
+                continue
+            m = REQ_DECL_RE.match(line)
+            if not m:
+                continue
+            req_id = m.group(1)
+            m_ex = EXEMPT_TAG_RE.search(line)
+            exempt = m_ex.group(0) if m_ex else None
+            if req_id in decls:
+                prev = decls[req_id]
+                errors.append(
+                    f"duplicate requirement declaration {req_id} at {rel}:{lineno} "
+                    f"(first at {prev.source}:{prev.line})"
+                )
+            else:
+                decls[req_id] = ReqDecl(req_id=req_id, source=rel, line=lineno, exempt=exempt)
+    return decls, errors
+
+
+def collect_test_citations(root: Path) -> tuple[dict[str, list[str]], list[str]]:
+    citations: dict[str, list[str]] = {}
+    errors: list[str] = []
+    scanned: set[Path] = set()
+
+    for rel_dir in TEST_SCAN_ROOTS:
+        base = root / rel_dir
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path in scanned:
+                continue
+            if path.suffix not in TEST_SUFFIXES:
+                continue
+            scanned.add(path)
+            rel = path.relative_to(root).as_posix()
+            always_test_file = _is_test_source_file(rel)
+            in_rust_cfg_test = False
+            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if path.suffix == ".rs" and re.match(r"^\s*#\[cfg\((?:test|all\(test\b)", line):
+                    in_rust_cfg_test = True
+                if not always_test_file and not in_rust_cfg_test:
+                    continue
+                m = SPEC_MARKER_RE.search(line)
+                if not m:
+                    continue
+                payload = m.group(1).strip()
+                ids = REQ_ID_RE.findall(payload)
+                if not ids:
+                    # Distinguish legacy multi-word prose `// Spec: ...` comments from malformed IDs.
+                    is_prose = (
+                        path.suffix == ".rs"
+                        and len(payload.split()) >= 3
+                        and "req-" not in payload.lower()
+                    )
+                    if not is_prose:
+                        errors.append(
+                            f"malformed Spec citation at {rel}:{lineno}: expected REQ-<DOMAIN>-<NNN>, got {payload!r}"
+                        )
+                    continue
+                # Ensure no stray non-REQ tokens besides commas/spaces/parenthetical notes.
+                cleaned = REQ_ID_RE.sub("", payload)
+                cleaned = re.sub(r"[\s,;—\-()]+", "", cleaned)
+                if cleaned and not re.match(r"^[A-Za-z0-9_./:'`\"!?+<>=-]+$", cleaned):
+                    errors.append(f"malformed Spec citation at {rel}:{lineno}: {payload!r}")
+                for req_id in ids:
+                    citations.setdefault(req_id, []).append(f"{rel}:{lineno}")
+    return citations, errors
+
+
+def check_traceability(root: Path) -> tuple[int, list[str]]:
+    decls, decl_errors = collect_declared_requirements(root)
+    citations, cite_errors = collect_test_citations(root)
+    errors = [*decl_errors, *cite_errors]
+
+    for req_id, locs in sorted(citations.items()):
+        if req_id not in decls:
+            errors.append(f"stale Spec citation to unknown ID {req_id} at {', '.join(locs)}")
+
+    for req_id, decl in sorted(decls.items()):
+        if decl.exempt is not None:
+            continue
+        if req_id not in citations:
+            errors.append(
+                f"uncited mandatory requirement {req_id} declared at {decl.source}:{decl.line}"
+            )
+
+    return len(decls), errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
+    args = parser.parse_args(argv)
+
+    count, errors = check_traceability(args.root.resolve())
+    if errors:
+        for err in errors:
+            print(f"check-traceability: FAIL: {err}", file=sys.stderr)
+        return 1
+
+    print(f"check-traceability: OK ({count} declared requirements verified)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

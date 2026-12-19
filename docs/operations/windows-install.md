@@ -1,7 +1,7 @@
 # Installing tze_hud on Windows
 
-CI builds `tze_hud.exe` (`x86_64-pc-windows-msvc`, static CRT, one file) and
-publishes it from [the Windows workflow](../../.github/workflows/windows.yml):
+Release builds produce `tze_hud.exe` (`x86_64-pc-windows-msvc`, static CRT, one file)
+for rolling `dev` prereleases and versioned `v*` tags (see [tooling specification](../engineering/tooling-spec.md)):
 
 - **`dev`**: a rolling prerelease published after successful non-docs pushes to
   `main`. Docs-only main updates skip the workflow, so `dev` can lag main.

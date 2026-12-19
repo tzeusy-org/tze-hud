@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Independent, unshared-clone post-landing verifier for main (`tools/watch-main`)."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from _common import (  # noqa: E402
+    HostPrereqError,
+    clean_git_env,
+    run_git,
+)
+
+
+def _check_disk_space(path: Path, min_free_mb: int) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    usage = shutil.disk_usage(path)
+    free_mb = usage.free // (1024 * 1024)
+    if free_mb < min_free_mb:
+        raise HostPrereqError(f"low disk space under {path}: {free_mb} MB free < {min_free_mb} MB required")
+
+
+def _write_immutable_report(
+    run_dir: Path,
+    *,
+    kind: str,
+    branch: str,
+    old_head: str | None,
+    new_head: str,
+    exit_code: int,
+    summary: str,
+    log_text: str,
+) -> Path:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = run_dir / "gate.log"
+    log_path.write_text(log_text, encoding="utf-8")
+    report = {
+        "schema": 1,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "kind": kind,
+        "branch": branch,
+        "previous_head": old_head,
+        "head": new_head,
+        "exit_code": exit_code,
+        "summary": summary,
+        "log_file": str(log_path),
+    }
+    report_path = run_dir / "report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    # Mark artifacts read-only (immutable per-run evidence).
+    os.chmod(log_path, 0o444)
+    os.chmod(report_path, 0o444)
+    return report_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--remote", required=True, help="Remote repository URL or path")
+    parser.add_argument("--state-dir", type=Path, required=True, help="Dedicated unshared watcher state dir")
+    parser.add_argument("--branch", default="main", help="Branch to watch (default: main)")
+    parser.add_argument("--min-free-mb", type=int, default=1024, help="Minimum free disk MB (exit 2 below)")
+    parser.add_argument("--file-bead", action="store_true", help="File a bug bead on repository regression")
+    args = parser.parse_args(argv)
+
+    state_dir = args.state_dir.resolve()
+    repo_dir = state_dir / "repo"
+    runs_dir = state_dir / "runs"
+
+    try:
+        # 1. Host prerequisite check (disk space, git).
+        _check_disk_space(state_dir, args.min_free_mb)
+        if not shutil.which("git"):
+            raise HostPrereqError("git binary not found in PATH")
+
+        # 2. Ensure independent, unshared clone exists.
+        if not (repo_dir / ".git").exists():
+            repo_dir.parent.mkdir(parents=True, exist_ok=True)
+            clone_proc = subprocess.run(
+                ["git", "clone", "--no-hardlinks", "--branch", args.branch, args.remote, str(repo_dir)],
+                env=clean_git_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                close_fds=True,
+            )
+            if clone_proc.returncode != 0:
+                raise HostPrereqError(f"git clone failed: {clone_proc.stderr.strip()}")
+
+        # Fetch into private ref (never overwriting FETCH_HEAD).
+        remote_ref = "refs/tze-watch/remote-head"
+        fetch_res = run_git(
+            ["fetch", "--no-tags", "--no-write-fetch-head", "origin", f"+refs/heads/{args.branch}:{remote_ref}"],
+            cwd=repo_dir,
+            check=False,
+        )
+        if fetch_res.returncode != 0:
+            raise HostPrereqError(f"git fetch failed: {fetch_res.stderr.strip()}")
+
+        new_head = run_git(["rev-parse", "--verify", remote_ref], cwd=repo_dir).stdout.strip()
+        last_seen_ref = "refs/tze-watch/last-seen"
+        last_seen_res = run_git(["rev-parse", "--verify", last_seen_ref], cwd=repo_dir, check=False)
+        old_head = last_seen_res.stdout.strip() if last_seen_res.returncode == 0 else None
+
+        if old_head == new_head:
+            print(f"watch-main: up to date ({args.branch}={new_head[:12]})")
+            return 0
+
+        # Retain seen commit in a private ref so history rewrites cannot GC previous commits.
+        run_git(["update-ref", f"refs/tze-watch/seen/{new_head}", new_head], cwd=repo_dir)
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_dir = runs_dir / f"{stamp}-{new_head[:12]}-{os.getpid()}"
+        seq = 1
+        while run_dir.exists():
+            run_dir = runs_dir / f"{stamp}-{new_head[:12]}-{os.getpid()}-{seq}"
+            seq += 1
+
+        # 3. Verify strict fast-forward ancestry when we have a previous seen head.
+        if old_head is not None:
+            anc = run_git(["merge-base", "--is-ancestor", old_head, new_head], cwd=repo_dir, check=False)
+            if anc.returncode != 0:
+                summary = (
+                    f"non-fast-forward history rewrite detected on {args.branch}: "
+                    f"{old_head[:12]} is not an ancestor of {new_head[:12]}"
+                )
+                report_path = _write_immutable_report(
+                    run_dir,
+                    kind="history_rewrite",
+                    branch=args.branch,
+                    old_head=old_head,
+                    new_head=new_head,
+                    exit_code=1,
+                    summary=summary,
+                    log_text=summary + "\n",
+                )
+                print(f"watch-main: REGRESSION ({summary}); report={report_path}", file=sys.stderr)
+                return 1
+
+        # Checkout new_head cleanly detached so the repo working tree is spotless.
+        run_git(["checkout", "--force", "--detach", new_head], cwd=repo_dir)
+        run_git(["clean", "-fdx"], cwd=repo_dir)
+
+        # 4. Extract new_head's own tools/gate and run cold (--no-reuse).
+        with tempfile.TemporaryDirectory(prefix="tze-watch-gate-") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            gate_blob = run_git(["show", f"{new_head}:tools/gate"], cwd=repo_dir, check=False, text=False)
+            if gate_blob.returncode != 0:
+                summary = f"commit {new_head[:12]} is missing tools/gate"
+                report_path = _write_immutable_report(
+                    run_dir,
+                    kind="missing_gate",
+                    branch=args.branch,
+                    old_head=old_head,
+                    new_head=new_head,
+                    exit_code=1,
+                    summary=summary,
+                    log_text=summary + "\n",
+                )
+                print(f"watch-main: REGRESSION ({summary}); report={report_path}", file=sys.stderr)
+                return 1
+
+            gate_path = tmp_dir / "gate"
+            gate_path.write_bytes(gate_blob.stdout)
+            gate_path.chmod(0o700)
+            for helper in ("_common.py", "_cache.py"):
+                h_blob = run_git(["show", f"{new_head}:tools/{helper}"], cwd=repo_dir, check=False, text=False)
+                if h_blob.returncode == 0:
+                    (tmp_dir / helper).write_bytes(h_blob.stdout)
+
+            proc = subprocess.run(
+                [sys.executable, str(gate_path), "--repo", str(repo_dir), "--no-reuse", new_head],
+                cwd=str(repo_dir),
+                env=clean_git_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                close_fds=True,
+            )
+            combined_log = (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+            # Exit 2 from gate = host prerequisite failure -> no regression report, leave pending!
+            if proc.returncode == 2:
+                print(
+                    f"watch-main: HOST_PREREQ_ERROR while verifying {new_head[:12]} "
+                    f"(leaving head pending retry):\n{proc.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                return 2
+
+            # Require BOTH exit 0 AND verified gate-pass/<tree-hash> written by this cold run!
+            new_tree = run_git(["rev-parse", "--verify", f"{new_head}^{{tree}}"], cwd=repo_dir).stdout.strip()
+            pass_marker = repo_dir / ".git/tze-cache/gate-pass" / new_tree
+            marker_ok = False
+            if pass_marker.is_file():
+                try:
+                    mdata = json.loads(pass_marker.read_text(encoding="utf-8"))
+                    marker_ok = (
+                        mdata.get("schema") == 1
+                        and mdata.get("tree_hash") == new_tree
+                        and mdata.get("commit_oid") == new_head
+                        and int(mdata.get("suites", 0)) >= 1
+                        and int(mdata.get("passed", 0)) >= 1
+                    )
+                except Exception:
+                    marker_ok = False
+
+            if proc.returncode == 0 and marker_ok and "gate: PASS" in (proc.stdout or ""):
+                run_git(["update-ref", last_seen_ref, new_head], cwd=repo_dir)
+                print(f"watch-main: PASS verified {args.branch}={new_head[:12]} (cold --no-reuse)")
+                return 0
+
+            # Repository regression: preserve immutable logs + structured JSON report.
+            if proc.returncode == 0 and not marker_ok:
+                summary = f"no-op/unverified gate on {args.branch}={new_head[:12]} (exited 0 without valid gate-pass)"
+            else:
+                summary = f"cold gate failed on {args.branch}={new_head[:12]} (exit {proc.returncode})"
+            report_path = _write_immutable_report(
+                run_dir,
+                kind="gate_failure",
+                branch=args.branch,
+                old_head=old_head,
+                new_head=new_head,
+                exit_code=proc.returncode if proc.returncode != 0 else 1,
+                summary=summary,
+                log_text=combined_log,
+            )
+            print(f"watch-main: REGRESSION ({summary}); report={report_path}", file=sys.stderr)
+
+            reported_marker = state_dir / "reported" / new_head
+            if args.file_bead and shutil.which("bd") and not reported_marker.exists():
+                reported_marker.parent.mkdir(parents=True, exist_ok=True)
+                reported_marker.write_text(str(report_path) + "\n", encoding="utf-8")
+                subprocess.run(
+                    [
+                        "bd",
+                        "create",
+                        "--type",
+                        "bug",
+                        "--priority",
+                        "0",
+                        "--title",
+                        f"Red main: {new_head[:12]} failed cold gate",
+                        "--description",
+                        f"{summary}\nReport: {report_path}",
+                    ],
+                    cwd=str(repo_dir),
+                    close_fds=True,
+                )
+            return 1
+
+    except HostPrereqError as exc:
+        print(f"watch-main: HOST_PREREQ_ERROR: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"watch-main: INTERNAL_ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

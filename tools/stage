@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Modular, ephemeral local staging runner (`create`, `swap`, `reset`, `open`, `check`, `record`, `gate`)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import tomllib
+import uuid
+
+
+SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+TIER_RANK = {"prod": 3, "uat": 2, "dev": 1}
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _parse_semver(raw: str) -> tuple[int, int, int]:
+    m = SEMVER_RE.match(raw.strip())
+    if not m:
+        raise ValueError(f"invalid contract version: {raw!r}")
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def _compatible_versions(current: str, candidate: str) -> bool:
+    c_maj, _, _ = _parse_semver(current)
+    n_maj, _, _ = _parse_semver(candidate)
+    return c_maj == n_maj
+
+
+def create_instance(
+    *,
+    env_dir: Path,
+    name: str,
+    tier: str,
+    config_src: Path,
+    agents_src: Path | None,
+    contract_version: str,
+    binary_ref: str = "synthetic-headless",
+    build_revision: str = "local",
+    mcp_port: int = 0,
+    grpc_port: int = 0,
+) -> dict:
+    """Create an isolated named instance owning 100% of its state under env_dir/name."""
+    if tier not in TIER_RANK:
+        raise ValueError(f"invalid tier {tier!r} (expected prod, uat, or dev)")
+    _parse_semver(contract_version)
+    inst_dir = env_dir / name
+    if inst_dir.exists():
+        raise FileExistsError(f"instance already exists: {inst_dir}")
+
+    # Validate config explicitly against real v0.1.0 schema (no ambient defaults).
+    cfg_data = tomllib.loads(config_src.read_text(encoding="utf-8"))
+    if not isinstance(cfg_data.get("runtime"), dict) or cfg_data["runtime"].get("profile") != "full-display" or "tabs" not in cfg_data:
+        raise ValueError(f"config missing required [runtime].profile='full-display' or [[tabs]]: {config_src}")
+
+    state_dir = inst_dir / "state"
+    state_dir.mkdir(parents=True)
+    cfg_dst = state_dir / "config.toml"
+    shutil.copy2(config_src, cfg_dst)
+    agents_sha = None
+    if agents_src is not None:
+        ag_data = tomllib.loads(agents_src.read_text(encoding="utf-8"))
+        if not isinstance(ag_data.get("agents"), dict) or not ag_data["agents"]:
+            raise ValueError(f"agents config missing [agents.<id>] table: {agents_src}")
+        ag_dst = state_dir / "agents.toml"
+        shutil.copy2(agents_src, ag_dst)
+        agents_sha = _sha256(ag_dst)
+
+    meta = {
+        "schema": 1,
+        "name": name,
+        "tier": tier,
+        "lineage_id": str(uuid.uuid4()),
+        "contract_version": contract_version,
+        "build_revision": build_revision,
+        "binary_ref": binary_ref,
+        "mcp_port": mcp_port,
+        "grpc_port": grpc_port,
+        "state_dir": str(state_dir),
+        "config_sha256": _sha256(cfg_dst),
+        "agents_sha256": agents_sha,
+    }
+    (inst_dir / "instance.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return meta
+
+
+def swap_instance(
+    *,
+    env_dir: Path,
+    name: str,
+    new_binary_ref: str,
+    new_contract_version: str,
+    new_build_revision: str = "swapped",
+) -> dict:
+    """Swap one component build with startup compatibility verification (preserves state & lineage)."""
+    inst_dir = env_dir / name
+    meta_path = inst_dir / "instance.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"instance not found: {inst_dir}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not _compatible_versions(meta["contract_version"], new_contract_version):
+        raise ValueError(
+            f"incompatible component swap: instance contract {meta['contract_version']} "
+            f"vs candidate {new_contract_version} (major version mismatch requires migration)"
+        )
+    meta["binary_ref"] = new_binary_ref
+    meta["contract_version"] = new_contract_version
+    meta["build_revision"] = new_build_revision
+    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return meta
+
+
+def reset_instance(
+    *,
+    env_dir: Path,
+    name: str,
+    snapshot_dir: Path,
+) -> dict:
+    """Restore instance state from an immutable snapshot under a NEW lineage_id (state flows down only)."""
+    inst_dir = env_dir / name
+    meta_path = inst_dir / "instance.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"instance not found: {inst_dir}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    snap_meta_path = snapshot_dir / "snapshot.json"
+    if not snap_meta_path.is_file():
+        raise FileNotFoundError(f"snapshot missing snapshot.json: {snapshot_dir}")
+    snap = json.loads(snap_meta_path.read_text(encoding="utf-8"))
+
+    if snap.get("immutable") is not True:
+        raise ValueError(f"snapshot must declare immutable=true: {snapshot_dir}")
+
+    src_tier = snap.get("tier")
+    dst_tier = meta.get("tier")
+    if src_tier not in TIER_RANK or dst_tier not in TIER_RANK:
+        raise ValueError(f"invalid tier metadata: snapshot={src_tier!r}, target={dst_tier!r}")
+    if TIER_RANK[src_tier] < TIER_RANK[dst_tier]:
+        raise ValueError(
+            f"forbidden upward state flow: cannot reset '{dst_tier}' instance from '{src_tier}' snapshot"
+        )
+
+    # Verify immutable snapshot SHA-256 digests and safe filenames before restoring.
+    files = snap.get("files", {})
+    if not isinstance(files, dict) or "config.toml" not in files:
+        raise ValueError("snapshot must list non-empty files including 'config.toml'")
+    snap_resolved = snapshot_dir.resolve()
+    for fname, expected_sha in files.items():
+        if "/" in fname or "\\" in fname or fname in ("", ".", ".."):
+            raise ValueError(f"unsafe snapshot filename: {fname!r}")
+        fp = (snap_resolved / fname).resolve()
+        if not fp.is_relative_to(snap_resolved) or not fp.is_file() or _sha256(fp) != expected_sha:
+            raise ValueError(f"snapshot integrity failure on {fname}")
+
+    state_dir = inst_dir / "state"
+    shutil.rmtree(state_dir, ignore_errors=True)
+    state_dir.mkdir(parents=True)
+    for fname in files:
+        shutil.copy2(snap_resolved / fname, state_dir / fname)
+
+    old_lineage = meta["lineage_id"]
+    new_lineage = str(uuid.uuid4())
+    assert new_lineage != old_lineage
+    meta["lineage_id"] = new_lineage
+    meta["restored_from_snapshot"] = snap.get("snapshot_id", snapshot_dir.name)
+    meta["config_sha256"] = _sha256(state_dir / "config.toml")
+    meta["agents_sha256"] = _sha256(state_dir / "agents.toml") if (state_dir / "agents.toml").is_file() else None
+    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return meta
+
+
+def _make_snapshot(snap_dir: Path, *, tier: str, config_src: Path, agents_src: Path | None) -> Path:
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    files: dict[str, str] = {}
+    shutil.copy2(config_src, snap_dir / "config.toml")
+    files["config.toml"] = _sha256(snap_dir / "config.toml")
+    if agents_src is not None:
+        shutil.copy2(agents_src, snap_dir / "agents.toml")
+        files["agents.toml"] = _sha256(snap_dir / "agents.toml")
+    meta = {
+        "schema": 1,
+        "snapshot_id": f"snap-{tier}-001",
+        "tier": tier,
+        "immutable": True,
+        "files": files,
+    }
+    (snap_dir / "snapshot.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return snap_dir
+
+
+def run_scenario(root: Path, scenario_path: Path, env_dir: Path, *, record_path: Path | None = None) -> dict:
+    """Execute one-file synthetic scenario end-to-end (open -> check -> record)."""
+    sc = json.loads(scenario_path.read_text(encoding="utf-8"))
+    if sc.get("schema") != 1:
+        raise ValueError("unsupported scenario schema")
+
+    cfg_path = root / sc["config_path"]
+    agents_path = root / sc["agents_path"]
+    theme_path = root / sc["theme_path"]
+    wire_path = root / sc["wire_sample_path"]
+
+    # Validate canonical flat theme & MCP wire payload deterministically.
+    th = tomllib.loads(theme_path.read_text(encoding="utf-8"))
+    if not th or not all(isinstance(k, str) and isinstance(v, str) and "." in k for k, v in th.items()):
+        raise ValueError("invalid canonical theme fixture")
+    wire = json.loads(wire_path.read_text(encoding="utf-8"))
+    wargs = wire.get("params", {}).get("arguments", {})
+    if (
+        wire.get("jsonrpc") != "2.0"
+        or wire.get("params", {}).get("name") != "hud_publish"
+        or wargs.get("content", {}).get("type") != "notification"
+    ):
+        raise ValueError("invalid wire fixture")
+
+    inst_name = str(sc["instance_name"])
+    outcomes: list[dict] = []
+
+    for step in sc.get("operations", []):
+        op = step["op"]
+        if op == "create":
+            meta = create_instance(
+                env_dir=env_dir,
+                name=inst_name,
+                tier=step["tier"],
+                config_src=cfg_path,
+                agents_src=agents_path,
+                contract_version=step["contract_version"],
+            )
+            outcomes.append({"op": "create", "ok": True, "lineage_id": meta["lineage_id"]})
+        elif op == "swap":
+            expect_ok = bool(step["expect_ok"])
+            try:
+                meta = swap_instance(
+                    env_dir=env_dir,
+                    name=inst_name,
+                    new_binary_ref="synthetic-v2",
+                    new_contract_version=step["new_contract_version"],
+                )
+                actual_ok = True
+                detail = meta["contract_version"]
+            except ValueError as exc:
+                actual_ok = False
+                detail = str(exc)
+            if actual_ok != expect_ok:
+                raise RuntimeError(f"swap {step['new_contract_version']} expected ok={expect_ok}, got {actual_ok}: {detail}")
+            outcomes.append({"op": "swap", "version": step["new_contract_version"], "ok": actual_ok})
+        elif op == "reset":
+            expect_ok = bool(step["expect_ok"])
+            target_tier = step["target_tier"]
+            snap_tier = step["snapshot_tier"]
+            # Create an isolated instance of target_tier and attempt reset from snap_tier snapshot.
+            tmp_name = f"reset-{snap_tier}-to-{target_tier}"
+            before = create_instance(
+                env_dir=env_dir,
+                name=tmp_name,
+                tier=target_tier,
+                config_src=cfg_path,
+                agents_src=agents_path,
+                contract_version=sc["contract_version"],
+            )
+            snap_dir = _make_snapshot(env_dir / f"snap-{snap_tier}-{tmp_name}", tier=snap_tier, config_src=cfg_path, agents_src=agents_path)
+            try:
+                after = reset_instance(env_dir=env_dir, name=tmp_name, snapshot_dir=snap_dir)
+                if after["lineage_id"] == before["lineage_id"]:
+                    raise RuntimeError("reset did not mint a new lineage_id")
+                actual_ok = True
+            except ValueError:
+                actual_ok = False
+            if actual_ok != expect_ok:
+                raise RuntimeError(
+                    f"reset {snap_tier}->{target_tier} expected ok={expect_ok}, got {actual_ok}"
+                )
+            outcomes.append({"op": "reset", "from": snap_tier, "to": target_tier, "ok": actual_ok})
+        else:
+            raise ValueError(f"unknown scenario op: {op!r}")
+
+    receipt = {
+        "schema": 1,
+        "scenario": sc["scenario_name"],
+        "contract_version": sc["contract_version"],
+        "capabilities": sc["capabilities"],
+        "operations_verified": len(outcomes),
+        "outcomes": outcomes,
+    }
+    if record_path is not None:
+        record_path.parent.mkdir(parents=True, exist_ok=True)
+        record_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return receipt
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_create = sub.add_parser("create")
+    p_create.add_argument("--env-dir", type=Path, required=True)
+    p_create.add_argument("--name", required=True)
+    p_create.add_argument("--tier", default="dev", choices=("prod", "uat", "dev"))
+    p_create.add_argument("--config", type=Path, required=True)
+    p_create.add_argument("--agents", type=Path, default=None)
+    p_create.add_argument("--contract-version", default="v0.1.0")
+
+    p_swap = sub.add_parser("swap")
+    p_swap.add_argument("--env-dir", type=Path, required=True)
+    p_swap.add_argument("--name", required=True)
+    p_swap.add_argument("--binary", required=True)
+    p_swap.add_argument("--contract-version", required=True)
+
+    p_reset = sub.add_parser("reset")
+    p_reset.add_argument("--env-dir", type=Path, required=True)
+    p_reset.add_argument("--name", required=True)
+    p_reset.add_argument("--snapshot", type=Path, required=True)
+
+    for verb in ("open", "check", "record", "gate"):
+        pv = sub.add_parser(verb)
+        pv.add_argument("--root", type=Path, default=Path.cwd())
+        pv.add_argument("--scenario", type=Path, default=Path("staging/synthetic-scenario.json"))
+        pv.add_argument("--env-dir", type=Path, default=None)
+        pv.add_argument("--output", type=Path, default=None)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "create":
+            meta = create_instance(
+                env_dir=args.env_dir.resolve(),
+                name=args.name,
+                tier=args.tier,
+                config_src=args.config.resolve(),
+                agents_src=args.agents.resolve() if args.agents else None,
+                contract_version=args.contract_version,
+            )
+            print(json.dumps(meta, indent=2))
+            return 0
+        if args.cmd == "swap":
+            meta = swap_instance(
+                env_dir=args.env_dir.resolve(),
+                name=args.name,
+                new_binary_ref=args.binary,
+                new_contract_version=args.contract_version,
+            )
+            print(json.dumps(meta, indent=2))
+            return 0
+        if args.cmd == "reset":
+            meta = reset_instance(
+                env_dir=args.env_dir.resolve(),
+                name=args.name,
+                snapshot_dir=args.snapshot.resolve(),
+            )
+            print(json.dumps(meta, indent=2))
+            return 0
+
+        root = args.root.resolve()
+        sc_path = args.scenario if args.scenario.is_absolute() else (root / args.scenario)
+        if args.cmd == "gate":
+            with tempfile.TemporaryDirectory(prefix="tze-stage-gate-") as tmp:
+                env_dir = Path(tmp) / "env"
+                rec = Path(tmp) / "receipt.json"
+                receipt = run_scenario(root, sc_path, env_dir, record_path=rec)
+            print(f"stage: OK ({receipt['scenario']}, {receipt['operations_verified']} operations verified)")
+            return 0
+
+        env_dir = args.env_dir.resolve() if args.env_dir else Path(tempfile.mkdtemp(prefix="tze-stage-"))
+        receipt = run_scenario(root, sc_path, env_dir, record_path=args.output)
+        print(json.dumps(receipt, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"stage: FAIL: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

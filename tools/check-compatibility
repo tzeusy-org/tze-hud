@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Replay immutable semantic compatibility baselines (compatibility/vMAJOR.MINOR.0/)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+
+SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+DIR_VER_RE = re.compile(r"^v(\d+)\.(\d+)\.0$")
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def parse_version(raw: str) -> tuple[int, int, int]:
+    m = SEMVER_RE.match(raw.strip())
+    if not m:
+        raise ValueError(f"invalid numeric semver: {raw!r}")
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def check_compatibility(root: Path) -> tuple[int, list[str]]:
+    errors: list[str] = []
+    compat_root = root / "compatibility"
+    if not compat_root.is_dir():
+        return 0, ["missing compatibility/ directory"]
+
+    # Check workspace Cargo.toml single numeric version if present.
+    ws_version: tuple[int, int, int] | None = None
+    cargo_toml = root / "Cargo.toml"
+    if cargo_toml.is_file():
+        data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+        raw_ver = data.get("workspace", {}).get("package", {}).get("version")
+        if not raw_ver:
+            errors.append("Cargo.toml missing [workspace.package].version")
+        else:
+            try:
+                ws_version = parse_version(str(raw_ver))
+            except ValueError as exc:
+                errors.append(str(exc))
+
+    baseline_dirs = sorted(p for p in compat_root.iterdir() if p.is_dir())
+    if not baseline_dirs:
+        return 0, ["no compatibility/vMAJOR.MINOR.0 baseline directories found"]
+
+    verified = 0
+    for bdir in baseline_dirs:
+        m = DIR_VER_RE.match(bdir.name)
+        if not m:
+            errors.append(f"invalid baseline directory name '{bdir.name}' (expected vMAJOR.MINOR.0)")
+            continue
+        b_major, b_minor = int(m.group(1)), int(m.group(2))
+        if ws_version is not None and (b_major > ws_version[0] or (b_major == ws_version[0] and b_minor > ws_version[1])):
+            errors.append(
+                f"baseline {bdir.name} is newer than workspace version v{ws_version[0]}.{ws_version[1]}.{ws_version[2]}"
+            )
+
+        manifest_path = bdir / "manifest.json"
+        if not manifest_path.is_file():
+            errors.append(f"{bdir.name}: missing manifest.json")
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"{bdir.name}: invalid manifest.json: {exc}")
+            continue
+
+        if manifest.get("schema") != 1 or manifest.get("minor_version") != bdir.name or manifest.get("immutable") is not True:
+            errors.append(f"{bdir.name}: manifest.json header invalid")
+            continue
+
+        fixtures = manifest.get("fixtures", {})
+        if not isinstance(fixtures, dict) or not fixtures:
+            errors.append(f"{bdir.name}: manifest.json lists no fixtures")
+            continue
+
+        # Verify SHA-256 immutability of every committed fixture & reject unrecorded files.
+        disk_files = {p.name for p in bdir.iterdir() if p.is_file() and p.name != "manifest.json"}
+        if set(fixtures.keys()) != disk_files:
+            errors.append(
+                f"{bdir.name}: fixture set mismatch (manifest={sorted(fixtures)}, disk={sorted(disk_files)})"
+            )
+            continue
+
+        for fname, expected_sha in sorted(fixtures.items()):
+            fpath = bdir / fname
+            actual_sha = _sha256(fpath)
+            if actual_sha != expected_sha:
+                errors.append(
+                    f"{bdir.name}/{fname}: SHA-256 mismatch (immutable baseline altered! "
+                    f"expected={expected_sha[:12]}, actual={actual_sha[:12]})"
+                )
+                continue
+
+            # Replay strict canonical v0.1.0 schema validation on each baseline artifact.
+            try:
+                if fname == "config.toml":
+                    cfg = tomllib.loads(fpath.read_text(encoding="utf-8"))
+                    rt = cfg.get("runtime")
+                    tabs = cfg.get("tabs")
+                    if not isinstance(rt, dict) or rt.get("profile") != "full-display":
+                        errors.append(f"{bdir.name}/config.toml: missing [runtime].profile = 'full-display'")
+                    if not isinstance(tabs, list) or not tabs or not all("name" in t for t in tabs):
+                        errors.append(f"{bdir.name}/config.toml: missing valid [[tabs]] entries")
+                    if "design_tokens" not in cfg or not isinstance(cfg["design_tokens"], dict):
+                        errors.append(f"{bdir.name}/config.toml: missing [design_tokens] table")
+                elif fname == "agents.toml":
+                    ag = tomllib.loads(fpath.read_text(encoding="utf-8"))
+                    agents = ag.get("agents")
+                    if not isinstance(agents, dict) or not agents:
+                        errors.append(f"{bdir.name}/agents.toml: expected [agents.<id>] table")
+                    else:
+                        for aid, entry in agents.items():
+                            if not isinstance(entry, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("psk_sha256", ""))):
+                                errors.append(f"{bdir.name}/agents.toml: invalid psk_sha256 for agent '{aid}'")
+                            if not isinstance(entry.get("allow"), list) or not entry["allow"]:
+                                errors.append(f"{bdir.name}/agents.toml: missing non-empty allow list for '{aid}'")
+                elif fname == "theme.toml":
+                    th = tomllib.loads(fpath.read_text(encoding="utf-8"))
+                    if not th or not all(isinstance(k, str) and isinstance(v, str) and "." in k for k, v in th.items()):
+                        errors.append(f"{bdir.name}/theme.toml: expected flat map of canonical design-token keys to string values")
+                elif fname.endswith(".json"):
+                    payload = json.loads(fpath.read_text(encoding="utf-8"))
+                    params = payload.get("params", {})
+                    args = params.get("arguments", {})
+                    content = args.get("content", {})
+                    if (
+                        payload.get("jsonrpc") != "2.0"
+                        or params.get("name") != "hud_publish"
+                        or not str(args.get("surface", "")).startswith("zone:")
+                        or content.get("type") != "notification"
+                        or not content.get("title")
+                    ):
+                        errors.append(f"{bdir.name}/{fname}: invalid canonical MCP hud_publish payload")
+            except Exception as exc:
+                errors.append(f"{bdir.name}/{fname}: replay parse error: {exc}")
+
+        verified += 1
+
+    return verified, errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
+    args = parser.parse_args(argv)
+
+    verified, errors = check_compatibility(args.root.resolve())
+    if errors:
+        for err in errors:
+            print(f"check-compatibility: FAIL: {err}", file=sys.stderr)
+        return 1
+
+    print(f"check-compatibility: OK ({verified} immutable baseline(s) verified)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

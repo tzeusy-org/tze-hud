@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Independent non-executing inspector for offline release artifacts and release.json receipts."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import tarfile
+
+
+REQUIRED_EVIDENCE_SECTIONS = (
+    "capability_manifest",
+    "conformance",
+    "fault_model",
+    "restore_vs_rebuild",
+    "performance_baselines",
+    "known_limits",
+)
+
+HOST_PATH_LEAK_RE = re.compile(
+    rb"(?:/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/|/root/|/tmp/tze-release-|C:\\\\Users\\\\|C:\\Users\\)"
+)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_release_dir(release_dir: Path) -> list[str]:
+    """Verify release.json, all output SHA-256 digests, evidence pack, and zero host-path leaks (never executes outputs)."""
+    errors: list[str] = []
+    receipt_path = release_dir / "release.json"
+    if not receipt_path.is_file():
+        return [f"missing release.json receipt in {release_dir} (incomplete or corrupt build)"]
+
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid release.json: {exc}"]
+
+    if receipt.get("schema") != 1:
+        errors.append(f"unsupported release.json schema: {receipt.get('schema')!r}")
+    for key in ("product", "version", "target", "source_revision", "tree_hash", "inputs", "outputs"):
+        if not receipt.get(key):
+            errors.append(f"release.json missing required field: {key}")
+
+    outputs = receipt.get("outputs", {})
+    if not isinstance(outputs, dict) or not outputs:
+        errors.append("release.json has empty outputs map")
+        return errors
+
+    # Reject unlisted extra files in release_dir.
+    expected_disk = set(outputs.keys()) | {"release.json"}
+    actual_disk = {p.name for p in release_dir.iterdir() if p.is_file()}
+    extra_files = sorted(actual_disk - expected_disk)
+    if extra_files:
+        errors.append(f"unlisted extra file(s) in release dir: {', '.join(extra_files)}")
+
+    for rel_name, expected_sha in sorted(outputs.items()):
+        art_path = release_dir / rel_name
+        if not art_path.is_file():
+            errors.append(f"missing declared output artifact: {rel_name}")
+            continue
+        actual_sha = _sha256(art_path)
+        if actual_sha != expected_sha:
+            errors.append(
+                f"digest mismatch for {rel_name}: expected={expected_sha[:12]}, actual={actual_sha[:12]}"
+            )
+        # Non-executing inspection: scan raw files AND tar.gz members for digest consistency & host-path leaks!
+        if rel_name.endswith(".tar.gz"):
+            try:
+                with tarfile.open(art_path, "r:gz") as tf:
+                    members = tf.getmembers()
+                    if not members:
+                        errors.append(f"empty archive: {rel_name}")
+                    for m in members:
+                        if not m.isfile():
+                            continue
+                        extracted = tf.extractfile(m)
+                        if extracted is None:
+                            continue
+                        data = extracted.read()
+                        if HOST_PATH_LEAK_RE.search(data):
+                            errors.append(f"host path leaked inside archive member {rel_name}:{m.name}")
+                        if m.name in outputs:
+                            m_sha = hashlib.sha256(data).hexdigest()
+                            if m_sha != outputs[m.name]:
+                                errors.append(
+                                    f"archive member digest mismatch {rel_name}:{m.name} vs top-level output"
+                                )
+            except Exception as exc:
+                errors.append(f"corrupt tar.gz archive {rel_name}: {exc}")
+        else:
+            raw = art_path.read_bytes()
+            if HOST_PATH_LEAK_RE.search(raw):
+                errors.append(f"host path leaked into packaged output: {rel_name}")
+
+    # Validate deployment manifest consistency.
+    dep_path = release_dir / "deployment-manifest.json"
+    if dep_path.is_file():
+        try:
+            dep = json.loads(dep_path.read_text(encoding="utf-8"))
+            if dep.get("source_revision") != receipt.get("source_revision"):
+                errors.append("deployment-manifest.json source_revision disagrees with release.json")
+            artifacts = dep.get("artifacts")
+            if not isinstance(artifacts, dict) or not artifacts:
+                errors.append("deployment-manifest.json has empty artifacts map")
+            else:
+                for aname, meta in artifacts.items():
+                    if outputs.get(aname) != meta.get("sha256"):
+                        errors.append(f"deployment-manifest digest mismatch for {aname}")
+        except Exception as exc:
+            errors.append(f"invalid deployment-manifest.json: {exc}")
+    else:
+        errors.append("missing deployment-manifest.json")
+
+    # Validate release evidence pack sections.
+    ev_path = release_dir / "evidence-pack.json"
+    if ev_path.is_file():
+        try:
+            ev = json.loads(ev_path.read_text(encoding="utf-8"))
+            for section in REQUIRED_EVIDENCE_SECTIONS:
+                if section not in ev or not ev[section]:
+                    errors.append(f"evidence-pack.json missing required section: {section}")
+        except Exception as exc:
+            errors.append(f"invalid evidence-pack.json: {exc}")
+    else:
+        errors.append("missing evidence-pack.json")
+
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-dir", type=Path, required=True, help="Directory containing release.json and outputs")
+    args = parser.parse_args(argv)
+
+    errors = verify_release_dir(args.release_dir.resolve())
+    if errors:
+        for err in errors:
+            print(f"verify-release: FAIL: {err}", file=sys.stderr)
+        return 1
+
+    print(f"verify-release: OK ({args.release_dir.resolve()})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

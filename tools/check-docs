@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Enforce Markdown integrity: opening H1 titles, closed fences, relative links, and heading anchors."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import unquote
+
+
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+INLINE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+REF_LINK_RE = re.compile(r"^\s{0,3}\[(?!\^)[^\]]+\]:\s*<?(\S+?)>?(?:\s.*)?$")
+INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
+EXTERNAL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
+LINE_REF_RE = re.compile(r"^L[0-9]+(?:-L?[0-9]+)?$")
+
+
+def github_slug(heading: str) -> str:
+    """Compute GitHub-flavored Markdown heading anchor slug."""
+    # Strip inline markdown formatting (links, backticks, emphasis).
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading)
+    text = text.replace("`", "")
+    text = text.strip().lower()
+    # Keep alphanumeric, spaces, and hyphens; collapse spaces to hyphens.
+    out: list[str] = []
+    for ch in text:
+        if ch.isalnum() or ch in ("-", "_", " "):
+            out.append(ch)
+    slug = "".join(out).replace(" ", "-")
+    return slug
+
+
+def extract_anchors(text: str) -> set[str]:
+    """Return all valid heading anchors in a Markdown document (handling duplicates)."""
+    anchors: set[str] = set()
+    seen: dict[str, int] = {}
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        m_fence = FENCE_RE.match(line)
+        if m_fence:
+            tok = m_fence.group(1)
+            if fence is None:
+                fence = (tok[0], len(tok))
+            elif tok[0] == fence[0] and len(tok) >= fence[1] and line.strip() == tok:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        m_head = HEADING_RE.match(line)
+        if not m_head:
+            continue
+        base = github_slug(m_head.group(2))
+        if not base:
+            continue
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        anchors.add(base if count == 0 else f"{base}-{count}")
+    return anchors
+
+
+def check_markdown_file(
+    root: Path,
+    rel_path: str,
+    anchor_cache: dict[Path, set[str]],
+) -> list[str]:
+    """Return all integrity errors found in a single Markdown file."""
+    path = root / rel_path
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    errors: list[str] = []
+
+    # 1. Opening H1 title (after optional YAML frontmatter).
+    idx = 0
+    if lines and lines[0].strip() == "---":
+        idx = 1
+        while idx < len(lines) and lines[idx].strip() != "---":
+            idx += 1
+        idx += 1
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx >= len(lines) or not lines[idx].startswith("# "):
+        errors.append(f"{rel_path}:1: missing opening '# ' H1 title")
+
+    # 2. Closed fences + link & anchor validation.
+    fence: tuple[str, int, int] | None = None
+    for lineno, line in enumerate(lines, 1):
+        m_fence = FENCE_RE.match(line)
+        if m_fence:
+            tok = m_fence.group(1)
+            if fence is None:
+                fence = (tok[0], len(tok), lineno)
+            elif tok[0] == fence[0] and len(tok) >= fence[1] and line.strip() == tok:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+
+        scrubbed = INLINE_CODE_RE.sub("", line)
+        targets: list[str] = []
+        for m in INLINE_LINK_RE.finditer(scrubbed):
+            targets.append(m.group(1))
+        m_ref = REF_LINK_RE.match(scrubbed)
+        if m_ref:
+            targets.append(m_ref.group(1))
+
+        for raw_target in targets:
+            if EXTERNAL_RE.match(raw_target):
+                continue
+            if "#" in raw_target:
+                file_part, fragment = raw_target.split("#", 1)
+            else:
+                file_part, fragment = raw_target, ""
+
+            if not file_part:
+                target_path = path
+            elif file_part.startswith("/"):
+                target_path = (root / file_part.lstrip("/")).resolve()
+            else:
+                target_path = (path.parent / unquote(file_part)).resolve()
+
+            if not target_path.is_relative_to(root):
+                errors.append(f"{rel_path}:{lineno}: link target escapes repository root '{raw_target}'")
+                continue
+
+            if not target_path.exists():
+                errors.append(f"{rel_path}:{lineno}: broken link target '{raw_target}'")
+                continue
+
+            if fragment and target_path.is_file() and target_path.suffix.lower() == ".md":
+                if LINE_REF_RE.match(fragment):
+                    continue
+                if target_path not in anchor_cache:
+                    anchor_cache[target_path] = extract_anchors(
+                        target_path.read_text(encoding="utf-8")
+                    )
+                decoded = unquote(fragment).lower()
+                if decoded not in anchor_cache[target_path]:
+                    errors.append(
+                        f"{rel_path}:{lineno}: broken heading anchor '{raw_target}' "
+                        f"(anchor '#{decoded}' not found in {target_path.name})"
+                    )
+
+    if fence is not None:
+        errors.append(f"{rel_path}:{fence[2]}: unclosed fenced code block")
+
+    return errors
+
+
+def discover_markdown_files(root: Path, use_git: bool) -> list[str]:
+    if use_git and (root / ".git").exists():
+        res = subprocess.run(
+            ["git", "ls-files", "*.md"],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            close_fds=True,
+        )
+        if res.returncode == 0:
+            return sorted(
+                p for p in res.stdout.splitlines() if p and not p.startswith(".beads/")
+            )
+    files: list[str] = []
+    for p in sorted(root.rglob("*.md")):
+        rel = p.relative_to(root).as_posix()
+        if any(
+            part in (".git", ".beads", ".worktrees", ".venv", "target", ".handoff", "test_results")
+            for part in p.relative_to(root).parts
+        ):
+            continue
+        files.append(rel)
+    return files
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
+    parser.add_argument("--no-git", action="store_true", help="Scan filesystem instead of git ls-files")
+    args = parser.parse_args(argv)
+
+    root = args.root.resolve()
+    files = discover_markdown_files(root, use_git=not args.no_git)
+    if not files:
+        print("check-docs: FAIL: no Markdown files discovered", file=sys.stderr)
+        return 1
+
+    anchor_cache: dict[Path, set[str]] = {}
+    errors: list[str] = []
+    for rel in files:
+        errors.extend(check_markdown_file(root, rel, anchor_cache))
+
+    if errors:
+        for err in errors:
+            print(f"check-docs: FAIL: {err}", file=sys.stderr)
+        return 1
+
+    print(f"check-docs: OK ({len(files)} Markdown files verified)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

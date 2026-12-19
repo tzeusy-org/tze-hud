@@ -159,50 +159,33 @@ text collection, not a frame or present cost.
 
 ## Merge gate and testability
 
-The merge queue is the development loop, so it is held to targets, not just
-kept green. Changing a required check updates the `main merge queue` ruleset,
-the [`ci.yml`](../.github/workflows/ci.yml) header and this section together.
+The local hermetic gate ([`tools/gate`](../tools/gate)) and direct landing script
+([`tools/land`](../tools/land)) are the authoritative development loop; hosted
+GitHub Actions workflows are retired in favor of local gating plus independent
+post-landing verification ([`tools/watch-main`](../tools/watch-main)).
+See [engineering principles](engineering/principles.md),
+[landing policy](engineering/landing-policy.md),
+[test suite rules](engineering/testing-rules.md), and
+[tooling specification](engineering/tooling-spec.md).
 
-Linux compile jobs install a SHA256-pinned mold linker through
-[`install_mold.py`](../scripts/ci/install_mold.py).
-
-- **Fast.** Keep 360 seconds as the per-run target for all required checks,
-  including hosted-runner wait. Timing acceptance is nearest-rank p95 ≤360
-  seconds over the last 20 chronological natural first-attempt `main`
-  merge-group runs of `ci.yml`. Measure each run from `run_started_at` to the
-  last required-check completion. Sort those wall times in ascending order
-  and take rank 19 of 20. Select runs by creation time, with run ID breaking
-  ties. Include failed, cancelled and incomplete runs in the selected cohort
-  and use each original attempt. A passing cohort requires 20 complete,
-  successful first attempts with all required jobs and timestamps. Report run
-  IDs, count, p95, maximum and any failures or incomplete records. Suites
-  that cannot fit run in the weekly performance workflow (`perf-budget.yml`)
-  or in `windows.yml`, never in the required set. Twenty observations give 5%
-  empirical tail resolution. The five cases investigated in
-  [PR #1648](https://github.com/tzeusy-org/tze-hud/pull/1648) do not establish
-  a cohort result. The original 460-second run remains a per-run miss.
-- **Not queued.** Wall time is run time plus the wait for a hosted runner, and
-  every job, PR push, merge-group build and main push draws on one shared
-  pool. Required checks are three jobs (`static checks`, `cargo clippy`,
-  `cargo test`); a new gate is a step in one of them, not a new job.
-  Superseded PR runs are cancelled. A push to main runs the
-  [Rust cache job](../.github/workflows/ci-main-cache.yml) to warm build
-  dependencies for the protected Clippy and test jobs. Dependency advisories
-  remain informational in PRs and the queue, with a fatal
-  [daily advisory check](../.github/workflows/ci-advisories.yml).
-  `windows.yml` keeps its informational idle measurement off PRs and runs its
-  theme captures only when a PR touches rendered paths.
-- **Repeatable.** A correct change passes on the first attempt. Nextest runs
-  with `retries = 0`; a per-test retry override in
-  [`.config/nextest.toml`](../.config/nextest.toml) names its reason and is
-  tracked debt, not a fix.
-- **Unattended.** No required check waits on a person, the owner's hardware or
-  a live HUD. Pixels are checked by machine on llvmpipe (`just test-gpu`,
-  `just render-scene`); the Windows build and WARP smoke in `windows.yml` are
-  informational. Owner-host checks, including POC acceptance above, are never
-  a merge gate.
-- **Mirrored locally.** `just ci` runs the required gates in CI order;
-  `just pre-push` runs the host-identifier check, fmt and the exact CI clippy command.
+- **Hermetic & offline.** `just gate` exports only the committed git tree into a
+  clean ephemeral directory, strips caller environment variables, pins the exact
+  host tool manifest (`tools/host-tools.json`) and Rust 1.88 toolchain, and runs
+  100% offline against locked dependencies.
+- **Fast & budgeted.** Advisory full-gate budget is ~60 seconds warm (warning at
+  80% to trigger curation, never failing the verdict for crossing the warning),
+  with a strict per-suite timeout to catch hangs. Timed latency/p99 campaigns
+  (`TZE_HUD_PERF_ASSERT=1`), Windows native smoke/gestures, and constrained-envelope
+  benchmarks run in the scheduled depth lane outside the fast gate.
+- **Repeatable.** A correct change passes on the first attempt with `retries = 0`,
+  zero skips, zero hidden test files, and full discovery-vs-execution reconciliation.
+- **Unattended.** No gate check waits on a person, the owner's hardware, or a live
+  HUD. Pixels are checked by machine on llvmpipe (`just test-gpu`, `just render-scene`).
+  Owner-host checks, including POC acceptance above, are never a merge gate.
+- **Single landing route.** `just land` validates governance trailers (`Review:`,
+  `Scope-Review:`, `Removes-Requirements:`), serializes via clone-common-dir `flock`,
+  rebases and squashes onto `origin/main`, extracts and runs the commit's own
+  `tools/gate`, verifies `gate-pass/<tree-hash>`, and fast-forward pushes to `main`.
 
 The size gate compares tracked physical lines against the branch merge base
 locally and the tested merge's base in PR and merge-queue CI. It fails when a

@@ -3,13 +3,12 @@
 Build and run the overlay natively on Windows. For Linux-hosted development
 see [WSL2](wsl.md). For a released binary see [Windows installation](../operations/windows-install.md).
 
-[Linux CI](../../.github/workflows/ci.yml) supplies the required merge checks,
-including Clippy for the `windows-gnu` target. The informational
-[Windows workflow](../../.github/workflows/windows.yml) builds the exe, runs
-runtime library and app parser tests, and exercises boot, install and uninstall.
-It skips docs-only PR/main updates and does not run on merge groups. Its test
-subset does not establish that the full workspace suite passes on Windows.
-See [architecture](../architecture.md) for component ownership and
+The local hermetic gate ([`tools/gate`](../../tools/gate), run via `just gate` and
+`just land`) supplies the authoritative merge checks, including Clippy for the
+`windows-gnu` target. Native Windows builds (`cargo build --bin tze_hud`), boot
+smoke, and install smoke run on Windows hosts as depth-lane checks.
+See [architecture](../architecture.md) for component ownership,
+[engineering principles](../engineering/principles.md) for the landing workflow, and
 [scope](../scope.md) for the current project boundaries.
 
 ## One-time setup

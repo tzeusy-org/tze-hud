@@ -3,14 +3,20 @@
 # Prerequisite: just (https://github.com/casey/just); protoc is fetched by Cargo.
 #
 # Usage:
-#   just           # run the default gate (check)
-#   just fmt       # format check
-#   just clippy    # lint check
-#   just pre-push  # ref-aware fmt + workspace all-target Clippy before pushing
-#   just test      # workspace tests (excludes integration), incl. GPU + pixel_readback tests
-#   just test-gpu  # GPU subset only (compositor + pixel_readback), llvmpipe-pinned, with timeouts
-#   just test-integration   # integration headless suites
-#   just test-python        # pure-Python suites (pytest + scripts/ci unittest)
+#   just                  # run the default check
+#   just gate [args...]   # authoritative hermetic offline gate (tools/gate)
+#   just land [args...]   # sole direct-landing route to main (tools/land)
+#   just watch-main ...   # independent cold post-landing verifier (tools/watch-main)
+#   just fmt              # format check
+#   just clippy           # lint check
+#   just pre-push         # ref-aware fmt + workspace all-target Clippy
+#   just test [filter...] # unified test runner (tools/run-tests); fast targeted edit loop with filter
+#   just test-gpu         # GPU subset only (compositor + pixel_readback), llvmpipe-pinned, with timeouts
+#   just test-integration # integration headless suites
+#   just test-python      # pure-Python suites (pytest + scripts/ci + tools/tests)
+#   just check-layers     # offline workspace crate layering guard
+#   just check-docs       # Markdown links, anchors, fences, and titles guard
+#   just check-traceability # requirement ID (# Spec: REQ-...) traceability guard
 #   just token-footprint    # deterministic LLM-facing token-footprint gate
 #   just production-boot    # vertical_slice production config boot
 #   just canonical-app-boot # canonical app production config boot
@@ -67,6 +73,54 @@ render-scene *args:
 [positional-arguments]
 render-widget *args:
     {{cargo}} run --quiet -p render_artifacts --bin render-scene -- "$@"
+
+# ── Authoritative Gate, Landing & Structural Guards ──────────────────────────
+
+# Authoritative hermetic, committed-tree, offline gate.
+[positional-arguments]
+gate *args:
+    {{py}} tools/gate "$@"
+
+# Sole development route to main: validate trailers, lock, rebase, squash, gate, FF push.
+[positional-arguments]
+land *args:
+    {{py}} tools/land "$@"
+
+# Independent cold post-landing watcher for origin/main.
+[positional-arguments]
+watch-main *args:
+    {{py}} tools/watch-main "$@"
+
+# Offline workspace crate dependency-direction guard.
+check-layers:
+    python3 tools/check-layers
+
+# Markdown integrity guard: opening H1 titles, closed fences, relative links, heading anchors.
+check-docs:
+    python3 tools/check-docs
+
+# Specification requirement traceability guard (# Spec: REQ-... / // Spec: REQ-...).
+check-traceability:
+    python3 tools/check-traceability
+
+# Replay immutable semantic compatibility baselines (compatibility/vMAJOR.MINOR.0/).
+check-compatibility:
+    python3 tools/check-compatibility
+
+# Modular ephemeral local staging runner (create, swap, reset, open, check, record, gate).
+[positional-arguments]
+stage *args:
+    python3 tools/stage "$@"
+
+# Offline, reproducible release packager built strictly from committed HEAD.
+[positional-arguments]
+release-build *args:
+    python3 tools/release-build "$@"
+
+# Independent non-executing release bundle & receipt inspector.
+[positional-arguments]
+verify-release *args:
+    python3 tools/verify-release "$@"
 
 # ── Fast fail ────────────────────────────────────────────────────────────────
 
@@ -127,25 +181,15 @@ pre-push-check:
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 
-# Unit and crate tests — excludes integration package (mirror CI test job, nextest step)
-# Includes the GPU compositor tests and runtime pixel_readback (the latter via
-# the explicit tze_hud_runtime/dev-mode feature). Requires Mesa llvmpipe (libvulkan1 +
-# mesa-vulkan-drivers).
-# Uses the llvmpipe ICD when installed so a hardware ICD is never loaded.
-test:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for control in SKIP_GPU_TESTS TZE_HUD_SKIP_GPU_TESTS RUST_TEST_THREADS NEXTEST_RETRIES NEXTEST_TEST_THREADS NEXTEST_PROFILE TZE_HUD_PERF_ASSERT TZE_HUD_TEST_BUDGET_SLACK; do
-        if [[ -v "$control" ]]; then printf 'unexpected control: %s\n' "$control" >&2; exit 1; fi
-    done
-    {{cargo}} nextest --version | grep -Eq '^cargo-nextest 0\.9\.114([[:space:]]|$)'
-    if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi
-    HEADLESS_FORCE_SOFTWARE=1 TZE_HUD_REQUIRE_GPU=1 \
-        {{cargo}} nextest run \
-            --workspace \
-            --all-targets \
-            --exclude integration \
-            --features tze_hud_runtime/dev-mode
+# Unified test runner (tools/run-tests). Pass optional filters for fast targeted runs.
+[positional-arguments]
+test *filters:
+    python3 tools/run-tests --python-exe {{py}} "$@"
+
+# Graph-derived affected tests since BASE (default: merge-base with origin/main).
+[positional-arguments]
+test-affected *args:
+    python3 tools/affected-tests "$@"
 
 # GPU tests on llvmpipe only: compositor render tests and runtime pixel_readback.
 # Fails if the llvmpipe ICD is missing; GPU tests must run, never skip.
@@ -171,7 +215,7 @@ test-integration:
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
     HEADLESS_FORCE_SOFTWARE=1 {{cargo}} test -p integration --tests
 
-# Pure-Python suites (mirror CI static job; scripts/ci discovery includes the idle-efficiency contracts)
+# Pure-Python suites (pytest + scripts/ci + tools/tests)
 # Needs scripts/requirements-dev.txt; `just bootstrap` installs it into .venv.
 test-python:
     {{py}} -m pytest \
@@ -179,6 +223,7 @@ test-python:
         scripts/tests/ \
         -q
     {{py}} -m unittest discover -s scripts/ci
+    {{py}} -m unittest discover -s tools/tests
 
 # Tier-L gesture checks (local only, not in `ci`): builds the Linux HUD and drives it
 # on a private Xvfb display with XTEST input; `python3 scripts/ci/hud_gestures.py --list`
@@ -311,4 +356,4 @@ dev-run dev_dir host="":
 # Excluded by design: the Windows-only jobs (windows.yml) and weekly perf lanes.
 # Boot and pixel-readback tests run in the CI test job; focused recipes remain local.
 # Runs in CI job order: static, clippy (which subsumes `check`), then tests.
-ci: untracked-evidence host-identifiers current-references size-check fmt dev-mode-guard deps-unused cargo-deny test-python clippy clippy-windows-gnu test test-integration token-footprint production-boot canonical-app-boot
+ci: untracked-evidence host-identifiers current-references check-docs check-traceability check-layers size-check fmt dev-mode-guard deps-unused cargo-deny clippy clippy-windows-gnu test production-boot canonical-app-boot

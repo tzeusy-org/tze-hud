@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "scenario_name": "tze-hud-local-synthetic",
+  "contract_version": "v0.1.0",
+  "instance_name": "stage-primary",
+  "config_path": "compatibility/v0.1.0/config.toml",
+  "agents_path": "compatibility/v0.1.0/agents.toml",
+  "theme_path": "compatibility/v0.1.0/theme.toml",
+  "wire_sample_path": "compatibility/v0.1.0/mcp_publish_request.json",
+  "capabilities": [
+    "zones.notification",
+    "widgets.dock",
+    "portal.transcript",
+    "owner.safe_mode",
+    "config.themes"
+  ],
+  "operations": [
+    {
+      "op": "create",
+      "tier": "dev",
+      "contract_version": "v0.1.0"
+    },
+    {
+      "op": "swap",
+      "new_contract_version": "v0.1.1",
+      "expect_ok": true
+    },
+    {
+      "op": "swap",
+      "new_contract_version": "v2.0.0",
+      "expect_ok": false
+    },
+    {
+      "op": "reset",
+      "snapshot_tier": "prod",
+      "target_tier": "dev",
+      "expect_ok": true
+    },
+    {
+      "op": "reset",
+      "snapshot_tier": "dev",
+      "target_tier": "prod",
+      "expect_ok": false
+    }
+  ]
+}

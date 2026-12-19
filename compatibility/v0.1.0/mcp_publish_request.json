@@ -1,0 +1,22 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "hud_publish",
+    "arguments": {
+      "surface": "zone:notification-area",
+      "key": "compat-v01-card",
+      "content": {
+        "type": "notification",
+        "title": "Compatibility Check",
+        "body": "Synthetic v0.1.0 notification payload.",
+        "ttl_ms": 5000,
+        "actions": [
+          { "label": "Confirm", "callback_id": "compat:v01:confirm" },
+          { "label": "Cancel", "callback_id": "compat:v01:cancel" }
+        ]
+      }
+    }
+  }
+}

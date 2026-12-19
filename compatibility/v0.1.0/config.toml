@@ -1,0 +1,17 @@
+# Immutable v0.1.0 synthetic compatibility baseline config (canonical tze_hud_config loader schema).
+# Never regenerate with newer serializers; add a new compatibility/vMAJOR.MINOR.0/ dir for new minors.
+
+[runtime]
+profile = "full-display"
+safe_mode_hotkey = "Ctrl+Shift+F12"
+panel_hotkey = "Ctrl+Shift+F11"
+pairing_hotkey = "Ctrl+Shift+F10"
+mcp_port = 0
+grpc_port = 0
+
+[design_tokens]
+theme = "tonal-glass"
+
+[[tabs]]
+name = "Main"
+default_tab = true

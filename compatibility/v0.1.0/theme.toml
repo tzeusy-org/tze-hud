@@ -1,0 +1,6 @@
+# Immutable v0.1.0 synthetic theme baseline fixture (canonical flat design-token map).
+"color.surface" = "#0F1216"
+"color.on_surface" = "#E8EBF0"
+"color.primary" = "#8AB4FF"
+"shape.m" = "12"
+"motion.enter.ms" = "180"

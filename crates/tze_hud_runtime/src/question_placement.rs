@@ -645,9 +645,8 @@ mod tests {
 
     /// Tier W: the real Win32 reads on a single-display runner resolve every
     /// placement to that display (the notification display, `None`).
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "windows-desktop-probe"))]
     #[test]
-    #[ignore = "tier W: real desktop reads; run by the informational windows.yml step"]
     fn windows_single_display_placement_resolves_to_that_display() {
         let probe = Win32Probe;
         let pointer = probe.pointer_display().expect("the pointer has a monitor");

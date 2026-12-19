@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Compute and run affected workspace packages/suites strictly from offline cargo metadata."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from _common import clean_git_env, discover_offline_stores, git_repo_root, run_git  # noqa: E402
+
+
+# Any edit touching these root/config/shared files falls back to whole-workspace testing.
+WHOLE_WORKSPACE_EXACT = frozenset(
+    {
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        ".config/nextest.toml",
+        ".cargo/config.toml",
+        "deny.toml",
+        "justfile",
+    }
+)
+WHOLE_WORKSPACE_PREFIXES = (
+    "tools/",
+    "assets/",
+)
+
+
+def compute_affected(
+    changed_paths: list[str],
+    metadata: dict | None,
+    repo_root: Path,
+) -> dict:
+    """Compute affected Rust crates and Python suites from changed files + offline cargo metadata."""
+    if not changed_paths:
+        return {"whole_workspace": False, "rust_packages": [], "python_suites": [], "reason": "no changes"}
+
+    for rel in changed_paths:
+        if rel in WHOLE_WORKSPACE_EXACT or rel.startswith(WHOLE_WORKSPACE_PREFIXES):
+            all_pkgs = sorted(p["name"] for p in (metadata or {}).get("packages", []))
+            return {
+                "whole_workspace": True,
+                "rust_packages": all_pkgs,
+                "python_suites": ["python-pytest", "python-scripts-ci", "python-tools"],
+                "reason": f"shared/root trigger: {rel}",
+            }
+
+    # Build crate path -> name and reverse dependency adjacency graph from cargo metadata.
+    pkg_dirs: list[tuple[str, str]] = []  # (rel_dir_prefix, pkg_name)
+    rev_deps: dict[str, set[str]] = {}
+    all_ws_names: set[str] = set()
+    if metadata:
+        for pkg in metadata.get("packages", []):
+            name = str(pkg["name"])
+            all_ws_names.add(name)
+            rev_deps.setdefault(name, set())
+            mpath = Path(pkg["manifest_path"]).resolve()
+            try:
+                rel_dir = mpath.parent.relative_to(repo_root.resolve()).as_posix()
+            except ValueError:
+                rel_dir = mpath.parent.as_posix()
+            pkg_dirs.append((rel_dir, name))
+        # Sort longest prefix first for nested paths.
+        pkg_dirs.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+        for pkg in metadata.get("packages", []):
+            src = str(pkg["name"])
+            for dep in pkg.get("dependencies", []):
+                dst = str(dep["name"])
+                if dst in all_ws_names and dst != src:
+                    rev_deps.setdefault(dst, set()).add(src)
+
+    direct_rust: set[str] = set()
+    py_suites: set[str] = set()
+    unmatched_triggers: list[str] = []
+
+    for rel in changed_paths:
+        if rel.startswith("docs/") or rel in ("README.md", "AGENTS.md", "CLAUDE.md"):
+            py_suites.update(("python-scripts-ci", "python-tools", "doc-guards"))
+            continue
+        if rel.startswith(".claude/skills/"):
+            py_suites.add("python-pytest")
+            continue
+        if rel.startswith("scripts/ci/"):
+            py_suites.add("python-scripts-ci")
+            continue
+        if rel.startswith("scripts/"):
+            py_suites.add("python-pytest")
+            continue
+
+        matched_pkg: str | None = None
+        for prefix, name in pkg_dirs:
+            if rel == prefix or rel.startswith(prefix + "/"):
+                matched_pkg = name
+                break
+        if matched_pkg is not None:
+            direct_rust.add(matched_pkg)
+        else:
+            unmatched_triggers.append(rel)
+
+    if unmatched_triggers:
+        all_pkgs = sorted(all_ws_names)
+        return {
+            "whole_workspace": True,
+            "rust_packages": all_pkgs,
+            "python_suites": ["python-pytest", "python-scripts-ci", "python-tools"],
+            "reason": f"unmapped file fallback: {unmatched_triggers[0]}",
+        }
+
+    # Transitive reverse-dependency closure (BFS)
+    impacted_rust: set[str] = set()
+    queue = list(direct_rust)
+    while queue:
+        cur = queue.pop()
+        if cur in impacted_rust:
+            continue
+        impacted_rust.add(cur)
+        for dependent in rev_deps.get(cur, ()):
+            if dependent not in impacted_rust:
+                queue.append(dependent)
+
+    return {
+        "whole_workspace": False,
+        "rust_packages": sorted(impacted_rust),
+        "python_suites": sorted(py_suites),
+        "reason": "graph-derived",
+    }
+
+
+def _collect_changed_paths(repo_root: Path, base: str | None) -> list[str]:
+    if base is None:
+        mb = run_git(["merge-base", "HEAD", "origin/main"], cwd=repo_root, check=False)
+        if mb.returncode == 0 and mb.stdout.strip():
+            base = mb.stdout.strip()
+        else:
+            base = "HEAD~1"
+    committed = run_git(["diff", "--name-only", f"{base}..HEAD"], cwd=repo_root, check=False).stdout.splitlines()
+    unstaged = run_git(["diff", "--name-only"], cwd=repo_root, check=False).stdout.splitlines()
+    staged = run_git(["diff", "--cached", "--name-only"], cwd=repo_root, check=False).stdout.splitlines()
+    untracked = run_git(["ls-files", "--others", "--exclude-standard"], cwd=repo_root, check=False).stdout.splitlines()
+    return sorted({p for p in (*committed, *unstaged, *staged, *untracked) if p})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("base", nargs="?", default=None, help="Base revision (default: merge-base with origin/main)")
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
+    parser.add_argument("--metadata-json", type=Path, default=None, help="Precomputed cargo metadata JSON")
+    parser.add_argument("--changed-files", nargs="*", default=None, help="Explicit changed paths (for testing)")
+    parser.add_argument("--print-only", action="store_true", help="Print JSON selection and exit 0")
+    args = parser.parse_args(argv)
+
+    repo_root = git_repo_root(args.root.resolve()) if args.changed_files is None else args.root.resolve()
+    changed = list(args.changed_files) if args.changed_files is not None else _collect_changed_paths(repo_root, args.base)
+
+    metadata: dict | None = None
+    if args.metadata_json is not None:
+        metadata = json.loads(args.metadata_json.read_text(encoding="utf-8"))
+    elif (repo_root / "Cargo.toml").is_file():
+        proc = subprocess.run(
+            ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
+            cwd=str(repo_root),
+            env=clean_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            close_fds=True,
+        )
+        if proc.returncode != 0:
+            print(f"affected-tests: cargo metadata failed: {proc.stderr.strip()}", file=sys.stderr)
+            return 1
+        metadata = json.loads(proc.stdout)
+
+    plan = compute_affected(changed, metadata, repo_root)
+    if args.print_only:
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    if not plan["whole_workspace"] and not plan["rust_packages"] and not plan["python_suites"]:
+        print("affected-tests: no affected targets")
+        return 0
+
+    if plan["whole_workspace"]:
+        print(f"affected-tests: whole-workspace fallback ({plan['reason']})")
+        return subprocess.run(
+            [sys.executable, str(repo_root / "tools/run-tests"), "--root", str(repo_root)],
+            cwd=str(repo_root),
+            close_fds=True,
+        ).returncode
+
+    gpu_crates = {"tze_hud_compositor", "tze_hud_runtime", "vertical_slice", "tze_hud_app", "render_artifacts", "integration"}
+    needs_lvp = bool(set(plan["rust_packages"]) & gpu_crates)
+    stores = discover_offline_stores(
+        repo_root,
+        os.environ,
+        require_cargo=bool(plan["rust_packages"]),
+        require_python_deps=bool(set(plan["python_suites"]) - {"doc-guards"}),
+        require_lvp=needs_lvp,
+    )
+    env = dict(os.environ)
+    env["HEADLESS_FORCE_SOFTWARE"] = "1"
+    env["TZE_HUD_REQUIRE_GPU"] = "1"
+    if stores.lvp_icd is not None:
+        env["VK_ICD_FILENAMES"] = str(stores.lvp_icd)
+
+    rc = 0
+    if plan["rust_packages"]:
+        print(f"affected-tests: running Rust crates: {', '.join(plan['rust_packages'])}")
+        cmd = ["cargo", "nextest", "run", "--locked", "--offline"]
+        for pkg in plan["rust_packages"]:
+            cmd.extend(["-p", pkg])
+        if "tze_hud_runtime" in plan["rust_packages"]:
+            cmd.extend(["--features", "tze_hud_runtime/dev-mode"])
+        p = subprocess.run(cmd, cwd=str(repo_root), env=env, close_fds=True)
+        if p.returncode != 0:
+            rc = p.returncode
+
+    if plan["python_suites"]:
+        py = str(stores.python_exe)
+        if "python-pytest" in plan["python_suites"]:
+            p = subprocess.run(
+                [py, "-m", "pytest", ".claude/skills/user-test/tests/", "scripts/tests/", "-q"],
+                cwd=str(repo_root),
+                env=env,
+                close_fds=True,
+            )
+            if p.returncode != 0:
+                rc = p.returncode
+        if "python-scripts-ci" in plan["python_suites"]:
+            p = subprocess.run(
+                [py, "-m", "unittest", "discover", "-s", "scripts/ci"],
+                cwd=str(repo_root),
+                env=env,
+                close_fds=True,
+            )
+            if p.returncode != 0:
+                rc = p.returncode
+        if "doc-guards" in plan["python_suites"]:
+            for guard in ("tools/check-docs", "tools/check-traceability"):
+                p = subprocess.run([py, str(repo_root / guard), "--root", str(repo_root)], cwd=str(repo_root), env=env, close_fds=True)
+                if p.returncode != 0:
+                    rc = p.returncode
+        if "python-tools" in plan["python_suites"]:
+            p = subprocess.run(
+                [py, "-m", "unittest", "discover", "-s", "tools/tests"],
+                cwd=str(repo_root),
+                env=env,
+                close_fds=True,
+            )
+            if p.returncode != 0:
+                rc = p.returncode
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

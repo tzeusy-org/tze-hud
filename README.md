@@ -14,6 +14,7 @@ tools or a resident gRPC stream for zone and widget updates.
 - [scope](docs/scope.md): tranche status and open owner checks
 - [architecture](docs/architecture.md): which code owns what
 - [invariants](docs/invariants.md): behavior to preserve and tests that guard it
+- [engineering](docs/engineering/principles.md): direct landing (`just land`), local gate (`just gate`), and test-suite rules
 - [AGENTS.md](AGENTS.md): `just` recipes and contributor gotchas
 - [Windows development](docs/development/windows.md): native Windows and WSL setup
 
@@ -25,10 +26,8 @@ client, and project a real session onto the overlay. Already paired?
 The [native HTTP guide](docs/operations/native-mcp.md) explains how to test
 a client directly without the Python adapter or its optional hooks.
 
-[Windows CI](.github/workflows/windows.yml) publishes a signed `tze_hud.exe`
-after successful non-docs pushes to `main` (`dev`) and on `v*` tags; docs-only
-pushes skip it, so `dev` can lag the latest commit. Release assets include
-`tze_hud.exe.sha256` and `tze_hud.exe.minisig`; verify before running.
+Signed `tze_hud.exe` release builds carry `tze_hud.exe.sha256` and
+`tze_hud.exe.minisig`; verify before running.
 Install, pairing, update, restart, uninstall and the `/admin` operator
 endpoints are in the [Windows install runbook](docs/operations/windows-install.md).
 

@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Enforce workspace crate layering direction offline via cargo metadata."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+
+# Architectural layer tiers (lower tier cannot depend on equal or higher tier,
+# except explicitly declared same-tier edges in ALLOWED_SAME_TIER).
+CRATE_TIERS: dict[str, int] = {
+    # Tier 0: Pure foundation crates (no internal workspace dependencies)
+    "tze_hud_scene": 0,
+    "tze_hud_telemetry": 0,
+    "tze_hud_resource": 0,
+    # Tier 1: Domain models, contracts, input, portal, widgets, config
+    "tze_hud_config": 1,
+    "tze_hud_input": 1,
+    "tze_hud_portal": 1,
+    "tze_hud_protocol": 1,
+    "tze_hud_widget": 1,
+    # Tier 2: Protocol adapters & GPU compositor
+    "tze_hud_mcp": 2,
+    "tze_hud_compositor": 2,
+    # Tier 3: Runtime orchestration
+    "tze_hud_runtime": 3,
+    # Tier 4: Entrypoints, examples, and cross-crate integration harness
+    "tze_hud_app": 4,
+    "vertical_slice": 4,
+    "poc_demo": 4,
+    "benchmark": 4,
+    "render_artifacts": 4,
+    "widget_publish_load_harness": 4,
+    "integration": 4,
+}
+
+# Explicit same-tier allowed normal/build dependencies.
+ALLOWED_SAME_TIER: set[tuple[str, str]] = {
+    ("tze_hud_portal", "tze_hud_config"),
+}
+
+# Crates that library tiers (0-3) may never depend on, even in dev-dependencies.
+FORBIDDEN_DEV_TARGETS_FOR_LIBS: set[str] = {
+    "tze_hud_app",
+    "integration",
+    "vertical_slice",
+    "poc_demo",
+    "benchmark",
+    "render_artifacts",
+    "widget_publish_load_harness",
+}
+
+
+def validate_metadata(metadata: dict) -> list[str]:
+    """Return a list of layer-violation error messages (empty if clean)."""
+    packages = metadata.get("packages", [])
+    ws_names = {p["name"] for p in packages}
+    errors: list[str] = []
+
+    for name in sorted(ws_names):
+        if name not in CRATE_TIERS:
+            errors.append(
+                f"unclassified workspace crate '{name}': assign a tier in tools/check-layers"
+            )
+
+    for pkg in sorted(packages, key=lambda p: p["name"]):
+        src = pkg["name"]
+        if src not in CRATE_TIERS:
+            continue
+        src_tier = CRATE_TIERS[src]
+
+        for dep in pkg.get("dependencies", []):
+            dst = dep["name"]
+            if dst not in ws_names or dst == src or dst not in CRATE_TIERS:
+                continue
+            dst_tier = CRATE_TIERS[dst]
+            kind = dep.get("kind")
+
+            if kind in (None, "build"):
+                if dst_tier > src_tier:
+                    errors.append(
+                        f"layer inversion: {src} (tier {src_tier}) depends on "
+                        f"{dst} (tier {dst_tier})"
+                    )
+                elif dst_tier == src_tier and (src, dst) not in ALLOWED_SAME_TIER:
+                    errors.append(
+                        f"disallowed same-tier dependency: {src} -> {dst} (tier {src_tier})"
+                    )
+            elif kind == "dev":
+                if src_tier < 4 and dst in FORBIDDEN_DEV_TARGETS_FOR_LIBS:
+                    errors.append(
+                        f"disallowed dev-dependency: library crate {src} (tier {src_tier}) "
+                        f"dev-depends on top-level crate {dst}"
+                    )
+
+    return errors
+
+
+def load_metadata(root: Path, metadata_json: Path | None) -> dict:
+    if metadata_json is not None:
+        return json.loads(metadata_json.read_text(encoding="utf-8"))
+    proc = subprocess.run(
+        ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        close_fds=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"cargo metadata failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Workspace root directory")
+    parser.add_argument(
+        "--metadata-json",
+        type=Path,
+        default=None,
+        help="Read pre-generated cargo metadata JSON instead of invoking cargo",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        metadata = load_metadata(args.root.resolve(), args.metadata_json)
+    except Exception as exc:
+        print(f"check-layers: error: {exc}", file=sys.stderr)
+        return 1
+
+    errors = validate_metadata(metadata)
+    if errors:
+        for err in errors:
+            print(f"check-layers: FAIL: {err}", file=sys.stderr)
+        return 1
+
+    count = len(metadata.get("packages", []))
+    print(f"check-layers: OK ({count} workspace crates verified)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

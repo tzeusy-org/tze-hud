@@ -15,6 +15,8 @@ dev-mode = ["tze_hud_compositor/dev-mode", "tze_hud_telemetry/dev-mode"]
 ## injected clock) and headless gRPC listener adoption for end-to-end fixtures.
 ## Not for production builds.
 test-harness = ["tze_hud_protocol/dev-mode", "tze_hud_mcp/test-harness"]
+## Opt-in real Win32 desktop probe tests (run only on interactive Windows depth lane).
+windows-desktop-probe = []
 
 [dependencies]
 tze_hud_scene = { path = "../tze_hud_scene", version = "0.1.0" }

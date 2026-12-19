@@ -1,0 +1,1016 @@
+#!/usr/bin/env python3
+"""Authoritative test suite runner for tze-hud (zero hidden failures, discovery reconciliation)."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import xml.etree.ElementTree as ET
+
+
+DEFAULT_BUDGET_SECS = 60
+DEFAULT_TIMEOUT_SECS = 300  # 5x budget
+
+FORBIDDEN_ENV_CONTROLS = (
+    "SKIP_GPU_TESTS",
+    "TZE_HUD_SKIP_GPU_TESTS",
+    "RUST_TEST_THREADS",
+    "NEXTEST_RETRIES",
+    "NEXTEST_TEST_THREADS",
+    "NEXTEST_PROFILE",
+    "TZE_HUD_PERF_ASSERT",
+    "TZE_HUD_TEST_BUDGET_SLACK",
+)
+
+DISABLED_PATTERNS = (
+    ".disabled",
+    ".bak",
+    ".skip",
+    ".orig",
+    ".off",
+    "disabled_",
+    "_disabled.",
+)
+
+
+@dataclass
+class SuiteResult:
+    name: str
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    ignored: int = 0
+    discovered: int = 0
+    duration_secs: float = 0.0
+    error_detail: str = ""
+
+
+def _is_disabled_name(name: str) -> bool:
+    lower = name.lower()
+    return any(tok in lower for tok in DISABLED_PATTERNS)
+
+
+def _check_nextest_retries_obj(obj: object, prefix: str, errors: list[str]) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            path = f"{prefix}.{k}" if prefix else str(k)
+            if k == "retries":
+                if isinstance(v, int) and v > 0:
+                    errors.append(f".config/nextest.toml ({path}): retries={v} forbidden (retries must be 0)")
+                elif isinstance(v, dict):
+                    cnt = v.get("count", 0)
+                    if isinstance(cnt, int) and cnt > 0:
+                        errors.append(
+                            f".config/nextest.toml ({path}): retries.count={cnt} forbidden (retries must be 0)"
+                        )
+            else:
+                _check_nextest_retries_obj(v, path, errors)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _check_nextest_retries_obj(item, f"{prefix}[{idx}]", errors)
+
+
+RUST_IGNORE_RE = re.compile(
+    r"^\s*#\[(?:ignore(?:\s*=|\s*\(|\s*\])|(?:test\s*,\s*ignore|ignore\s*,\s*test)\b|cfg_attr\([^]]*\bignore\b)"
+)
+
+
+def audit_no_retries_or_ignores(root: Path) -> list[str]:
+    """Mechanically forbid nextest retries > 0 (scalar or table) and Rust #[ignore] / #[cfg_attr(..., ignore)]."""
+    errors: list[str] = []
+    nextest_cfg = root / ".config/nextest.toml"
+    if nextest_cfg.is_file():
+        try:
+            parsed = tomllib.loads(nextest_cfg.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f".config/nextest.toml: TOML parse error: {exc}")
+        else:
+            _check_nextest_retries_obj(parsed, "", errors)
+    for rel_dir in ("crates", "app", "examples", "tests"):
+        base = root / rel_dir
+        if not base.is_dir():
+            continue
+        for rs in sorted(base.rglob("*.rs")):
+            for lineno, line in enumerate(rs.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if RUST_IGNORE_RE.match(line):
+                    errors.append(
+                        f"{rs.relative_to(root).as_posix()}:{lineno}: #[ignore] attribute forbidden"
+                    )
+    return errors
+
+
+def audit_tests_directory(root: Path) -> list[str]:
+    """Fail if tests/ contains symlinks, disabled/renamed files, or unwired test files."""
+    tests_dir = root / "tests"
+    if not tests_dir.exists():
+        return []
+    errors: list[str] = []
+
+    integration_dir = tests_dir / "integration"
+    declared_integration_mods: set[str] | None = None
+    if integration_dir.is_dir() and (integration_dir / "it.rs").is_file():
+        it_text = (integration_dir / "it.rs").read_text(encoding="utf-8")
+        declared_integration_mods = set(re.findall(r"^\s*(?:pub\s+)?mod\s+(\w+)\s*;", it_text, re.M))
+
+    for dirpath, dirnames, filenames in os.walk(tests_dir, followlinks=False):
+        cur = Path(dirpath)
+        # Check directory symlinks
+        for d in list(dirnames):
+            dp = cur / d
+            if dp.is_symlink():
+                errors.append(f"symlink disallowed under tests/: {dp.relative_to(root)}")
+                dirnames.remove(d)
+            elif d == "__pycache__":
+                dirnames.remove(d)
+            elif _is_disabled_name(d):
+                errors.append(f"disabled directory under tests/: {dp.relative_to(root)}")
+
+        for fname in sorted(filenames):
+            fp = cur / fname
+            rel = fp.relative_to(root).as_posix()
+            if fp.is_symlink():
+                errors.append(f"symlink disallowed under tests/: {rel}")
+                continue
+            if _is_disabled_name(fname):
+                errors.append(f"disabled/renamed file under tests/: {rel}")
+                continue
+
+            if cur == integration_dir:
+                if fname in ("Cargo.toml", "it.rs"):
+                    continue
+                if fname.endswith(".rs"):
+                    stem = fp.stem
+                    if declared_integration_mods is not None and stem not in declared_integration_mods:
+                        errors.append(
+                            f"uncompiled Rust file under tests/integration/ not declared in it.rs: {rel}"
+                        )
+                    continue
+                errors.append(f"unrecognized file under tests/integration/: {rel}")
+            elif integration_dir in fp.parents and (integration_dir / "common") in fp.parents:
+                if not fname.endswith(".rs"):
+                    errors.append(f"unrecognized file under tests/integration/common/: {rel}")
+            elif cur == tests_dir:
+                # Top-level tests/ only permits recognized test_*.py (for synthetic repos).
+                if not (fname.startswith("test_") and fname.endswith(".py")):
+                    errors.append(f"unrecognized file under tests/: {rel}")
+            else:
+                if not (fname.endswith(".py") or fname.endswith(".rs")):
+                    errors.append(f"unrecognized file under tests/: {rel}")
+
+    return errors
+
+
+def check_python_test_file_hygiene(py_files: list[Path], root: Path) -> list[str]:
+    """Detect duplicate test function/method names inside Python test files via AST."""
+    errors: list[str] = []
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError as exc:
+            errors.append(f"syntax error in {path.relative_to(root)}: {exc}")
+            continue
+        top_tests: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                if node.name in top_tests:
+                    errors.append(
+                        f"duplicate test function '{node.name}' in {path.relative_to(root)}:{node.lineno}"
+                    )
+                top_tests.add(node.name)
+            elif isinstance(node, ast.ClassDef):
+                methods: set[str] = set()
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                        if item.name in methods:
+                            errors.append(
+                                f"duplicate test method '{node.name}.{item.name}' in "
+                                f"{path.relative_to(root)}:{item.lineno}"
+                            )
+                        methods.add(item.name)
+    return errors
+
+
+def _detect_lvp_icd() -> str | None:
+    for cand in (
+        "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        "/usr/share/vulkan/icd.d/lvp_icd.json",
+    ):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def _count_nextest_discovered(json_text: str) -> tuple[int, int]:
+    """Return (runnable_count, ignored_count) from `cargo nextest list --message-format json`."""
+    data = json.loads(json_text)
+    runnable = 0
+    ignored = 0
+    for suite in data.get("rust-suites", {}).values():
+        for tc in suite.get("testcases", {}).values():
+            if not tc.get("filter-match", {}).get("status", "matches") == "matches":
+                continue
+            if tc.get("ignored", False):
+                ignored += 1
+            else:
+                runnable += 1
+    return runnable, ignored
+
+
+def _parse_nextest_summary(stderr_text: str) -> tuple[int, int, int, int] | None:
+    """Parse nextest Summary line -> (run_total, passed, failed, skipped)."""
+    # Example: "     Summary [  12.345s] 123 tests run: 123 passed, 0 skipped"
+    # Or with failures: "Summary [...] 123 tests run: 122 passed, 1 failed, 0 skipped"
+    matches = re.findall(r"Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:\s+([^\n]+)", stderr_text)
+    if not matches:
+        return None
+    total_str, rest = matches[-1]
+    total = int(total_str)
+    passed = int(m.group(1)) if (m := re.search(r"(\d+)\s+passed", rest)) else 0
+    failed = int(m.group(1)) if (m := re.search(r"(\d+)\s+failed", rest)) else 0
+    skipped = int(m.group(1)) if (m := re.search(r"(\d+)\s+skipped", rest)) else 0
+    return total, passed, failed, skipped
+
+
+def _run_nextest_suite(
+    name: str,
+    root: Path,
+    extra_args: list[str],
+    filters: list[str],
+    *,
+    env: dict[str, str],
+    no_build: bool,
+    timeout_secs: int,
+    offline: bool,
+) -> SuiteResult:
+    start = time.monotonic()
+    res = SuiteResult(name=name)
+    lock_flags = ["--locked", "--offline"] if offline else ["--locked"]
+
+    list_cmd = [
+        "cargo",
+        "nextest",
+        "list",
+        *lock_flags,
+        *extra_args,
+        "--message-format",
+        "json",
+        *filters,
+    ]
+    try:
+        list_proc = subprocess.run(
+            list_cmd,
+            cwd=str(root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_secs,
+            close_fds=True,
+        )
+    except subprocess.TimeoutExpired:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = f"nextest list timed out after {timeout_secs}s"
+        return res
+    if list_proc.returncode != 0:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = f"nextest list failed (exit {list_proc.returncode}): {list_proc.stderr.strip()}"
+        return res
+
+    runnable, ignored = _count_nextest_discovered(list_proc.stdout)
+    res.discovered = runnable
+    res.ignored = ignored
+    # Check ignored BEFORE runnable == 0 so filtered runs cannot swallow ignored tests!
+    if ignored > 0:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = f"{ignored} ignored test(s) discovered (zero ignores permitted)"
+        return res
+    if runnable == 0:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = "zero runnable tests discovered"
+        return res
+
+    run_cmd = [
+        "cargo",
+        "nextest",
+        "run",
+        *lock_flags,
+        *extra_args,
+        "--no-tests=fail",
+    ]
+    if no_build:
+        run_cmd.append("--no-fail-fast")
+    run_cmd.extend(filters)
+
+    try:
+        run_proc = subprocess.run(
+            run_cmd,
+            cwd=str(root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_secs,
+            close_fds=True,
+        )
+    except subprocess.TimeoutExpired:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = f"timed out after {timeout_secs}s"
+        return res
+
+    res.duration_secs = time.monotonic() - start
+    combined = (run_proc.stdout or "") + "\n" + (run_proc.stderr or "")
+    parsed = _parse_nextest_summary(combined)
+    if parsed is None:
+        res.failed = 1
+        res.error_detail = f"missing nextest Summary line (exit {run_proc.returncode})\n{combined[-1200:]}"
+        return res
+
+    total, passed, failed, skipped = parsed
+    res.passed = passed
+    res.failed = failed
+    res.skipped = skipped
+
+    if run_proc.returncode != 0:
+        if res.failed == 0:
+            res.failed = 1
+        res.error_detail = f"nextest exited {run_proc.returncode}\n{combined[-1500:]}"
+    elif total != runnable or passed != runnable or skipped != 0:
+        res.failed = max(res.failed, 1)
+        res.error_detail = (
+            f"reconciliation mismatch: discovered={runnable}, run={total}, "
+            f"passed={passed}, skipped={skipped}"
+        )
+
+    return res
+
+
+def _run_token_footprint_suite(
+    root: Path,
+    *,
+    env: dict[str, str],
+    python_exe: str,
+    timeout_secs: int,
+    offline: bool,
+) -> SuiteResult:
+    start = time.monotonic()
+    res = SuiteResult(name="token-footprint", discovered=2)
+    lock_flags = ["--locked", "--offline"] if offline else ["--locked"]
+    with tempfile.TemporaryDirectory(prefix="tze-tokfp-") as tmp:
+        tmp_dir = Path(tmp)
+        m1 = tmp_dir / "measurement.json"
+        m2 = tmp_dir / "repeat.json"
+        rep = tmp_dir / "gate-report.json"
+
+        cmds = [
+            ["cargo", "test", *lock_flags, "-p", "benchmark", "--features", "headless", "--bin", "token_footprint_calibration"],
+            ["cargo", "run", *lock_flags, "-p", "benchmark", "--features", "headless", "--bin", "token_footprint_calibration", "--", "--output", str(m1)],
+            ["cargo", "run", *lock_flags, "-p", "benchmark", "--features", "headless", "--bin", "token_footprint_calibration", "--", "--output", str(m2)],
+        ]
+        for cmd in cmds:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(root),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout_secs,
+                    close_fds=True,
+                )
+            except subprocess.TimeoutExpired:
+                res.failed = 1
+                res.duration_secs = time.monotonic() - start
+                res.error_detail = f"timed out after {timeout_secs}s"
+                return res
+            if proc.returncode != 0:
+                res.failed = 1
+                res.duration_secs = time.monotonic() - start
+                res.error_detail = f"{' '.join(cmd)} failed (exit {proc.returncode}): {proc.stderr[-1000:]}"
+                return res
+
+        if m1.read_bytes() != m2.read_bytes():
+            res.failed = 1
+            res.duration_secs = time.monotonic() - start
+            res.error_detail = "token_footprint_calibration output is not byte-identical across runs"
+            return res
+
+        chk = subprocess.run(
+            [
+                python_exe,
+                "scripts/ci/check_token_footprint.py",
+                "--measurement",
+                str(m1),
+                "--baseline",
+                "scripts/ci/token_footprint_baseline.json",
+                "--output",
+                str(rep),
+            ],
+            cwd=str(root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_secs,
+            close_fds=True,
+        )
+        res.duration_secs = time.monotonic() - start
+        if chk.returncode != 0:
+            res.failed = 1
+            res.error_detail = f"check_token_footprint.py failed: {chk.stderr or chk.stdout}"
+            return res
+
+        res.passed = 2
+        return res
+
+
+def _run_pytest_suite(
+    name: str,
+    root: Path,
+    targets: list[str],
+    filters: list[str],
+    *,
+    env: dict[str, str],
+    python_exe: str,
+    timeout_secs: int,
+) -> SuiteResult:
+    start = time.monotonic()
+    res = SuiteResult(name=name)
+    existing = [t for t in targets if (root / t).exists()]
+    if not existing:
+        res.failed = 1
+        res.error_detail = f"no pytest targets exist: {targets}"
+        return res
+
+    # Hygiene check on all Python test files in targets
+    py_files: list[Path] = []
+    for t in existing:
+        p = root / t
+        if p.is_file():
+            py_files.append(p)
+        else:
+            py_files.extend(sorted(p.rglob("test_*.py")))
+    hygiene = check_python_test_file_hygiene(py_files, root)
+    if hygiene:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = "\n".join(hygiene)
+        return res
+
+    with tempfile.TemporaryDirectory(prefix="tg-") as tmp:
+        junit = Path(tmp) / "j.xml"
+        basetemp = Path(tmp) / "b"
+        cmd = [
+            python_exe,
+            "-m",
+            "pytest",
+            *existing,
+            "-q",
+            "-o",
+            "xfail_strict=true",
+            f"--basetemp={basetemp}",
+            f"--junitxml={junit}",
+            "-o",
+            f"cache_dir={tmp}/c",
+        ]
+        if filters:
+            cmd.extend(["-k", " or ".join(filters)])
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(root),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout_secs,
+                close_fds=True,
+            )
+        except subprocess.TimeoutExpired:
+            res.failed = 1
+            res.duration_secs = time.monotonic() - start
+            res.error_detail = f"pytest timed out after {timeout_secs}s"
+            return res
+
+        res.duration_secs = time.monotonic() - start
+        if not junit.is_file():
+            res.failed = 1
+            res.error_detail = f"pytest did not emit junit XML (exit {proc.returncode}): {(proc.stdout + proc.stderr)[-1200:]}"
+            return res
+
+        xml_root = ET.parse(junit).getroot()
+        suites = [xml_root] if xml_root.tag == "testsuite" else list(xml_root.findall("testsuite"))
+        tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+        failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+        errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+        skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+        passed = tests - failures - errors - skipped
+
+        res.discovered = tests
+        res.passed = max(0, passed)
+        res.failed = failures + errors
+        res.skipped = skipped
+
+        if proc.returncode != 0:
+            if res.failed == 0:
+                res.failed = 1
+            res.error_detail = f"pytest exited {proc.returncode}\n{(proc.stdout + proc.stderr)[-1500:]}"
+        elif tests == 0:
+            res.failed = 1
+            res.error_detail = "pytest executed 0 test cases"
+        elif skipped > 0:
+            res.failed = 1
+            res.error_detail = f"pytest skipped {skipped} test(s) (zero skips permitted)"
+
+        return res
+
+
+_UNITTEST_HARNESS = r"""
+import json, pathlib, sys, unittest
+start_dir = pathlib.Path(sys.argv[1]).resolve()
+filters = sys.argv[2:]
+loader = unittest.TestLoader()
+suite = loader.discover(start_dir=str(start_dir), pattern="test_*.py")
+
+def flatten(s):
+    out = []
+    for item in s:
+        if isinstance(item, unittest.TestSuite):
+            out.extend(flatten(item))
+        else:
+            out.append(item)
+    return out
+
+cases = flatten(suite)
+if not filters:
+    # Enforce every test_*.py file contributes at least 1 test case (no empty/silent test files!).
+    expected_mods = set()
+    for f in sorted(start_dir.rglob("test_*.py")):
+        rel = f.relative_to(start_dir).with_suffix("")
+        expected_mods.add(".".join(rel.parts))
+    seen_mods = set()
+    for c in cases:
+        parts = c.id().split(".")
+        if len(parts) >= 3:
+            seen_mods.add(".".join(parts[:-2]))
+        elif parts:
+            seen_mods.add(parts[0])
+    empty_mods = sorted(expected_mods - seen_mods)
+    if empty_mods:
+        print("UNITTEST_JSON:" + json.dumps({"error": f"test file(s) executed 0 cases: {empty_mods}", "ran": 0, "failed": 1, "skipped": 0}))
+        sys.exit(1)
+
+if filters:
+    cases = [c for c in cases if any(f in c.id() for f in filters)]
+
+seen = set()
+dups = []
+filtered_suite = unittest.TestSuite()
+for c in cases:
+    cid = c.id()
+    if cid in seen:
+        dups.append(cid)
+    seen.add(cid)
+    filtered_suite.addTest(c)
+
+if dups:
+    print("UNITTEST_JSON:" + json.dumps({"error": f"duplicate tests: {dups}", "ran": 0, "failed": 1, "skipped": 0}))
+    sys.exit(1)
+
+if not cases:
+    print("UNITTEST_JSON:" + json.dumps({"error": "zero test cases matched", "ran": 0, "failed": 1, "skipped": 0}))
+    sys.exit(1)
+
+runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=1)
+result = runner.run(filtered_suite)
+failed = len(result.failures) + len(result.errors)
+skipped = len(result.skipped)
+passed = result.testsRun - failed - skipped
+payload = {
+    "ran": result.testsRun,
+    "passed": passed,
+    "failed": failed,
+    "skipped": skipped,
+    "expected_failures": len(result.expectedFailures),
+    "unexpected_successes": len(result.unexpectedSuccesses),
+}
+print("UNITTEST_JSON:" + json.dumps(payload))
+ok = (
+    result.wasSuccessful()
+    and result.testsRun == len(cases)
+    and skipped == 0
+    and len(result.expectedFailures) == 0
+    and len(result.unexpectedSuccesses) == 0
+)
+sys.exit(0 if ok else 1)
+"""
+
+
+def _run_unittest_dir(
+    name: str,
+    root: Path,
+    rel_dir: str,
+    filters: list[str],
+    *,
+    env: dict[str, str],
+    python_exe: str,
+    timeout_secs: int,
+) -> SuiteResult:
+    start = time.monotonic()
+    res = SuiteResult(name=name)
+    target = root / rel_dir
+    if not target.is_dir():
+        res.failed = 1
+        res.error_detail = f"unittest directory missing: {rel_dir}"
+        return res
+
+    py_files = sorted(target.rglob("test_*.py"))
+    if not py_files:
+        res.failed = 1
+        res.error_detail = f"no test_*.py files found under {rel_dir}"
+        return res
+
+    hygiene = check_python_test_file_hygiene(py_files, root)
+    if hygiene:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = "\n".join(hygiene)
+        return res
+
+    # Also verify every test_*.py file contains at least one test case.
+    cmd = [python_exe, "-c", _UNITTEST_HARNESS, str(target), *filters]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_secs,
+            close_fds=True,
+        )
+    except subprocess.TimeoutExpired:
+        res.failed = 1
+        res.duration_secs = time.monotonic() - start
+        res.error_detail = f"unittest timed out after {timeout_secs}s"
+        return res
+
+    res.duration_secs = time.monotonic() - start
+    marker_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("UNITTEST_JSON:")]
+    if len(marker_lines) != 1:
+        res.failed = 1
+        res.error_detail = (
+            f"unittest harness missing completion line (exit {proc.returncode}): "
+            f"{(proc.stdout + proc.stderr)[-1200:]}"
+        )
+        return res
+
+    data = json.loads(marker_lines[0].split("UNITTEST_JSON:", 1)[1])
+    res.discovered = int(data.get("ran", 0))
+    res.passed = int(data.get("passed", 0))
+    res.failed = int(data.get("failed", 0))
+    res.skipped = int(data.get("skipped", 0))
+    res.ignored = int(data.get("expected_failures", 0))
+
+    if proc.returncode != 0 or data.get("error"):
+        if res.failed == 0:
+            res.failed = 1
+        detail = data.get("error") or proc.stderr[-1500:]
+        res.error_detail = f"unittest failed (exit {proc.returncode}): {detail}"
+    elif res.discovered == 0:
+        res.failed = 1
+        res.error_detail = "unittest executed 0 cases"
+    elif res.skipped > 0 or res.ignored > 0:
+        res.failed = 1
+        res.error_detail = f"disallowed skips/xfails: skipped={res.skipped}, xfail={res.ignored}"
+
+    return res
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
+    parser.add_argument("--gate", action="store_true", help="Strict gate mode (refuse raised limits)")
+    parser.add_argument("--no-build", action="store_true", help="Reuse pre-built test binaries")
+    parser.add_argument("--offline", action="store_true", help="Force cargo --offline")
+    parser.add_argument("--python-exe", type=str, default=None, help="Python executable for Python suites")
+    parser.add_argument("--timeout-secs", type=int, default=DEFAULT_TIMEOUT_SECS, help="Per-suite timeout")
+    parser.add_argument("--budget-secs", type=int, default=DEFAULT_BUDGET_SECS, help="Advisory wall-clock budget")
+    parser.add_argument("--rust-only", action="store_true", help="Run only Rust suites")
+    parser.add_argument("--python-only", action="store_true", help="Run only Python suites")
+    parser.add_argument("filters", nargs="*", help="Optional suite/test filters")
+    args = parser.parse_args(argv)
+
+    # Reject forbidden skip/retry/slack env vars
+    for ctrl in FORBIDDEN_ENV_CONTROLS:
+        if ctrl in os.environ:
+            print(f"run-tests: FAIL: forbidden control environment variable set: {ctrl}", file=sys.stderr)
+            return 1
+
+    if args.timeout_secs <= 0 or args.budget_secs <= 0:
+        print("run-tests: FAIL: timeout and budget must be positive", file=sys.stderr)
+        return 1
+
+    # Under --gate, callers may lower limits to stress-test, never raise above defaults.
+    if args.gate:
+        if args.timeout_secs > DEFAULT_TIMEOUT_SECS:
+            print(
+                f"run-tests: FAIL: --timeout-secs {args.timeout_secs} exceeds gate default {DEFAULT_TIMEOUT_SECS}",
+                file=sys.stderr,
+            )
+            return 1
+        if args.budget_secs > DEFAULT_BUDGET_SECS:
+            print(
+                f"run-tests: FAIL: --budget-secs {args.budget_secs} exceeds gate default {DEFAULT_BUDGET_SECS}",
+                file=sys.stderr,
+            )
+            return 1
+
+    root = args.root.resolve()
+
+    # Audit tests/ for unrecognized, disabled, or symlinked files, plus zero retries / ignores.
+    audit_errors = audit_tests_directory(root) + audit_no_retries_or_ignores(root)
+    if audit_errors:
+        for err in audit_errors:
+            print(f"run-tests: FAIL: {err}", file=sys.stderr)
+        return 1
+
+    env = dict(os.environ)
+    env["HEADLESS_FORCE_SOFTWARE"] = "1"
+    env["TZE_HUD_REQUIRE_GPU"] = "1"
+    lvp = _detect_lvp_icd()
+    if lvp:
+        env["VK_ICD_FILENAMES"] = lvp
+
+    if args.python_exe:
+        python_exe = os.path.abspath(args.python_exe)
+    elif (root / ".venv/bin/python3").is_file():
+        python_exe = os.path.abspath(root / ".venv/bin/python3")
+    else:
+        python_exe = sys.executable
+
+    run_all_start = time.monotonic()
+    results: list[SuiteResult] = []
+    has_cargo_ws = (root / "Cargo.toml").is_file()
+    has_integration = (root / "tests/integration/Cargo.toml").is_file()
+    has_benchmark = (root / "examples/benchmark/Cargo.toml").is_file()
+    has_user_test_pytest = (root / ".claude/skills/user-test/tests").is_dir()
+    has_scripts_pytest = (root / "scripts/tests").is_dir()
+    has_scripts_ci = (root / "scripts/ci").is_dir() and any((root / "scripts/ci").rglob("test_*.py"))
+    has_tools_tests = (root / "tools/tests").is_dir() and any((root / "tools/tests").rglob("test_*.py"))
+    has_top_py_tests = (root / "tests").is_dir() and any((root / "tests").rglob("test_*.py"))
+
+    filters = list(args.filters)
+    offline = args.offline or args.gate
+
+    # Determine which suites to execute
+    want_rust = not args.python_only and has_cargo_ws
+    want_python = not args.rust_only
+
+    if filters:
+        # When filtered, run only suites where the filter matches either suite name or test cases.
+        # Support explicit suite prefixes (rust, integration, python, scripts-ci, tools, token-footprint)
+        # or pass filter down to test runners, failing if ZERO tests run across all suites.
+        matched_any_suite = False
+        if want_rust:
+            # Check workspace nextest discovery with filter
+            r_ws = _run_nextest_suite(
+                "rust-workspace",
+                root,
+                ["--workspace", "--all-targets", "--exclude", "integration", "--features", "tze_hud_runtime/dev-mode"]
+                if has_integration
+                else ["--workspace", "--all-targets"],
+                filters,
+                env=env,
+                no_build=args.no_build,
+                timeout_secs=args.timeout_secs,
+                offline=offline,
+            )
+            if r_ws.discovered > 0 or (r_ws.failed > 0 and "zero runnable tests" not in r_ws.error_detail):
+                results.append(r_ws)
+                matched_any_suite = True
+
+            if has_integration:
+                r_int = _run_nextest_suite(
+                    "rust-integration",
+                    root,
+                    ["-p", "integration", "--tests"],
+                    filters,
+                    env=env,
+                    no_build=args.no_build,
+                    timeout_secs=args.timeout_secs,
+                    offline=offline,
+                )
+                if r_int.discovered > 0 or (r_int.failed > 0 and "zero runnable tests" not in r_int.error_detail):
+                    results.append(r_int)
+                    matched_any_suite = True
+
+        if want_python:
+            for pname, pdir in (
+                ("python-user-test", ".claude/skills/user-test/tests"),
+                ("python-scripts-tests", "scripts/tests"),
+            ):
+                if (root / pdir).is_dir():
+                    r_py = _run_pytest_suite(
+                        pname,
+                        root,
+                        [pdir],
+                        filters,
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                    )
+                    if r_py.discovered > 0 or (
+                        r_py.failed > 0
+                        and "pytest exited 5" not in r_py.error_detail
+                        and "0 test cases" not in r_py.error_detail
+                    ):
+                        results.append(r_py)
+                        matched_any_suite = True
+            for sname, rel in (
+                ("python-scripts-ci", "scripts/ci"),
+                ("python-tools", "tools/tests"),
+                ("python-tests", "tests"),
+            ):
+                if (root / rel).is_dir() and any((root / rel).rglob("test_*.py")):
+                    r_u = _run_unittest_dir(
+                        sname,
+                        root,
+                        rel,
+                        filters,
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                    )
+                    if r_u.discovered > 0 or (r_u.failed > 0 and "zero test cases matched" not in r_u.error_detail):
+                        results.append(r_u)
+                        matched_any_suite = True
+
+        if not matched_any_suite:
+            print(f"run-tests: FAIL: filter(s) {filters!r} matched zero test suites or cases", file=sys.stderr)
+            print("RUN_TESTS_SUMMARY: 0 suite(s), 1 failed, 0 passed, 0 skipped, 0 ignored")
+            return 1
+    else:
+        if want_rust:
+            ws_args = (
+                ["--workspace", "--all-targets", "--exclude", "integration", "--features", "tze_hud_runtime/dev-mode"]
+                if has_integration
+                else ["--workspace", "--all-targets"]
+            )
+            results.append(
+                _run_nextest_suite(
+                    "rust-workspace",
+                    root,
+                    ws_args,
+                    [],
+                    env=env,
+                    no_build=args.no_build,
+                    timeout_secs=args.timeout_secs,
+                    offline=offline,
+                )
+            )
+            if has_integration:
+                results.append(
+                    _run_nextest_suite(
+                        "rust-integration",
+                        root,
+                        ["-p", "integration", "--tests"],
+                        [],
+                        env=env,
+                        no_build=args.no_build,
+                        timeout_secs=args.timeout_secs,
+                        offline=offline,
+                    )
+                )
+            if has_benchmark and (root / "scripts/ci/check_token_footprint.py").is_file():
+                results.append(
+                    _run_token_footprint_suite(
+                        root,
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                        offline=offline,
+                    )
+                )
+
+        if want_python:
+            if has_user_test_pytest:
+                results.append(
+                    _run_pytest_suite(
+                        "python-user-test",
+                        root,
+                        [".claude/skills/user-test/tests"],
+                        [],
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                    )
+                )
+            if has_scripts_pytest:
+                results.append(
+                    _run_pytest_suite(
+                        "python-scripts-tests",
+                        root,
+                        ["scripts/tests"],
+                        [],
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                    )
+                )
+            if has_scripts_ci:
+                results.append(
+                    _run_unittest_dir(
+                        "python-scripts-ci",
+                        root,
+                        "scripts/ci",
+                        [],
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                    )
+                )
+            if has_tools_tests:
+                results.append(
+                    _run_unittest_dir(
+                        "python-tools",
+                        root,
+                        "tools/tests",
+                        [],
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                    )
+                )
+            if has_top_py_tests:
+                results.append(
+                    _run_unittest_dir(
+                        "python-tests",
+                        root,
+                        "tests",
+                        [],
+                        env=env,
+                        python_exe=python_exe,
+                        timeout_secs=args.timeout_secs,
+                    )
+                )
+
+    total_elapsed = time.monotonic() - run_all_start
+    total_suites = len(results)
+    total_passed = sum(r.passed for r in results)
+    total_failed = sum(r.failed for r in results)
+    total_skipped = sum(r.skipped for r in results)
+    total_ignored = sum(r.ignored for r in results)
+
+    for r in results:
+        status = "PASS" if (r.failed == 0 and r.skipped == 0 and r.ignored == 0 and r.passed > 0) else "FAIL"
+        print(
+            f"  [{status}] {r.name}: passed={r.passed} failed={r.failed} "
+            f"skipped={r.skipped} ignored={r.ignored} ({r.duration_secs:.1f}s)"
+        )
+        if r.error_detail:
+            print(f"    detail: {r.error_detail}", file=sys.stderr)
+
+    # Advisory budget warning (never fails verdict)
+    if not filters and total_elapsed >= 0.8 * args.budget_secs:
+        print(
+            f"WARNING: advisory test budget reached ({total_elapsed:.1f}s >= 80% of {args.budget_secs}s) "
+            "— schedule a curation round",
+            file=sys.stderr,
+        )
+
+    if total_suites == 0 or total_passed == 0:
+        total_failed = max(total_failed, 1)
+
+    print(
+        f"RUN_TESTS_SUMMARY: {total_suites} suite(s), {total_failed} failed, "
+        f"{total_passed} passed, {total_skipped} skipped, {total_ignored} ignored"
+    )
+    ok = (
+        total_suites >= 1
+        and total_passed >= 1
+        and total_failed == 0
+        and total_skipped == 0
+        and total_ignored == 0
+    )
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

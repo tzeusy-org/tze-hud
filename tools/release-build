@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Offline, reproducible release packager built strictly from committed HEAD with release.json written last."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+sys.dont_write_bytecode = True
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from _common import (  # noqa: E402
+    GateError,
+    HostPrereqError,
+    build_curated_host_tools,
+    check_submodules_in_tree,
+    clean_git_env,
+    discover_offline_stores,
+    git_repo_root,
+    prepare_readonly_cargo_home,
+    read_toolchain_spec,
+    run_git,
+    sha256_file,
+)
+
+
+def _export_tree(repo_root: Path, commit_oid: str, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    env = clean_git_env()
+    arch = subprocess.Popen(
+        [
+            "git",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "-c",
+            "core.symlinks=true",
+            "-c",
+            "core.attributesfile=/dev/null",
+            "archive",
+            "--format=tar",
+            commit_oid,
+        ],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+    )
+    tar_p = subprocess.Popen(
+        ["tar", "-xf", "-", "-C", str(dst)],
+        env=env,
+        stdin=arch.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+    )
+    assert arch.stdout is not None
+    arch.stdout.close()
+    _, terr = tar_p.communicate()
+    _, aerr = arch.communicate()
+    if arch.returncode != 0 or tar_p.returncode != 0:
+        raise GateError(f"clean export failed: {aerr.decode()} {terr.decode()}")
+
+
+def _write_deterministic_targz(dest: Path, entries: list[tuple[str, bytes, int]]) -> str:
+    """Create a reproducible tar.gz (sorted entries, mtime=0, uid/gid=0, empty gzip filename/mtime)."""
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tf:
+            for arcname, data, mode in sorted(entries, key=lambda x: x[0]):
+                ti = tarfile.TarInfo(name=arcname)
+                ti.size = len(data)
+                ti.mtime = 0
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = "root"
+                ti.gname = "root"
+                ti.mode = mode
+                tf.addfile(ti, io.BytesIO(data))
+    payload = buf.getvalue()
+    dest.write_bytes(payload)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, required=True, help="Destination directory for release bundle")
+    parser.add_argument("--commit", default="HEAD", help="Committed revision to package (default: HEAD)")
+    parser.add_argument("--target", default="linux", choices=("linux", "windows-gnu"), help="Target platform")
+    parser.add_argument("--repo", type=Path, default=None, help="Repository path (defaults to cwd)")
+    parser.add_argument("--synthetic-artifact", action="store_true", help="Package synthetic payload (for tooling tests)")
+    args = parser.parse_args(argv)
+
+    caller_env = dict(os.environ)
+    cwd = (args.repo or Path.cwd()).resolve()
+    out_dir = args.output_dir.resolve()
+    staging_out = out_dir.parent / f".{out_dir.name}.staging-{os.getpid()}"
+
+    try:
+        repo_root = git_repo_root(cwd)
+
+        # Refuse dirty working tree (strictly committed HEAD only).
+        if run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=repo_root).stdout:
+            raise GateError("release-build refused on dirty working tree; commit or clean changes first")
+
+        commit_oid = run_git(
+            ["rev-parse", "--verify", "--end-of-options", f"{args.commit}^{{commit}}"], cwd=repo_root
+        ).stdout.strip()
+        tree_hash = run_git(
+            ["rev-parse", "--verify", "--end-of-options", f"{commit_oid}^{{tree}}"], cwd=repo_root
+        ).stdout.strip()
+        submodules = check_submodules_in_tree(repo_root, commit_oid)
+        if submodules:
+            raise GateError(f"submodules forbidden in release build: {', '.join(submodules)}")
+
+        if staging_out.exists():
+            shutil.rmtree(staging_out)
+        staging_out.mkdir(parents=True)
+
+        with tempfile.TemporaryDirectory(prefix="tze-release-") as tmp_str:
+            tmp = Path(tmp_str)
+            export_dir = tmp / "src"
+            ephemeral_home = tmp / "home"
+            curated_bin = tmp / "bin"
+            ephemeral_home.mkdir()
+            _export_tree(repo_root, commit_oid, export_dir)
+
+            tc_channel, _ = read_toolchain_spec(export_dir)
+            host_tools = build_curated_host_tools(
+                export_dir / "tools/host-tools.json",
+                curated_bin,
+                toolchain_channel=tc_channel,
+                caller_env=caller_env,
+            )
+
+            # Read product semver from Cargo.toml (or fallback for synthetic repos).
+            version = "0.1.0"
+            if (export_dir / "Cargo.toml").is_file():
+                cdata = tomllib.loads((export_dir / "Cargo.toml").read_text(encoding="utf-8"))
+                version = str(cdata.get("workspace", {}).get("package", {}).get("version", "0.1.0"))
+
+            input_digests: dict[str, str] = {"tree_hash": tree_hash, "host_tools_digest": host_tools.digest}
+            for rel in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+                p = export_dir / rel
+                if p.is_file():
+                    input_digests[rel] = sha256_file(p)
+
+            bin_name = "tze_hud.exe" if args.target == "windows-gnu" else "tze_hud"
+            if args.synthetic_artifact or not (export_dir / "Cargo.toml").is_file():
+                bin_bytes = f"tze_hud synthetic artifact v{version} rev={commit_oid}\n".encode("utf-8")
+            else:
+                stores = discover_offline_stores(
+                    repo_root,
+                    caller_env,
+                    require_cargo=True,
+                    require_python_deps=False,
+                    require_lvp=False,
+                )
+                if args.target == "windows-gnu":
+                    if not stores.windows_gnu_installed:
+                        raise HostPrereqError(
+                            "missing rustup target x86_64-pc-windows-gnu for windows-gnu release build"
+                        )
+                    for mtool in (
+                        "x86_64-w64-mingw32-gcc",
+                        "x86_64-w64-mingw32-windres",
+                        "x86_64-w64-mingw32-ar",
+                    ):
+                        if mtool not in host_tools.resolved:
+                            raise HostPrereqError(
+                                f"missing required MinGW cross-tool '{mtool}' for windows-gnu release build"
+                            )
+                cargo_home = prepare_readonly_cargo_home(stores.cargo_home, tmp / "cargo-home")
+                target_dir = tmp / "target"
+                # Remap all source and cargo paths so host paths NEVER leak into release binaries.
+                remap_flags = (
+                    f"--remap-path-prefix={export_dir}=/src "
+                    f"--remap-path-prefix={cargo_home}=/cargo "
+                    f"--remap-path-prefix={stores.cargo_home}=/cargo "
+                    f"--remap-path-prefix={tmp}=/build"
+                )
+                c_prefix_flags = (
+                    f"-ffile-prefix-map={export_dir}=/src "
+                    f"-ffile-prefix-map={cargo_home}=/cargo "
+                    f"-ffile-prefix-map={stores.cargo_home}=/cargo "
+                    f"-ffile-prefix-map={tmp}=/build"
+                )
+                build_env = {
+                    "PATH": str(curated_bin),
+                    "HOME": str(ephemeral_home),
+                    "TMPDIR": str(tmp),
+                    "LC_ALL": "C",
+                    "TZ": "UTC",
+                    "CARGO_HOME": str(cargo_home),
+                    "CARGO_TARGET_DIR": str(target_dir),
+                    "RUSTFLAGS": remap_flags,
+                    "CFLAGS": c_prefix_flags,
+                }
+                cmd = ["cargo", "build", "--locked", "--offline", "--release", "-p", "tze_hud_app", "--bin", "tze_hud"]
+                if args.target == "windows-gnu":
+                    cmd.extend(["--target", "x86_64-pc-windows-gnu"])
+                    built_bin = target_dir / "x86_64-pc-windows-gnu/release/tze_hud.exe"
+                else:
+                    built_bin = target_dir / "release/tze_hud"
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(export_dir),
+                    env=build_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    close_fds=True,
+                )
+                if proc.returncode != 0:
+                    raise GateError(f"offline release build failed:\n{proc.stderr[-2500:]}")
+                bin_bytes = built_bin.read_bytes()
+
+            # Write deliverable binary, example config, deterministic tarball, deployment manifest, evidence pack.
+            bin_dst = staging_out / bin_name
+            bin_dst.write_bytes(bin_bytes)
+            bin_dst.chmod(0o755)
+            bin_sha = sha256_file(bin_dst)
+
+            example_cfg_src = export_dir / "app/tze_hud_app/config/production.toml"
+            if not example_cfg_src.is_file():
+                example_cfg_src = export_dir / "compatibility/v0.1.0/config.toml"
+            example_cfg_bytes = (
+                example_cfg_src.read_bytes()
+                if example_cfg_src.is_file()
+                else b"[runtime]\nmcp_port = 0\n"
+            )
+            cfg_dst = staging_out / "example-config.toml"
+            cfg_dst.write_bytes(example_cfg_bytes)
+            cfg_sha = sha256_file(cfg_dst)
+
+            bundle_name = f"tze_hud-v{version}-{args.target}.tar.gz"
+            bundle_sha = _write_deterministic_targz(
+                staging_out / bundle_name,
+                [
+                    (bin_name, bin_bytes, 0o755),
+                    ("example-config.toml", example_cfg_bytes, 0o644),
+                ],
+            )
+
+            deploy_manifest = {
+                "schema": 1,
+                "product": "tze_hud",
+                "version": f"v{version}",
+                "target": args.target,
+                "source_revision": commit_oid,
+                "artifacts": {
+                    bin_name: {"sha256": bin_sha, "size_bytes": len(bin_bytes)},
+                    bundle_name: {"sha256": bundle_sha},
+                    "example-config.toml": {"sha256": cfg_sha},
+                },
+            }
+            deploy_path = staging_out / "deployment-manifest.json"
+            deploy_path.write_text(json.dumps(deploy_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            deploy_sha = sha256_file(deploy_path)
+
+            evidence_pack = {
+                "schema": 1,
+                "product": "tze_hud",
+                "version": f"v{version}",
+                "source_revision": commit_oid,
+                "capability_manifest": [
+                    "zones.notification",
+                    "widgets.dock",
+                    "portal.transcript",
+                    "owner.safe_mode",
+                    "config.themes",
+                ],
+                "conformance": {
+                    "gate_script": "tools/gate",
+                    "offline_locked": True,
+                    "compatibility_baselines": sorted(
+                        p.name for p in (export_dir / "compatibility").iterdir() if p.is_dir()
+                    )
+                    if (export_dir / "compatibility").is_dir()
+                    else [],
+                },
+                "fault_model": {
+                    "dirty_worktree_rejected": True,
+                    "host_path_remapped": True,
+                    "incomplete_build_discarded": True,
+                },
+                "restore_vs_rebuild": {
+                    "primary_restore": "Verified via tools/stage reset (immutable snapshot SHA-256 + new lineage_id)",
+                    "projection_rebuild": "Verified via in-memory SceneGraph + PortalHub rebuild from deterministic inputs",
+                },
+                "performance_baselines": {
+                    "token_footprint": "scripts/ci/token_footprint_baseline.json",
+                    "depth_lane_timing": "TZE_HUD_PERF_ASSERT=1",
+                },
+                "known_limits": [
+                    "Native Windows scanout and visual acceptance remain owner-verified outside the headless Linux gate.",
+                    "Destructive actions and production deployments require explicit human authorization.",
+                ],
+            }
+            ev_path = staging_out / "evidence-pack.json"
+            ev_path.write_text(json.dumps(evidence_pack, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            ev_sha = sha256_file(ev_path)
+
+            # Write release.json receipt STRICTLY LAST!
+            receipt = {
+                "schema": 1,
+                "product": "tze_hud",
+                "version": f"v{version}",
+                "target": args.target,
+                "source_revision": commit_oid,
+                "tree_hash": tree_hash,
+                "inputs": input_digests,
+                "outputs": {
+                    bin_name: bin_sha,
+                    bundle_name: bundle_sha,
+                    "example-config.toml": cfg_sha,
+                    "deployment-manifest.json": deploy_sha,
+                    "evidence-pack.json": ev_sha,
+                },
+            }
+            (staging_out / "release.json").write_text(
+                json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        os.replace(staging_out, out_dir)
+        print(f"release-build: OK version=v{version} rev={commit_oid[:12]} out={out_dir}")
+        return 0
+    except HostPrereqError as exc:
+        shutil.rmtree(staging_out, ignore_errors=True)
+        print(f"release-build: HOST_PREREQ_ERROR: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        shutil.rmtree(staging_out, ignore_errors=True)
+        print(f"release-build: FAIL: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

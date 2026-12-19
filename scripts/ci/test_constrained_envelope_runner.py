@@ -9,16 +9,9 @@ REPO_ROOT = Path(__file__).parents[2]
 RUNNER = (REPO_ROOT / "scripts/ci/run_constrained_envelope.sh").read_text(
     encoding="utf-8"
 )
-WORKFLOW = (REPO_ROOT / ".github/workflows/perf-budget.yml").read_text(encoding="utf-8")
 
 
 class ConstrainedEnvelopeRunnerTests(unittest.TestCase):
-    def test_ci_uses_ubuntu_mesa_and_the_canonical_runner(self) -> None:
-        job = WORKFLOW.split("  constrained-envelope-budget:", 1)[1]
-        self.assertIn("runs-on: ubuntu-latest", job)
-        self.assertIn("mesa-vulkan-drivers", job)
-        self.assertIn("scripts/ci/run_constrained_envelope.sh", job)
-
     def test_runner_forces_llvmpipe_proxy_with_exact_taskset_pair(self) -> None:
         self.assertIn("cargo build --release -p benchmark --features headless", RUNNER)
         self.assertIn("HEADLESS_FORCE_SOFTWARE=1 taskset --cpu-list", RUNNER)

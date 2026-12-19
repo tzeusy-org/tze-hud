@@ -1,0 +1,4 @@
+# Immutable v0.1.0 synthetic paired agents fixture (canonical AgentsFile schema, synthetic SHA-256 PSK digest).
+[agents.synthetic-agent-v01]
+psk_sha256 = "c9fe2517ba750385018d1e818e9d1a6dcf06a01151b1c46f7b7d39e149ca121e"
+allow = ["zone:notification-area", "zone:status-bar"]

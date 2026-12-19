@@ -5,16 +5,24 @@ This project uses **bd** (beads) for issue tracking. Run `bd onboard` to get sta
 ## Current project documentation
 
 Read `docs/vision.md`, `docs/scope.md` (status and open owner checks),
-`docs/architecture.md`, `docs/api.md` and `docs/invariants.md`. The retired
-`about/`, OpenSpec and doctrine trees stay retired; update current docs with
-behavior changes. This file holds recipes and gotchas only.
+`docs/architecture.md`, `docs/api.md`, `docs/invariants.md`, and
+`docs/engineering/` (`principles.md`, `landing-policy.md`, `testing-rules.md`,
+`tooling-spec.md`). The retired `about/`, OpenSpec and old pre-reset trees stay
+retired; update current docs with behavior changes. This file holds recipes and
+gotchas only.
 
-## Local Dev Harness
+## Local Dev Harness & Direct Landing
+
+`just land` (`tools/land`) is the sole development path to `main`, backed by
+the local hermetic gate `just gate` (`tools/gate`) and test runner
+`tools/run-tests`. Never push directly to `main`, force-push `main`, or create
+merge commits on `main`. Hosted GitHub Actions workflows are retired.
 
 Run `just --list` for the current recipes and `just --show <recipe>` for exact flags.
 Start with `just bootstrap --check`. Use `just check` for quick compilation,
-`just pre-push` before Rust pushes and `just ci` for the local sweep. Check
-for skipped tools. Run `just gesture` separately for UI changes.
+`just test <filter>` for targeted tests, `just gate` to judge a committed tree
+hermetically offline, and `just land` to integrate, squash, gate, and
+fast-forward push to `main`. Run `just gesture` separately for UI changes.
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.88, matching CI and the
 `glyphon 0.8.x` / `wgpu 24.x` co-pin). Workspace lint policy is declared in
