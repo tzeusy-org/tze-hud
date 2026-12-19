@@ -15,6 +15,12 @@
      background.svg (centre 64,56, r=34; circumference 213.63). The rotation
      routes this layer through resvg, which draws the dash. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {{token.gauge.width}} {{token.gauge.height}}" width="{{token.gauge.width}}" height="{{token.gauge.height}}">
+  <defs>
+    <clipPath id="gauge-text-clip">
+      <rect x="8" y="92" width="112" height="39"/>
+    </clipPath>
+  </defs>
+  <g id="arc-nonzero" opacity="{{token.state.hidden.opacity}}">
   <g id="info-arc-group" opacity="{{token.state.visible.opacity}}">
   <circle id="arc" cx="{{token.gauge.ring.cx}}" cy="{{token.gauge.ring.cy}}" r="{{token.gauge.ring.radius}}" fill="none" stroke="{{token.color.primary}}" stroke-width="{{token.gauge.ring.stroke}}" stroke-linecap="round" stroke-dasharray="{{token.gauge.ring.circumference}} {{token.gauge.ring.circumference}}" stroke-dashoffset="{{token.gauge.ring.circumference}}" transform="rotate(-90 {{token.gauge.ring.cx}} {{token.gauge.ring.cy}})"/>
   </g>
@@ -22,6 +28,7 @@
   <!-- Severity selects one arc, including its antialiased edges. -->
   <g id="severity-arc-group" opacity="{{token.state.hidden.opacity}}">
   <circle id="severity-arc" cx="{{token.gauge.ring.cx}}" cy="{{token.gauge.ring.cy}}" r="{{token.gauge.ring.radius}}" fill="none" stroke="{{token.color.primary}}" stroke-width="{{token.gauge.ring.stroke}}" stroke-linecap="round" stroke-dasharray="{{token.gauge.ring.circumference}} {{token.gauge.ring.circumference}}" stroke-dashoffset="{{token.gauge.ring.circumference}}" transform="rotate(-90 {{token.gauge.ring.cx}} {{token.gauge.ring.cy}})"/>
+  </g>
   </g>
 
   <text
@@ -34,7 +41,7 @@
     font-weight="{{token.type.readout.weight}}"
     fill="{{token.color.on_surface}}"><tspan id="percent-value">0</tspan>%</text>
 
-  <g id="label-group" opacity="{{token.state.visible.opacity}}">
+  <g id="label-group" opacity="{{token.state.visible.opacity}}" clip-path="url(#gauge-text-clip)">
   <text
     id="label-text"
     data-role="text"
@@ -47,7 +54,7 @@
     fill="{{token.color.on_surface.variant}}"></text>
   </g>
 
-  <!-- Hover: a state layer over the card; the readout replaces the label. -->
+  <!-- Hover: a state layer over the card; label stays readable above the readout. -->
   <g id="tooltip-group" opacity="{{token.state.hidden.opacity}}">
     <rect
       id="hover-layer"
@@ -56,15 +63,29 @@
       rx="{{token.shape.l}}" ry="{{token.shape.l}}"
       fill="{{token.color.on_surface}}"
       fill-opacity="{{token.state.hover.opacity}}"/>
-    <text
-      id="tooltip-readout"
-      data-role="text"
-      x="{{token.gauge.ring.cx}}" y="{{token.gauge.caption.y}}"
-      text-anchor="middle"
-      dominant-baseline="central"
-      font-family="{{token.type.label.m.family}}, sans-serif"
-      font-size="{{token.type.label.m.size}}"
-      font-weight="{{token.type.label.m.weight}}"
-      fill="{{token.color.on_surface}}"></text>
+    <g clip-path="url(#gauge-text-clip)">
+      <text
+        id="tooltip-label"
+        data-role="text"
+        x="{{token.gauge.ring.cx}}" y="103"
+        text-anchor="middle"
+        dominant-baseline="central"
+        font-family="{{token.type.label.s.family}}, sans-serif"
+        font-size="{{token.type.label.s.size}}"
+        font-weight="{{token.type.label.s.weight}}"
+        fill="{{token.color.on_surface.variant}}"></text>
+    </g>
+    <g clip-path="url(#gauge-text-clip)">
+      <text
+        id="tooltip-readout"
+        data-role="text"
+        x="{{token.gauge.ring.cx}}" y="120"
+        text-anchor="middle"
+        dominant-baseline="central"
+        font-family="{{token.type.readout.family}}, monospace"
+        font-size="{{token.type.label.s.size}}"
+        font-weight="{{token.type.readout.weight}}"
+        fill="{{token.color.on_surface}}"></text>
+    </g>
   </g>
 </svg>

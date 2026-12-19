@@ -1479,7 +1479,7 @@ fn assert_shipped_severity_pixels(gpu: &mut Gpu) {
             scene.widget_registry.register_instance(instance);
             if level == "progress" {
                 let at = |pixels: &[u8], roi| widget_region(pixels, 512, (0, 0), roi);
-                let track = token_rgb("color.outline.variant");
+                let track = token_rgb("color.surface.container.low");
                 let mut last_readout = Vec::new();
                 for (progress, fill_to) in [(0.0, 15), (0.5, 160), (1.0, 305)] {
                     let pixels = paint(
@@ -1491,7 +1491,7 @@ fn assert_shipped_severity_pixels(gpu: &mut Gpu) {
                         assert_color(
                             pixel_at(&pixels, 512, x, 37),
                             expected,
-                            2,
+                            4,
                             format_args!("progress={progress}, x={x}"),
                         );
                     }
@@ -1781,12 +1781,12 @@ fn assert_countdown_kpi_and_stepper_contracts(gpu: &mut Gpu) {
     let publish = |scene: &mut SceneGraph, name, params: &[(&'static str, Value)]| {
         publish_params(scene, name, "agent", 200, params.iter().cloned());
     };
-    let dot_color = |pixels: &[u8], dot: u32, token| {
+    let dot_at = |pixels: &[u8], dot: u32, dy: i32, token| {
         assert_color(
-            pixel_at(pixels, 360, 20 + dot * 29, 54),
+            pixel_at(pixels, 360, 20 + dot * 29, (54 + dy) as u32),
             token_rgb(token),
-            4,
-            format_args!("{token} at step {dot}"),
+            8,
+            format_args!("{token} at step {dot} dy={dy}"),
         );
     };
     publish(
@@ -1799,6 +1799,7 @@ fn assert_countdown_kpi_and_stepper_contracts(gpu: &mut Gpu) {
         ],
     );
     let blocked = gpu.render_pixels(&mut scene);
+    let mut step_readouts = Vec::new();
     for (step, active) in [(2.0, 1), (7.0, 4)] {
         publish(&mut scene, "stepper", &[("step", Value::F32(step))]);
         gpu.draw(&mut scene);
@@ -1810,23 +1811,49 @@ fn assert_countdown_kpi_and_stepper_contracts(gpu: &mut Gpu) {
                 "republishing the same whole step changes no pixel"
             );
         }
+        step_readouts.push(widget_region(&pixels, 360, (0, 0), (295, 10, 52, 22)));
         for dot in 0..5 {
-            dot_color(
-                &pixels,
-                dot,
-                match dot.cmp(&active) {
-                    std::cmp::Ordering::Less => "color.primary",
-                    std::cmp::Ordering::Equal => "color.caution",
-                    std::cmp::Ordering::Greater => "color.outline.variant",
-                },
-            );
+            match dot.cmp(&active) {
+                std::cmp::Ordering::Less => dot_at(&pixels, dot, -4, "color.primary"),
+                std::cmp::Ordering::Equal => dot_at(&pixels, dot, 0, "color.caution"),
+                std::cmp::Ordering::Greater => {
+                    // Empty step is a hollow high-contrast ring (on_surface.variant rim).
+                    let rim = widget_region(&pixels, 360, (0, 0), (14 + dot * 29, 47, 12, 3));
+                    let v = token_rgb("color.on_surface.variant");
+                    assert!(
+                        rim.iter().any(|p| p[0] + 20 >= v[0] && p[2] + 20 >= v[2]),
+                        "remaining step {dot} must draw high-contrast hollow ring"
+                    );
+                }
+            }
         }
     }
-    for (state, token) in [("active", "color.primary"), ("done", "color.success")] {
+    assert_ne!(
+        step_readouts[0], step_readouts[1],
+        "stepper must render numeric step/total readout"
+    );
+    let mut state_patches = Vec::new();
+    for (state, dy, token) in [
+        ("active", 0, "color.primary"),
+        ("blocked", 0, "color.caution"),
+        ("done", -4, "color.success"),
+    ] {
         publish(&mut scene, "stepper", &[("state", enumeration(state))]);
         let pixels = gpu.render_pixels(&mut scene);
-        dot_color(&pixels, 4, token);
+        dot_at(&pixels, 4, dy, token);
+        if state == "blocked" {
+            assert_color(
+                pixel_at(&pixels, 360, 20 + 4 * 29 - 5, 49),
+                token_rgb("color.surface.container.high"),
+                12,
+                format_args!("blocked triangle corner"),
+            );
+        }
+        state_patches.push(widget_region(&pixels, 360, (0, 0), (126, 44, 20, 20)));
     }
+    assert_ne!(state_patches[0], state_patches[1]);
+    assert_ne!(state_patches[1], state_patches[2]);
+    assert_ne!(state_patches[0], state_patches[2]);
     scene
         .clear_widget_for_publisher("stepper", "agent")
         .unwrap();
@@ -2154,34 +2181,27 @@ async fn dock_session_caption_follows_only_its_accepted_display() {
         .collect();
     assert!(diff.len() >= 20);
     let mut green_cores = 0;
-    let mut fringe = None;
+    let mut backdrop_pixels = 0;
     for (index, (pixel, blank)) in diff {
         let (x, y) = (index % 480, index / 480);
         assert!(
             (24..108).contains(&x) && (30..70).contains(&y),
             "caption outside its reserved box at ({x}, {y}): {pixel:?} over {blank:?}"
         );
-        // A low-coverage green glyph can still look blue over the clear color.
-        assert!(
-            pixel[1].saturating_add(1) >= blank[1]
-                && pixel[0] <= blank[0].saturating_add(1)
-                && pixel[2] <= blank[2].saturating_add(1),
-            "secondary foreground moved away from green at ({x}, {y}): {pixel:?} over {blank:?}"
-        );
-        if pixel[1] >= blank[1].saturating_add(48) && pixel[1] > pixel[0].max(pixel[2]) {
+        if pixel[1] >= 120 && pixel[1] > pixel[0].max(pixel[2]) {
             green_cores += 1;
-        }
-        if pixel[1] <= pixel[0].max(pixel[2]) {
-            fringe.get_or_insert((x, y, pixel, blank));
+        } else if pixel[0] < blank[0] && pixel[1] < blank[1] {
+            backdrop_pixels += 1;
         }
     }
     assert!(
-        green_cores >= 8,
-        "secondary foreground has only {green_cores} strong green pixels; fringe {fringe:?}"
+        backdrop_pixels >= 100,
+        "dock caption must draw a themed pill backdrop ({backdrop_pixels} px)"
     );
-    if let Some((x, y, pixel, blank)) = fringe {
-        eprintln!("caption fringe at ({x}, {y}): {pixel:?} over {blank:?}");
-    }
+    assert!(
+        green_cores >= 8,
+        "secondary foreground has only {green_cores} strong green pixels"
+    );
     assert_ne!(
         gpu.compositor
             .display_frame_signature(&blank, &selected_target, Some(&selected.name)),
@@ -2959,6 +2979,41 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
     let fit_cards = &fit.dock_hover().unwrap().cards;
     assert_eq!(fit_cards.len(), 1);
     assert_ne!(fit_cards[0].instance, card.instance);
+
+    // Dock reply editor selection highlight must paint selection_bg pixels onto GPU output.
+    scene.set_dock_roster_enabled(true);
+    let reply_ns = tze_hud_scene::scope::scoped_namespace("claude", "reply-sel");
+    let lbl = tze_hud_scene::scope::SessionLabel {
+        caption: "reply-sel".into(),
+        window_token: None,
+    };
+    scene.register_scope(&reply_ns, None, Some(lbl), None);
+    scene.set_scope_presence(
+        &reply_ns,
+        tze_hud_scene::dock::DockReportedState::Working,
+        1_000,
+    );
+    scene.set_reply_turn(&reply_ns, Some((1, false)));
+    let turn_id = scene.dock_reply_target(&reply_ns).unwrap();
+    let mut cap_reply = |anchor| {
+        scene.overlay.dock_reply = Some(tze_hud_scene::graph::overlay::NotificationReplyView {
+            publication_id: turn_id,
+            text: "ship it".into(),
+            cursor_byte: 7,
+            selection_anchor: anchor,
+            action_index: 0,
+            at_capacity: false,
+        });
+        let f = build(&mut gpu.compositor, &mut scene);
+        capture(&mut gpu.compositor, &f, "SELECTED")
+    };
+    let (no_sel, with_sel) = (cap_reply(7), cap_reply(0));
+    let sel_diff = with_sel
+        .chunks_exact(4)
+        .zip(no_sel.chunks_exact(4))
+        .filter(|(a, b)| a != b && a[2] > b[2])
+        .count();
+    assert!(sel_diff > 40, "selection highlight pixels: {sel_diff}");
 }
 
 /// R10.6 S5/S6, R10.7 S4/S5/S7, R10.8 S2/S3: two sections (widget + compact 28 dp
@@ -3107,8 +3162,8 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
             ),
         )
     };
-    let dot_rect = |r: Rect| Rect::new(r.x, r.y + (r.height - 10.0) * 0.5, 10.0, 10.0);
-    let text_rect = |r: Rect| Rect::new(r.x + 14.0, r.y, r.width - 14.0, r.height);
+    let dot_rect = |r: Rect| Rect::new(r.x + 4.0, r.y + (r.height - 10.0) * 0.5, 10.0, 10.0);
+    let text_rect = |r: Rect| Rect::new(r.x + 18.0, r.y, r.width - 22.0, r.height);
     let max_rgb = |pixels: &[[u8; 4]]| -> [u8; 3] {
         pixels.iter().fold([0u8; 3], |acc, px| {
             [acc[0].max(px[0]), acc[1].max(px[1]), acc[2].max(px[2])]
@@ -3117,6 +3172,14 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
 
     let bg = pixel_at(&base_pixels, 640, 0, 0);
     let is_blank = |px: &[u8; 4]| *px == bg;
+    let pill_bg = pixel_at(
+        &base_pixels,
+        640,
+        (rect_a.x + 9.0) as u32,
+        (rect_a.y + rect_a.height * 0.5) as u32,
+    );
+    assert_ne!(pill_bg, bg, "roster row must paint a themed pill backdrop");
+    let is_pill_bg = |px: &[u8; 4]| (0..4).all(|c| px[c].abs_diff(pill_bg[c]) <= 2);
 
     // Unscoped row's caption box (96 dp wide at widget row 0) must stay blank.
     let unscoped_caption = scene.dock_caption_rect(0).unwrap();
@@ -3124,8 +3187,8 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         patch(&base_pixels, unscoped_caption).iter().all(is_blank),
         "unscoped widget row must draw no caption or mark"
     );
-    // A's mark slot is initially blank; A and B's captions draw in secondary color.
-    assert!(patch(&base_pixels, dot_rect(rect_a)).iter().all(is_blank));
+    // A's mark slot shows only the pill backdrop; A and B's captions draw in secondary color.
+    assert!(patch(&base_pixels, dot_rect(rect_a)).iter().all(is_pill_bg));
     let b_text_before = patch(&base_pixels, text_rect(rect_b));
     let a_secondary_max = max_rgb(&patch(&base_pixels, text_rect(rect_a)));
     assert!(
@@ -3182,7 +3245,7 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
     );
     // Center of A's waiting dot matches color.caution (#FFAA00).
     let dot_center = (
-        (rect_a.x + 5.0) as usize,
+        (rect_a.x + 9.0) as usize,
         (rect_a.y + rect_a.height * 0.5) as usize,
     );
     let px = &marked_pixels[(dot_center.1 * 640 + dot_center.0) * 4..][..4];
@@ -3228,10 +3291,16 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         "hovering A must paint trailing × at close_rect"
     );
     let swatch_px = &hovered_hue
-        [((rect_a.y + rect_a.height * 0.5) as usize * 640 + (rect_a.x + 1.0) as usize) * 4..][..4];
+        [((rect_a.y + rect_a.height * 0.5) as usize * 640 + (rect_a.x + 5.0) as usize) * 4..][..4];
     assert!(
         swatch_px[2] > 220 && swatch_px[0] < 40,
         "session_hue swatch must paint color.session.1 (#0088FF), got {swatch_px:?}"
+    );
+    // Hovering preserves the session label pixels (never overwritten by Reply/No hook).
+    let a_hovered_text = max_rgb(&patch(&hovered_hue, text_rect(rect_a)));
+    assert!(
+        a_hovered_text[0] > 200,
+        "hovering a roster row must keep the session label visible: {a_hovered_text:?}"
     );
     assert!(scene.set_dock_hovered_row(None));
     assert!(scene.set_dock_session_hue(false));
@@ -3256,27 +3325,28 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         .caption_rect
         .unwrap();
     let (_, hook_pixels) = render(&mut gpu, &mut scene);
-    let mark_box = |r: Rect| Rect::new(r.x, r.y + (r.height - 10.0) * 0.5, 10.0, 10.0);
+    let mark_box = |r: Rect| Rect::new(r.x + 4.0, r.y + (r.height - 10.0) * 0.5, 10.0, 10.0);
     let pixel_at = |buf: &[u8], x: f32, y: f32| -> [u8; 4] {
         let idx = (y as usize * 640 + x as usize) * 4;
         [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
     };
     let is_caution = |p: &[u8; 4]| p[0] > 180 && p[1] > 100 && p[2] < 60;
-    let is_secondary = |p: &[u8; 4]| !is_blank(p) && !is_caution(p) && p[2] >= p[0];
-    // Blocked: hollow caution ring (blank background at center, caution perimeter).
-    let blocked_center = pixel_at(&hook_pixels, rect_a.x + 5.0, rect_a.y + rect_a.height * 0.5);
+    let is_secondary =
+        |p: &[u8; 4]| !is_pill_bg(p) && !is_blank(p) && !is_caution(p) && p[2] >= p[0];
+    // Blocked: hollow caution ring (pill backdrop at center, caution perimeter).
+    let blocked_center = pixel_at(&hook_pixels, rect_a.x + 9.0, rect_a.y + rect_a.height * 0.5);
     assert!(
-        is_blank(&blocked_center),
+        is_pill_bg(&blocked_center),
         "blocked ring must be hollow at center, got {blocked_center:?}"
     );
     assert!(
         patch(&hook_pixels, mark_box(rect_a)).iter().any(is_caution),
         "blocked ring must draw caution perimeter pixels"
     );
-    // Working: hollow secondary ring (blank background at center, secondary perimeter, zero caution).
-    let working_center = pixel_at(&hook_pixels, rect_b.x + 5.0, rect_b.y + rect_b.height * 0.5);
+    // Working: hollow secondary ring (pill backdrop at center, secondary perimeter, zero caution).
+    let working_center = pixel_at(&hook_pixels, rect_b.x + 9.0, rect_b.y + rect_b.height * 0.5);
     assert!(
-        is_blank(&working_center),
+        is_pill_bg(&working_center),
         "working ring must be hollow at center, got {working_center:?}"
     );
     let working_patch = patch(&hook_pixels, mark_box(rect_b));
@@ -3315,7 +3385,8 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
     scene.release_scope(&c);
     assert!(scene.set_scope_presence(&a, tze_hud_scene::dock::DockReportedState::Working, 2_000,));
 
-    // R10.10 S1: collapsed mode draws summary line "2 sessions · 1 unread" when no folded row waits.
+    // Working session without hook never prints 'No hook' and hover preserves label.
+    assert_eq!(scene.dock_reply_target(&a), Err("Reply unavailable"));
     assert!(scene.set_dock_roster_mode(tze_hud_scene::dock::DockRosterMode::Collapsed));
     let collapsed = scene.dock_roster_view().unwrap();
     assert!(!collapsed.expanded);
@@ -3326,8 +3397,22 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         patch(&collapsed_pixels, collapsed_summary.rect)
             .iter()
             .any(|p| !is_blank(p)),
-        "collapsed summary must paint pixels"
+        "collapsed summary must paint pill and chevron"
     );
+    scene.overlay.chrome_states.insert(
+        "dock-roster-expand".into(),
+        tze_hud_scene::ChromeLocalState {
+            hovered: true,
+            ..Default::default()
+        },
+    );
+    let (_, collapsed_hovered) = render(&mut gpu, &mut scene);
+    assert_ne!(
+        patch(&collapsed_pixels, collapsed_summary.rect),
+        patch(&collapsed_hovered, collapsed_summary.rect),
+        "hovering collapsed summary must change visual state"
+    );
+    scene.overlay.chrome_states.remove("dock-roster-expand");
     assert!(scene.set_dock_roster_mode(tze_hud_scene::dock::DockRosterMode::Expanded));
 
     // R10.8 S3: add enough sessions to overflow the 360 px display -> overflow summary draws.

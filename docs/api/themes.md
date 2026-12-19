@@ -46,29 +46,31 @@ Widget bundles resolve placeholders at load in their SVG layers and in
 defaults (`default = "{{token.color.primary}}"`; a literal `#RRGGBB[AA]` also
 works), numeric binding outputs, hover delay and normalized trigger rectangles. The built-in gauge, progress-bar and
 status-indicator draw tonal cards from the semantic roles
-(`color.surface.container[.low]`, `color.outline.variant`, `color.primary`,
+(`color.surface.container[.low|.high]`, `color.outline.variant`, `color.primary`,
 status roles) and the `type.*` scale. The gauge is a 128x132 card
 (`color.surface.container`, `shape.l`) holding an 80x80 ring: a
-severity-colored arc on a `color.outline.variant` track, clockwise from
+severity-colored arc (hidden at `level = 0`) on a `color.on_surface.variant` track, clockwise from
 12 o'clock, with `level` as a whole percent centred in `type.readout` at
-`type.gauge.readout.size`, and `label` below in `type.label.m`; hover
-shows `readout` in the label's place. All three bundles' SVG viewBox
+`type.gauge.readout.size`, and clipped `label` below in `type.label.m`; hover
+keeps `label` above the clipped `readout`. All three bundles' SVG viewBox
 units are logical px; instance geometry sets the scale, and `production.toml`
 sizes them at 1.5x the viewBox on a 3840x2160 panel.
 
-Progress uses a 320×50 card with a `type.label.m` label and always-visible
-monospaced percentage above a 4dp track. The label is clipped to
-`progress.label.width` so a maximum-length label preserves the percent and
-right inset. Status uses a 40dp pill in its 320×124
-tooltip canvas: owner-selected marker, status name and clipped inline reason.
+Progress uses a 320×50 `color.surface.container.high` card with a `type.body.m`
+label, non-color warning/error marks, and always-visible monospaced `type.readout`
+percentage above a 4dp `color.on_surface.variant`-bordered track. Overflowing
+labels ellipsize inside `progress.label.width` and reveal in a wrapped hover
+banner. Status uses a 40dp `color.surface.container.low` pill in its 320×124
+tooltip canvas: owner-selected marker, clipped status name, conditional
+separator (hidden when `reason` is empty), and ellipsized inline reason.
 `status.pill.radius` is half the pill's inner height (19.5dp by default), applied
 to both SVG radii. An owner changing pill/canvas dimensions must also keep
 `status.hover.height_pct` equal to pill height divided by canvas height so the
 hover target follows the visible pill.
 Online uses `color.success`, away/busy use `color.caution`, and offline uses
-`color.on_surface.variant`. Hover retains the owner label/reason tooltip.
-Both cards use `color.surface.container.low`; all geometry, paint, type and
-hover dwell come from tokens. Model parameters and their limits are unchanged.
+`color.on_surface.variant`. Hover retains the clipped owner label and wrapped
+reason tooltip; all geometry, paint, type and hover dwell come from tokens.
+Model parameters and their limits are unchanged.
 
 **A theme is a named set of token values, with no layout logic.** The
 built-in themes are `assets/themes/<name>.toml`, compiled into the exe:

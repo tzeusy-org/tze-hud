@@ -13,7 +13,7 @@
     width="{{token.progress.edge.width}}"
     height="{{token.progress.edge.height}}"
     rx="{{token.shape.m}}"
-    fill="{{token.color.surface.container.low}}"
+    fill="{{token.color.surface.container.high}}"
     fill-opacity="{{token.opacity.surface}}"
     stroke="{{token.color.outline.variant}}"
     stroke-width="{{token.stroke.border.width}}"/>
@@ -24,5 +24,7 @@
     width="{{token.progress.track.width}}"
     height="{{token.progress.track.height}}"
     rx="{{token.progress.track.radius}}"
-    fill="{{token.color.outline.variant}}"/>
+    fill="{{token.color.surface.container.low}}"
+    stroke="{{token.color.on_surface.variant}}"
+    stroke-width="{{token.stroke.border.width}}"/>
 </svg>

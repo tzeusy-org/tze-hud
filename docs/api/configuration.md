@@ -204,11 +204,12 @@ declares a widget instance in config.
   (invariant 10).
 - **Layout.** Runtime-owned. Rows keep the order in which each session's
   first live instance appeared, so a new session's row appends at the bottom.
-  A row is `dock.row.height` tall: a `dock.caption.width` caption with the
-  session label (including any ` (2)` suffix) at 1.5× the size and line height
-  of `type.label.m` in
-  `color.on_surface.variant`, ellipsized and vertically centred (blank for an
-  unscoped or unlabeled session), then its instances in arrival order, each
+  A row is `dock.row.height` tall: a `dock.caption.width` caption pill
+  (`color.surface.container.low` at `opacity.surface` with `color.outline.variant`
+  hairline) holding the session label (including any ` (2)` suffix) at 1.5× the
+  size and line height of `type.label.m` in `color.on_surface.variant`,
+  ellipsized and vertically centred (blank for an unscoped or unlabeled
+  session), then its instances in arrival order, each
   scaled to the row height with its aspect kept. Items and rows are `space.s`
   apart. A row leaves with its last instance. When a row or instance leaves,
   what follows moves up or left once over `motion.exit.ms` with
@@ -261,8 +262,8 @@ declares a widget instance in config.
   (including after an adapter crash) returns it to its arrival slot in the
   roster section.
   - **Collapse.** In `"collapsed"` mode, caption-only rows fold into one
-    summary line (`"<N> sessions"` plus `" · <M> unread"` when any folded row
-    has unread portal output); widget rows never fold. The roster section
+    hoverable pill summary (`"▸ <N> sessions"` plus `" · <M> unread"` when any
+    folded row has unread portal output); widget rows never fold. The roster section
     expands in the same frame whenever a folded caption-only row turns amber
     (`waiting` or reported `blocked`; a widget row turning amber never expands
     it) or when the owner presses the summary line, and collapses 3 s after the
@@ -294,8 +295,12 @@ declares a widget instance in config.
       active marks and unread count in words (e.g.
       `waiting · blocked: permission 4 min · 3 unread`), and `last call <age>`
       computed at hover.
-  - **Row close (`×`).** Hovering any scoped row reveals a 30 dp scaled `×` at
-    its trailing end (not on unscoped rows). Pressing and releasing on `×`
+  - **Row controls (`Reply`/`Send` and `×`).** Hovering any scoped row keeps its
+    session label visible and reveals a trailing `Reply`/`Send` chip (when a
+    live reply turn is available) beside a 30 dp scaled `×` (not on unscoped
+    rows). The dock reply editor submits on Enter, renders a real caret and
+    selection highlight, and clears selection then closes on Esc while
+    preserving the draft for the live turn. Pressing and releasing on `×`
     (release-on-origin, works even when the adapter is hung or safe mode is
     active) ends that session's scope and any linked sibling through `.4`'s
     scope-release function with no agent round trip: cards, dock instances,

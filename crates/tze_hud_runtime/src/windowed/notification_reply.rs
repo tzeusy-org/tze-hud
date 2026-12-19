@@ -92,17 +92,17 @@ impl NotificationReplyState {
         }
         self.abandon_ime_preedit();
         self.keyboard_visit = self.keyboard_visit.wrapping_add(1);
-        if matches!(region.kind, ZoneInteractionKind::DockReply { .. }) {
-            self.drafts.insert(
-                region.publication_id,
-                ReplyDraft {
-                    draft: ComposerDraft::new(tze_hud_scene::dock::INSTRUCTION_BYTES),
-                    ..Default::default()
-                },
-            );
-        } else {
-            self.drafts.entry(region.publication_id).or_default();
-        }
+        self.drafts.entry(region.publication_id).or_insert_with(|| {
+            let cap = if matches!(region.kind, ZoneInteractionKind::DockReply { .. }) {
+                tze_hud_scene::dock::INSTRUCTION_BYTES
+            } else {
+                NOTIFICATION_REPLY_MAX_BYTES
+            };
+            ReplyDraft {
+                draft: ComposerDraft::new(cap),
+                ..Default::default()
+            }
+        });
         self.active = Some(region);
         self.blur_pending = false;
         self.composing = false;
@@ -220,6 +220,7 @@ impl NotificationReplyState {
                 .dock_reply
                 .as_ref()
                 .is_some_and(|draft| draft.publication_id == *id)
+                || scene.dock_reply_turn_live(*id)
                 || !scene.overlay.notification_choices.contains_key(id)
                     && scene
                         .zone_registry
@@ -619,27 +620,29 @@ impl super::WinitApp {
             let mut exit = false;
             if !suspended {
                 let dock = matches!(target.kind, ZoneInteractionKind::DockReply { .. });
-                let key = if dock && raw.key_code == "Escape" && !raw.repeat {
-                    ReplyKey::Collapse
-                } else {
-                    editor.key(raw, snap.as_ref())
-                };
-                match key {
+                match editor.key(raw, snap.as_ref()) {
                     ReplyKey::Edit => {
                         editor.show(target, &mut scene);
-                        sync_scroll_after_edit(editor, snap.as_ref(), &mut scene);
+                        if !dock {
+                            sync_scroll_after_edit(editor, snap.as_ref(), &mut scene);
+                        }
                     }
                     ReplyKey::Collapse => {
                         if dock {
                             scene.overlay.dock_reply = None;
                             scene.version += 1;
-                            let id = target.publication_id;
-                            reply.drafts.remove(&id);
                         }
                         scene.set_notification_reply_view(None);
                         exit = true;
                     }
-                    ReplyKey::Submit if dock => {} // Only a deliberate Send press commits.
+                    ReplyKey::Submit if dock => {
+                        let id = target.publication_id;
+                        wake = scene.send_dock_reply(&target.publisher_namespace, id);
+                        if wake.is_some() {
+                            reply.drafts.remove(&id);
+                            exit = true;
+                        }
+                    }
                     ReplyKey::Submit => {
                         let region = scene
                             .overlay

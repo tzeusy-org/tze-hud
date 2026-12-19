@@ -33,6 +33,7 @@ pub mod geometry;
 pub mod loader;
 pub mod manifest;
 pub mod runtime_registration;
+pub mod svg_bind;
 pub mod svg_ids;
 
 pub use error::BundleError;

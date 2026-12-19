@@ -70,6 +70,7 @@ pub struct DockCaptionHover {
     pub waiting: bool,
     pub reported: Option<tze_hud_scene::dock::DockScopePresence>,
     pub unread: usize,
+    pub reply_status: Option<&'static str>,
     pub last_call_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub delay: Duration,
 }
@@ -83,6 +84,7 @@ impl DockCaptionHover {
             && self.waiting == other.waiting
             && self.reported == other.reported
             && self.unread == other.unread
+            && self.reply_status == other.reply_status
     }
 }
 
@@ -232,6 +234,7 @@ pub type DockTooltipHandle = Arc<arc_swap::ArcSwapOption<DockTooltipRequest>>;
 
 pub(super) struct DockTooltipPaint {
     pub(super) backdrop: RoundedRectDrawCmd,
+    pub(super) overlays: Vec<RoundedRectDrawCmd>,
     pub(super) text: TextItem,
     pub(super) request: Arc<DockTooltipRequest>,
 }
@@ -428,6 +431,11 @@ impl WidgetDraws {
                     continue;
                 };
                 let label = row.session.unwrap_or(row.agent);
+                let reply_status = match scene.dock_reply_target(&row.namespace) {
+                    Err("Queued") => Some("instruction queued"),
+                    Err("Reply unavailable") => Some("reply unavailable"),
+                    _ => None,
+                };
                 captions.push(Arc::new(DockCaptionHover {
                     namespace: Arc::from(row.namespace),
                     label: Arc::from(label),
@@ -436,6 +444,7 @@ impl WidgetDraws {
                     waiting: row.waiting,
                     reported: row.reported,
                     unread: row.unread,
+                    reply_status,
                     last_call_ms: row.last_call_ms,
                     delay: Duration::from_millis(180),
                 }));
@@ -514,30 +523,32 @@ impl super::Compositor {
                 .captions
                 .iter()
                 .find(|row| scene.dock_reply_target(&row.namespace) == Ok(view.publication_id))?;
-            let mut text = view.text.clone();
-            if view.selection_anchor != view.cursor_byte {
-                text.insert(view.selection_anchor.max(view.cursor_byte), '│');
-            }
-            text.insert(view.selection_anchor.min(view.cursor_byte), '│');
             let limit = if view.at_capacity {
                 " · 512 byte limit"
             } else {
                 ""
             };
-            let label = format!(
-                "{}{}\n{text}\nClick Send on the row · Esc to cancel",
-                row.label, limit
-            );
-            Some(Arc::new(DockTooltipRequest::new_caption(
+            let header = format!("{}{limit}\n", row.label);
+            let label = format!("{header}{}\nEnter to send · Esc to close", view.text);
+            let len = view.text.len();
+            let req = Arc::new(DockTooltipRequest::new_caption(
                 hover.column.clone(),
                 row.clone(),
                 label.into(),
                 Arc::new(AtomicBool::new(true)),
                 hover.column.display,
-            )))
+            ));
+            Some((
+                req,
+                (view.cursor_byte.min(len), view.selection_anchor.min(len)),
+            ))
         });
-        let Some(request) = editor.as_ref().or(self.dock_tooltip_current.as_ref()) else {
-            return;
+        let (request, editor_cursor) = match editor.as_ref() {
+            Some((req, cur)) => (req, Some(*cur)),
+            None => match self.dock_tooltip_current.as_ref() {
+                Some(req) => (req, None),
+                None => return,
+            },
         };
         let target_matches = match &request.target {
             DockTooltipTarget::Card(req_card) => hover.cards.iter().any(|card| {
@@ -560,21 +571,31 @@ impl super::Compositor {
         let Some(rasterizer) = self.text_rasterizer.as_mut() else {
             return;
         };
-        let Some((mut backdrop, text, fill, border)) = layout_dock_tooltip(
+        let Some(mut layout) = layout_dock_tooltip(
             request,
+            editor_cursor,
             projection.pixels_per_dp,
             &self.token_map,
             rasterizer.font_system_mut(),
         ) else {
             return;
         };
-        backdrop.color = self.gpu_color(fill);
-        if let (Some(style), Some(color)) = (&mut backdrop.border, border) {
+        layout.backdrop.color = self.gpu_color(layout.fill);
+        if let (Some(style), Some(color)) = (&mut layout.backdrop.border, layout.border) {
             style.color = self.gpu_color(color);
         }
+        let overlays = layout
+            .overlays
+            .into_iter()
+            .map(|(mut cmd, color)| {
+                cmd.color = self.gpu_color(color);
+                cmd
+            })
+            .collect();
         dock.tooltip = Some(DockTooltipPaint {
-            backdrop,
-            text,
+            backdrop: layout.backdrop,
+            overlays,
+            text: layout.text,
             request: request.clone(),
         });
     }
@@ -748,10 +769,40 @@ impl super::Compositor {
             Some("serif") => FontFamily::SystemSerif,
             _ => FontFamily::SystemSansSerif,
         };
-        let secondary_color = resolve_token_color(tokens, "color.on_surface.variant")
-            .or_else(|| canonical_color("color.on_surface.variant"));
-        let primary_color = resolve_token_color(tokens, "color.on_surface")
-            .or_else(|| canonical_color("color.on_surface"));
+        let tok_color =
+            |key: &str| resolve_token_color(tokens, key).or_else(|| canonical_color(key));
+        let secondary_color = tok_color("color.on_surface.variant");
+        let primary_color = tok_color("color.on_surface");
+        let pill_fill = tok_color("color.surface.container.low").map(|mut c| {
+            c.a *= number("opacity.surface").clamp(0.0, 1.0);
+            c
+        });
+        let pill_border = tok_color("color.outline.variant");
+        let accent_color = tok_color("color.primary");
+        let pill_radius = number("shape.s") * scale;
+        let border_w = number("stroke.border.width") * scale;
+        let pill_pad = number("space.xs") * scale;
+        let solid_rect =
+            |r: Rect, radius: f32, color: tze_hud_scene::Rgba, border| RoundedRectDrawCmd {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                radius,
+                color: self.gpu_color(color),
+                border,
+                clip: None,
+            };
+        let push_pill =
+            |marks: &mut Vec<RoundedRectDrawCmd>, r: Rect, edge: Option<tze_hud_scene::Rgba>| {
+                if !for_cache && let Some(fill) = pill_fill {
+                    let border = edge.map(|c| RoundedRectBorder {
+                        width: border_w,
+                        color: self.gpu_color(c),
+                    });
+                    marks.push(solid_rect(r, pill_radius.min(r.height * 0.5), fill, border));
+                }
+            };
         let base_policy = |text_color| RenderingPolicy {
             font_family: Some(font),
             font_size_px: Some(size),
@@ -762,185 +813,238 @@ impl super::Compositor {
             ..Default::default()
         };
         let secondary_policy = base_policy(secondary_color);
-        let make_text =
-            |text: &str, x: f32, top: f32, width: f32, height: f32, policy: &RenderingPolicy| {
-                let y = top + (height - line) * 0.5;
-                let mut item =
-                    TextItem::from_zone_policy(text, x, y, width, line, policy, 1.0, 1.0);
-                item.line_height_multiplier = line / item.font_size_px;
-                item.clip_pixel_y = top.max(y);
-                item.clip_bounds_height = (top + height - item.clip_pixel_y).min(line);
-                item
-            };
+        let make_text = |text: &str, r: Rect, policy: &RenderingPolicy| {
+            let y = r.y + (r.height - line) * 0.5;
+            let mut item =
+                TextItem::from_zone_policy(text, r.x, y, r.width, line, policy, 1.0, 1.0);
+            item.line_height_multiplier = line / item.font_size_px;
+            item.clip_pixel_y = r.y.max(y);
+            item.clip_bounds_height = (r.y + r.height - item.clip_pixel_y).min(line);
+            item
+        };
 
         if !scene.dock_roster_enabled() {
             let layout = &projection.layout;
-            let items = scene
-                .dock_rows()
-                .iter()
-                .enumerate()
-                .filter_map(|(index, row)| {
-                    let caption = scene.dock_caption(&row.namespace)?;
-                    let bounds = if for_cache {
-                        (index < layout.capacity).then(|| layout.caption(index))
-                    } else {
-                        scene.dock_caption_rect(index)
-                    }?;
-                    if bounds.width < 1.0 {
-                        return None;
-                    }
-                    Some(make_text(
-                        caption,
-                        bounds.x - display.rect.x,
-                        bounds.y - display.rect.y,
-                        bounds.width,
-                        bounds.height,
-                        &secondary_policy,
-                    ))
-                })
-                .collect();
-            return (items, Vec::new());
+            let (mut items, mut marks) = (Vec::new(), Vec::new());
+            for (index, row) in scene.dock_rows().iter().enumerate() {
+                let Some(caption) = scene.dock_caption(&row.namespace) else {
+                    continue;
+                };
+                let bounds = if for_cache {
+                    (index < layout.capacity).then(|| layout.caption(index))
+                } else {
+                    scene.dock_caption_rect(index)
+                };
+                let Some(bounds) = bounds.filter(|b| b.width >= 1.0) else {
+                    continue;
+                };
+                let local = Rect::new(
+                    bounds.x - display.rect.x,
+                    bounds.y - display.rect.y,
+                    bounds.width,
+                    bounds.height,
+                );
+                push_pill(&mut marks, local, pill_border);
+                items.push(make_text(
+                    caption,
+                    Rect::new(
+                        local.x + pill_pad,
+                        local.y,
+                        (local.width - 2.0 * pill_pad).max(1.0),
+                        local.height,
+                    ),
+                    &secondary_policy,
+                ));
+            }
+            return (items, marks);
         }
 
         let Some(roster) = scene.dock_roster_view() else {
             return (Vec::new(), Vec::new());
         };
         let primary_policy = base_policy(primary_color);
-        let caution_color = resolve_token_color(tokens, "color.caution")
-            .or_else(|| canonical_color("color.caution"));
-        let session_hue_enabled = scene.dock_session_hue();
+        let caution_color = tok_color("color.caution");
         let swatch_w = 3.0 * scale;
-        let swatch_gap = 2.0 * scale;
-        let swatch_reserve = if session_hue_enabled {
-            swatch_w + swatch_gap
+        let swatch_reserve = if scene.dock_session_hue() {
+            swatch_w + 2.0 * scale
         } else {
             0.0
         };
         let mark_size = projection.layout.mark_size();
-        let mark_gap = number("space.xs") * scale;
-        let slot_reserve = swatch_reserve + mark_size + mark_gap;
+        let slot_reserve = pill_pad + swatch_reserve + mark_size + pill_pad;
         let hovered_row = scene.overlay.dock_hovered_row.as_deref();
         let hover_opacity = number("state.hover.opacity").clamp(0.0, 1.0);
         let pressed_opacity = number("state.pressed.opacity").clamp(0.0, 1.0);
-        let close_radius = number("shape.s") * scale;
-        let mut items = Vec::new();
-        let mut marks = Vec::new();
+        let draw_chip = |marks: &mut Vec<RoundedRectDrawCmd>,
+                         items: &mut Vec<TextItem>,
+                         r: Rect,
+                         label: &str,
+                         chrome: tze_hud_scene::ChromeLocalState,
+                         always_accent: bool,
+                         centered: bool| {
+            let active = chrome.hovered || chrome.pressed;
+            let edge = if always_accent || active {
+                accent_color.or(pill_border)
+            } else {
+                pill_border
+            };
+            push_pill(marks, r, edge);
+            if !for_cache
+                && active
+                && let Some(base) = primary_color
+            {
+                let alpha = if chrome.pressed {
+                    pressed_opacity
+                } else {
+                    hover_opacity.max(0.08)
+                };
+                let bg = tze_hud_scene::Rgba::new(base.r, base.g, base.b, base.a * alpha);
+                marks.push(solid_rect(r, pill_radius.min(r.height * 0.5), bg, None));
+            }
+            let base = if always_accent || active {
+                &primary_policy
+            } else {
+                &secondary_policy
+            };
+            let (text_rect, policy) = if centered {
+                (
+                    r,
+                    RenderingPolicy {
+                        text_align: Some(tze_hud_scene::types::TextAlign::Center),
+                        ..base.clone()
+                    },
+                )
+            } else {
+                (
+                    Rect::new(
+                        r.x + pill_pad,
+                        r.y,
+                        (r.width - 2.0 * pill_pad).max(1.0),
+                        r.height,
+                    ),
+                    base.clone(),
+                )
+            };
+            items.push(make_text(label, text_rect, &policy));
+        };
+        let (mut items, mut marks) = (Vec::new(), Vec::new());
         for row in &roster.rows {
             let bounds = if row.drawn {
                 row.caption_rect
             } else if for_cache {
+                let h = match row.section {
+                    tze_hud_scene::dock::DockRowSection::Widget => projection.layout.row_height(),
+                    tze_hud_scene::dock::DockRowSection::Roster => {
+                        projection.layout.roster_row_height()
+                    }
+                };
                 Some(Rect::new(
                     projection.layout.column.x,
                     projection.layout.column.y,
                     projection.layout.caption_width(),
-                    match row.section {
-                        tze_hud_scene::dock::DockRowSection::Widget => {
-                            projection.layout.row_height()
-                        }
-                        tze_hud_scene::dock::DockRowSection::Roster => {
-                            projection.layout.roster_row_height()
-                        }
-                    },
+                    h,
                 ))
             } else {
                 None
             };
             let Some(bounds) = bounds else { continue };
-            let local_x = bounds.x - display.rect.x;
-            let local_top = bounds.y - display.rect.y;
+            let local = Rect::new(
+                bounds.x - display.rect.x,
+                bounds.y - display.rect.y,
+                bounds.width,
+                bounds.height,
+            );
+            let is_hovered = hovered_row == Some(row.namespace.as_str());
+            push_pill(
+                &mut marks,
+                local,
+                if is_hovered {
+                    accent_color.or(pill_border)
+                } else {
+                    pill_border
+                },
+            );
             if !for_cache
                 && let Some(hue_n) = row.hue_index
                 && swatch_w >= 1.0
             {
                 let key = format!("color.session.{hue_n}");
-                if let Some(hue_color) =
-                    resolve_token_color(tokens, &key).or_else(|| canonical_color(&key))
-                {
-                    let swatch_h = (bounds.height - 8.0 * scale)
+                if let Some(hue_color) = tok_color(&key) {
+                    let sh = (local.height - 8.0 * scale)
                         .max(mark_size)
-                        .min(bounds.height);
-                    marks.push(RoundedRectDrawCmd {
-                        x: local_x,
-                        y: local_top + (bounds.height - swatch_h) * 0.5,
-                        width: swatch_w,
-                        height: swatch_h,
-                        radius: (swatch_w * 0.5).min(swatch_h * 0.5),
-                        color: self.gpu_color(hue_color),
-                        border: None,
-                        clip: None,
-                    });
+                        .min(local.height);
+                    let sr = Rect::new(
+                        local.x + pill_pad,
+                        local.y + (local.height - sh) * 0.5,
+                        swatch_w,
+                        sh,
+                    );
+                    marks.push(solid_rect(
+                        sr,
+                        (swatch_w * 0.5).min(sh * 0.5),
+                        hue_color,
+                        None,
+                    ));
                 }
             }
             if mark_size >= 1.0 {
-                let mark_rect = Rect::new(
-                    local_x + swatch_reserve,
-                    local_top + (bounds.height - mark_size) * 0.5,
+                let mr = Rect::new(
+                    local.x + pill_pad + swatch_reserve,
+                    local.y + (local.height - mark_size) * 0.5,
                     mark_size,
                     mark_size,
                 );
                 let ring_stroke = (2.25 * scale).max(1.0).min(mark_size * 0.3);
                 match row.mark {
-                    Some(tze_hud_scene::dock::DockRowMark::Waiting) => {
-                        if !for_cache && let Some(caution) = caution_color {
-                            marks.push(RoundedRectDrawCmd {
-                                x: mark_rect.x,
-                                y: mark_rect.y,
-                                width: mark_rect.width,
-                                height: mark_rect.height,
-                                radius: mark_size * 0.5,
-                                color: self.gpu_color(caution),
-                                border: None,
-                                clip: None,
-                            });
+                    Some(tze_hud_scene::dock::DockRowMark::Waiting) if !for_cache => {
+                        if let Some(c) = caution_color {
+                            marks.push(solid_rect(mr, mark_size * 0.5, c, None));
                         }
                     }
-                    Some(tze_hud_scene::dock::DockRowMark::Blocked(_)) => {
-                        if !for_cache && let Some(caution) = caution_color {
-                            marks.push(self.border_only_cmd(
-                                mark_rect,
-                                mark_size * 0.5,
-                                ring_stroke,
-                                caution,
-                            ));
+                    Some(tze_hud_scene::dock::DockRowMark::Blocked(_)) if !for_cache => {
+                        if let Some(c) = caution_color {
+                            marks.push(self.border_only_cmd(mr, mark_size * 0.5, ring_stroke, c));
                         }
                     }
-                    Some(tze_hud_scene::dock::DockRowMark::Working) => {
-                        if !for_cache && let Some(secondary) = secondary_color {
-                            marks.push(self.border_only_cmd(
-                                mark_rect,
-                                mark_size * 0.5,
-                                ring_stroke,
-                                secondary,
-                            ));
+                    Some(tze_hud_scene::dock::DockRowMark::Working) if !for_cache => {
+                        if let Some(c) = secondary_color {
+                            marks.push(self.border_only_cmd(mr, mark_size * 0.5, ring_stroke, c));
                         }
                     }
                     Some(tze_hud_scene::dock::DockRowMark::Done) => {
-                        let check_size = mark_size.min(size);
-                        let check_line = check_size.max(1.0);
-                        let check_policy = RenderingPolicy {
-                            font_size_px: Some(check_size),
+                        let cs = mark_size.min(size).max(1.0);
+                        let cp = RenderingPolicy {
+                            font_size_px: Some(cs),
                             overflow: Some(TextOverflow::Clip),
                             text_align: Some(tze_hud_scene::types::TextAlign::Center),
                             ..secondary_policy.clone()
                         };
-                        let y = local_top + (bounds.height - check_line) * 0.5;
+                        let y = local.y + (local.height - cs) * 0.5;
                         let mut item = TextItem::from_zone_policy(
-                            "\u{2713}",
-                            mark_rect.x,
-                            y,
-                            mark_rect.width,
-                            check_line,
-                            &check_policy,
-                            1.0,
-                            1.0,
+                            "\u{2713}", mr.x, y, mr.width, cs, &cp, 1.0, 1.0,
                         );
                         item.line_height_multiplier = 1.0;
-                        item.clip_pixel_y = local_top.max(y);
+                        item.clip_pixel_y = local.y.max(y);
                         item.clip_bounds_height =
-                            (local_top + bounds.height - item.clip_pixel_y).min(check_line);
+                            (local.y + local.height - item.clip_pixel_y).min(cs);
                         items.push(item);
                     }
-                    None => {}
+                    _ => {}
+                }
+            }
+            if let Some(caption) = row.caption() {
+                let text_w = local.width - slot_reserve - pill_pad;
+                if text_w >= 1.0 {
+                    let policy = if row.unread > 0 || is_hovered {
+                        &primary_policy
+                    } else {
+                        &secondary_policy
+                    };
+                    items.push(make_text(
+                        &caption,
+                        Rect::new(local.x + slot_reserve, local.y, text_w, local.height),
+                        policy,
+                    ));
                 }
             }
             let target = scene.dock_reply_target(&row.namespace);
@@ -949,114 +1053,94 @@ impl super::Compositor {
                 .dock_reply
                 .as_ref()
                 .is_some_and(|v| target == Ok(v.publication_id));
-            let control = if editing {
-                Some("Send")
-            } else if hovered_row == Some(row.namespace.as_str()) {
-                Some(target.map_or_else(|reason| reason, |_| "Reply"))
-            } else {
-                None
-            };
-            if let Some(caption) = control.or(row.caption().as_deref()) {
-                let text_w = bounds.width - slot_reserve;
-                if text_w >= 1.0 {
-                    let actionable = control.is_some() && target.is_ok();
-                    if actionable
-                        && !for_cache
-                        && let Some(ink) = primary_color
-                    {
-                        marks.push(self.border_only_cmd(
-                            Rect::new(local_x + slot_reserve, local_top, text_w, bounds.height),
-                            close_radius,
-                            number("stroke.border.width") * scale,
-                            ink,
-                        ));
-                    }
-                    let policy = if actionable {
-                        &RenderingPolicy {
-                            text_align: Some(tze_hud_scene::types::TextAlign::Center),
-                            ..primary_policy.clone()
-                        }
-                    } else if row.unread > 0 {
-                        &primary_policy
-                    } else {
-                        &secondary_policy
-                    };
-                    items.push(make_text(
-                        caption,
-                        local_x + slot_reserve,
-                        local_top,
-                        text_w,
-                        bounds.height,
-                        policy,
-                    ));
-                }
-            }
             if row.drawn
-                && hovered_row == Some(row.namespace.as_str())
-                && let Some(close_rect) = row.close_rect
-                && close_rect.width >= 1.0
-                && close_rect.height >= 1.0
+                && (editing || is_hovered)
+                && let Ok(turn) = target
+                && let Some(rr) = row.reply_rect
+                && rr.width >= 1.0
+                && rr.height >= 1.0
             {
-                let close_x = close_rect.x - display.rect.x;
-                let close_y = close_rect.y - display.rect.y;
-                let interaction_id = format!("dock-close:{}", row.namespace);
                 let chrome = scene
                     .overlay
                     .chrome_states
-                    .get(&interaction_id)
+                    .get(&format!("dock-reply:{turn}:{editing}"))
                     .copied()
                     .unwrap_or_default();
-                if !for_cache && let Some(base) = primary_color {
-                    let alpha = if chrome.pressed {
-                        pressed_opacity
-                    } else if chrome.hovered {
-                        hover_opacity
-                    } else {
-                        hover_opacity * 0.5
-                    };
-                    if alpha > 0.0 {
-                        let bg = tze_hud_scene::Rgba::new(base.r, base.g, base.b, base.a * alpha);
-                        marks.push(RoundedRectDrawCmd {
-                            x: close_x,
-                            y: close_y,
-                            width: close_rect.width,
-                            height: close_rect.height,
-                            radius: close_radius.min(close_rect.height * 0.5),
-                            color: self.gpu_color(bg),
-                            border: None,
-                            clip: None,
-                        });
-                    }
-                }
-                let glyph_policy = RenderingPolicy {
-                    text_align: Some(tze_hud_scene::types::TextAlign::Center),
-                    ..if chrome.hovered || chrome.pressed {
-                        primary_policy.clone()
-                    } else {
-                        secondary_policy.clone()
-                    }
-                };
-                items.push(make_text(
+                draw_chip(
+                    &mut marks,
+                    &mut items,
+                    Rect::new(
+                        rr.x - display.rect.x,
+                        rr.y - display.rect.y,
+                        rr.width,
+                        rr.height,
+                    ),
+                    if editing { "Send" } else { "Reply" },
+                    chrome,
+                    true,
+                    true,
+                );
+            }
+            if row.drawn
+                && is_hovered
+                && let Some(cr) = row.close_rect
+                && cr.width >= 1.0
+                && cr.height >= 1.0
+            {
+                let chrome = scene
+                    .overlay
+                    .chrome_states
+                    .get(&format!("dock-close:{}", row.namespace))
+                    .copied()
+                    .unwrap_or_default();
+                draw_chip(
+                    &mut marks,
+                    &mut items,
+                    Rect::new(
+                        cr.x - display.rect.x,
+                        cr.y - display.rect.y,
+                        cr.width,
+                        cr.height,
+                    ),
                     super::notification_style::DISMISS_GLYPH,
-                    close_x,
-                    close_y,
-                    close_rect.width,
-                    close_rect.height,
-                    &glyph_policy,
-                ));
+                    chrome,
+                    false,
+                    true,
+                );
             }
         }
         if let Some(summary) = &roster.summary
             && summary.rect.width >= 1.0
         {
-            items.push(make_text(
-                &summary.text,
-                summary.rect.x - display.rect.x,
-                summary.rect.y - display.rect.y,
-                summary.rect.width,
-                summary.rect.height,
-                &secondary_policy,
-            ));
+            let chrome = if summary.expandable {
+                scene
+                    .overlay
+                    .chrome_states
+                    .get("dock-roster-expand")
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let text = if summary.expandable {
+                format!("\u{25B8} {}", summary.text)
+            } else {
+                summary.text.clone()
+            };
+            draw_chip(
+                &mut marks,
+                &mut items,
+                Rect::new(
+                    summary.rect.x - display.rect.x,
+                    summary.rect.y - display.rect.y,
+                    summary.rect.width,
+                    summary.rect.height,
+                ),
+                &text,
+                chrome,
+                false,
+                false,
+            );
         }
         (items, marks)
     }
@@ -1336,17 +1420,21 @@ impl super::Compositor {
     }
 }
 
-fn layout_dock_tooltip(
+pub(super) struct DockTooltipLayout {
+    pub(super) backdrop: RoundedRectDrawCmd,
+    pub(super) overlays: Vec<(RoundedRectDrawCmd, tze_hud_scene::Rgba)>,
+    pub(super) text: TextItem,
+    pub(super) fill: tze_hud_scene::Rgba,
+    pub(super) border: Option<tze_hud_scene::Rgba>,
+}
+
+pub(super) fn layout_dock_tooltip(
     request: &DockTooltipRequest,
+    editor_cursor: Option<(usize, usize)>,
     scale: f32,
     tokens: &std::collections::HashMap<String, String>,
     fonts: &mut glyphon::FontSystem,
-) -> Option<(
-    RoundedRectDrawCmd,
-    TextItem,
-    tze_hud_scene::Rgba,
-    Option<tze_hud_scene::Rgba>,
-)> {
+) -> Option<DockTooltipLayout> {
     use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
     let (area, display) = (request.work_area, request.column.display);
     if !area.is_within(&display) || area.width <= 0.0 || area.height <= 0.0 {
@@ -1445,7 +1533,95 @@ fn layout_dock_tooltip(
         1.0,
     );
     text.line_height_multiplier = line / size;
-    Some((backdrop, text, fill, border))
+    let mut overlays = Vec::new();
+    if let Some((cursor_byte, anchor)) = editor_cursor {
+        let (sel_start, sel_end) = (cursor_byte.min(anchor), cursor_byte.max(anchor));
+        if sel_start < sel_end {
+            let [r, g, b, a] =
+                super::token_colors::resolve_composer_overlay_tokens(tokens).selection_bg;
+            let sel_color = tze_hud_scene::Rgba::new(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            );
+            for run in wrapped.layout_runs().filter(|r| r.line_i == 1) {
+                let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                for g in run.glyphs {
+                    if g.end > sel_start && g.start < sel_end {
+                        left = left.min(g.x);
+                        right = right.max(g.x + g.w);
+                    }
+                }
+                if right > left {
+                    let sx = (x + padding + left).clamp(x + padding, x + width - padding);
+                    let sw = (right - left).min((x + width - padding - sx).max(0.0));
+                    if sw > 0.0 {
+                        overlays.push((
+                            RoundedRectDrawCmd {
+                                x: sx,
+                                y: y + padding + run.line_top,
+                                width: sw,
+                                height: line,
+                                radius: 0.0,
+                                color: sel_color.to_array(),
+                                border: None,
+                                clip: None,
+                            },
+                            sel_color,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut caret_pos = (0.0f32, line);
+        let mut found = false;
+        for run in wrapped.layout_runs().filter(|r| r.line_i == 1) {
+            caret_pos = (run.line_w, run.line_top);
+            if cursor_byte == 0 && !found {
+                caret_pos = (0.0, run.line_top);
+                break;
+            }
+            for g in run.glyphs {
+                if cursor_byte <= g.start || cursor_byte < g.end {
+                    caret_pos = (g.x, run.line_top);
+                    found = true;
+                    break;
+                }
+                if cursor_byte == g.end {
+                    caret_pos = (g.x + g.w, run.line_top);
+                    found = true;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        let caret_w = (2.0 * scale).max(1.0).min(inner_width);
+        if let Some(caret_color) = color("color.on_surface") {
+            overlays.push((
+                RoundedRectDrawCmd {
+                    x: (x + padding + caret_pos.0)
+                        .clamp(x + padding, x + width - padding - caret_w),
+                    y: y + padding + caret_pos.1,
+                    width: caret_w,
+                    height: line,
+                    radius: 0.0,
+                    color: caret_color.to_array(),
+                    border: None,
+                    clip: None,
+                },
+                caret_color,
+            ));
+        }
+    }
+    Some(DockTooltipLayout {
+        backdrop,
+        overlays,
+        text,
+        fill,
+        border,
+    })
 }
 
 #[cfg(test)]
@@ -1489,6 +1665,7 @@ mod tests {
                 waiting: false,
                 reported: None,
                 unread: 0,
+                reply_status: None,
                 last_call_ms: None,
                 delay: Duration::from_millis(180),
             })
@@ -1496,7 +1673,9 @@ mod tests {
         let mut tip = |y, w, t: &str, (ax, aw): (f32, f32)| {
             let a = Rect::new(ax, 40.0, aw, 2060.0);
             let r = DockTooltipRequest::new_caption(c.clone(), cap(y, w), t.into(), e.clone(), a);
-            let (b, ..) = layout_dock_tooltip(&r, 2.0, &Default::default(), &mut f).unwrap();
+            let b = layout_dock_tooltip(&r, None, 2.0, &Default::default(), &mut f)
+                .unwrap()
+                .backdrop;
             let rect = Rect::new(b.x + d.x, b.y + d.y, b.width, b.height);
             assert!(rect.is_within(&a));
             (rect.x, rect.x + rect.width, rect.y, rect.y + rect.height)
@@ -1511,5 +1690,16 @@ mod tests {
         assert!(tip(y0, w0, long, (d.x, right + 20.0 - d.x)).1 <= cr.x - pad + 0.5);
         assert!((tip(40.0, w0, long, full).2 - 40.0).abs() < 0.5);
         assert!((tip(2100.0 - cr.height, w0, long, full).3 - 2100.0).abs() < 0.5);
+        let edit_req = DockTooltipRequest::new_caption(
+            c,
+            cap(y0, w0),
+            Arc::from("sess\nship it\nEnter to send · Esc to close"),
+            e,
+            Rect::new(d.x, 40.0, d.width, 2060.0),
+        );
+        let edit =
+            layout_dock_tooltip(&edit_req, Some((4, 0)), 2.0, &Default::default(), &mut f).unwrap();
+        assert!(!edit.text.text.contains('\u{2502}') && edit.overlays.len() == 2);
+        assert!(edit.overlays[0].0.width > edit.overlays[1].0.width);
     }
 }

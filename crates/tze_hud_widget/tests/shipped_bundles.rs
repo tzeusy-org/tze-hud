@@ -1307,3 +1307,114 @@ fn elapsed_counts_up_and_deadline_counts_is_checked() {
         }
     }
 }
+
+#[test]
+fn shipped_bundles_legibility_contrast_and_typography_contract() {
+    let parse_hex = |s: &str| -> [f64; 3] {
+        let h = s.trim().trim_start_matches('#');
+        [0, 2, 4].map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap() as f64 / 255.0)
+    };
+    let srgb_lum = |rgb: [f64; 3]| -> f64 {
+        let c = |v: f64| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * c(rgb[0]) + 0.7152 * c(rgb[1]) + 0.0722 * c(rgb[2])
+    };
+    let blend = |fg: [f64; 3], a: f64, bg: [f64; 3]| -> [f64; 3] {
+        [0, 1, 2].map(|i| fg[i] * a + bg[i] * (1.0 - a))
+    };
+    let contrast = |a: [f64; 3], b: [f64; 3]| -> f64 {
+        let (la, lb) = (srgb_lum(a), srgb_lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    };
+    for name in ["classic", "blueprint", "tonal-glass"] {
+        let tokens = tze_hud_config::themes::builtin_theme(name).unwrap();
+        let alpha: f64 = tokens["opacity.surface"].parse().unwrap();
+        let on_surface = parse_hex(&tokens["color.on_surface"]);
+        let on_var = parse_hex(&tokens["color.on_surface.variant"]);
+        let low = parse_hex(&tokens["color.surface.container.low"]);
+        let mid = parse_hex(&tokens["color.surface.container"]);
+        let high = parse_hex(&tokens["color.surface.container.high"]);
+        for ground in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]] {
+            let pill = blend(low, alpha, ground);
+            assert!(
+                contrast(on_surface, pill) >= 4.5,
+                "{name} dock on_surface < 4.5"
+            );
+            assert!(
+                contrast(on_var, pill) >= 4.5,
+                "{name} dock on_surface.variant < 4.5"
+            );
+            assert!(
+                contrast(on_var, blend(mid, alpha, ground)) >= 3.0,
+                "{name} track on mid < 3"
+            );
+            assert!(
+                contrast(on_var, blend(high, alpha, ground)) >= 3.0,
+                "{name} track on high < 3"
+            );
+        }
+    }
+    let read_svg = |bundle: &str, file: &str| {
+        std::fs::read_to_string(shipped_path(bundle).join(file)).unwrap()
+    };
+    for (bundle, file) in [
+        ("countdown", "card.svg"),
+        ("countdown", "dock.svg"),
+        ("elapsed", "card.svg"),
+        ("kpi", "card.svg"),
+        ("stepper", "card.svg"),
+    ] {
+        let svg = read_svg(bundle, file);
+        assert!(
+            svg.contains(", monospace"),
+            "{bundle}/{file}: missing monospace fallback"
+        );
+        assert!(
+            svg.contains("font-weight="),
+            "{bundle}/{file}: missing font-weight"
+        );
+    }
+    for bundle in ["countdown", "elapsed", "kpi"] {
+        let svg = read_svg(bundle, "card.svg");
+        assert!(
+            svg.contains("<clipPath"),
+            "{bundle}/card.svg: missing clipPath"
+        );
+        assert!(
+            svg.contains("id=\"warning\"") && svg.contains("id=\"error\""),
+            "{bundle}: missing severity marks"
+        );
+    }
+    assert!(read_svg("kpi", "card.svg").contains("stroke-width=\"2\""));
+    let pb_track = read_svg("progress-bar", "track.svg");
+    let pb_fill = read_svg("progress-bar", "fill.svg");
+    assert!(
+        pb_track.contains("color.surface.container.high")
+            && pb_track.contains("color.on_surface.variant")
+    );
+    assert!(
+        pb_fill.contains("id=\"severity-warning\"")
+            && pb_fill.contains("id=\"severity-error\"")
+            && pb_fill.contains("data-hide-when-empty=\"label\"")
+            && pb_fill.contains("data-wrap-width=")
+    );
+    let si = read_svg("status-indicator", "indicator.svg");
+    assert!(
+        si.contains("viewBox=\"0 0 {{token.status.width}} {{token.status.height}}\"")
+            && si.contains("id=\"status-name-clip\"")
+            && si.contains("id=\"reason-separator\"")
+            && si.contains("data-hide-when-empty=\"reason\"")
+            && si.contains("data-wrap-width=")
+    );
+    let st = read_svg("stepper", "card.svg");
+    assert!(
+        st.contains("id=\"step-num\"")
+            && st.contains("id=\"total-num\"")
+            && st.contains("color.on_surface.variant")
+    );
+}

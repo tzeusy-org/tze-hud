@@ -13136,17 +13136,18 @@ mod tests {
             }
         };
         report(1).await;
-        let caption = harness
-            .scene()
-            .dock_roster_view()
-            .unwrap()
-            .rows
-            .into_iter()
-            .find(|r| r.session.as_deref() == Some("alpha"))
-            .unwrap()
-            .caption_rect
-            .unwrap();
-        let (x, y) = (caption.x + 10., caption.y + 10.);
+        let reply_btn = |scene: &tze_hud_scene::graph::SceneGraph| {
+            let r = scene
+                .dock_roster_view()
+                .unwrap()
+                .rows
+                .into_iter()
+                .find(|r| r.session.as_deref() == Some("alpha"))
+                .unwrap();
+            let rect = r.reply_rect.expect("trailing reply chip");
+            (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5)
+        };
+        let (x, y) = reply_btn(&harness.scene());
         harness.move_pointer(x, y);
         harness.tick();
         harness.click(x, y);
@@ -13169,10 +13170,13 @@ mod tests {
         harness.press_named_key("Escape");
         harness.tick();
         assert!(harness.scene().overlay.dock_reply.is_none());
+        // Reopening on the same turn recovers the preserved draft.
         harness.click(x, y);
         harness.tick();
-        harness.type_text("old");
-        harness.tick();
+        assert_eq!(
+            harness.scene().overlay.dock_reply.as_ref().unwrap().text,
+            "cancel"
+        );
         harness.pointer_down(x, y);
         report(2).await;
         harness.tick();
@@ -13180,18 +13184,18 @@ mod tests {
         harness.tick();
         assert!(harness.app.state.notification_reply.active.is_none());
         assert_eq!(poll(&sid_a, Some(2), vec![]).await, serde_json::json!([]));
+        let (x, y) = reply_btn(&harness.scene());
         harness.click(x, y);
-        harness.tick();
-        harness.type_text("use staging");
-        harness.press_named_key("Enter");
         harness.tick();
         assert_eq!(
             harness.scene().overlay.dock_reply.as_ref().unwrap().text,
-            "use staging"
+            ""
         );
-        harness.click(x, y);
+        harness.type_text("use staging");
+        harness.press_named_key("Enter");
         harness.tick();
         assert!(harness.app.state.notification_reply.active.is_none());
+        assert!(harness.scene().overlay.dock_reply.is_none());
         for (sid, turn) in [
             (&sid_b, Some(2)),
             (&sid_a, None),

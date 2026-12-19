@@ -1196,9 +1196,9 @@ impl Compositor {
         let mut view = self.target_view_base(build, target, display);
         if let Some(tooltip) = build.widgets.tooltip_for_target(target, display) {
             view.affordance_items.to_mut().push(tooltip.text.clone());
-            view.affordance_rects
-                .to_mut()
-                .push(tooltip.backdrop.clone());
+            let rects = view.affordance_rects.to_mut();
+            rects.push(tooltip.backdrop.clone());
+            rects.extend(tooltip.overlays.iter().cloned());
         }
         view
     }
@@ -1792,6 +1792,7 @@ impl Compositor {
             tiles_vertex_end,
             chrome_vertex_start,
             dock_captions,
+            dock_marks,
         );
         telemetry.stage6_render_encode_us = encode_us;
 
@@ -1801,9 +1802,6 @@ impl Compositor {
         // ── Widget pass: composite pre-synced textures above zone content ────
         widgets.publish_geometry(self.widget_renderer.as_ref(), scene, None);
         self.encode_widget_pass_prepared(&mut encoder, &frame.view, widget_quads, sw, sh);
-        if !dock_marks.is_empty() {
-            self.encode_rounded_rect_pass(&mut encoder, &frame.view, dock_marks, sw, sh);
-        }
         self.encode_rounded_rect_pass(&mut encoder, &frame.view, &drag_highlight_cmds, sw, sh);
         self.encode_drag_handle_pass(&mut encoder, &frame.view, &drag_handle_vertices);
 

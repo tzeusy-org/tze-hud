@@ -18,6 +18,6 @@
     id="track"
     cx="{{token.gauge.ring.cx}}" cy="{{token.gauge.ring.cy}}" r="{{token.gauge.ring.radius}}"
     fill="none"
-    stroke="{{token.color.outline.variant}}"
-    stroke-width="{{token.gauge.ring.stroke}}"/>
+    stroke="{{token.color.on_surface.variant}}"
+    stroke-width="2"/>
 </svg>
