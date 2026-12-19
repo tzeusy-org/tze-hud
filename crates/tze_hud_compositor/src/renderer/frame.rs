@@ -1198,9 +1198,7 @@ impl Compositor {
             view.affordance_items.to_mut().push(tooltip.text.clone());
             let rects = view.affordance_rects.to_mut();
             rects.push(tooltip.backdrop.clone());
-            if let Some(caret) = &tooltip.caret {
-                rects.push(caret.clone());
-            }
+            rects.extend(tooltip.overlays.iter().cloned());
         }
         view
     }

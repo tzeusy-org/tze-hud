@@ -234,7 +234,7 @@ pub type DockTooltipHandle = Arc<arc_swap::ArcSwapOption<DockTooltipRequest>>;
 
 pub(super) struct DockTooltipPaint {
     pub(super) backdrop: RoundedRectDrawCmd,
-    pub(super) caret: Option<RoundedRectDrawCmd>,
+    pub(super) overlays: Vec<RoundedRectDrawCmd>,
     pub(super) text: TextItem,
     pub(super) request: Arc<DockTooltipRequest>,
 }
@@ -540,11 +540,7 @@ impl super::Compositor {
             ));
             Some((
                 req,
-                (
-                    header.len(),
-                    view.cursor_byte.min(len),
-                    view.selection_anchor.min(len),
-                ),
+                (view.cursor_byte.min(len), view.selection_anchor.min(len)),
             ))
         });
         let (request, editor_cursor) = match editor.as_ref() {
@@ -588,13 +584,17 @@ impl super::Compositor {
         if let (Some(style), Some(color)) = (&mut layout.backdrop.border, layout.border) {
             style.color = self.gpu_color(color);
         }
-        let caret = layout.caret.map(|(mut cmd, color)| {
-            cmd.color = self.gpu_color(color);
-            cmd
-        });
+        let overlays = layout
+            .overlays
+            .into_iter()
+            .map(|(mut cmd, color)| {
+                cmd.color = self.gpu_color(color);
+                cmd
+            })
+            .collect();
         dock.tooltip = Some(DockTooltipPaint {
             backdrop: layout.backdrop,
-            caret,
+            overlays,
             text: layout.text,
             request: request.clone(),
         });
@@ -1422,7 +1422,7 @@ impl super::Compositor {
 
 pub(super) struct DockTooltipLayout {
     pub(super) backdrop: RoundedRectDrawCmd,
-    pub(super) caret: Option<(RoundedRectDrawCmd, tze_hud_scene::Rgba)>,
+    pub(super) overlays: Vec<(RoundedRectDrawCmd, tze_hud_scene::Rgba)>,
     pub(super) text: TextItem,
     pub(super) fill: tze_hud_scene::Rgba,
     pub(super) border: Option<tze_hud_scene::Rgba>,
@@ -1430,7 +1430,7 @@ pub(super) struct DockTooltipLayout {
 
 pub(super) fn layout_dock_tooltip(
     request: &DockTooltipRequest,
-    editor_cursor: Option<(usize, usize, usize)>,
+    editor_cursor: Option<(usize, usize)>,
     scale: f32,
     tokens: &std::collections::HashMap<String, String>,
     fonts: &mut glyphon::FontSystem,
@@ -1533,21 +1533,46 @@ pub(super) fn layout_dock_tooltip(
         1.0,
     );
     text.line_height_multiplier = line / size;
-    let caret = editor_cursor.and_then(|(header_len, cursor_byte, anchor)| {
+    let mut overlays = Vec::new();
+    if let Some((cursor_byte, anchor)) = editor_cursor {
         let (sel_start, sel_end) = (cursor_byte.min(anchor), cursor_byte.max(anchor));
         if sel_start < sel_end {
-            let sel_bg = super::token_colors::resolve_composer_overlay_tokens(tokens).selection_bg;
-            text.styled_runs = Box::new([crate::text::StyledRunItem {
-                start_byte: header_len + sel_start,
-                end_byte: header_len + sel_end,
-                weight: None,
-                italic: false,
-                monospace: false,
-                color: None,
-                background_color: Some(sel_bg),
-                size_scale: None,
-                fill_line_width: true,
-            }]);
+            let [r, g, b, a] =
+                super::token_colors::resolve_composer_overlay_tokens(tokens).selection_bg;
+            let sel_color = tze_hud_scene::Rgba::new(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            );
+            for run in wrapped.layout_runs().filter(|r| r.line_i == 1) {
+                let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                for g in run.glyphs {
+                    if g.end > sel_start && g.start < sel_end {
+                        left = left.min(g.x);
+                        right = right.max(g.x + g.w);
+                    }
+                }
+                if right > left {
+                    let sx = (x + padding + left).clamp(x + padding, x + width - padding);
+                    let sw = (right - left).min((x + width - padding - sx).max(0.0));
+                    if sw > 0.0 {
+                        overlays.push((
+                            RoundedRectDrawCmd {
+                                x: sx,
+                                y: y + padding + run.line_top,
+                                width: sw,
+                                height: line,
+                                radius: 0.0,
+                                color: sel_color.to_array(),
+                                border: None,
+                                clip: None,
+                            },
+                            sel_color,
+                        ));
+                    }
+                }
+            }
         }
         let mut caret_pos = (0.0f32, line);
         let mut found = false;
@@ -1573,24 +1598,26 @@ pub(super) fn layout_dock_tooltip(
             }
         }
         let caret_w = (2.0 * scale).max(1.0).min(inner_width);
-        let caret_color = color("color.on_surface")?;
-        Some((
-            RoundedRectDrawCmd {
-                x: (x + padding + caret_pos.0).clamp(x + padding, x + width - padding - caret_w),
-                y: y + padding + caret_pos.1,
-                width: caret_w,
-                height: line,
-                radius: 0.0,
-                color: caret_color.to_array(),
-                border: None,
-                clip: None,
-            },
-            caret_color,
-        ))
-    });
+        if let Some(caret_color) = color("color.on_surface") {
+            overlays.push((
+                RoundedRectDrawCmd {
+                    x: (x + padding + caret_pos.0)
+                        .clamp(x + padding, x + width - padding - caret_w),
+                    y: y + padding + caret_pos.1,
+                    width: caret_w,
+                    height: line,
+                    radius: 0.0,
+                    color: caret_color.to_array(),
+                    border: None,
+                    clip: None,
+                },
+                caret_color,
+            ));
+        }
+    }
     Some(DockTooltipLayout {
         backdrop,
-        caret,
+        overlays,
         text,
         fill,
         border,
@@ -1671,15 +1698,8 @@ mod tests {
             Rect::new(d.x, 40.0, d.width, 2060.0),
         );
         let edit =
-            layout_dock_tooltip(&edit_req, Some((5, 4, 0)), 2.0, &Default::default(), &mut f)
-                .unwrap();
-        assert!(!edit.text.text.contains('\u{2502}') && edit.caret.is_some());
-        assert_eq!(
-            (
-                edit.text.styled_runs[0].start_byte,
-                edit.text.styled_runs[0].end_byte
-            ),
-            (5, 9)
-        );
+            layout_dock_tooltip(&edit_req, Some((4, 0)), 2.0, &Default::default(), &mut f).unwrap();
+        assert!(!edit.text.text.contains('\u{2502}') && edit.overlays.len() == 2);
+        assert!(edit.overlays[0].0.width > edit.overlays[1].0.width);
     }
 }

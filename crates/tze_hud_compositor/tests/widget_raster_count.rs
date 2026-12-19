@@ -1841,6 +1841,14 @@ fn assert_countdown_kpi_and_stepper_contracts(gpu: &mut Gpu) {
         publish(&mut scene, "stepper", &[("state", enumeration(state))]);
         let pixels = gpu.render_pixels(&mut scene);
         dot_at(&pixels, 4, dy, token);
+        if state == "blocked" {
+            assert_color(
+                pixel_at(&pixels, 360, 20 + 4 * 29 - 5, 49),
+                token_rgb("color.surface.container.high"),
+                12,
+                format_args!("blocked triangle corner"),
+            );
+        }
         state_patches.push(widget_region(&pixels, 360, (0, 0), (126, 44, 20, 20)));
     }
     assert_ne!(state_patches[0], state_patches[1]);
@@ -2971,6 +2979,41 @@ async fn compact_clipped_label_tooltip_uses_actual_draw_and_named_target() {
     let fit_cards = &fit.dock_hover().unwrap().cards;
     assert_eq!(fit_cards.len(), 1);
     assert_ne!(fit_cards[0].instance, card.instance);
+
+    // Dock reply editor selection highlight must paint selection_bg pixels onto GPU output.
+    scene.set_dock_roster_enabled(true);
+    let reply_ns = tze_hud_scene::scope::scoped_namespace("claude", "reply-sel");
+    let lbl = tze_hud_scene::scope::SessionLabel {
+        caption: "reply-sel".into(),
+        window_token: None,
+    };
+    scene.register_scope(&reply_ns, None, Some(lbl), None);
+    scene.set_scope_presence(
+        &reply_ns,
+        tze_hud_scene::dock::DockReportedState::Working,
+        1_000,
+    );
+    scene.set_reply_turn(&reply_ns, Some((1, false)));
+    let turn_id = scene.dock_reply_target(&reply_ns).unwrap();
+    let mut cap_reply = |anchor| {
+        scene.overlay.dock_reply = Some(tze_hud_scene::graph::overlay::NotificationReplyView {
+            publication_id: turn_id,
+            text: "ship it".into(),
+            cursor_byte: 7,
+            selection_anchor: anchor,
+            action_index: 0,
+            at_capacity: false,
+        });
+        let f = build(&mut gpu.compositor, &mut scene);
+        capture(&mut gpu.compositor, &f, "SELECTED")
+    };
+    let (no_sel, with_sel) = (cap_reply(7), cap_reply(0));
+    let sel_diff = with_sel
+        .chunks_exact(4)
+        .zip(no_sel.chunks_exact(4))
+        .filter(|(a, b)| a != b && a[2] > b[2])
+        .count();
+    assert!(sel_diff > 40, "selection highlight pixels: {sel_diff}");
 }
 
 /// R10.6 S5/S6, R10.7 S4/S5/S7, R10.8 S2/S3: two sections (widget + compact 28 dp

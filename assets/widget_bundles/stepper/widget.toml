@@ -147,6 +147,15 @@ threshold = 1.0
 
 [[layers.bindings]]
 param = "step"
+target_element = "empty-1"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 1.0
+attr_min = 1.0
+attr_max = 0.0
+
+[[layers.bindings]]
+param = "step"
 target_element = "past-step-1"
 target_attribute = "opacity"
 mapping = "threshold"
@@ -195,6 +204,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-1"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-1"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -231,6 +250,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-1"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -274,6 +303,15 @@ target_element = "filled-2"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 2.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-2"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 2.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -325,6 +363,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-2"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-2"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -361,6 +409,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-2"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -404,6 +462,15 @@ target_element = "filled-3"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 3.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-3"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 3.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -455,6 +522,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-3"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-3"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -491,6 +568,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-3"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -534,6 +621,15 @@ target_element = "filled-4"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 4.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-4"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 4.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -585,6 +681,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-4"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-4"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -621,6 +727,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-4"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -664,6 +780,15 @@ target_element = "filled-5"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 5.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-5"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 5.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -715,6 +840,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-5"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-5"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -751,6 +886,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-5"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -794,6 +939,15 @@ target_element = "filled-6"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 6.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-6"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 6.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -845,6 +999,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-6"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-6"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -881,6 +1045,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-6"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -924,6 +1098,15 @@ target_element = "filled-7"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 7.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-7"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 7.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -975,6 +1158,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-7"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-7"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -1011,6 +1204,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-7"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -1054,6 +1257,15 @@ target_element = "filled-8"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 8.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-8"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 8.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -1105,6 +1317,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-8"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-8"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -1141,6 +1363,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-8"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -1184,6 +1416,15 @@ target_element = "filled-9"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 9.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-9"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 9.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -1235,6 +1476,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-9"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-9"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -1271,6 +1522,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-9"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -1314,6 +1575,15 @@ target_element = "filled-10"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 10.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-10"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 10.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -1365,6 +1635,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-10"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-10"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -1401,6 +1681,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-10"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -1444,6 +1734,15 @@ target_element = "filled-11"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 11.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-11"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 11.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -1495,6 +1794,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-11"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-11"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -1531,6 +1840,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-11"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
@@ -1574,6 +1893,15 @@ target_element = "filled-12"
 target_attribute = "opacity"
 mapping = "threshold"
 threshold = 12.0
+
+[[layers.bindings]]
+param = "step"
+target_element = "empty-12"
+target_attribute = "opacity"
+mapping = "threshold"
+threshold = 12.0
+attr_min = 1.0
+attr_max = 0.0
 
 [[layers.bindings]]
 param = "step"
@@ -1625,6 +1953,16 @@ done = "{{token.color.success}}"
 
 [[layers.bindings]]
 param = "state"
+target_element = "current-a-12"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
+
+[[layers.bindings]]
+param = "state"
 target_element = "cur-act-a-12"
 target_attribute = "opacity"
 mapping = "discrete"
@@ -1661,6 +1999,16 @@ mapping = "discrete"
 active = "{{token.color.primary}}"
 blocked = "{{token.color.caution}}"
 done = "{{token.color.success}}"
+
+[[layers.bindings]]
+param = "state"
+target_element = "current-b-12"
+target_attribute = "opacity"
+mapping = "discrete"
+[layers.bindings.value_map]
+active = "1"
+blocked = "0"
+done = "1"
 
 [[layers.bindings]]
 param = "state"
