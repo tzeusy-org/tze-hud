@@ -15,7 +15,7 @@ use tze_hud_scene::types::{
 };
 use tze_hud_scene::{Rect, Rgba, SceneId};
 
-const PORTAL_DISCONNECT_MARKER_LINE: &str = "⊘ disconnected — stream stale";
+const PORTAL_DISCONNECT_MARKER_LINE: &str = "⊘ disconnected — waiting to reconnect";
 const PORTAL_EMPTY_READY_LINE: &str = "Ready — waiting for the first message.";
 const PORTAL_CONNECTING_LINE: &str = "◌ Connecting… — waiting for the session to come online.";
 const PORTAL_UNREAD_DIVIDER_LINE: &str = "─── unread ───";
@@ -25,7 +25,6 @@ const PORTAL_TIMESTAMP_SEPARATOR: &str = " · ";
 const WALL_CLOCK_MINUTE_US: u64 = 60_000_000;
 pub const PORTAL_ACTIVITY_QUIESCE_WINDOW_US: u64 = 2_000_000;
 const MAX_PORTAL_MARKDOWN_BYTES: usize = 16_384;
-const EXPANDED_PORTAL_CORNER_RADIUS_PX: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Size {
@@ -198,16 +197,18 @@ impl Renderer<'_> {
             .tokens
             .content_inset_px
             .clamp(1.0, (full.width / 4.0).max(1.0));
-        let line = self.tokens.composer_font_size_px * 1.5;
+        let lh = self.tokens.line_height_multiplier.max(1.0);
+        let line = self.tokens.composer_font_size_px * lh;
+        let hint_line = self.tokens.hint_font_size_px * lh;
         // Keep at least half the body available for reading. The draft wraps
         // into the space above the hint, then the compositor scrolls it locally.
-        let input_h = (line * 4.0 + inset * 2.0).min(body / 2.0);
+        let input_h = (line * 3.0 + hint_line + inset * 2.0).min(body / 2.0);
         let input_pane = Rect::new(0.0, full.height - input_h, full.width, input_h);
         let gap = self.tokens.section_gap_px.clamp(0.0, body * 0.1);
         let divider = Rect::new(0.0, input_pane.y - gap, full.width, gap);
         let output_pane = Rect::new(0.0, header_h, full.width, (divider.y - header_h).max(0.0));
         let width = (full.width - inset * 2.0).max(0.0);
-        let hint_h = line.min((input_h - line - 2.0 * inset).max(0.0));
+        let hint_h = hint_line.min((input_h - line - inset).max(0.0));
         let input_content = Rect::new(inset, full.height - hint_h, width, hint_h);
         let output_content = Rect::new(
             inset,
@@ -215,6 +216,7 @@ impl Renderer<'_> {
             width,
             (output_pane.height - 2.0 * inset).max(0.0),
         );
+        let preview_h = (self.tokens.hint_font_size_px * lh + inset * 0.5).max(hint_line);
         ExpandedPortalGeometry {
             full,
             header: Rect::new(0.0, 0.0, full.width, header_h),
@@ -223,7 +225,7 @@ impl Renderer<'_> {
             output_pane,
             output_content,
             divider,
-            preview: Rect::new(inset, header_h, width, line),
+            preview: Rect::new(0.0, header_h, full.width, preview_h),
         }
     }
     fn portal_node(
@@ -260,15 +262,20 @@ impl Renderer<'_> {
         };
         // The preview sits on the part boundary, outside the scrolled
         // document. It never receives link, selection or wheel hit regions.
-        let preview = context_preview(state, geometry, self.tokens.transcript_font_size_px);
+        let preview = context_preview(
+            state,
+            geometry,
+            self.tokens.transcript_font_size_px,
+            self.tokens.line_height_multiplier,
+        );
         if let (Some(_), NodeData::TextMarkdown(text)) = (&preview, &mut transcript.data) {
             text.bounds.y += geometry.preview.height;
-            text.bounds.height -= geometry.preview.height;
+            text.bounds.height = (text.bounds.height - geometry.preview.height).max(0.0);
         }
-        let title = state.display_name.as_deref().unwrap_or("Projected session");
-        let mut header_title = match state.lifecycle_state {
-            Some(lifecycle) => format!("{title} · {lifecycle:?}"),
-            None => title.to_string(),
+        let title = state.display_name.as_deref().unwrap_or("Conversation");
+        let mut header_title = match state.lifecycle_state.and_then(lifecycle_status_label) {
+            Some(label) if !state.connection_degraded => format!("{title} · {label}"),
+            _ => title.to_string(),
         };
         if let Some(count) = state.unread_output_count.filter(|&n| n > 0) {
             let _ = write!(header_title, " · {count} unread");
@@ -284,9 +291,13 @@ impl Renderer<'_> {
             header_title.push_str(PORTAL_DISCONNECT_MARKER_LINE);
         }
 
-        let radius = Some(EXPANDED_PORTAL_CORNER_RADIUS_PX);
-        let pane = |color, bounds| solid_node(SceneId::new(), color, bounds, radius);
-        let mut root = solid_node(root_id, frame_color, geometry.full, radius);
+        let pane = |color, bounds| solid_node(SceneId::new(), color, bounds, Some(0.0));
+        let mut root = solid_node(
+            root_id,
+            frame_color,
+            geometry.full,
+            Some(self.tokens.frame_radius_px),
+        );
         let t = self.tokens;
         let mut children = vec![
             pane(header_background, geometry.header),
@@ -300,20 +311,37 @@ impl Renderer<'_> {
             chrome_text_node(
                 composer_line(state),
                 geometry.input_content,
-                t.composer_text_color,
-                t.composer_font_size_px,
+                t.muted_text_color,
+                t.hint_font_size_px,
             ),
             pane(output_background, geometry.output_pane),
             transcript,
             solid_node(SceneId::new(), t.divider_color, geometry.divider, Some(0.0)),
         ];
         if let Some(line) = preview {
-            children.push(chrome_text_node(
-                line,
-                geometry.preview,
-                t.header_text_color,
-                t.composer_font_size_px,
+            let p = geometry.preview;
+            let hairline = t.px_scale.round().max(1.0);
+            let inset = t.content_inset_px.clamp(1.0, (p.width / 4.0).max(1.0));
+            children.push(pane(t.surface_container_low, p));
+            children.push(pane(
+                t.outline_variant_color,
+                Rect::new(p.x, p.y + p.height - hairline, p.width, hairline),
             ));
+            let mut label = chrome_text_node(
+                line,
+                Rect::new(
+                    p.x + inset,
+                    p.y,
+                    (p.width - inset * 2.0).max(0.0),
+                    (p.height - hairline).max(1.0),
+                ),
+                t.muted_text_color,
+                t.hint_font_size_px,
+            );
+            if let NodeData::TextMarkdown(tm) = &mut label.data {
+                tm.overflow = TextOverflow::Ellipsis;
+            }
+            children.push(label);
         }
         root.children = children.iter().map(|node| node.id).collect();
         (root, children)
@@ -363,11 +391,11 @@ impl Renderer<'_> {
 }
 fn push_wall_clock_hhmm(out: &mut String, us: u64) {
     let s = (us / 1_000_000) % 86_400;
-    let _ = write!(out, "{:02}:{:02}", s / 3_600, (s % 3_600) / 60);
+    let _ = write!(out, "{:02}:{:02} UTC", s / 3_600, (s % 3_600) / 60);
 }
 #[cfg(test)]
 fn format_wall_clock_arrival_hhmm(us: u64) -> String {
-    let mut out = String::with_capacity(5);
+    let mut out = String::with_capacity(9);
     push_wall_clock_hhmm(&mut out, us);
     out
 }
@@ -416,7 +444,7 @@ fn output_markdown(state: &PortalView, now_us: u64, timestamps: TimestampGranula
     content
 }
 fn collapsed_markdown(state: &PortalView) -> String {
-    let title = state.display_name.as_deref().unwrap_or("Projected session");
+    let title = state.display_name.as_deref().unwrap_or("Conversation");
     let mut result = format!("**{title}**\n`{}` · Collapsed · Ambient", state.portal_id);
     if let Some(count) = state.unread_output_count.filter(|&n| n > 0) {
         let _ = write!(result, "\n{count} unread");
@@ -430,12 +458,10 @@ fn collapsed_markdown(state: &PortalView) -> String {
     if state.connection_degraded {
         let _ = write!(result, "\n{PORTAL_DISCONNECT_MARKER_LINE}");
     }
-    if let Some(lifecycle) = state.lifecycle_state {
-        let _ = write!(
-            result,
-            "\nstatus: {} {lifecycle:?}",
-            lifecycle_glyph(lifecycle)
-        );
+    if let Some(lifecycle) = state.lifecycle_state
+        && let Some(label) = lifecycle_status_label(lifecycle)
+    {
+        let _ = write!(result, "\nstatus: {} {label}", lifecycle_glyph(lifecycle));
     }
     if let Some(note) = &state.status_text {
         let _ = write!(result, "\nnote: {note}");
@@ -443,7 +469,7 @@ fn collapsed_markdown(state: &PortalView) -> String {
     let preview = state
         .visible_transcript
         .last()
-        .map_or("compact projection affordance", |u| u.output_text.as_str());
+        .map_or("No messages yet", |u| u.output_text.as_str());
     let _ = write!(result, "\n{}", clamp_one_line(preview, 160));
     let tail_start = result.len();
     if let Some(pending) = state.pending_input_count {
@@ -474,27 +500,40 @@ fn composer_line(state: &PortalView) -> String {
     if state.composer == ComposerStatus::AtCapacity {
         return "Message limit reached".into();
     }
-    if state.latest_viewer_delivery_state == Some(InputDeliveryState::Delivered) {
-        return "Delivered".into();
+    match state.latest_viewer_delivery_state {
+        Some(InputDeliveryState::Delivered) => return "Delivered".into(),
+        Some(InputDeliveryState::Polled) => return "Sent · awaiting ack".into(),
+        None => {}
     }
     if let Some(pending) = state.pending_input_count.filter(|n| *n > 0) {
         return format!("Queued · {pending}");
     }
-    "Alt+I to reply · Enter to send · Shift+Enter for a new line".into()
+    if state.composer == ComposerStatus::Composing {
+        "Enter to send · Shift+Enter for a new line".into()
+    } else {
+        "Alt+I to reply · Enter to send · Shift+Enter for a new line".into()
+    }
 }
 
 fn composer_feedback_line(feedback: &PortalInputFeedback) -> String {
     match feedback.feedback_state {
         PortalInputFeedbackState::Accepted => "✓ sent".into(),
-        PortalInputFeedbackState::Rejected => {
-            let reason = match feedback.error_code {
-                Some(PortalError::NotHeld) => "the agent is disconnected",
-                Some(PortalError::QueueFull) => "too many replies waiting — try again shortly",
-                Some(PortalError::TooLarge { .. }) => "message too long",
-                _ => clamp_one_line(&feedback.status_summary, 160),
-            };
-            format!("⚠ not sent — {reason}")
-        }
+        PortalInputFeedbackState::Rejected => match feedback.error_code {
+            Some(PortalError::NotHeld) => "⚠ not sent — the agent is disconnected".into(),
+            Some(PortalError::QueueFull) => {
+                "⚠ not sent — too many replies waiting — try again shortly".into()
+            }
+            Some(PortalError::TooLarge { limit }) => {
+                format!(
+                    "⚠ not sent — message too long (max {} KB)",
+                    (limit / 1024).max(1)
+                )
+            }
+            _ => format!(
+                "⚠ not sent — {}",
+                clamp_one_line(&feedback.status_summary, 160)
+            ),
+        },
     }
 }
 // Zero-width markers carry semantic theme metadata without overriding the
@@ -583,6 +622,18 @@ fn awaiting_reply(state: &PortalView) -> bool {
     latest_turn(state).is_some_and(|unit| unit.expects_reply)
 }
 
+fn lifecycle_status_label(lifecycle: ProjectionLifecycleState) -> Option<&'static str> {
+    match lifecycle {
+        ProjectionLifecycleState::Active | ProjectionLifecycleState::Attached => None,
+        ProjectionLifecycleState::Degraded | ProjectionLifecycleState::HudUnavailable => {
+            Some("offline")
+        }
+        ProjectionLifecycleState::Detached
+        | ProjectionLifecycleState::CleanupPending
+        | ProjectionLifecycleState::Expired => Some("ended"),
+    }
+}
+
 fn lifecycle_glyph(lifecycle: ProjectionLifecycleState) -> char {
     use ProjectionLifecycleState as L;
     match lifecycle {
@@ -610,6 +661,7 @@ fn context_preview(
     state: &PortalView,
     geometry: ExpandedPortalGeometry,
     font: f32,
+    line_height_multiplier: f32,
 ) -> Option<String> {
     let assistant = state.visible_transcript.last()?;
     let viewer = state.input_history.last()?;
@@ -628,7 +680,7 @@ fn context_preview(
         .flat_map(|turn| turn.output_text.lines())
         .map(|line| line.chars().count().max(1).div_ceil(columns))
         .sum::<usize>();
-    if (rows + 3) as f32 * font * 1.5 <= bounds.height {
+    if (rows + 3) as f32 * font * line_height_multiplier.max(1.0) <= bounds.height {
         return None;
     }
     let first = previous
@@ -636,7 +688,7 @@ fn context_preview(
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())?;
-    Some(format!("{speaker} · {}", clamp_utf8(first, columns)))
+    Some(format!("{speaker} · {first}"))
 }
 
 // A partial stream must not style subsequent turns as code. Match the
@@ -841,7 +893,11 @@ mod tests {
                 ]
             );
             state.presentation = ProjectedPortalPresentation::Collapsed;
-            assert!(collapsed_markdown(&state).contains(&format!("status: {glyph} {lifecycle:?}")));
+            let md = collapsed_markdown(&state);
+            match lifecycle_status_label(lifecycle) {
+                Some(label) => assert!(md.contains(&format!("status: {glyph} {label}")), "{md}"),
+                None => assert!(!md.contains(&format!("{lifecycle:?}")), "{md}"),
+            }
         }
     }
 
@@ -871,11 +927,11 @@ mod tests {
         state.visible_transcript = vec![unit("a", 0), unit("b", 30_000_000), unit("c", 90_000_000)];
         assert_eq!(
             visible_transcript_markdown(&state, TimestampGranularity::Grouped),
-            "00:00\na\n---\nb\n---\n00:01\nc"
+            "00:00 UTC\na\n---\nb\n---\n00:01 UTC\nc"
         );
         assert_eq!(
             visible_transcript_markdown(&state, TimestampGranularity::PerTurn),
-            "00:00\na\n---\n00:00\nb\n---\n00:01\nc"
+            "00:00 UTC\na\n---\n00:00 UTC\nb\n---\n00:01 UTC\nc"
         );
         assert_eq!(
             visible_transcript_markdown(&state, TimestampGranularity::Off),
@@ -883,12 +939,12 @@ mod tests {
         );
         assert_eq!(
             format_wall_clock_arrival_hhmm((13 * 3600 + 45 * 60 + 59) * 1_000_000 + 999_999),
-            "13:45"
+            "13:45 UTC"
         );
         state.visible_transcript = vec![unit("it is really 23:59", 0)];
         assert_eq!(
             visible_transcript_markdown(&state, TimestampGranularity::PerTurn),
-            "00:00\nit is really 23:59"
+            "00:00 UTC\nit is really 23:59"
         );
     }
 
@@ -1024,7 +1080,12 @@ mod tests {
             ..unit("Answer", 20)
         });
         assert_eq!(
-            context_preview(&state, geometry, tokens.transcript_font_size_px),
+            context_preview(
+                &state,
+                geometry,
+                tokens.transcript_font_size_px,
+                tokens.line_height_multiplier,
+            ),
             None
         );
         for expected in ["Assistant · Question", "You · Answer"] {
@@ -1041,7 +1102,7 @@ mod tests {
             }
             let tree = render(&state, &tokens, DEFAULT_PORTAL_SIZE, 40);
             assert!(tree.children.iter().any(|node| matches!(&node.data,
-                NodeData::TextMarkdown(text) if text.content == expected && text.bounds.y == geometry.output_pane.y)));
+                NodeData::TextMarkdown(text) if text.content == expected && text.overflow == TextOverflow::Ellipsis && text.bounds.y >= geometry.output_pane.y)));
             assert!(tree.children.iter().any(|node| matches!(&node.data,
                 NodeData::TextMarkdown(text) if text.content.contains("**You**") && text.bounds.y >= geometry.preview.y + geometry.preview.height && text.bounds.is_within(&geometry.output_pane))));
         }

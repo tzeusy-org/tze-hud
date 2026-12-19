@@ -1,48 +1,4 @@
-//! Token-styled "jump to latest" affordance for scrolled-back portal tiles.
-//!
-//! Auto follow-tail already exists (`FollowTailAnchor` / `ScrollState`) and
-//! `ScrollState::reset_to_tail` can snap a tile's viewport back to the tail,
-//! but there was no user-facing control to trigger it — a viewer scrolled up
-//! into transcript history had no way back to the live edge short of manually
-//! scrolling all the way down.
-//!
-//! This module computes the geometry of a small clickable pill that:
-//! - the compositor renders ONLY when a tile is scrolled away from the tail
-//!   (`renderer/frame.rs`, alongside the existing scroll-position indicator),
-//! - the compositor also hit-tests each frame
-//!   (`renderer/hit_regions.rs::populate_zone_hit_regions`), and
-//! - the runtime wires to `InputProcessor::reset_tile_scroll_to_tail` on
-//!   click (`windowed/lifecycle.rs`, `headless.rs`).
-//!
-//! ## Design
-//!
-//! Token-styled: every visual property comes from [`JumpToLatestTokens`],
-//! resolved by the compositor from the portal token map. No literal visual
-//! values are permitted in the geometry computation itself.
-//!
-//! Ambient/subtle: this is a presence engine, not a chat app — the pill is a
-//! small fixed-size affordance anchored to the tile, not a loud banner.
-//! Placement (bottom-center) and appearance (a plain filled rect, no icon)
-//! are intentionally minimal for this first pass; the owner may refine
-//! sizing, iconography, or position in a follow-up.
-//!
-//! ## Ambient unread count
-//!
-//! The pill may carry the ambient unread count. When the tile has a nonzero, non-redacted
-//! unread-output count (plumbed onto the tile by the portal projection driver
-//! from `PortalView::unread_output_count`), the compositor renders
-//! the [`jump_to_latest_badge_label`] centered in the pill. The count is a
-//! quiet, token-styled label — never a notification; it updates in place as the
-//! backlog grows and clears with the pill itself the instant the viewer returns
-//! to the tail (the pill is gated on `scrolled_back`). The count is presentation
-//! of runtime-owned state; no adapter cooperation is involved in showing it, and
-//! (as with the whole affordance) an adapter can never trigger the jump.
-//!
-//! ## Local feedback first
-//!
-//! The click handler calls `ScrollState::reset_to_tail` (via
-//! `InputProcessor::reset_tile_scroll_to_tail`) synchronously in the same
-//! pointer-up dispatch that produced the hit — no roundtrip to an adapter.
+//! Token-styled "jump to latest" pill for scrolled-back portal tiles.
 
 use serde::{Deserialize, Serialize};
 
@@ -60,53 +16,30 @@ pub fn srgb_to_linear(c: f32) -> f32 {
 }
 
 /// Token-resolved visual properties for the "jump to latest" pill.
+/// `color_*` are linear RGB; `text_*` are straight sRGB.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JumpToLatestTokens {
-    /// Pill fill color. LINEAR RGB components in [0.0, 1.0] (unlike `text_*`,
-    /// which are STRAIGHT sRGB). The compositor feeds these straight into
-    /// `gpu_color_raw`, which assumes linear input; the token-set path resolves
-    /// `portal.jump_to_latest.color` through `parse_hex_color` (sRGB→linear), so
-    /// the DEFAULT below must also be linear for default and token-set to render
-    /// the same intended color. Alpha carries no color-space transform.
     pub color_r: f32,
     pub color_g: f32,
     pub color_b: f32,
     pub color_a: f32,
-    /// Ambient unread-count badge text color. STRAIGHT (non-linear) sRGB
-    /// components in [0.0, 1.0], matching the `color_*` default convention above;
-    /// the compositor encodes these to sRGB u8 by a plain scale. Used only when
-    /// the pill carries an unread count; the plain pill (no unread)
-    /// draws no text.
     pub text_r: f32,
     pub text_g: f32,
     pub text_b: f32,
     pub text_a: f32,
-    /// Font size (px) for the unread-count badge text.
     pub text_size_px: f32,
-    /// Pill width in pixels (clamped to the tile width at render time).
     pub width_px: f32,
-    /// Pill height in pixels (clamped to the tile height at render time).
     pub height_px: f32,
-    /// Margin (px) between the pill's bottom edge and the tile's bottom edge.
     pub margin_px: f32,
 }
 
 impl Default for JumpToLatestTokens {
     fn default() -> Self {
-        // The one definition: the compositor's token resolution falls back
-        // to these.
         Self {
-            // #4A5568 — the same neutral chrome tone as the scroll indicator
-            // thumb, ambient rather than alarming. Stored LINEAR (via
-            // srgb_to_linear) to match the token-set path, which parses the same
-            // hex through the compositor's parse_hex_color (sRGB→linear); the
-            // compositor's gpu_color_raw consumes color_* as linear.
             color_r: srgb_to_linear(0x4A as f32 / 255.0),
             color_g: srgb_to_linear(0x55 as f32 / 255.0),
             color_b: srgb_to_linear(0x68 as f32 / 255.0),
             color_a: 1.0,
-            // #CBD5E0 — a light neutral that reads on the #4A5568 pill without
-            // the loudness of pure white; ambient, subordinate to content.
             text_r: 0xCB as f32 / 255.0,
             text_g: 0xD5 as f32 / 255.0,
             text_b: 0xE0 as f32 / 255.0,
@@ -119,27 +52,11 @@ impl Default for JumpToLatestTokens {
     }
 }
 
-/// Format the ambient unread-count badge carried by the jump-to-latest pill.
-///
-/// The input is the runtime-owned aggregate unread-output count already tracked
-/// end-to-end (`PortalView::unread_output_count`, plumbed onto the
-/// tile by the portal projection driver). It is `None` when the count is
-/// redacted by the authority's `reveal_unread` policy.
-///
-/// Returns `None` — render no badge, leaving the plain pill — when:
-/// - the count is redacted (`None`), or
-/// - there is nothing unread (`Some(0)`) — a presence engine renders nothing
-///   rather than a "0 unread" marker.
-///
-/// This matches the gating of the in-transcript ambient unread indicator
-/// (`tze_hud_portal::resident_grpc::unread_indicator_line`) so the pill
-/// badge and the ambient count agree. Large counts clamp to `"999+ unread"` so
-/// the label never overflows the compact pill; the compositor additionally
-/// clips to the pill interior.
+/// Format the ambient unread-count badge label for the jump-to-latest pill (`None` when 0 or redacted).
 pub fn jump_to_latest_badge_label(unread_count: Option<usize>) -> Option<String> {
     match unread_count {
-        Some(count) if count > 999 => Some("999+ unread".to_string()),
-        Some(count) if count > 0 => Some(format!("{count} unread")),
+        Some(count) if count > 999 => Some("↓ 999+ unread".to_string()),
+        Some(count) if count > 0 => Some(format!("↓ {count} unread")),
         _ => None,
     }
 }
@@ -159,25 +76,7 @@ pub struct JumpToLatestGeometry {
     pub height_px: f32,
 }
 
-/// Compute "jump to latest" pill geometry for a single tile.
-///
-/// Returns `None` whenever the pill must not be shown:
-/// - `scrolled_back == false` (the tile is already at the tail), or
-/// - the viewport dimensions are non-positive or non-finite.
-///
-/// Callers MUST additionally gate on content overflow — e.g. only call this
-/// when [`crate::compute_scroll_indicator`] also returns `Some` for the same
-/// tile — there is no point offering to "jump to latest" content that
-/// already fits entirely in the viewport (scroll state can never report
-/// `ScrolledBack` for such a tile in practice, but callers should not rely on
-/// that as the sole guard).
-///
-/// # Arguments
-///
-/// * `viewport_w_px` / `viewport_h_px` — visible size of the tile.
-/// * `scrolled_back` — `true` when the tile's `FollowTailAnchor` is
-///   `ScrolledBack` (the viewer has scrolled away from the tail).
-/// * `tokens` — resolved pill styling from the portal token set.
+/// Compute "jump to latest" pill geometry for a scrolled-back tile (`None` when at tail or non-positive viewport).
 pub fn compute_jump_to_latest_pill(
     viewport_w_px: f32,
     viewport_h_px: f32,
@@ -339,15 +238,15 @@ mod tests {
     fn badge_shows_count_when_unread() {
         assert_eq!(
             jump_to_latest_badge_label(Some(1)).as_deref(),
-            Some("1 unread")
+            Some("↓ 1 unread")
         );
         assert_eq!(
             jump_to_latest_badge_label(Some(42)).as_deref(),
-            Some("42 unread")
+            Some("↓ 42 unread")
         );
         assert_eq!(
             jump_to_latest_badge_label(Some(999)).as_deref(),
-            Some("999 unread")
+            Some("↓ 999 unread")
         );
     }
 
@@ -356,11 +255,11 @@ mod tests {
         // Beyond 999 the label caps so it never overflows the compact pill.
         assert_eq!(
             jump_to_latest_badge_label(Some(1000)).as_deref(),
-            Some("999+ unread")
+            Some("↓ 999+ unread")
         );
         assert_eq!(
             jump_to_latest_badge_label(Some(1_000_000)).as_deref(),
-            Some("999+ unread")
+            Some("↓ 999+ unread")
         );
     }
 

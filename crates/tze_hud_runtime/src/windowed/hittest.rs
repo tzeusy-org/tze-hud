@@ -28,23 +28,7 @@ fn portal_cursor_to_winit(cursor: PortalCursor) -> CursorIcon {
     }
 }
 
-/// Decide whether the pointer is over a portal-move drag-handle or the focused
-/// portal's resize-affordance bands, for the overlay capture decision. Pure so
-/// it is unit testable; the
-/// [`WinitApp::cursor_over_focused_portal_affordance`] method wires the live
-/// focus/snapshot/token inputs.
-///
-/// Two distinct cases capture:
-/// - `over_drag_handle` is the caller's snapshot-wide drag-handle hit (any
-///   element's move handle, not just the focused portal). It captures
-///   regardless of focus or geometry, mirroring [`portal_hover_cursor`], which
-///   shows the `Grab` hand over any drag-handle. Scoping this to the focused
-///   portal would desync cursor-shape from capture (a `Grab` cursor over a
-///   non-focused handle with no capture is the original passthrough bug) and
-///   would block click-to-focus/drag of a non-focused portal.
-/// - The resize bands are scoped to `focused_portal`: a `None` (or non-portal)
-///   focus never captures via the resize path, so resize capture never widens
-///   passthrough beyond the focused portal's own bands.
+/// True when the pointer hits any drag handle or the focused portal's resize bands.
 fn pointer_over_portal_affordance(
     focused_portal: Option<PortalRect>,
     x: f32,
@@ -84,23 +68,7 @@ fn zone_hit_regions_to_overlay_regions(scene: &SceneGraph) -> Vec<HitRegion> {
         .collect()
 }
 
-/// Collect overlay capture regions from content-layer tiles that contain at
-/// least one `HitRegionNode` with `accepts_pointer = true`.
-///
-/// In overlay mode, the OS routes all pointer events to the desktop unless the
-/// window has set `cursor_hittest(true)`. We flip to capture only when the
-/// cursor is inside a known interactive region. Zone-owned affordances are
-/// covered by `zone_hit_regions_to_overlay_regions`; this function handles
-/// agent-owned content tiles that carry a `HitRegionNode`.
-///
-/// **Granularity**: we use the tile's display-space bounding box as the OS
-/// capture region (not individual node bounds). The OS capture decision must be
-/// made before the event is dispatched, so a coarser region is correct here.
-/// Precise hit-testing against individual `HitRegionNode` bounds still happens
-/// in Stage 2 (`crates/tze_hud_input/src/hit_test.rs`) after the event arrives.
-///
-/// Tiles with `InputMode::Passthrough` are excluded: they are transparent by
-/// design and must not block underlying desktop events.
+/// Collect overlay capture regions for shown non-passthrough tiles containing pointer hit regions.
 fn content_tile_hit_regions_from_scene(scene: &SceneGraph) -> Vec<HitRegion> {
     let mut regions = Vec::new();
     for tile in scene.tiles.values() {
@@ -167,7 +135,7 @@ pub(super) fn pressable_control_regions(scene: &SceneGraph, safe_mode: bool) -> 
     if safe_mode {
         return Vec::new();
     }
-    scene
+    let mut regions: Vec<HitRegion> = scene
         .overlay
         .zone_hit_regions
         .iter()
@@ -187,7 +155,34 @@ pub(super) fn pressable_control_regions(scene: &SceneGraph, safe_mode: bool) -> 
             Kind::ReplyField | Kind::DragHandle { .. } => false,
         })
         .map(|r| HitRegion::new(r.bounds.x, r.bounds.y, r.bounds.width, r.bounds.height))
-        .collect()
+        .collect();
+    for tile in scene.tiles.values() {
+        if !scene.tile_shown(tile) {
+            continue;
+        }
+        let Some(root_id) = tile.root_node else {
+            continue;
+        };
+        let Some(root) = scene.nodes.get(&root_id) else {
+            continue;
+        };
+        for &cid in &root.children {
+            if let Some(tze_hud_scene::NodeData::HitRegion(hr)) =
+                scene.nodes.get(&cid).map(|n| &n.data)
+                && hr.accepts_pointer
+                && !hr.accepts_composer_input
+                && hr.interaction_id.starts_with("drawer:")
+            {
+                regions.push(HitRegion::new(
+                    tile.bounds.x + hr.bounds.x,
+                    tile.bounds.y + hr.bounds.y,
+                    hr.bounds.width,
+                    hr.bounds.height,
+                ));
+            }
+        }
+    }
+    regions
 }
 
 pub(super) fn refresh_interaction_hit_regions_after_render(
@@ -710,25 +705,7 @@ impl WinitApp {
         .then_some(focused_tile)
     }
 
-    /// True when the pointer is over the focused portal's resize-affordance
-    /// bands or drag-handle.
-    ///
-    /// In overlay passthrough mode `combined_overlay_hit_regions` only covers
-    /// static + zone + content-tile regions, so a focused portal's resize bands
-    /// and drag-handle are NOT capture regions. Without this, the window stays
-    /// click-through over those affordances: the cursor shape set by
-    /// [`WinitApp::update_portal_cursor_icon`] has no visible effect (the
-    /// desktop owns the cursor) and resize/drag gestures never reach the
-    /// runtime. ORing this into the overlay capture decision makes a focused
-    /// portal's affordances behave like every other interactive region in
-    /// overlay mode.
-    ///
-    /// Note: the resize bands are scoped to the focused portal, but the
-    /// drag-handle term is the snapshot-wide
-    /// [`HitTestSnapshot::hit_test_drag_handle`] (any element's move handle).
-    /// This deliberately matches the snapshot-wide drag-handle input that
-    /// [`portal_hover_cursor`] uses for the `Grab` cursor, so cursor-shape and
-    /// capture stay in lockstep over every handle.
+    /// True when the pointer is over any drag handle or the focused portal's resize bands.
     fn cursor_over_focused_portal_affordance(&self) -> bool {
         let focused_portal = self.focused_portal_rect();
         let (x, y) = (self.state.cursor_x, self.state.cursor_y);

@@ -530,12 +530,8 @@ pub struct ParsedMarkdown {
     /// Fenced code block contents in `plain_text` byte space, sorted, without
     /// the final newline; the copy button copies exactly this text.
     pub code_blocks: Vec<(usize, usize)>,
-    /// Line-height multiplier resolved from the `typography.line_height.multiplier`
-    /// token at parse time.
-    ///
-    /// Passed through to the render path so `text.rs` can compute
-    /// `line_height_px = font_size_px × line_height_multiplier` without
-    /// needing a separate token-map lookup per frame.
+    pub code_block_langs: Vec<Option<Arc<str>>>,
+    /// Line-height multiplier resolved at parse time.
     pub line_height_multiplier: f32,
 }
 
@@ -1105,6 +1101,7 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
     let mut list_items = Vec::new();
     let mut thematic_breaks = Vec::new();
     let mut code_blocks = Vec::new();
+    let mut code_block_langs = Vec::new();
     let mut chars_buf: Vec<char> = Vec::new();
     let mut prev_was_empty = true;
     let mut lines = content.lines().peekable();
@@ -1141,6 +1138,12 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
                 // Exclude the final layout newline from both Copy and styling.
                 let end = plain.len() - 1;
                 code_blocks.push((start, end));
+                let lang = info
+                    .split_whitespace()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(Arc::<str>::from);
+                code_block_langs.push(lang);
                 syntax::code(&mut spans, &plain[start..end], start, info, tokens);
                 if tokens.code_background.is_some() {
                     code_panels.push(CodePanelSpan {
@@ -1303,6 +1306,7 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
         thematic_breaks,
         links,
         code_blocks,
+        code_block_langs,
         line_height_multiplier: tokens.line_height_multiplier,
     }
 }

@@ -1,37 +1,5 @@
-//! # tze_hud_input
-//!
-//! Input pipeline for tze_hud. Processes pointer events, performs hit-testing,
-//! updates local feedback state (hover/pressed/focused), and dispatches events
-//! to agents. Local feedback happens synchronously in < 4ms — no agent roundtrip.
-//!
-//! ## Module structure
-//!
-//! - `lib.rs` — `InputProcessor`, pointer event processing, `AgentDispatch`
-//! - `focus_tree` — per-tab focus tree data structure and history
-//! - `focus`      — focus manager (lifecycle, cycling, events, ring metadata)
-//! - `keyboard`   — native raw key, character and modifier types
-//! - `command`    — abstract command input model (NAVIGATE_NEXT … SCROLL_DOWN)
-//!
-//! - [`composer_draft`] — runtime-owned bounded plain-text draft buffer for
-//!   portal composer regions with local echo, caret/selection/word-delete/capped
-//!   paste, coalescible state-stream notifications, and transactional submit
-//!
-//! - [`mod@pointer`] — rich pointer event types (PointerDownEvent, ClickEvent, etc.)
-//! - [`events`] — RouteTarget and SceneLocalPatch
-//! - `local_feedback` — rollback tracker
-//! - `scroll` — `ScrollConfig`, `ScrollState`, scroll-local-first processing
-//! - `capture` — pointer capture manager
-//!
-//! ## Pointer Capture
-//!
-//! The input processor manages pointer capture:
-//! - Only one node holds capture globally at a time, per device.
-//! - Capture can be explicit (CaptureRequest) or automatic (auto_capture=true).
-//! - While captured, all events from the captured device route to the owning
-//!   node, bypassing normal hit-testing.
-//! - Capture is released by: explicit CaptureReleaseRequest, PointerUpEvent
-//!   (when release_on_up=true), or runtime theft (Alt+Tab, lease revocation,
-//!   tab switch).
+//! Input pipeline for `tze_hud`: pointer hit-testing, local feedback (<4 ms),
+//! focus, keyboard commands, composer drafts, scroll, drag, and capture.
 
 mod capture;
 pub mod events;
@@ -874,19 +842,7 @@ impl InputProcessor {
         self.scroll_state.changed_event(tile_id)
     }
 
-    /// Process a keyboard-originated scroll event through the runtime-owned scroll path.
-    ///
-    /// This is the command-input path for PgUp/PgDn on portal tiles. It applies
-    /// the same local offset update as [`Self::process_scroll_event`] to the
-    /// tile resolved by keyboard focus, independent of pointer position.
-    ///
-    /// Returns the changed tile and absolute offset when the event updates a
-    /// scrollable tile. Returns `None` for passthrough / unscrollable hits.
-    ///
-    /// # Local-first invariant
-    ///
-    /// The offset is applied synchronously in < 4ms p99 on the main thread
-    /// without waiting for any agent response, matching the wheel-scroll contract.
+    /// Apply a keyboard scroll delta to `focused_tile_id` synchronously (local-first).
     pub fn process_keyboard_scroll(
         &mut self,
         focused_tile_id: SceneId,
@@ -896,29 +852,7 @@ impl InputProcessor {
         self.process_scroll_for_tile(focused_tile_id, 0.0, delta_y, scene)
     }
 
-    /// Notify the input processor that a scrollable tile's content has grown.
-    ///
-    /// This is the primary wiring point for portal/stream-text append events.
-    /// It advances the scroll offset when the tile is at the tail and leaves
-    /// it unchanged when the user has scrolled back.
-    ///
-    /// After updating the scroll offset, the method syncs the tile's
-    /// follow-tail anchor state into the scene so `prime_truncation_cache`
-    /// can select `TailAnchored` vs `HeadAnchored` truncation correctly.
-    ///
-    /// # Parameters
-    ///
-    /// - `tile_id`: the tile whose content grew.
-    /// - `new_content_height_px`: **total** content height in physical pixels
-    ///   (NOT the max-scroll-offset; those differ by viewport height).
-    /// - `viewport_height_px`: the tile's visible viewport height in physical pixels.
-    /// - `line_height_px`: logical line height (used to snap advancement to whole lines).
-    ///
-    /// # Returns
-    ///
-    /// `true` if the scroll offset changed (i.e. the tile was at-tail and
-    /// advanced), `false` if the viewport was stable (ScrolledBack or no
-    /// change).
+    /// Update scroll state after a tile's total content height grows; advances only when `AtTail`.
     pub fn notify_tile_content_appended(
         &mut self,
         tile_id: SceneId,
@@ -1000,30 +934,7 @@ impl InputProcessor {
             .is_some()
     }
 
-    /// Notify a tile that leading (head) content has been removed.
-    ///
-    /// Called when the transcript head is trimmed — either by the 64 KiB
-    /// `PortalHub` payload cap or the 16 KiB `visible_transcript_window`
-    /// cap — so that a scrolled-back viewport stays visually stable rather than
-    /// jumping into the gap left by the removed content.
-    ///
-    /// # Parameters
-    ///
-    /// - `tile_id` — the tile whose scroll state should be adjusted.
-    /// - `removed_height_px` — height (physical pixels) of the content dropped
-    ///   from the head.  Non-positive or non-finite values are ignored.
-    ///
-    /// # Returns
-    ///
-    /// `true` if `offset_y` changed (tile was `ScrolledBack` and offset moved),
-    /// `false` otherwise (tile was `AtTail` or no registered scroll state).
-    ///
-    /// Note: this method does NOT propagate the updated offset to the scene graph
-    /// because head-trim notifications are always paired with a subsequent
-    /// `notify_tile_content_appended` call that will sync the offset at that point.
-    /// The caller is responsible for order: call this BEFORE
-    /// `notify_tile_content_appended` so that `ScrollTileState` content-height
-    /// fields are correct when the follow-tail bound is recomputed.
+    /// Adjust scroll offset before `notify_tile_content_appended` when leading content is trimmed.
     pub fn notify_head_content_removed(
         &mut self,
         tile_id: SceneId,
@@ -1301,20 +1212,23 @@ impl InputProcessor {
             .route_key_down(key_code, key, shift, ctrl, alt)
     }
 
-    /// Update the composer's wrapped-line layout for visual-row vertical caret
-    /// movement. The runtime forwards the compositor's latest layout
-    /// here before dispatching an ArrowUp/ArrowDown; `None` reverts to
-    /// hard-newline vertical movement.
+    /// Restore a submitted draft and caret after a rejected reply.
+    pub fn restore_composer_draft(
+        &mut self,
+        text: String,
+        cursor: usize,
+        selection_anchor: usize,
+    ) -> bool {
+        self.composer_draft_manager
+            .restore_draft(text, cursor, selection_anchor)
+    }
+
+    /// Forward the compositor's wrapped-line layout for vertical caret moves.
     pub fn set_composer_visual_layout(&mut self, layout: Option<ComposerVisualLayout>) {
         self.composer_draft_manager.set_visual_layout(layout);
     }
 
-    /// Route a post-IME character event to the composer draft manager if a
-    /// composer region is focused.
-    ///
-    /// Returns local edit detail, including capacity and suspension.
-    /// When the manager is active (`accepts_composer_input` region focused),
-    /// the character is inserted into the draft buffer and MUST NOT be forwarded
+    /// Route a post-IME character event to the active composer draft.
     /// to the agent as a raw `CharacterEvent`.
     ///
     /// If no composer region is focused, returns `EditOutcome::Unchanged`
@@ -1401,29 +1315,7 @@ impl InputProcessor {
         Some(draft.selected_text().to_string())
     }
 
-    /// Snapshot current composer draft state for local echo rendering.
-    ///
-    /// Returns
-    /// `(text, cursor_byte, selection_anchor, at_capacity, focused_node_id, placeholder_override)`
-    /// when a composer region is focused, `None` otherwise.
-    ///
-    /// `selection_anchor` equals `cursor_byte` when no selection is active.
-    /// When they differ, the selected region spans
-    /// `[min(cursor_byte, selection_anchor), max(cursor_byte, selection_anchor)]`
-    /// as byte offsets into `text`.
-    ///
-    /// `placeholder_override` mirrors `HitRegionNode::composer_placeholder`'s
-    /// three-state convention, resolved for the focused node at focus-gain
-    /// time: `None` — no per-composer override configured (caller should fall
-    /// back to its own default hint); `Some("")` — explicit opt-out; `Some(text)`
-    /// — this composer's own hint copy.
-    ///
-    /// The windowed runtime sends this draft state to the compositor thread
-    /// after every composer mutation.
-    ///
-    /// local feedback first — the snapshot is pushed WITHOUT an
-    /// adapter round-trip so the compositor can render the echo on the next
-    /// frame.
+    /// Snapshot `(text, cursor, selection_anchor, at_capacity, node_id, placeholder)` for local echo.
     pub fn composer_draft_snapshot(
         &self,
     ) -> Option<(
@@ -1452,24 +1344,7 @@ impl InputProcessor {
         self.composer_draft_manager.drafts()
     }
 
-    /// Process a pointer event against the scene graph.
-    ///
-    /// Updates hit-region local state for immediate visual feedback.
-    /// Returns the result including timing measurements, an optional
-    /// `AgentDispatch` descriptor for forwarding the event to the owning agent,
-    /// and a `SceneLocalPatch` to forward to the compositor immediately.
-    ///
-    /// ## Local feedback contract
-    /// The `local_patch` in the returned `InputResult` MUST be forwarded to the
-    /// compositor via the dedicated local-patch channel before the next frame.
-    /// This ensures `input_to_next_present p99 < 33ms` and satisfies the
-    /// doctrinal guarantee: "Local feedback first."
-    ///
-    /// ## Capture Routing
-    ///
-    /// If a node holds pointer capture for `event.device_id`, all pointer events
-    /// from that device are routed to the capturing node, bypassing normal
-    /// hit-testing.
+    /// Process a pointer event against `scene` (respecting active capture) and return local patch + dispatch.
     pub fn process(&mut self, event: &PointerEvent, scene: &mut SceneGraph) -> InputResult {
         if self.chrome_feedback_cancel_pending {
             self.clear_chrome_feedback(scene);
@@ -2138,31 +2013,7 @@ impl InputProcessor {
         ]
     }
 
-    /// Process a pointer event that hit a chrome drag handle.
-    ///
-    /// This implements immediate mouse/header-band dragging and held touch-grip
-    /// dragging. Returns a [`DragEventOutcome`] that the
-    /// caller MUST act on:
-    ///
-    /// - `Accumulating { progress }` — update visual progress on the handle.
-    /// - `Activated` — apply visual feedback (z-boost, opacity, 2px border);
-    ///   runtime MUST track the element and call `process_drag_move` on
-    ///   subsequent `PointerMove` events for the same `device_id`.
-    /// - `Moved { element_id, new_x, new_y }` — update the element's bounds.
-    /// - `Released { element_id, final_x, final_y }` — persist the geometry.
-    /// - `Cancelled` — clear visual feedback.
-    /// - `Idle` — no action.
-    ///
-    /// ## Mouse, touch grip and header-band activation
-    ///
-    /// `device_id == 0` (primary pointer / mouse) activates any handle on its
-    /// first Move. A nonzero device uses a 1000 ms hold and 10 dp movement
-    /// tolerance on a grip. Header bands activate on the first Move for either
-    /// device class. Down/Up without a Move does not activate a drag.
-    // All arguments are required: pointer event, hit zone, element identity,
-    // element kind, element bounds, and display dimensions.  They cannot be
-    // collapsed into fewer parameters without losing information or creating a
-    // purpose-built context struct for this single call site.
+    /// Process a pointer event on a chrome drag handle (mouse/header immediate; touch grip 1000 ms hold).
     #[allow(clippy::too_many_arguments)]
     pub fn process_drag_handle_pointer(
         &mut self,
@@ -5168,14 +5019,7 @@ mod tests {
 
     // ──: focused-composer multiline paste and pointer selection ─────
 
-    /// Multiline/control text routed to a focused composer via
-    /// `route_character_to_composer` must land in the draft buffer (sanitised)
-    /// and return a non-Unchanged outcome so the caller does NOT forward it to
-    /// the agent's raw character stream.
-    ///
-    /// editing keystrokes are never terminal input while a composer
-    /// is focused. A Ctrl+V paste containing "\n" must be consumed by the
-    /// composer and must NOT leak to the agent.
+    /// Multiline paste lands sanitised in the draft instead of leaking to the agent.
     #[test]
     fn focused_composer_multiline_paste_lands_in_draft_not_agent_stream() {
         let (mut scene, tab_id, _tile_id, _composer_id, _plain_id) = setup_composer_scene();
@@ -5222,24 +5066,7 @@ mod tests {
         );
     }
 
-    /// Pure control-character text (e.g. a tab or bell) routed to a focused
-    /// composer must similarly be consumed (not leak to agent stream), and the
-    /// draft must contain the sanitised result (control chars stripped).
-    ///
-    /// `dispatch_character_event` in the
-    /// runtime was incorrectly conditioned on `outcome != Unchanged` to decide
-    /// whether to block the agent path.  For an all-control-char clipboard
-    /// payload the sanitised string is empty, so `paste("")` returns
-    /// `EditOutcome::Unchanged` — but the event MUST still not reach the agent.
-    /// The fix adds an unconditional early-return whenever
-    /// `is_composer_active()` is true, regardless of outcome.
-    ///
-    /// This test verifies:
-    /// 1. `is_composer_active()` remains true after the paste (so the runtime
-    ///    guard fires correctly).
-    /// 2. The outcome IS `Unchanged` — confirming this is the exact case that
-    ///    previously leaked.
-    /// 3. The draft text is not mutated by the all-control paste.
+    /// All-control paste leaves draft unchanged (`EditOutcome::Unchanged`) while keeping composer active.
     #[test]
     fn focused_composer_control_char_paste_is_consumed() {
         let (mut scene, tab_id, _tile_id, _composer_id, _plain_id) = setup_composer_scene();

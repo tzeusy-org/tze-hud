@@ -2,13 +2,17 @@
 //! A tab label is presentation only. Every action carries the live tile id.
 use super::*;
 use tze_hud_portal::render::{chrome_text_node as text, solid_node};
-use tze_hud_scene::{NodeData, PortalPartKind};
+use tze_hud_scene::{HitRegionNode, Node, NodeData, PortalPartKind, TextAlign, TextOverflow};
+
+const DRAWER_ID_PREFIX: &str = "drawer:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawerAction {
     Select(SceneId),
     Next,
     Previous,
+    First,
+    Last,
     Minimize,
     Close,
     Settings,
@@ -23,11 +27,12 @@ pub(crate) enum DrawerAction {
 pub(super) struct Drawer {
     tabs: Vec<Conversation>,
     active: Option<SceneId>,
+    scroll_first: usize,
     closed: bool,
     minimized: bool,
     expanded: Option<Rect>,
     restore: Option<Rect>,
-    controls: Vec<(Rect, DrawerAction)>,
+    controls: Vec<(Rect, DrawerAction, Option<String>)>,
     press: Option<(SceneId, DrawerAction)>,
     dirty: bool,
     settings: bool,
@@ -42,6 +47,37 @@ struct Conversation {
     topic: String,
     outputs: u64,
     unread: bool,
+}
+
+fn drawer_hit_node(bounds: Rect, id: &str, enabled: bool) -> Node {
+    Node {
+        id: SceneId::new(),
+        children: vec![],
+        layout: Default::default(),
+        data: NodeData::HitRegion(HitRegionNode {
+            bounds,
+            interaction_id: format!("{DRAWER_ID_PREFIX}{id}"),
+            accepts_focus: enabled,
+            accepts_pointer: enabled,
+            accepts_composer_input: false,
+            ..Default::default()
+        }),
+    }
+}
+
+fn drawer_text(
+    content: String,
+    bounds: Rect,
+    color: tze_hud_scene::Rgba,
+    font_size_px: f32,
+    align: TextAlign,
+) -> Node {
+    let mut node = text(content, bounds, color, font_size_px);
+    if let NodeData::TextMarkdown(tm) = &mut node.data {
+        tm.alignment = align;
+        tm.overflow = TextOverflow::Ellipsis;
+    }
+    node
 }
 
 impl Drawer {
@@ -60,6 +96,7 @@ impl Drawer {
     pub(super) fn bounds(&self, scene: &SceneGraph) -> Option<Rect> {
         self.expanded.filter(|b| b.is_within(&scene.display_area))
     }
+
     pub(super) fn remember(&mut self, scene: &SceneGraph) {
         if let Some(tile) = self.active.and_then(|id| scene.tiles.get(&id)) {
             let mut rect = tile.bounds;
@@ -67,11 +104,16 @@ impl Drawer {
                 if self.minimized {
                     rect.height = old.height;
                 }
-                self.dirty |= old.width != rect.width || old.height != rect.height;
+                let resized = old.width != rect.width || old.height != rect.height;
+                self.dirty |= resized;
+                if resized {
+                    self.restore = None;
+                }
             }
-            self.expanded = Some(rect)
+            self.expanded = Some(rect);
         }
     }
+
     pub(super) fn style(&self, t: &mut PortalVisualTokens) {
         let em = t.header_font_size_px;
         t.header_height_px = em * if self.settings { 6.8 } else { 4.3 };
@@ -79,9 +121,32 @@ impl Drawer {
         t.transcript_font_size_px *= factor;
         t.composer_font_size_px *= factor;
         if self.compact {
-            t.content_inset_px *= 0.5;
+            t.line_height_multiplier = (t.line_height_multiplier * 0.85).max(1.15);
+            t.content_inset_px = (t.content_inset_px * 0.75).max(8.0 * t.px_scale);
             t.section_gap_px *= 0.5;
         }
+    }
+
+    pub(super) fn compact_line_height(&self, t: &PortalVisualTokens) -> Option<f32> {
+        self.compact
+            .then(|| (t.line_height_multiplier * 0.85).max(1.15))
+    }
+
+    fn disambiguated_topic(&self, tab_index: usize) -> String {
+        let tab = &self.tabs[tab_index];
+        let dup_total = self
+            .tabs
+            .iter()
+            .filter(|o| o.project == tab.project && o.topic == tab.topic)
+            .count();
+        if dup_total <= 1 {
+            return tab.topic.clone();
+        }
+        let ord = self.tabs[..=tab_index]
+            .iter()
+            .filter(|o| o.project == tab.project && o.topic == tab.topic)
+            .count();
+        format!("{} #{ord}", tab.topic)
     }
 
     // Layout returns the same rectangles used by pointer dispatch. The top band
@@ -99,124 +164,280 @@ impl Drawer {
         if Some(self.tabs[index].id) != self.active {
             return;
         }
+        let scale = t.px_scale.max(0.5);
         let em = t
             .header_font_size_px
             .min(size.width / 16.)
-            .min(size.height / 5.)
+            .min(size.height / 4.3)
             .max(1.);
         let strip = em * 1.25;
         let height = 3. * em;
         let width = size.width;
+        let hairline = scale.round().max(1.0);
         self.controls.clear();
         let mut nodes = Vec::new();
         let line = |bounds, color| solid_node(SceneId::new(), color, bounds, None);
-        let color = t.header_text_color;
-        let accent = t.unread_indicator_color;
-        let control = em * 2.5;
-        let free = width - control * 4.;
-        let count = ((free / (em * 10.)).floor() as usize).clamp(1, self.tabs.len());
-        let first = (index / count) * count;
+        let on_surface = t.header_text_color;
+        let muted = t.muted_text_color;
+        let primary = t.primary_color;
+        let show_next = self.tabs.len() > 1;
+        let btn_count = if show_next { 4 } else { 3 };
+        let min_btn = 24.0 * scale;
+        let control = (em * 2.1)
+            .max(min_btn)
+            .min((width * 0.55) / btn_count as f32)
+            .max(min_btn);
+        let controls_w = (control * btn_count as f32).min(width);
+        let free = (width - controls_w).max(0.0);
+        let count = ((free / (em * 9.5)).floor() as usize).clamp(1, self.tabs.len());
+        let max_first = self.tabs.len().saturating_sub(count);
+        if index < self.scroll_first {
+            self.scroll_first = index;
+        } else if index >= self.scroll_first + count {
+            self.scroll_first = index + 1 - count;
+        }
+        let first = self.scroll_first.min(max_first);
+        self.scroll_first = first;
+        let hidden = self.tabs.len().saturating_sub(count);
+        let off_page_unread = self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, tab)| (i < first || i >= first + count) && tab.unread);
         let tab_width = free / count as f32;
         for (i, tab) in self.tabs.iter().skip(first).take(count).enumerate() {
+            let abs_idx = first + i;
             let x = i as f32 * tab_width;
             let selected = Some(tab.id) == self.active;
             let rect = Rect::new(x, strip, tab_width, height);
-            self.controls.push((rect, DrawerAction::Select(tab.id)));
-            let label = if selected && !tab.unread {
-                format!("▸ {}", tab.project)
-            } else if tab.unread {
-                format!("• {}", tab.project)
+            let agent = tze_hud_scene::scope::owner_agent(&tab.key.agent);
+            let topic = self.disambiguated_topic(abs_idx);
+            let tip = format!("{} · {} · {agent}", tab.project, topic);
+            self.controls
+                .push((rect, DrawerAction::Select(tab.id), Some(tip)));
+            nodes.push(drawer_hit_node(rect, &format!("tab:{}", tab.id), true));
+            let dot_pad = if tab.unread {
+                let d = (em * 0.42).max(5.0 * scale);
+                nodes.push(solid_node(
+                    SceneId::new(),
+                    primary,
+                    Rect::new(x + em * 0.35, strip + em * 0.45, d, d),
+                    Some(d * 0.5),
+                ));
+                em * 0.75
+            } else {
+                0.0
+            };
+            let title_text = if selected {
+                format!("**{}**", tab.project)
             } else {
                 tab.project.clone()
             };
-            let row = |y| Rect::new(x + em * 0.35, y, tab_width - em * 0.6, em * 1.4);
-            let title_color = if selected || tab.unread {
-                accent
+            nodes.push(drawer_text(
+                title_text,
+                Rect::new(
+                    x + em * 0.35 + dot_pad,
+                    strip,
+                    (tab_width - em * 0.65 - dot_pad).max(1.0),
+                    em * 1.45,
+                ),
+                if selected { on_surface } else { muted },
+                em,
+                TextAlign::Start,
+            ));
+            let sub = if tab.project == topic {
+                agent.to_string()
             } else {
-                color
+                format!("{topic} · {agent}")
             };
-            nodes.push(text(label, row(strip), title_color, em));
-            let agent = tze_hud_scene::scope::owner_agent(&tab.key.agent);
-            nodes.push(text(
-                if tab.project == tab.topic {
-                    agent.to_string()
-                } else {
-                    format!("{} · {agent}", tab.topic)
-                },
-                row(strip + em * 1.4),
-                color,
-                em * 0.86,
+            nodes.push(drawer_text(
+                sub,
+                Rect::new(
+                    x + em * 0.35,
+                    strip + em * 1.45,
+                    (tab_width - em * 0.65).max(1.0),
+                    em * 1.25,
+                ),
+                muted,
+                em * 0.82,
+                TextAlign::Start,
             ));
             if selected {
+                let bar_h = (em * 0.18).max(2.0 * scale);
                 nodes.push(line(
-                    Rect::new(x, strip + height - em * 0.16, tab_width, em * 0.16),
-                    accent,
-                ))
+                    Rect::new(x, strip + height - bar_h, tab_width, bar_h),
+                    primary,
+                ));
             }
         }
         use DrawerAction::*;
-        let mut button = |rect: Rect, action, label: &str| {
-            self.controls.push((rect, action));
-            nodes.push(text(
-                label.into(),
-                Rect::new(
-                    rect.x + em * 0.28,
-                    rect.y + em * 0.6,
-                    rect.width - em * 0.28,
-                    em * 1.6,
-                ),
-                color,
-                em,
-            ));
-        };
-        for (i, (action, label)) in [
-            (Next, "›"),
-            (Settings, "Aa"),
-            (Minimize, if self.minimized { "+" } else { "−" }),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            button(
-                Rect::new(free + i as f32 * control, strip, control, height),
-                action,
+        let mut add_btn = |nodes: &mut Vec<Node>,
+                           rect: Rect,
+                           action: DrawerAction,
+                           id: &str,
+                           label: String,
+                           enabled: bool,
+                           active: bool,
+                           dot: bool| {
+            if enabled {
+                self.controls.push((rect, action, None));
+            }
+            if active {
+                nodes.push(solid_node(
+                    SceneId::new(),
+                    t.primary_container_color,
+                    Rect::new(
+                        rect.x + 2.0 * scale,
+                        rect.y + 3.0 * scale,
+                        (rect.width - 4.0 * scale).max(1.0),
+                        (rect.height - 6.0 * scale).max(1.0),
+                    ),
+                    Some(4.0 * scale),
+                ));
+            }
+            nodes.push(drawer_hit_node(rect, id, enabled));
+            let mut fg = if active {
+                t.on_primary_container_color
+            } else if enabled {
+                on_surface
+            } else {
+                muted
+            };
+            if !enabled {
+                fg.a *= 0.45;
+            }
+            let lh = em * 1.4;
+            nodes.push(drawer_text(
                 label,
+                Rect::new(
+                    rect.x,
+                    rect.y + ((rect.height - lh) * 0.5).max(0.0),
+                    rect.width,
+                    lh,
+                ),
+                fg,
+                em * 0.92,
+                TextAlign::Center,
+            ));
+            if dot {
+                let d = (em * 0.38).max(5.0 * scale);
+                nodes.push(solid_node(
+                    SceneId::new(),
+                    primary,
+                    Rect::new(
+                        rect.x + rect.width - d - 3.0 * scale,
+                        rect.y + 4.0 * scale,
+                        d,
+                        d,
+                    ),
+                    Some(d * 0.5),
+                ));
+            }
+        };
+        let mut slot = 0usize;
+        if show_next {
+            let next_label = if hidden > 0 {
+                format!("+{hidden} ›")
+            } else {
+                "›".into()
+            };
+            add_btn(
+                &mut nodes,
+                Rect::new(free, strip, control, height),
+                Next,
+                "next",
+                next_label,
+                true,
+                false,
+                off_page_unread,
             );
+            slot += 1;
+        }
+        for (action, id, label, active) in [
+            (Settings, "settings", "Aa", self.settings),
+            (
+                Minimize,
+                "minimize",
+                if self.minimized { "+" } else { "−" },
+                false,
+            ),
+            (Close, "close", "×", false),
+        ] {
+            add_btn(
+                &mut nodes,
+                Rect::new(free + slot as f32 * control, strip, control, height),
+                action,
+                id,
+                label.into(),
+                true,
+                active,
+                false,
+            );
+            slot += 1;
         }
         if self.settings {
-            let w = width / 5.;
-            for (i, (action, label)) in [
-                (Smaller, "A−"),
-                (Larger, "A+"),
-                (Compact, if self.compact { "Normal" } else { "Compact" }),
+            let (bar_y, bar_h, w) = (strip + height, em * 2.5, width / 6.);
+            nodes.push(line(
+                Rect::new(0., bar_y, width, bar_h),
+                t.surface_container_high,
+            ));
+            nodes.push(line(
+                Rect::new(0., bar_y, width, hairline),
+                t.outline_variant_color,
+            ));
+            let size_dp = (t.transcript_font_size_px / scale).round() as i32;
+            let lh = em * 1.3;
+            nodes.push(drawer_text(
+                format!("{size_dp}dp"),
+                Rect::new(w, bar_y + ((bar_h - lh) * 0.5).max(0.0), w, lh),
+                muted,
+                em * 0.85,
+                TextAlign::Center,
+            ));
+            for (col, action, id, label, enabled, active) in [
+                (0., Smaller, "smaller", "A−", self.zoom > -2, false),
+                (2., Larger, "larger", "A+", self.zoom < 4, false),
                 (
+                    3.,
+                    Compact,
+                    "compact",
+                    if self.compact { "Normal" } else { "Compact" },
+                    true,
+                    self.compact,
+                ),
+                (
+                    4.,
                     Fill,
+                    "fill",
                     if self.restore.is_some() {
                         "Restore"
                     } else {
                         "Fill"
                     },
+                    true,
+                    self.restore.is_some(),
                 ),
-                (Reset, "Reset"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                button(
-                    Rect::new(i as f32 * w, strip + height, w, em * 2.5),
+                (5., Reset, "reset", "Reset", true, false),
+            ] {
+                add_btn(
+                    &mut nodes,
+                    Rect::new(w * col, bar_y, w, bar_h),
                     action,
-                    label,
-                )
+                    id,
+                    label.into(),
+                    enabled,
+                    active,
+                    false,
+                );
             }
         }
-        nodes.push(line(
-            Rect::new(width * 0.5 - em * 1.2, em * 0.55, em * 2.4, em * 0.16),
-            color,
-        ));
-        // Replace the standalone renderer's title, retaining its background.
+        // Ellipsize header title well clear of the centered drag pill.
+        let drag_half = (16.0 * scale).max(em * 1.2);
+        let title_w = (width * 0.5 - drag_half - em * 0.8).max(0.0);
         if let NodeData::TextMarkdown(title) = &mut r.children[1].data {
-            title.bounds = Rect::new(em * 0.4, 0., width * 0.46, strip);
+            title.bounds = Rect::new(em * 0.4, 0., title_w, strip);
             title.font_size_px = em * 0.8;
+            title.overflow = TextOverflow::Ellipsis;
         }
         if self.minimized {
             r.children.truncate(2);
@@ -245,6 +466,37 @@ impl Drawer {
 }
 
 impl PortalDriver {
+    pub(crate) fn drawer_settings_open(&self) -> bool {
+        !self.drawer.closed && self.drawer.settings
+    }
+
+    pub(crate) fn drawer_action_for_interaction_id(
+        &self,
+        interaction_id: &str,
+    ) -> Option<DrawerAction> {
+        let rest = interaction_id.strip_prefix(DRAWER_ID_PREFIX)?;
+        if let Some(tab_id) = rest.strip_prefix("tab:") {
+            return self
+                .drawer
+                .tabs
+                .iter()
+                .find(|t| t.id.to_string() == tab_id)
+                .map(|t| DrawerAction::Select(t.id));
+        }
+        match rest {
+            "next" => Some(DrawerAction::Next),
+            "settings" => Some(DrawerAction::Settings),
+            "minimize" => Some(DrawerAction::Minimize),
+            "close" => Some(DrawerAction::Close),
+            "smaller" => Some(DrawerAction::Smaller),
+            "larger" => Some(DrawerAction::Larger),
+            "compact" => Some(DrawerAction::Compact),
+            "fill" => Some(DrawerAction::Fill),
+            "reset" => Some(DrawerAction::Reset),
+            _ => None,
+        }
+    }
+
     pub(super) fn restore_drawer(&mut self, saved: DrawerPlacement) {
         let d = &mut self.drawer;
         if let Some(tab) = d
@@ -325,6 +577,8 @@ impl PortalDriver {
             .or_else(|| d.tabs.first())
         else {
             *d = Drawer::default();
+            scene.overlay.drawer_tooltip = None;
+            scene.overlay.portal_compact_line_height = None;
             return;
         };
         let id = tab.id;
@@ -337,6 +591,11 @@ impl PortalDriver {
                 tab.unread &= d.minimized;
                 scene.overlay.parked_portals.remove(&tab.id);
             }
+        }
+        scene.overlay.portal_compact_line_height =
+            d.compact_line_height(&self.entries[&key].tokens);
+        if d.closed {
+            scene.overlay.drawer_tooltip = None;
         }
         scene.bump_geometry_epoch();
         let mut rect = d
@@ -374,29 +633,59 @@ impl PortalDriver {
 
     pub(crate) fn drawer_pointer(
         &mut self,
-        scene: &SceneGraph,
+        scene: &mut SceneGraph,
         event: &tze_hud_input::PointerEvent,
         hit: &tze_hud_scene::HitResult,
     ) -> Option<DrawerAction> {
         use tze_hud_input::PointerEventKind;
         use tze_hud_scene::HitResult;
+        let id = self.active_conversation();
+        let over_tile = id.is_some_and(|active| {
+            matches!(
+                hit,
+                HitResult::TileHit { tile_id } | HitResult::NodeHit { tile_id, .. }
+                    if *tile_id == active
+            )
+        });
+        if event.kind == PointerEventKind::Move {
+            let next_tip = if over_tile
+                && let Some(active) = id
+                && let Some(b) = scene.tiles.get(&active).map(|t| t.bounds)
+                && let Some((rect, _, Some(tip))) = self
+                    .drawer
+                    .controls
+                    .iter()
+                    .find(|(rect, _, _)| rect.contains_point(event.x - b.x, event.y - b.y))
+            {
+                Some((
+                    active,
+                    tip.clone(),
+                    Rect::new(b.x + rect.x, b.y + rect.y, rect.width, rect.height),
+                ))
+            } else {
+                None
+            };
+            if scene.overlay.drawer_tooltip != next_tip {
+                scene.overlay.drawer_tooltip = next_tip;
+                scene.bump_geometry_epoch();
+            }
+            return None;
+        }
         let down = event.kind == PointerEventKind::Down;
         if !down && event.kind != PointerEventKind::Up {
             return None;
         }
         let press = self.drawer.press.take();
-        let id = self.active_conversation()?;
-        match hit {
-            HitResult::TileHit { tile_id } | HitResult::NodeHit { tile_id, .. }
-                if *tile_id == id => {}
-            _ => return None,
+        let id = id?;
+        if !over_tile {
+            return None;
         }
         let b = scene.tiles.get(&id)?.bounds;
-        let (_, action) = self
+        let (_, action, _) = self
             .drawer
             .controls
             .iter()
-            .find(|(rect, _)| rect.contains_point(event.x - b.x, event.y - b.y))?;
+            .find(|(rect, _, _)| rect.contains_point(event.x - b.x, event.y - b.y))?;
         if down {
             self.drawer.press = Some((id, *action));
             None
@@ -416,10 +705,12 @@ impl PortalDriver {
         let index = d.tabs.iter().position(|t| Some(t.id) == d.active)?;
         let mut focus = false;
         match action {
-            Select(_) | Next | Previous => {
+            Select(_) | Next | Previous | First | Last => {
                 let next = match action {
                     Select(id) => d.tabs.iter().position(|t| t.id == id)?,
                     Previous => (index + d.tabs.len() - 1) % d.tabs.len(),
+                    First => 0,
+                    Last => d.tabs.len() - 1,
                     _ => (index + 1) % d.tabs.len(),
                 };
                 d.active = Some(d.tabs[next].id);

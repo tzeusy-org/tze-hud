@@ -39,50 +39,11 @@ use super::portal::{
 use super::window_go_to::GoToOrigin;
 use super::{WindowedQuiescentEfficiencyConfig, WinitApp};
 
-/// Drive the drag-handle long-press state machine for a single pointer event.
-///
-/// Must be called while both the `SharedState` lock **and** the inner scene
-/// `Mutex<SceneGraph>` are held (i.e., inside the lock block in
-/// [`WinitApp::enqueue_pointer_event`]).
-///
-/// Returns `Some(DragReleasedData)` when a drag completes and the caller must
-/// persist the new geometry after releasing the locks.  Returns `None` for all
-/// other outcomes (including in-flight moves, which are written directly to
-/// `scene.tiles`).
-///
-/// ## Hysteresis and click-focus coexistence
-///
-/// The state machine uses a 250 ms long-press threshold (mouse/pointer) or 1000 ms
-/// (touch) before activating the drag.  A quick press-release cycle (tap/click)
-/// never reaches the `Activated` phase and therefore does not interfere with the
-/// click-to-focus path wired in [`WinitApp::enqueue_pointer_event`].
-/// Time budget for the main-thread interactive-feedback lock acquisition
-/// (an active drag move or a live resize step).
-///
-/// Sized at roughly one 60 fps frame: long enough to outlast the compositor's
-/// per-frame scene-lock hold (it releases at the Stage-4 `drop(scene)` every
-/// frame), short enough that a pathological lock holder cannot stall the UI
-/// thread for more than a frame before we fall back to dropping the update.
+/// Time budget for main-thread interactive-feedback lock acquisition (~1 frame at 60 fps).
 pub(super) const INTERACTION_LOCK_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(12);
 
-/// Bounded-spin acquisition of a [`tokio::sync::Mutex`] from the synchronous
-/// main (UI) thread.
-///
-/// The main-thread input path only ever uses `try_lock` — it must not `.await`
-/// (it is not async) and must not `blocking_lock` (that panics inside an async
-/// runtime context).  For interactive gestures, dropping the local feedback on
-/// a single contended `try_lock` is exactly what makes a dragged window jump in
-/// bursts instead of tracking the pointer, and makes a `Ctrl+`/`-` resize step
-/// silently no-op — both violations of the local-feedback-first contract.
-///
-/// This retries `try_lock`, yielding to the scheduler so the current holder
-/// (the compositor render thread or a publish handler) can finish, until it
-/// succeeds or `budget` elapses.  The wait is inherently bounded because the
-/// compositor releases the scene lock at the end of every frame, so under
-/// normal operation acquisition succeeds within a fraction of one frame.
-/// Returns `None` only when the budget elapses, in which case the caller falls
-/// back to the prior drop-the-update behaviour (no regression on a true stall).
+/// Bounded-spin `try_lock` on a [`tokio::sync::Mutex`] from the sync UI thread (`None` on timeout).
 pub(super) fn spin_acquire<T>(
     mutex: &Mutex<T>,
     budget: std::time::Duration,
@@ -102,17 +63,7 @@ pub(super) fn spin_acquire<T>(
     }
 }
 
-/// [`spin_acquire`] plus interaction-feedback miss telemetry.
-///
-/// Identical acquisition semantics to [`spin_acquire`], but on a budget timeout
-/// (the guaranteed-feedback gesture is about to drop a scene update) it bumps
-/// `misses` and, throttled, records the drop through the best-effort `diag` log.
-///
-/// This is the confirmation lever for the lock-scope fix: with the compositor no
-/// longer holding the scene lock across the vsync-blocking present, a live drag
-/// should never time out here, so `misses` should stay at 0. It is kept a free
-/// function (not a method) so it can be called from the `if`-scrutinee position
-/// without extending any `self` borrow past the if-let.
+/// [`spin_acquire`] with throttled miss telemetry when a guaranteed-feedback gesture times out.
 pub(super) fn spin_acquire_recording<'a, T>(
     mutex: &'a Mutex<T>,
     budget: std::time::Duration,
@@ -134,29 +85,8 @@ pub(super) fn spin_acquire_recording<'a, T>(
     guard
 }
 
-/// Decide whether an initiating `PointerDown` should acquire the scene lock with
-/// the bounded interactive-feedback spin ([`spin_acquire`]) instead of a one-shot
-/// `try_lock`, so a drag-move or resize gesture reliably starts even while the
-/// compositor or an adapter briefly holds the scene lock.
-///
-/// Returns true for a runtime chrome drag handle (whole-portal move) and for a
-/// portal frame's resize affordance.
-///
-/// The resize case MUST mirror [`super::portal::apply_portal_resize_pointer_event`]'s
-/// pointer-down path: the gesture is resolved from the tile UNDER THE
-/// POINTER — not the focused tile — and starts for a portal *frame*: the topmost
-/// hit tile that is itself scrollable (raw-tile portal) OR that spatially
-/// contains a scrollable same-namespace constituent surface (the non-scrollable
-/// frame of a first-class / multi-surface portal). Keying this off the focused
-/// tile — as it once did — dropped the initiating Down to a one-shot `try_lock`
-/// in exactly the frame-corner state resize now supports, making resize
-/// intermittently inert under scene-lock contention.
-///
-/// It runs against the lock-free [`crate::pipeline::HitTestSnapshot`], which
-/// carries no lease/group data, so it approximates `resolve_portal_group`'s
-/// lease-scoped membership with same-namespace spatial containment. A rare false
-/// positive only costs a bounded spin; a false negative would reintroduce the
-/// dropped-feedback bug, so the check deliberately biases toward inclusion.
+/// True when `PointerDown` hits a chrome drag handle or portal frame resize band
+/// and should use bounded [`spin_acquire`] rather than a one-shot `try_lock`.
 pub(super) fn pointer_down_starts_guaranteed_feedback_gesture(
     snapshot: &crate::pipeline::HitTestSnapshot,
     x: f32,
@@ -856,8 +786,22 @@ impl WinitApp {
                 }
             }
             tze_hud_input::portal_reading::ReadingEffect::Copy(text) => {
-                if let Err(error) = crate::clipboard::write_text(&text) {
-                    tracing::debug!(%error, "portal output copy not written");
+                let ok = match (self.state.notification_clipboard.write)(&text) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::debug!(%error, "portal output copy not written");
+                        false
+                    }
+                };
+                if self
+                    .state
+                    .input_processor
+                    .output_reading
+                    .finish_copy(ok, Instant::now())
+                    && let Ok(state) = self.state.shared_state.try_lock()
+                    && let Ok(mut scene) = state.scene.try_lock()
+                {
+                    self.state.input_processor.sync_output_reading(&mut scene);
                 }
             }
         }
@@ -1262,51 +1206,8 @@ impl WinitApp {
         self.update_overlay_cursor_hittest();
     }
 
-    /// Map a composer-node-local pointer position to a draft byte offset
-    /// (pointer caret hit-test). `tile_local_x`/`tile_local_y` are
-    /// pointer coordinates already converted to the owning tile's local space
-    /// (see `tile_local_pointer_xy`); this clamps them into the node's bounds
-    /// before hit-testing. Returns `None` when `node_id` does not resolve to a
-    /// composer `HitRegion` in `scene`.
-    ///
-    /// Prefers the real glyph-geometry hit-test: `byte_at_point` against the
-    /// wrapped visual-row layout the compositor already publishes for
-    /// ArrowUp/ArrowDown (`self.state.composer_visual_layout`).
-    /// That layout is measured with the composer's content x origin inset by
-    /// `portal.spacing.content_inset_px`, so the node-local x is de-inset to
-    /// match before the lookup. Mirrors the arrow-key path's freshness guard
-    /// (`layout.text_len == draft.text().len()`) so a layout measured for a
-    /// since-edited draft is rejected rather than mis-locating the click.
-    ///
-    /// The node-local `local_y` is passed straight through: `byte_at_point` maps
-    /// it to a visual row via the input-box geometry the compositor publishes in
-    /// the same layout (bottom-anchored short box on a tall projection portal,
-    /// ), and `node_h` serves only as the even-split fallback height
-    /// when no geometry is present.
-    ///
-    /// Falls back to the previous linear `(local_x / node_width) *
-    /// text_byte_len` proportion when there is no fresh layout — the
-    /// single-line composer profile (`portal.composer.max_lines == 1`,
-    /// ) never publishes one, and a multi-line composer may not have
-    /// one yet on the first frame after focus gain.
-    ///
-    /// `layout.h_scroll_px` is folded back into the de-inset screen-space x
-    /// before the lookup: the single-line profile's `glyph_x`
-    /// table is measured in UNSCROLLED draft space
-    /// (`TextRasterizer::measure_composer_single_line_layout`), but once a
-    /// long draft triggers caret-follow horizontal scroll the
-    /// on-screen glyphs are shifted left by `h_scroll_px` — the inverse of
-    /// the chrome-layer caret quad's `caret_x - h_scroll_px`
-    /// (`append_composer_caret_vertices`) and `composer_ime_caret_anchor`'s
-    /// identical correction: draft-space x = screen-space x + `h_scroll_px`.
-    /// `h_scroll_px` is always `0.0` for the multi-line profile (it wraps
-    /// instead of scrolling horizontally), so this is a no-op there. No upper
-    /// clamp is applied after folding in the scroll: `byte_at_x`'s
-    /// nearest-glyph search already clamps its BYTE result to the row's
-    /// range, so an unclamped pixel value past the scrolled draft's visible
-    /// end still resolves to the correct (rightmost) glyph — a pixel-space
-    /// clamp sized to the box (not the scrolled draft) would instead
-    /// truncate a valid far-scrolled x back onto an earlier, wrong glyph.
+    /// Map a tile-local pointer position to a composer draft byte offset using the
+    /// compositor's published visual layout (with `h_scroll_px`), or proportional fallback.
     fn composer_pointer_byte_offset(
         &self,
         scene: &SceneGraph,
@@ -1844,18 +1745,25 @@ impl WinitApp {
                     .or(over_output)
                     .map(|tile| reader.cursor(tile))
                     .or_else(|| {
-                        (matches!(result.hit, HitResult::NodeHit { node_id, .. }
-                            if scene.nodes.get(&node_id).is_some_and(|node|
-                                matches!(&node.data, tze_hud_scene::NodeData::HitRegion(hit)
-                                    if hit.accepts_composer_input)))
-                            || self.notification_reply_text_cursor(&result.hit))
-                        .then_some(tze_hud_input::PortalCursor::Text)
+                        if let HitResult::NodeHit { node_id, .. } = result.hit
+                            && let Some(tze_hud_scene::NodeData::HitRegion(hit)) =
+                                scene.nodes.get(&node_id).map(|n| &n.data)
+                        {
+                            if hit.accepts_composer_input {
+                                return Some(tze_hud_input::PortalCursor::Text);
+                            }
+                            if hit.accepts_pointer && hit.interaction_id.starts_with("drawer:") {
+                                return Some(tze_hud_input::PortalCursor::Pointer);
+                            }
+                        }
+                        self.notification_reply_text_cursor(&result.hit)
+                            .then_some(tze_hud_input::PortalCursor::Text)
                     });
 
                 if !safe_mode
                     && let Some(tab) = active_tab
                     && let Some(action) = self.state.portal_projection_driver.drawer_pointer(
-                        &scene,
+                        &mut scene,
                         &pointer_event,
                         &result.hit,
                     )

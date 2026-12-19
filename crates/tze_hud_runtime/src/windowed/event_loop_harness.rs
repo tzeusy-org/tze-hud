@@ -3126,6 +3126,10 @@ mod tests {
             runtime.events.app.state.reading_cursor,
             Some(tze_hud_input::PortalCursor::Pointer)
         );
+        runtime.events.app.state.notification_clipboard.write = Arc::new(|text| {
+            let _ = crate::clipboard::write_text(text);
+            Ok(())
+        });
         runtime.events.click(centre.0, centre.1);
         assert_eq!(
             crate::clipboard::LAST_TEXT

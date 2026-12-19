@@ -916,11 +916,16 @@ impl super::Compositor {
 
     /// HTTPS links and fenced blocks of `node_id`'s parsed markdown, kept only
     /// when they index the laid-out `text` (hud-ljhku.2).
+    #[allow(clippy::type_complexity)]
     fn document_links(
         &self,
         node_id: SceneId,
         text: &str,
-    ) -> (Vec<tze_hud_scene::PortalLink>, Vec<(usize, usize)>) {
+    ) -> (
+        Vec<tze_hud_scene::PortalLink>,
+        Vec<(usize, usize)>,
+        Vec<Option<Arc<str>>>,
+    ) {
         let cache = self.markdown_cache();
         let Some(parsed) = self
             .node_key_cache
@@ -939,7 +944,11 @@ impl super::Compositor {
                 href: l.href.clone(),
             })
             .collect();
-        (links, parsed.code_blocks.clone())
+        (
+            links,
+            parsed.code_blocks.clone(),
+            parsed.code_block_langs.clone(),
+        )
     }
 
     /// Publish actual shaped native pane extents without a new wake channel.
@@ -977,16 +986,13 @@ impl super::Compositor {
             let Some(item) = items.first() else {
                 continue;
             };
-            let (links, code_blocks) = self.document_links(node_id, &item.text);
+            let (links, code_blocks, code_langs) = self.document_links(node_id, &item.text);
             let Some(rasterizer) = self.text_rasterizer.as_mut() else {
                 continue;
             };
             let metrics = rasterizer.measure_scroll_document(item);
             let key = (tile_id, pane);
             live.insert(key);
-            // Glyph geometry only changes with the shaped document, so it is
-            // reused on a signature match. Link targets are not part of the
-            // shape signature (same text, new href), so they are always fresh.
             let (glyphs, row_glyphs) = scene
                 .overlay
                 .portal_document_layouts
@@ -1000,6 +1006,7 @@ impl super::Compositor {
             let reading = tze_hud_scene::PortalReadingLayout {
                 links: links.into(),
                 code_blocks: code_blocks.into(),
+                code_langs: code_langs.into(),
                 glyphs,
                 row_glyphs,
             };
@@ -1647,6 +1654,9 @@ impl super::Compositor {
             // single-node portal / non-portal markdown) → every node inherits
             // the caller's tile-level gate, byte-identical to pre-promotion.
             let node_is_transcript = node_gets_transcript_treatment(part_index, effective_part);
+            if node_is_transcript && let Some(lh) = scene.overlay.portal_compact_line_height {
+                item.line_height_multiplier = lh;
+            }
             let node_measure_px = if node_is_transcript {
                 transcript_measure_px
             } else {
@@ -2202,6 +2212,9 @@ pub(super) fn collect_ellipsis_text_items_from_node(
             // `Transcript` part is clamped/tail-anchored; `None` → legacy
             // tile-level behavior.
             let node_is_transcript = node_gets_transcript_treatment(part_index, effective_part);
+            if node_is_transcript && let Some(lh) = scene.overlay.portal_compact_line_height {
+                item.line_height_multiplier = lh;
+            }
             let node_measure_px = if node_is_transcript {
                 transcript_measure_px
             } else {
@@ -2250,25 +2263,21 @@ mod portal_reveal_render_tests {
     use crate::text::TextItem;
     use std::sync::Arc;
 
-    // resize font-scale clamp math (pure — no GPU).
     #[test]
     fn scale_portal_font_px_scales_and_clamps() {
         use super::scale_portal_font_px;
-        // Grow: base * scale, within the legible range.
-        assert!((scale_portal_font_px(16.0, 1.5, 9.0, 48.0) - 24.0).abs() < 1e-4);
-        // Grow past the max clamps to max.
-        assert!((scale_portal_font_px(16.0, 10.0, 9.0, 48.0) - 48.0).abs() < 1e-4);
-        // Shrink past the min clamps to min (spec: font holds at the floor).
-        assert!((scale_portal_font_px(16.0, 0.1, 9.0, 48.0) - 9.0).abs() < 1e-4);
-        // Scale exactly 1.0 returns the base untouched (adapter font).
-        assert!((scale_portal_font_px(16.0, 1.0, 9.0, 48.0) - 16.0).abs() < 1e-4);
-        // Inverted (min, max) pair is tolerated (no clamp panic).
-        assert!((scale_portal_font_px(16.0, 2.0, 48.0, 9.0) - 32.0).abs() < 1e-4);
+        for (scale, min, max, want) in [
+            (1.5, 9.0, 48.0, 24.0),
+            (10.0, 9.0, 48.0, 48.0),
+            (0.1, 9.0, 48.0, 9.0),
+            (1.0, 9.0, 48.0, 16.0),
+            (2.0, 48.0, 9.0, 32.0),
+        ] {
+            assert!((scale_portal_font_px(16.0, scale, min, max) - want).abs() < 1e-4);
+        }
     }
     use tze_hud_scene::types::{FontFamily, Rect, Rgba, TextAlign, TextMarkdownNode, TextOverflow};
 
-    /// Build a cached markdown `TextItem` whose laid-out text == `plain`, with a
-    /// single bold span over the leading `bold_prefix` bytes.
     fn markdown_item(plain: &str, bold_prefix: usize) -> TextItem {
         let parsed = ParsedMarkdown {
             plain_text: Arc::from(plain),
@@ -2285,6 +2294,7 @@ mod portal_reveal_render_tests {
             thematic_breaks: vec![],
             links: vec![],
             code_blocks: vec![],
+            code_block_langs: vec![],
             line_height_multiplier: 1.4,
         };
         TextItem::from_text_markdown_cached(&markdown_node(plain), 0.0, 0.0, &parsed)
@@ -2487,36 +2497,25 @@ mod portal_reveal_render_tests {
         apply_tail_streaming_cursor(&mut same, accent);
         assert_eq!(
             format!("{:?}", no_cursor.styled_runs),
-            format!("{:?}", same.styled_runs),
-            "absent cursor is a no-op"
+            format!("{:?}", same.styled_runs)
         );
     }
-}
-
-#[cfg(test)]
-mod transcript_measure_tests {
-    use super::clamp_transcript_measure;
-    use crate::renderer::token_colors::resolve_transcript_max_measure_px;
-    use std::collections::HashMap;
 
     #[test]
-    fn transcript_measure_clamp_only_narrows_a_bounded_width() {
-        for (width, cap, expected) in [
+    fn transcript_measure_clamp_defaults_and_wraps_tighter() {
+        use super::clamp_transcript_measure;
+        use crate::renderer::token_colors::resolve_transcript_max_measure_px;
+        use std::collections::HashMap;
+        for (w, cap, want) in [
             (400.0, 0.0, 400.0),
             (400.0, 120.0, 120.0),
             (200.0, 640.0, 200.0),
             (300.0, 300.0, 300.0),
         ] {
-            let actual = clamp_transcript_measure(width, cap);
-            assert!((actual - expected).abs() < 1e-4, "width={width}, cap={cap}");
+            assert!((clamp_transcript_measure(w, cap) - want).abs() < 1e-4);
         }
-    }
-
-    #[test]
-    fn resolve_transcript_measure_defaults_to_unbounded_without_a_valid_token() {
-        const KEY: &str = "portal.transcript.max_measure_px";
         assert_eq!(resolve_transcript_max_measure_px(&HashMap::new()), 0.0);
-        for (value, expected) in [
+        for (v, want) in [
             ("640", 640.0),
             ("-1", 0.0),
             ("nan", 0.0),
@@ -2524,39 +2523,15 @@ mod transcript_measure_tests {
             ("not-a-number", 0.0),
             ("", 0.0),
         ] {
-            let map = HashMap::from([(KEY.into(), value.into())]);
-            assert_eq!(
-                resolve_transcript_max_measure_px(&map),
-                expected,
-                "{value:?}"
-            );
+            let map = HashMap::from([("portal.transcript.max_measure_px".into(), v.into())]);
+            assert_eq!(resolve_transcript_max_measure_px(&map), want, "{v:?}");
         }
-    }
-
-    /// End-to-end wrap behavior (CPU shaping, no GPU): a transcript line shaped
-    /// at the clamped measure wraps into MORE visual lines than at the full node
-    /// width, while the unbounded (0) case shapes to the exact same line count as
-    /// the full width — proving the clamp is what drives the tighter wrap and
-    /// that `0` is a genuine no-regression pass-through.
-    #[test]
-    fn clamped_measure_wraps_tighter_than_full_width() {
         let mut fs = crate::fonts::bundled_font_system();
-        let font_size_px = 16.0;
-        let lhm = 1.4;
-        let node_width = 400.0;
-        let cap = 120.0;
-        let line = "The quick brown fox jumps over the lazy dog near the \
-                    riverbank at dawn every single morning without fail.";
-
-        let mut lines_at = |measure: f32| {
-            crate::text::composer_wrap_line_widths(&mut fs, line, measure, font_size_px, lhm).len()
-        };
-        let full = lines_at(node_width);
-        let capped = lines_at(clamp_transcript_measure(node_width, cap));
-        assert!(
-            capped > full,
-            "{cap}px cap should wrap into more lines than {node_width}px: {capped} vs {full}"
-        );
-        assert_eq!(lines_at(clamp_transcript_measure(node_width, 0.0)), full);
+        let line = "The quick brown fox jumps over the lazy dog near the riverbank at dawn every single morning without fail.";
+        let mut lines_at =
+            |m: f32| crate::text::composer_wrap_line_widths(&mut fs, line, m, 16.0, 1.4).len();
+        let full = lines_at(400.0);
+        assert!(lines_at(clamp_transcript_measure(400.0, 120.0)) > full);
+        assert_eq!(lines_at(clamp_transcript_measure(400.0, 0.0)), full);
     }
 }
