@@ -5,11 +5,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tze_hud_compositor::{PanelBadge, PanelTone};
+use tze_hud_compositor::PanelTone;
 use tze_hud_config::RuntimeUpdate;
 
 use super::super::row::{BoxFuture, Control, Edit, Row, Section};
 use super::super::runtime::{Ports, RuntimeControl};
+use super::lock;
 use crate::firewall::TailnetInbound;
 use crate::firewall::remote::RemoteAction;
 use crate::launch::Source;
@@ -29,10 +30,6 @@ pub(crate) struct NetworkSection {
     unsaved: Mutex<Option<String>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Remote agents' detail: the setting in effect, then what the firewall
 /// does with it.
 fn remote_detail(
@@ -41,24 +38,21 @@ fn remote_detail(
     verdict: Option<&TailnetInbound>,
     failed: Option<&str>,
 ) -> String {
+    use TailnetInbound::*;
     let can = "Tailnet agents can connect";
     match verdict {
-        _ if !on => "Only agents on this PC can connect".to_owned(),
-        _ if waiting => "Waiting for administrator approval…".to_owned(),
-        None => "Checking Windows Firewall…".to_owned(),
-        Some(TailnetInbound::NotApplicable) => "On · Tailscale isn't up".to_owned(),
-        Some(TailnetInbound::Allowed { rule: None }) => {
-            format!("{can} · Windows Firewall doesn't filter them")
-        }
-        Some(TailnetInbound::Allowed { rule: Some(r) }) if r == crate::firewall::remote::NAME => {
-            can.to_owned()
-        }
-        Some(TailnetInbound::Allowed { rule: Some(r) }) => format!("{can} · allowed by {r}"),
-        Some(TailnetInbound::Blocked { .. }) => failed.into_iter().fold(
-            "Windows Firewall blocks tailnet agents".to_owned(),
-            |blocked, why| format!("{blocked} · {why}"),
+        _ if !on => "Only agents on this PC can connect".into(),
+        _ if waiting => "Waiting for administrator approval…".into(),
+        None => "Checking Windows Firewall…".into(),
+        Some(NotApplicable) => "On · Tailscale isn't up".into(),
+        Some(Allowed { rule: None }) => format!("{can} · Windows Firewall doesn't filter them"),
+        Some(Allowed { rule: Some(r) }) if r == crate::firewall::remote::NAME => can.into(),
+        Some(Allowed { rule: Some(r) }) => format!("{can} · allowed by {r}"),
+        Some(Blocked { .. }) => failed.map_or_else(
+            || "Windows Firewall blocks tailnet agents".into(),
+            |why| format!("Windows Firewall blocks tailnet agents · {why}"),
         ),
-        Some(TailnetInbound::Unknown { error }) => format!("Firewall state unknown: {error}"),
+        Some(Unknown { error }) => format!("Firewall state unknown: {error}"),
     }
 }
 
@@ -80,54 +74,33 @@ impl NetworkSection {
         }
     }
 
+    /// Whether `self` can be saved (not pinned and a config file exists).
     fn port_row(&self, id: &str, label: &str, saved: u16, running: u16, source: Source) -> Row {
         let keywords: &'static [&'static str] = &["port", "listen", "address", "restart"];
         if source.is_pinned() || self.control.config_path.is_none() {
             let why = if source.is_pinned() {
                 source.describe()
             } else {
-                "No config file to save to".to_owned()
+                "No config file to save to".into()
             };
-            return Row::new(
-                id,
-                label,
-                Control::ReadOnly {
-                    text: running.to_string(),
-                    mono: true,
-                },
-            )
-            .detail(why)
-            .keywords(keywords);
+            return Row::new(id, label, Control::read_only(running.to_string(), true))
+                .detail(why)
+                .keywords(keywords);
         }
         let pending = saved != running;
-        let detail = match (pending, id == Self::MCP_PORT) {
+        let mcp = id == Self::MCP_PORT;
+        let detail = match (pending, mcp) {
             (true, true) => format!(
                 "Saved to config · running {running} · paired agents must switch after the restart"
             ),
             (true, false) => format!("Saved to config · running {running}"),
             (false, _) => source.describe(),
         };
-        // Every paired agent saved the MCP endpoint; changing it strands
-        // them until each re-pairs or is told the new port.
-        let confirm = (id == Self::MCP_PORT).then(|| {
-            "Change the MCP port? Every paired agent must switch to the new port after the \
-             restart."
-                .to_owned()
-        });
-        Row::new(
-            id,
-            label,
-            Control::Field {
-                text: saved.to_string(),
-                confirm,
-            },
-        )
-        .detail(detail)
-        .keywords(keywords)
-        .badge(pending.then(|| PanelBadge {
-            text: "Restart to apply".into(),
-            tone: PanelTone::Caution,
-        }))
+        let confirm = mcp.then(|| "Change the MCP port? Every paired agent must switch to the new port after the restart.".into());
+        Row::new(id, label, Control::field(saved.to_string(), confirm))
+            .detail(detail)
+            .keywords(keywords)
+            .badge(pending.then(|| super::badge("Restart to apply", PanelTone::Caution)))
     }
 
     fn remote_rows(&self) -> Vec<Row> {
@@ -138,7 +111,7 @@ impl NetworkSection {
         let mut detail =
             remote_detail(on, waiting, verdict.as_ref(), lock(&self.failed).as_deref());
         if let Some(why) = lock(&self.unsaved).as_deref() {
-            detail = format!("{detail} · not saved: {why}; applies until the HUD restarts");
+            detail = format!("Not saved (until restart: {why}) · {detail}");
         }
         let keywords: &'static [&'static str] =
             &["firewall", "tailnet", "tailscale", "remote", "allow-remote"];
@@ -151,16 +124,20 @@ impl NetworkSection {
             Control::Grant { on, confirm },
         )
         .detail(detail)
+        .waiting(waiting)
         .keywords(keywords);
         if !blocked {
             return vec![switch];
         }
-        let allow = Control::Action { confirm: None };
         vec![
             switch.status(PanelTone::Caution),
-            Row::new(Self::REMOTE_ALLOW, "Allow through Windows Firewall", allow)
-                .detail("Windows asks for administrator approval")
-                .keywords(keywords),
+            Row::new(
+                Self::REMOTE_ALLOW,
+                "Allow through Windows Firewall",
+                Control::action(None),
+            )
+            .detail("Windows asks for administrator approval")
+            .keywords(keywords),
         ]
     }
 
@@ -180,8 +157,11 @@ impl NetworkSection {
         if self.probing.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (verdict, probing) = (Arc::clone(&self.verdict), Arc::clone(&self.probing));
-        let failed = Arc::clone(&self.failed);
+        let (verdict, probing, failed) = (
+            Arc::clone(&self.verdict),
+            Arc::clone(&self.probing),
+            Arc::clone(&self.failed),
+        );
         tokio::task::spawn_blocking(move || {
             probe.current();
             // `None` when a switch forgot the read meanwhile.
@@ -216,7 +196,7 @@ impl NetworkSection {
                 &mut s.grpc_port
             }
         })?;
-        *self.control.saved.lock().unwrap_or_else(|e| e.into_inner()) = ports;
+        *lock(&self.control.saved) = ports;
         Ok(())
     }
 
@@ -332,7 +312,7 @@ impl Section for NetworkSection {
     }
 
     fn opened(&self) {
-        *self.checked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock(&self.checked) = None;
     }
 
     fn refresh(&self) -> BoxFuture<'_, ()> {
@@ -365,71 +345,71 @@ mod tests {
             rule: rule.map(Into::into),
         };
         let can = "Tailnet agents can connect";
-        for (on, waiting, verdict, failed, want) in [
+        let cases = [
             (
                 false,
                 false,
                 Some(blocked.clone()),
                 None,
-                "Only agents on this PC can connect",
+                "Only agents on this PC can connect".into(),
             ),
             (
                 true,
                 true,
                 Some(blocked.clone()),
                 None,
-                "Waiting for administrator approval…",
+                "Waiting for administrator approval…".into(),
             ),
-            (true, false, None, None, "Checking Windows Firewall…"),
+            (true, false, None, None, "Checking Windows Firewall…".into()),
             (
                 true,
                 false,
                 Some(allowed(Some("tze_hud (tailnet)"))),
                 None,
-                can,
+                can.into(),
             ),
             (
                 true,
                 false,
                 Some(allowed(Some("Tailscale-In"))),
                 None,
-                &format!("{can} · allowed by Tailscale-In"),
+                format!("{can} · allowed by Tailscale-In"),
             ),
             (
                 true,
                 false,
                 Some(allowed(None)),
                 None,
-                &format!("{can} · Windows Firewall doesn't filter them"),
+                format!("{can} · Windows Firewall doesn't filter them"),
             ),
             (
                 true,
                 false,
                 Some(blocked.clone()),
                 Some("declined"),
-                "Windows Firewall blocks tailnet agents · declined",
+                "Windows Firewall blocks tailnet agents · declined".into(),
             ),
             (
                 true,
                 false,
                 Some(Unknown { error: "e".into() }),
                 None,
-                "Firewall state unknown: e",
+                "Firewall state unknown: e".into(),
             ),
             (
                 true,
                 false,
                 Some(NotApplicable),
                 None,
-                "On · Tailscale isn't up",
+                "On · Tailscale isn't up".into(),
             ),
-        ] {
+        ];
+        for (on, waiting, verdict, failed, want) in cases {
             assert_eq!(remote_detail(on, waiting, verdict.as_ref(), failed), want);
         }
 
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("c.toml");
-        // The saved key, read back as the next start reads it.
         let saved = || {
             tze_hud_config::runtime_section(&std::fs::read_to_string(&config).unwrap())?
                 .remote_agents
@@ -440,22 +420,22 @@ mod tests {
         let probe = Arc::new(FirewallProbe::new(move || read.lock().unwrap().clone()));
         let mut control = fake(&config, Arc::clone(&effects), Some(probe));
         let section = NetworkSection::new(control.clone());
-        let set = async |section: &NetworkSection, on| {
-            section.apply(NetworkSection::REMOTE, Edit::Set(on)).await
-        };
-        let rows = async |section: &NetworkSection| -> Vec<Row> {
-            let rows = section.rows().await.into_iter();
-            rows.filter(|r| r.id.starts_with(NetworkSection::REMOTE))
+        let set =
+            async |s: &NetworkSection, on| s.apply(NetworkSection::REMOTE, Edit::Set(on)).await;
+        let rows = async |s: &NetworkSection| -> Vec<Row> {
+            s.rows()
+                .await
+                .into_iter()
+                .filter(|r| r.id.starts_with(NetworkSection::REMOTE))
                 .collect()
         };
         set(&section, false).await.unwrap();
         assert!(!control.live.remote_agents.is_on() && saved() == Some(false));
         let off = rows(&section).await;
-        assert_eq!(off.len(), 1);
+        assert!(off.len() == 1 && effects.lock().unwrap().is_empty());
         assert!(
             matches!(&off[0].control, Control::Grant { on: false, confirm } if confirm.starts_with("Let agents on your tailnet connect?"))
         );
-        assert!(effects.lock().unwrap().is_empty(), "off runs no helper");
         set(&section, true).await.unwrap();
         assert_eq!(*effects.lock().unwrap(), ["Allow [9090, 50051]"]);
         assert!(control.live.remote_agents.is_on() && saved().is_none());
@@ -474,17 +454,13 @@ mod tests {
         set(&section, true).await.unwrap();
         section.refresh().await;
         let failed = rows(&section).await;
-        assert!(
-            control.live.remote_agents.is_on(),
-            "applies for the session"
-        );
+        assert!(control.live.remote_agents.is_on() && failed[1].id == NetworkSection::REMOTE_ALLOW);
         assert_eq!(
             failed[0].detail.as_deref(),
             Some(
-                "Windows Firewall blocks tailnet agents · UAC declined · not saved: read-only; applies until the HUD restarts"
+                "Not saved (until restart: read-only) · Windows Firewall blocks tailnet agents · UAC declined"
             )
         );
-        assert_eq!(failed[1].id, NetworkSection::REMOTE_ALLOW);
     }
 
     /// A port is saved typed, refused when it is not a port or equals the
@@ -499,8 +475,10 @@ mod tests {
 
         let rows = section.rows().await;
         let mcp = row(&rows, NetworkSection::MCP_PORT);
-        assert!(matches!(mcp.control, Control::ReadOnly { .. }));
-        assert_eq!(mcp.detail.as_deref(), Some("Set by --mcp-port"));
+        assert!(
+            matches!(mcp.control, Control::ReadOnly { .. })
+                && mcp.detail.as_deref() == Some("Set by --mcp-port")
+        );
         assert_eq!(row(&rows, NetworkSection::GRPC_PORT).badge, None);
 
         for (text, why) in [("x", "Type a port"), ("9090", "different ports")] {
@@ -522,20 +500,12 @@ mod tests {
         assert_eq!(control.pending(), ["gRPC port"]);
         let rows = section.rows().await;
         let grpc = row(&rows, NetworkSection::GRPC_PORT);
-        assert_eq!(
-            grpc.control,
-            Control::Field {
-                text: "50061".into(),
-                confirm: None,
-            }
-        );
-        assert_eq!(
-            grpc.detail.as_deref(),
-            Some("Saved to config · running 50051")
+        assert!(
+            grpc.control == Control::field("50061", None)
+                && grpc.detail.as_deref() == Some("Saved to config · running 50051")
         );
         assert_eq!(grpc.badge.as_ref().unwrap().text, "Restart to apply");
 
-        // Back to the running port: nothing pending.
         section
             .apply(NetworkSection::GRPC_PORT, Edit::Text("50051".into()))
             .await

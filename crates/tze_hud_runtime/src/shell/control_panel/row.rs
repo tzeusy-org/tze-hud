@@ -23,6 +23,7 @@ pub(crate) struct Row {
     /// One short line under the label: state, effect, or where a value comes
     /// from.
     pub detail: Option<String>,
+    pub detail_tone: PanelTone,
     /// Extra search terms (synonyms, config keys) beyond label, detail and
     /// section title.
     pub keywords: &'static [&'static str],
@@ -40,6 +41,12 @@ pub(crate) struct Row {
     /// saving ([`Edit::Preview`]); Enter or a click keeps the shown option,
     /// and leaving the row restores the saved one ([`Edit::Revert`]).
     pub previews: bool,
+    /// Sub-row under an expanded disclosure, visually indented.
+    pub indent: bool,
+    /// The row already shows its own waiting detail while an async edit runs.
+    pub waiting: bool,
+    /// Placeholder drawn inside an empty unfocused field (e.g. "Unbound").
+    pub placeholder: Option<String>,
 }
 
 impl Row {
@@ -48,6 +55,7 @@ impl Row {
             id: id.into(),
             label: label.into(),
             detail: None,
+            detail_tone: PanelTone::Normal,
             keywords: &[],
             control,
             badge: None,
@@ -55,11 +63,34 @@ impl Row {
             status: None,
             reset: false,
             previews: false,
+            indent: false,
+            waiting: false,
+            placeholder: None,
         }
     }
 
     pub(crate) fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    pub(crate) fn detail_tone(mut self, tone: PanelTone) -> Self {
+        self.detail_tone = tone;
+        self
+    }
+
+    pub(crate) fn indented(mut self) -> Self {
+        self.indent = true;
+        self
+    }
+
+    pub(crate) fn waiting(mut self, waiting: bool) -> Self {
+        self.waiting = waiting;
+        self
+    }
+
+    pub(crate) fn placeholder(mut self, text: impl Into<String>) -> Self {
+        self.placeholder = Some(text.into());
         self
     }
 
@@ -131,6 +162,28 @@ pub(crate) enum Control {
 }
 
 impl Control {
+    pub(crate) fn read_only(text: impl Into<String>, mono: bool) -> Self {
+        Self::ReadOnly {
+            text: text.into(),
+            mono,
+        }
+    }
+
+    pub(crate) fn action(confirm: Option<String>) -> Self {
+        Self::Action { confirm }
+    }
+
+    pub(crate) fn field(text: impl Into<String>, confirm: Option<String>) -> Self {
+        Self::Field {
+            text: text.into(),
+            confirm,
+        }
+    }
+
+    pub(crate) fn choice(options: Vec<String>, selected: usize) -> Self {
+        Self::Choice { options, selected }
+    }
+
     /// The value this row shows, for the action log.
     pub(crate) fn value_text(&self) -> String {
         match self {

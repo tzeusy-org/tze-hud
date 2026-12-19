@@ -72,6 +72,7 @@ pub(super) fn panel_key(
             match code {
                 KeyCode::KeyA => return Some(PanelKey::SelectAll),
                 KeyCode::KeyC => return Some(PanelKey::Copy),
+                KeyCode::KeyF => return Some(PanelKey::Find),
                 KeyCode::KeyX => return Some(PanelKey::Cut),
                 KeyCode::KeyV => return Some(PanelKey::Paste),
                 KeyCode::Minus | KeyCode::NumpadSubtract => return Some(PanelKey::ZoomOut),
@@ -544,6 +545,14 @@ mod tests {
                 ModifiersState::CONTROL
             ),
             Some(PanelKey::ZoomOut)
+        );
+        assert_eq!(
+            key(
+                KeyCode::KeyF,
+                Key::Character("f".into()),
+                ModifiersState::CONTROL
+            ),
+            Some(PanelKey::Find)
         );
         assert_eq!(key(KeyCode::KeyH, Key::Character("h".into()), none), None);
         assert_eq!(
@@ -2568,6 +2577,14 @@ pub(super) mod panel_task_tests {
             field_value().is_some_and(|(text, _)| text == "local")
         })
         .await;
+        let ctrl = |app: &mut WinitApp, code, ch: &str| {
+            key(
+                app,
+                code,
+                Key::Character(ch.into()),
+                ModifiersState::CONTROL,
+            );
+        };
         panel.send(PanelEvent::Chord(ChordRole::Panel));
         wait("close with clipboard waiting", || !panel.is_open()).await;
         panel.send(PanelEvent::Chord(ChordRole::Panel));
@@ -2576,32 +2593,18 @@ pub(super) mod panel_task_tests {
             "text.field".into(),
             PanelPart::Body,
         )));
-        key(
-            &mut app,
-            KeyCode::KeyA,
-            Key::Character("a".into()),
-            ModifiersState::CONTROL,
-        );
+        ctrl(&mut app, KeyCode::KeyA, "a");
         wait("reopened field selected", || {
             field_value().is_some_and(|(_, c)| c.is_some_and(|c| c.cursor != c.anchor))
         })
         .await;
-        key(
-            &mut app,
-            KeyCode::KeyV,
-            Key::Character("v".into()),
-            ModifiersState::CONTROL,
-        );
+        ctrl(&mut app, KeyCode::KeyV, "v");
         panel.send(PanelEvent::WindowFocus(false));
         wait("duplicate drained while provider waits", || {
             panel.current_model().is_some_and(|m| m.notice.is_some())
         })
         .await;
-        assert_eq!(
-            clipboard.lock().unwrap().reads,
-            reads + 1,
-            "one in-flight clipboard call across close/reopen"
-        );
+        assert_eq!(clipboard.lock().unwrap().reads, reads + 1);
         {
             let (released, changed) = &*gate;
             *released.lock().unwrap() = true;
@@ -2617,16 +2620,11 @@ pub(super) mod panel_task_tests {
             panel.current_model().is_some_and(|m| m.notice.is_none())
         })
         .await;
-        assert_eq!(
-            field_value().unwrap().0,
-            "value",
-            "old paste cannot modify a reopened draft"
+        assert!(
+            field_value().unwrap().0 == "value"
+                && text_edits.load(Ordering::SeqCst) == applied_before + 1
         );
-        assert_eq!(text_edits.load(Ordering::SeqCst), applied_before + 1);
 
-        // Under automatic result focus a clipboard shortcut belongs to the
-        // query still being typed: it pastes there, never into the field.
-        // A trailing space keeps the field the automatic result.
         clipboard.lock().unwrap().text = Some(" ".into());
         panel.send(PanelEvent::Click(PanelHitTarget::Search));
         key(
@@ -2641,31 +2639,20 @@ pub(super) mod panel_task_tests {
         .await;
         assert_eq!(
             panel.current_model().unwrap().focus,
-            PanelFocus::Row("text.field".into()),
-            "the field is the automatic result"
+            PanelFocus::Row("text.field".into())
         );
         let reads = clipboard.lock().unwrap().reads;
-        key(
-            &mut app,
-            KeyCode::KeyV,
-            Key::Character("v".into()),
-            ModifiersState::CONTROL,
-        );
+        ctrl(&mut app, KeyCode::KeyV, "v");
         wait("pasted into the search", || {
             panel.current_model().is_some_and(|m| m.query == "field ")
         })
         .await;
-        assert_eq!(clipboard.lock().unwrap().reads, reads + 1);
-        assert_eq!(
-            panel.current_model().unwrap().focus,
-            PanelFocus::Row("text.field".into())
+        assert!(
+            clipboard.lock().unwrap().reads == reads + 1
+                && panel.current_model().unwrap().focus == PanelFocus::Row("text.field".into())
+                && field_value() == Some(("value".into(), None))
+                && text_edits.load(Ordering::SeqCst) == applied_before + 1
         );
-        assert_eq!(
-            field_value(),
-            Some(("value".into(), None)),
-            "the field has no draft and keeps its value"
-        );
-        assert_eq!(text_edits.load(Ordering::SeqCst), applied_before + 1);
         panel.send(PanelEvent::Chord(ChordRole::Panel));
         wait("editor closed", || !panel.is_open()).await;
     }
@@ -2694,14 +2681,23 @@ pub(super) mod panel_task_tests {
                 Box::pin(async {
                     vec![
                         Row::new("slow.go", "Go", Control::Action { confirm: None }).detail("Idle"),
+                        Row::new("slow.wait", "Wait", Control::Action { confirm: None })
+                            .detail("Waiting for administrator approval…")
+                            .waiting(true),
                     ]
                 })
             }
-            fn apply<'a>(&'a self, _: &'a str, _: Edit) -> BoxFuture<'a, Result<(), String>> {
+            fn apply<'a>(&'a self, row: &'a str, _: Edit) -> BoxFuture<'a, Result<(), String>> {
                 Box::pin(async move {
-                    self.started.fetch_add(1, Ordering::SeqCst);
+                    if row == "slow.go" {
+                        self.started.fetch_add(1, Ordering::SeqCst);
+                    }
                     self.release.notified().await;
-                    Err("The prompt was declined".to_owned())
+                    if row == "slow.wait" {
+                        Ok(())
+                    } else {
+                        Err("The prompt was declined".to_owned())
+                    }
                 })
             }
         }
@@ -2745,25 +2741,34 @@ pub(super) mod panel_task_tests {
             state.shutdown.clone(),
         );
         let paused = || state.safe_mode_atomic.load(Ordering::Acquire);
-        let detail = || {
+        let detail_of = |id: &str| {
             let Some(PanelBody::Sections(cards)) = panel.current_model().map(|m| m.body) else {
                 return None;
             };
             cards
                 .iter()
                 .flat_map(|c| &c.items)
-                .find(|i| i.id == "slow.go")
+                .find(|i| i.id == id)
                 .and_then(|i| i.detail.clone())
         };
+        let detail = || detail_of("slow.go");
         let go = PanelHitTarget::Row("slow.go".into(), PanelPart::Body);
 
         panel.send(PanelEvent::Chord(ChordRole::Pause));
         wait("paused and open", || paused() && panel.is_open()).await;
+        panel.send(PanelEvent::Click(PanelHitTarget::Row(
+            "slow.wait".into(),
+            PanelPart::Body,
+        )));
         panel.send(PanelEvent::Click(go.clone()));
         wait("working", || {
             detail().is_some_and(|d| d.starts_with("Working"))
         })
         .await;
+        assert_eq!(
+            detail_of("slow.wait").as_deref(),
+            Some("Waiting for administrator approval…")
+        );
         panel.send(PanelEvent::Click(go));
         panel.send(PanelEvent::Key(PanelKey::Escape));
         wait("closed and resumed while the edit runs", || {
@@ -2781,11 +2786,12 @@ pub(super) mod panel_task_tests {
             detail().is_some_and(|d| d.starts_with("Working"))
         })
         .await;
-        release.notify_one();
+        release.notify_waiters();
         wait("the outcome shows", || {
             detail().as_deref() == Some("The prompt was declined")
         })
         .await;
+        wait("wait row finished", || panel.applied_sent() == 2).await;
 
         // A failure while the panel is closed shows when it reopens.
         panel.send(PanelEvent::Click(PanelHitTarget::Row(
@@ -2801,7 +2807,7 @@ pub(super) mod panel_task_tests {
         release.notify_one();
         // Events are handled in order: once the outcome is queued, the
         // reopen chord lands after it, on a closed panel.
-        wait("the outcome is queued", || panel.applied_sent() == 2).await;
+        wait("the outcome is queued", || panel.applied_sent() == 3).await;
         panel.send(PanelEvent::Chord(ChordRole::Panel));
         wait("the closed-time failure shows", || {
             detail().as_deref() == Some("The prompt was declined")

@@ -70,11 +70,7 @@ impl Verb {
 }
 
 fn count(n: usize, one: &str, many: &str) -> Option<String> {
-    match n {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        n => Some(format!("{n} {many}")),
-    }
+    (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
 }
 
 /// The header's state line: agents connected or showing something, and
@@ -160,20 +156,21 @@ fn grant_detail(grant: Grant, entry: &AgentEntry, on: bool) -> String {
         Grant::Zones => "Publish to every zone",
         Grant::Widgets => "Drive every widget",
         Grant::Portal => "Project a session portal",
-        Grant::Admin => "HUD status and screenshots · widest",
+        Grant::Admin => "HUD status and screenshots · full access",
     }
     .to_owned()
 }
 
 fn grant_question(grant: Grant, agent: &str) -> String {
-    match grant {
-        Grant::Admin => format!(
+    if grant == Grant::Admin {
+        format!(
             "Give {agent} admin? It can read the HUD's status and take screenshots of this screen."
-        ),
-        g => format!(
+        )
+    } else {
+        format!(
             "Let {agent} use {}? It applies to its next request.",
-            grant_label(g).to_lowercase()
-        ),
+            grant_label(grant).to_lowercase()
+        )
     }
 }
 
@@ -203,15 +200,12 @@ impl AgentsSection {
         let source = control.sources().answer_window_ms;
         let options = answer_options(current);
         let value = if source.is_pinned() {
-            Control::ReadOnly {
-                text: answer_label(current),
-                mono: false,
-            }
+            Control::read_only(answer_label(current), false)
         } else {
-            Control::Choice {
-                selected: options.iter().position(|ms| *ms == current).unwrap_or(2),
-                options: options.into_iter().map(answer_label).collect(),
-            }
+            Control::choice(
+                options.iter().copied().map(answer_label).collect(),
+                options.iter().position(|ms| *ms == current).unwrap_or(2),
+            )
         };
         Some(
             Row::new(Self::ANSWER_WINDOW, "Questions wait for an answer", value)
@@ -257,14 +251,13 @@ impl AgentsSection {
     }
 
     fn expanded(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.expanded.lock().unwrap_or_else(|e| e.into_inner())
+        super::lock(&self.expanded)
     }
 
     async fn reload(&self) {
         let Some(agents) = &self.agents else { return };
         let roster = agents.roster().await;
         {
-            // An agent that left the roster takes its actions along.
             let mut expanded = self.expanded();
             if expanded
                 .as_ref()
@@ -273,7 +266,7 @@ impl AgentsSection {
                 *expanded = None;
             }
         }
-        *self.roster.lock().unwrap_or_else(|e| e.into_inner()) = roster;
+        *super::lock(&self.roster) = roster;
     }
 
     fn agent_rows(&self, entry: &AgentEntry, rows: &mut Vec<Row>) {
@@ -289,19 +282,20 @@ impl AgentsSection {
         let id = entry.id.as_str();
         let open = self.expanded().as_deref() == Some(id);
         let live = entry.sessions > 0 || !entry.holds_nothing();
+        let disc = if open {
+            "Done"
+        } else if entry.paired {
+            "Clear · Unpair · Allow"
+        } else {
+            "Clear"
+        };
         rows.push(
             Row::new(
                 Verb::Manage.row(id),
                 id,
                 Control::Disclosure {
                     open,
-                    text: if open {
-                        "Done".into()
-                    } else if entry.paired {
-                        "Clear · Unpair · Allow".into()
-                    } else {
-                        "Clear".into()
-                    },
+                    text: disc.into(),
                 },
             )
             .detail(status_line(entry))
@@ -316,37 +310,38 @@ impl AgentsSection {
             return;
         }
         let holds = holdings_phrase(entry);
+        let (clear_control, clear_detail) = match &holds {
+            Some(h) => (
+                Control::action(Some(format!(
+                    "Clear {id}? Its {h} will disappear. It can publish again later."
+                ))),
+                format!("Remove its {h} now"),
+            ),
+            None => (
+                Control::read_only("Nothing to clear", false),
+                "Showing nothing".to_owned(),
+            ),
+        };
         rows.push(
-            Row::new(
-                Verb::Clear.row(id),
-                format!("Clear {id}"),
-                Control::Action {
-                    confirm: holds.as_ref().map(|h| {
-                        format!("Clear {id}? Its {h} will disappear. It can publish again later.")
-                    }),
-                },
-            )
-            .detail(match &holds {
-                Some(h) => format!("Remove its {h} now"),
-                None => "It holds nothing".to_owned(),
-            })
-            .keywords(KEYWORDS),
+            Row::new(Verb::Clear.row(id), format!("Clear {id}"), clear_control)
+                .detail(clear_detail)
+                .indented()
+                .keywords(KEYWORDS),
         );
         if !entry.paired {
             return;
         }
+        let unpair_q = format!(
+            "Unpair {id}? Its key stops working now and what it shows clears. Pair it again to reconnect."
+        );
         rows.push(
             Row::new(
                 Verb::Unpair.row(id),
                 format!("Unpair {id}"),
-                Control::Action {
-                    confirm: Some(format!(
-                        "Unpair {id}? Its key stops working now and what it shows clears. \
-                         Pair it again to reconnect."
-                    )),
-                },
+                Control::action(Some(unpair_q)),
             )
             .detail("Its key stops working; its content clears")
+            .indented()
             .keywords(KEYWORDS),
         );
         for grant in Grant::ALL {
@@ -362,6 +357,7 @@ impl AgentsSection {
                 )
                 .detail(grant_detail(grant, entry, on))
                 .caution(grant == Grant::Admin && on)
+                .indented()
                 .keywords(KEYWORDS),
             );
         }
@@ -394,8 +390,7 @@ impl Section for AgentsSection {
 
     fn summary(&self) -> Option<String> {
         self.agents.as_ref()?;
-        let roster = self.roster.lock().unwrap_or_else(|e| e.into_inner());
-        Some(state_line(&roster))
+        Some(state_line(&super::lock(&self.roster)))
     }
 
     fn title(&self) -> &'static str {
@@ -408,7 +403,7 @@ impl Section for AgentsSection {
             let mut rows = vec![
                 Row::new(Self::PAUSE, "Pause agents", Control::Toggle(paused))
                     .detail(if paused {
-                        "Paused · leases held, publishes rejected"
+                        "Paused · agents cannot publish until resumed"
                     } else {
                         "Running"
                     })
@@ -418,11 +413,7 @@ impl Section for AgentsSection {
             if let Some(row) = self.answer_row() {
                 rows.push(row);
             }
-            let roster = self
-                .roster
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let roster = super::lock(&self.roster).clone();
             for entry in &roster {
                 self.agent_rows(entry, &mut rows);
             }
@@ -431,7 +422,7 @@ impl Section for AgentsSection {
                     Row::new(
                         super::super::connect::OPEN,
                         "Connect an agent",
-                        Control::Action { confirm: None },
+                        Control::action(None),
                     )
                     .detail("Copy a prompt with a one-time code")
                     .keywords(&[
@@ -466,13 +457,16 @@ impl Section for AgentsSection {
                     *self.expanded() = open.then(|| agent.to_owned());
                 }
                 (Verb::Clear, Edit::Activate) => {
-                    let Cleared { portals, holdings } = agents.clear(agent).await;
+                    let Cleared {
+                        portals,
+                        holdings: h,
+                    } = agents.clear(agent).await;
                     tracing::info!(
                         agent,
                         portals,
-                        zones = holdings.zones,
-                        widgets = holdings.widgets,
-                        tiles = holdings.tiles,
+                        zones = h.zones,
+                        widgets = h.widgets,
+                        tiles = h.tiles,
                         "control panel: cleared agent"
                     );
                 }
@@ -521,55 +515,64 @@ mod tests {
             Default::default(),
         );
         let section = AgentsSection::new(pause, None, false, Some(control.clone()));
+        // Expanded idle paired agent shows indented sub-rows and read-only Clear.
+        *section.expanded() = Some("idle".into());
+        let mut expanded_rows = Vec::new();
+        section.agent_rows(
+            &AgentEntry {
+                id: "idle".into(),
+                paired: true,
+                allow: vec![],
+                sessions: 0,
+                portals: 0,
+                holdings: Default::default(),
+            },
+            &mut expanded_rows,
+        );
+        assert!(!expanded_rows[0].indent && expanded_rows[1..].iter().all(|r| r.indent));
+        assert_eq!(
+            expanded_rows[1].control,
+            Control::read_only("Nothing to clear", false)
+        );
+        assert_eq!(expanded_rows[1].detail.as_deref(), Some("Showing nothing"));
+        *section.expanded() = None;
+
         let row = section.answer_row().unwrap();
-        assert_eq!(row.label, "Questions wait for an answer");
-        assert_eq!(
-            row.control,
-            Control::Choice {
-                options: ["15 s", "30 s", "1 min", "2 min", "5 min"]
-                    .map(str::to_owned)
-                    .to_vec(),
-                selected: 2,
-            }
+        assert!(
+            row.label == "Questions wait for an answer"
+                && row.control
+                    == Control::choice(
+                        ["15 s", "30 s", "1 min", "2 min", "5 min"]
+                            .map(str::to_owned)
+                            .to_vec(),
+                        2
+                    )
+                && row.keywords == ["question", "choice", "answer", "timeout", "wait"]
+                && row.detail.unwrap().ends_with(" · Default")
+                && !row.reset
         );
-        assert_eq!(
-            row.keywords,
-            ["question", "choice", "answer", "timeout", "wait"]
-        );
-        assert!(row.detail.unwrap().ends_with(" · Default"));
-        assert!(!row.reset);
         for index in [0, 1, 2, 3, 4, 4] {
             section
                 .apply(AgentsSection::ANSWER_WINDOW, Edit::Choose(index))
                 .await
                 .unwrap();
             let expected = ANSWER_CHOICES[index];
-            assert_eq!(
-                control.live.publication_defaults.answer_window_ms(),
-                expected
-            );
-            let saved = std::fs::read_to_string(&config).unwrap();
-            assert_eq!(
-                tze_hud_config::runtime_section(&saved)
+            let saved_ms =
+                tze_hud_config::runtime_section(&std::fs::read_to_string(&config).unwrap())
                     .unwrap()
-                    .answer_window_ms,
-                Some(expected)
-            );
+                    .answer_window_ms;
             let restarted = crate::launch::LiveSettings::new(60, false, Default::default())
-                .with_answer_window(
-                    tze_hud_config::runtime_section(&saved)
-                        .unwrap()
-                        .answer_window_ms
-                        .unwrap(),
-                );
-            assert_eq!(restarted.publication_defaults.answer_window_ms(), expected);
+                .with_answer_window(saved_ms.unwrap());
             assert!(
-                section
-                    .answer_row()
-                    .unwrap()
-                    .detail
-                    .unwrap()
-                    .ends_with(" · Saved to config")
+                control.live.publication_defaults.answer_window_ms() == expected
+                    && saved_ms == Some(expected)
+                    && restarted.publication_defaults.answer_window_ms() == expected
+                    && section
+                        .answer_row()
+                        .unwrap()
+                        .detail
+                        .unwrap()
+                        .ends_with(" · Saved to config")
             );
         }
         for _ in 0..2 {
@@ -577,37 +580,32 @@ mod tests {
                 .apply(AgentsSection::ANSWER_WINDOW, Edit::Reset)
                 .await
                 .unwrap();
-            assert_eq!(control.live.publication_defaults.answer_window_ms(), 60_000);
             assert!(
-                !std::fs::read_to_string(&config)
-                    .unwrap()
-                    .contains("answer_window_ms")
+                control.live.publication_defaults.answer_window_ms() == 60_000
+                    && !std::fs::read_to_string(&config)
+                        .unwrap()
+                        .contains("answer_window_ms")
+                    && control.sources().answer_window_ms == Source::Default
             );
-            assert_eq!(control.sources().answer_window_ms, Source::Default);
         }
         control
             .live
             .publication_defaults
             .set_answer_window_ms(12_345);
-        let custom = section.answer_row().unwrap();
-        assert!(
-            matches!(custom.control, Control::Choice { options, selected } if options[selected] == "12345 ms")
-        );
+        assert!(matches!(
+            section.answer_row().unwrap().control,
+            Control::Choice { options, selected } if options[selected] == "12345 ms"
+        ));
         control.sources.lock().unwrap().answer_window_ms = Source::Flag("test pin");
-        assert!(
-            section
-                .apply(AgentsSection::ANSWER_WINDOW, Edit::Choose(0))
-                .await
-                .is_err()
-        );
-        assert!(
-            section
-                .apply(AgentsSection::ANSWER_WINDOW, Edit::Reset)
-                .await
-                .is_err()
-        );
+        for edit in [Edit::Choose(0), Edit::Reset] {
+            assert!(
+                section
+                    .apply(AgentsSection::ANSWER_WINDOW, edit)
+                    .await
+                    .is_err()
+            );
+        }
         control.sources.lock().unwrap().answer_window_ms = Source::Config;
-        // The same failed writer used for no-file/read-only config behavior.
         control.config_path = None;
         control.write = Arc::new(|_| Err("no config file to save to".into()));
         let section = AgentsSection::new(section.pause, None, false, Some(control.clone()));
@@ -619,8 +617,10 @@ mod tests {
                     .unwrap_err(),
                 "no config file to save to"
             );
-            assert_eq!(control.live.publication_defaults.answer_window_ms(), 12_345);
-            assert_eq!(control.sources().answer_window_ms, Source::Config);
+            assert!(
+                control.live.publication_defaults.answer_window_ms() == 12_345
+                    && control.sources().answer_window_ms == Source::Config
+            );
         }
     }
 
@@ -666,7 +666,7 @@ mod tests {
     /// what they hold; an idle paired agent is not counted.
     #[test]
     fn state_line_counts_active_agents_and_what_they_hold() {
-        let entry = |id: &str, sessions, portals, zones, widgets, tiles| AgentEntry {
+        let entry = |id: &str, sessions, portals, zones, widgets| AgentEntry {
             id: id.into(),
             paired: true,
             allow: vec![],
@@ -675,7 +675,7 @@ mod tests {
             holdings: tze_hud_scene::graph::AgentHoldings {
                 zones,
                 widgets,
-                tiles,
+                tiles: 0,
             },
         };
         assert_eq!(
@@ -683,10 +683,10 @@ mod tests {
             "0 agents · 0 portals · 0 zones · 0 widgets"
         );
         let roster = [
-            entry("a", 1, 1, 2, 1, 0),
-            entry("b", 0, 1, 3, 0, 0),
-            entry("c", 1, 0, 0, 0, 0),
-            entry("idle", 0, 0, 0, 0, 0),
+            entry("a", 1, 1, 2, 1),
+            entry("b", 0, 1, 3, 0),
+            entry("c", 1, 0, 0, 0),
+            entry("idle", 0, 0, 0, 0),
         ];
         assert_eq!(
             state_line(&roster),

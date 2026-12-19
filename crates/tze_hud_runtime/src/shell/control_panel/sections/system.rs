@@ -5,10 +5,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use tze_hud_compositor::{PanelBadge, PanelTone};
+use tze_hud_compositor::PanelTone;
 
 use super::super::row::{BoxFuture, Control, Edit, Row, Section};
 use super::super::runtime::RuntimeControl;
+use super::lock;
 use crate::launch::Source;
 use crate::operator::handoff::RestartError;
 use crate::operator::status::build_label;
@@ -32,50 +33,52 @@ pub(crate) struct SystemSection {
 /// file or the launch arguments, then restart.
 fn launch_rows(control: &RuntimeControl) -> Vec<Row> {
     let mut rows = Vec::new();
-    let read_only = |text: &String, mono| Control::ReadOnly {
-        text: text.clone(),
-        mono,
-    };
     if let Some(profile) = &control.profile {
-        let value = read_only(profile, true);
         rows.push(
-            Row::new(SystemSection::PROFILE, "Display profile", value)
-                .detail(Source::Config.describe())
-                .keywords(&["profile", "runtime.profile", "budget"]),
+            Row::new(
+                SystemSection::PROFILE,
+                "Display profile",
+                Control::read_only(profile, true),
+            )
+            .detail(Source::Config.describe())
+            .keywords(&["profile", "runtime.profile", "budget"]),
         );
     }
     let sources = control.sources();
-    // A size names its source only where the window uses it.
     let size = if control.window_sized {
         [sources.window_width, sources.window_height]
     } else {
         [Source::Default; 2]
     };
-    let pinned: Vec<String> = [sources.window_mode]
+    let pinned: Vec<&str> = [sources.window_mode]
         .into_iter()
         .chain(size)
-        .filter(|s| s.is_pinned())
-        .map(Source::describe)
+        .filter_map(|s| match s {
+            Source::Flag(name) | Source::Env(name) => Some(name),
+            _ => None,
+        })
         .collect();
     let source = if pinned.is_empty() {
         Source::Default.describe()
     } else {
-        pinned.join(" · ")
+        format!("Set by {}", pinned.join(", "))
     };
-    let window = read_only(&control.window, false);
-    const TERMS: &[&str] = &[
-        "window",
-        "mode",
-        "overlay",
-        "fullscreen",
-        "size",
-        "width",
-        "height",
-    ];
     rows.push(
-        Row::new(SystemSection::WINDOW, "Window", window)
-            .detail(source)
-            .keywords(TERMS),
+        Row::new(
+            SystemSection::WINDOW,
+            "Window",
+            Control::read_only(&control.window, false),
+        )
+        .detail(source)
+        .keywords(&[
+            "window",
+            "mode",
+            "overlay",
+            "fullscreen",
+            "size",
+            "width",
+            "height",
+        ]),
     );
     rows
 }
@@ -107,65 +110,60 @@ impl SystemSection {
 
     fn rows_for(&self, control: &RuntimeControl, lag: bool) -> Vec<Row> {
         let mut rows = Vec::new();
-        let action = |id, label, confirm| Row::new(id, label, Control::Action { confirm });
+        let action = |id, label, confirm| Row::new(id, label, Control::action(confirm));
         if let Some(restart) = &control.restart {
-            let pending = control.pending();
-            let detail = Self::restart_detail(&restart.last_json(), pending.len());
-            let prompt = "Restart the HUD now? Agents' content clears and they reconnect.";
-            rows.push(
+            let row = if restart.in_flight() {
+                Row::new(
+                    Self::RESTART,
+                    "Restart now",
+                    Control::read_only("Restarting…", false),
+                )
+                .detail("Restarting…")
+                .waiting(true)
+            } else {
+                let pending = control.pending();
+                let detail = Self::restart_detail(&restart.last_json(), pending.len());
+                let prompt = "Restart the HUD now? Agents' content clears and they reconnect.";
                 action(Self::RESTART, "Restart now", Some(prompt.into()))
                     .detail(detail)
-                    .keywords(&["restart", "relaunch", "apply", "reload"])
-                    .badge((!pending.is_empty()).then(|| PanelBadge {
-                        text: pending.join(", "),
-                        tone: PanelTone::Caution,
-                    })),
-            );
+                    .badge(
+                        (!pending.is_empty())
+                            .then(|| super::badge(pending.join(", "), PanelTone::Caution)),
+                    )
+            };
+            rows.push(row.keywords(&["restart", "relaunch", "apply", "reload"]));
         }
         if let Some(update) = &control.update {
-            let note = self.note.lock().unwrap_or_else(|e| e.into_inner());
+            let note = lock(&self.note);
             let channel = &control.channel;
             let prompt = format!("Install the latest signed {channel} build? The HUD restarts.");
             rows.push(
                 action(Self::UPDATE, "Install update", Some(prompt))
-                    .badge(lag.then(|| PanelBadge {
-                        text: "Dev update available".into(),
-                        tone: PanelTone::Caution,
-                    }))
+                    .badge(lag.then(|| super::badge("Dev update available", PanelTone::Caution)))
                     .detail(update.panel_detail(note.as_deref(), channel))
                     .keywords(&["update", "upgrade", "release", "channel"]),
             );
         }
         if control.autostart.is_some() {
-            let state = self
-                .autostart
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let state = lock(&self.autostart).clone();
             let row = |value| Row::new(Self::AUTOSTART, "Start with Windows", value);
-            let status = |text: &str| {
-                row(Control::ReadOnly {
-                    text: text.into(),
-                    mono: false,
-                })
-            };
             let row = match state {
-                Some(Ok(on)) => row(Control::Toggle(on)).detail("Starts the HUD when you sign in"),
-                Some(Err(error)) => status("Unknown").detail(error),
-                None => status("Checking…"),
+                Some(Ok(on)) => row(Control::Toggle(on)).detail("Launches at sign-in"),
+                Some(Err(error)) => row(Control::read_only("Unknown", false)).detail(error),
+                None => row(Control::read_only("Checking…", false)),
             };
             rows.push(row.keywords(&["autostart", "startup", "login", "sign in", "boot"]));
         }
         if let Some(path) = &control.config_path {
             rows.push(
                 action(Self::OPEN_CONFIG, "Open config file", None)
-                    .detail(path.display().to_string())
+                    .detail(short_path(path))
                     .keywords(&["config", "toml", "settings", "file", "edit"]),
             );
         }
         rows.push(
             action(Self::OPEN_LOGS, "Open log folder", None)
-                .detail(control.log_dir.display().to_string())
+                .detail(short_path(&control.log_dir))
                 .keywords(&["logs", "log", "folder", "diagnostics"]),
         );
         rows.extend(launch_rows(control));
@@ -191,7 +189,7 @@ impl SystemSection {
             }
         };
         tracing::info!(%note, "control panel: update requested");
-        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
+        *lock(&self.note) = Some(note);
         Ok(())
     }
 
@@ -201,7 +199,7 @@ impl SystemSection {
             .await
             .map_err(|e| e.to_string())?;
         tracing::info!(on, ok = state.is_ok(), "control panel: autostart changed");
-        *self.autostart.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
+        *lock(&self.autostart) = Some(state.clone());
         state.map(drop)
     }
 }
@@ -228,13 +226,13 @@ impl Section for SystemSection {
                 .control
                 .as_ref()
                 .map_or_else(Vec::new, |c| self.rows_for(c, lag));
-            let version = Control::ReadOnly {
-                text: build_label(),
-                mono: true,
-            };
             rows.push(
-                Row::new("system.version", "Version", version)
-                    .keywords(&["build", "channel", "sha", "release"]),
+                Row::new(
+                    "system.version",
+                    "Version",
+                    Control::read_only(build_label(), true),
+                )
+                .keywords(&["build", "channel", "sha", "release"]),
             );
             rows
         })
@@ -268,7 +266,8 @@ impl Section for SystemSection {
     }
 
     fn opened(&self) {
-        *self.checked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock(&self.checked) = None;
+        *lock(&self.note) = None;
     }
 
     fn refresh(&self) -> BoxFuture<'_, ()> {
@@ -282,8 +281,21 @@ impl Section for SystemSection {
             let state = tokio::task::spawn_blocking(move || autostart(None))
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
-            *self.autostart.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+            *lock(&self.autostart) = Some(state);
         })
+    }
+}
+
+fn short_path(path: &std::path::Path) -> String {
+    let full = path.display().to_string();
+    if full.len() <= 42 {
+        return full;
+    }
+    let sep = if full.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = full.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [.., parent, leaf] => format!("…{sep}{parent}{sep}{leaf}"),
+        _ => full,
     }
 }
 
@@ -319,6 +331,61 @@ mod tests {
                 lag.then(|| "Dev update available".to_owned())
             );
         }
+        *section.note.lock().unwrap() = Some("Last manual check matched this build".into());
+        section.opened();
+        assert!(section.note.lock().unwrap().is_none());
+        assert!(
+            short_path(std::path::Path::new(
+                r"C:\Users\owner\AppData\Local\tze_hud\config\tze_hud.toml"
+            ))
+            .ends_with(r"config\tze_hud.toml")
+        );
+        // Restarting… persists across reopen and shows again on retry after a failed restart.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let restart = crate::operator::handoff::RestartHandle::with_spawner(
+            Box::new(move |_| {
+                let _ = rx.lock().unwrap().recv();
+                Err(std::io::Error::other("bad config"))
+            }),
+            Arc::new(|| {}),
+            std::time::Duration::from_secs(1),
+            Default::default(),
+        );
+        control.restart = Some(restart.clone());
+        let sec = SystemSection::new(Some(control.clone()));
+        let rrow = || {
+            sec.rows_for(&control, false)
+                .into_iter()
+                .find(|r| r.id == SystemSection::RESTART)
+                .unwrap()
+        };
+        let wait_done = async |r: &crate::operator::handoff::RestartHandle| {
+            while r.in_flight() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        sec.apply(SystemSection::RESTART, Edit::Activate)
+            .await
+            .unwrap();
+        assert!(rrow().detail.as_deref() == Some("Restarting…") && rrow().waiting);
+        sec.opened();
+        assert_eq!(rrow().detail.as_deref(), Some("Restarting…"));
+        tx.send(()).unwrap();
+        wait_done(&restart).await;
+        assert!(
+            rrow()
+                .detail
+                .as_deref()
+                .unwrap()
+                .starts_with("Last restart failed:")
+        );
+        sec.apply(SystemSection::RESTART, Edit::Activate)
+            .await
+            .unwrap();
+        assert_eq!(rrow().detail.as_deref(), Some("Restarting…"));
+        tx.send(()).unwrap();
+        wait_done(&restart).await;
     }
 
     fn launch(control: &RuntimeControl) -> Vec<(String, String, Option<String>)> {
@@ -339,19 +406,12 @@ mod tests {
     fn launch_rows_show_profile_and_window_with_their_source() {
         let dir = tempfile::tempdir().unwrap();
         let mut control = fake(&dir.path().join("tze_hud.toml"), Default::default(), None);
+        let r = |id: &str, v: &str, d: &str| (id.to_owned(), v.to_owned(), Some(d.to_owned()));
         assert_eq!(
             launch(&control),
             [
-                (
-                    "system.profile".into(),
-                    "full-display".into(),
-                    Some("Saved to config".into())
-                ),
-                (
-                    "system.window".into(),
-                    "Fullscreen".into(),
-                    Some("Default".into())
-                ),
+                r("system.profile", "full-display", "Saved to config"),
+                r("system.window", "Fullscreen", "Default"),
             ]
         );
 
@@ -363,18 +423,17 @@ mod tests {
         }
         assert_eq!(
             launch(&control)[1].2.as_deref(),
-            Some("Set by --window-mode"),
-            "fullscreen ignores the size, so its sources go unnamed"
+            Some("Set by --window-mode")
         );
         control.window = "Overlay · 1280×720".into();
         control.window_sized = true;
         control.profile = None;
         assert_eq!(
             launch(&control),
-            [(
-                "system.window".into(),
-                "Overlay · 1280×720".into(),
-                Some("Set by --window-mode · Set by TZE_HUD_WINDOW_WIDTH · Set by --height".into())
+            [r(
+                "system.window",
+                "Overlay · 1280×720",
+                "Set by --window-mode, TZE_HUD_WINDOW_WIDTH, --height"
             )],
             "no profile in config: no row rather than a guess"
         );

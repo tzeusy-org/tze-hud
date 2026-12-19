@@ -2532,7 +2532,7 @@ async fn poc_panel_appearance_restyles_live_and_saves() {
     })
     .await;
 
-    poc.click("tokens.reset_all").await;
+    poc.click_confirmed("tokens.reset_all", "Reset ").await;
     poc.wait_for("every override is gone, the theme stays", |hud| {
         hud.design_token("color.on_surface") == theme("classic").get("color.on_surface").cloned()
             && !saved().contains("\"color.on_surface\"")

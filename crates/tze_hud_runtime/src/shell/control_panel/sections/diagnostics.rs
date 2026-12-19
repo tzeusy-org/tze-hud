@@ -36,12 +36,22 @@ impl DiagnosticsSection {
 
     /// A row a flag or variable set: its value, read-only, naming the source.
     fn pinned(id: &str, label: &str, text: String, source: Source) -> Row {
-        Row::new(id, label, Control::ReadOnly { text, mono: true }).detail(source.describe())
+        Row::new(id, label, Control::read_only(text, true)).detail(source.describe())
     }
 
     /// Saved, or applied for now when it could not be saved.
-    fn saved(&self, result: Result<(), String>) -> Result<(), String> {
-        result.map_err(|e| format!("Applied until restart; not saved: {e}"))
+    fn save_field(
+        &self,
+        u: RuntimeUpdate,
+        f: fn(&mut crate::launch::LaunchSources) -> &mut Source,
+        clear: bool,
+    ) -> Result<(), String> {
+        let r = if clear {
+            self.control.clear(u, f)
+        } else {
+            self.control.save(u, f)
+        };
+        r.map_err(|e| format!("Applied until restart; not saved: {e}"))
     }
 }
 
@@ -62,24 +72,21 @@ impl Section for DiagnosticsSection {
                 None => Row::new(
                     Self::LOG_LEVEL,
                     "Log level",
-                    Control::ReadOnly {
-                        text: "No log file".into(),
-                        mono: false,
-                    },
+                    Control::read_only("No log file", false),
                 ),
-                Some(level) if sources.log_level.is_pinned() => {
-                    Self::pinned(Self::LOG_LEVEL, "Log level", level, sources.log_level)
+                Some(l) if sources.log_level.is_pinned() => {
+                    Self::pinned(Self::LOG_LEVEL, "Log level", l, sources.log_level)
                 }
-                Some(level) => Row::new(
+                Some(l) => Row::new(
                     Self::LOG_LEVEL,
                     "Log level",
-                    Control::Choice {
-                        options: LOG_LEVELS.iter().map(|l| (*l).to_owned()).collect(),
-                        selected: LOG_LEVELS.iter().position(|l| *l == level).unwrap_or(2),
-                    },
+                    Control::choice(
+                        LOG_LEVELS.iter().map(|v| (*v).into()).collect(),
+                        LOG_LEVELS.iter().position(|v| *v == l).unwrap_or(2),
+                    ),
                 )
                 .detail(sources.log_level.describe())
-                .resettable(level != DEFAULT_LOG_LEVEL),
+                .resettable(l != DEFAULT_LOG_LEVEL),
             }
             .keywords(&[
                 "log",
@@ -104,23 +111,31 @@ impl Section for DiagnosticsSection {
                     "Zone outlines",
                     Control::Toggle(outlines),
                 )
-                .detail("Tint every zone's bounds")
+                .detail(format!(
+                    "Tint every zone's bounds · {}",
+                    sources.debug_zones.describe()
+                ))
                 .resettable(outlines)
             }
             .keywords(&["debug", "zones", "debug-zones", "geometry", "bounds"]);
 
             let fps = self.control.live.fps();
             let fps_row = if sources.fps.is_pinned() {
-                Self::pinned(Self::FPS, "Frame rate cap", fps.to_string(), sources.fps)
+                Self::pinned(
+                    Self::FPS,
+                    "Frame rate cap",
+                    format!("{fps} fps"),
+                    sources.fps,
+                )
             } else {
                 let options = self.fps_options();
                 Row::new(
                     Self::FPS,
                     "Frame rate cap",
-                    Control::Choice {
-                        selected: options.iter().position(|f| *f == fps).unwrap_or(0),
-                        options: options.iter().map(u32::to_string).collect(),
-                    },
+                    Control::choice(
+                        options.iter().map(|f| format!("{f} fps")).collect(),
+                        options.iter().position(|f| *f == fps).unwrap_or(0),
+                    ),
                 )
                 .detail(sources.fps.describe())
                 .resettable(fps != DEFAULT_FPS)
@@ -139,46 +154,41 @@ impl Section for DiagnosticsSection {
                     let level = LOG_LEVELS.get(i).ok_or("No such level")?;
                     (self.control.log_level.set)(level)?;
                     tracing::info!(level, "control panel: log level changed");
-                    self.saved(
-                        self.control
-                            .save(RuntimeUpdate::LogLevel(Some((*level).to_owned())), |s| {
-                                &mut s.log_level
-                            }),
+                    self.save_field(
+                        RuntimeUpdate::LogLevel(Some((*level).to_owned())),
+                        |s| &mut s.log_level,
+                        false,
                     )
                 }
                 (Self::ZONE_OUTLINES, Edit::Set(on)) if !sources.debug_zones.is_pinned() => {
                     self.control.live.set_zone_outlines(on);
-                    self.saved(
-                        self.control
-                            .save(RuntimeUpdate::DebugZones(Some(on)), |s| &mut s.debug_zones),
+                    self.save_field(
+                        RuntimeUpdate::DebugZones(Some(on)),
+                        |s| &mut s.debug_zones,
+                        false,
                     )
                 }
                 (Self::FPS, Edit::Choose(i)) if !sources.fps.is_pinned() => {
                     let fps = *self.fps_options().get(i).ok_or("No such rate")?;
                     self.control.live.set_fps(fps);
-                    self.saved(
-                        self.control
-                            .save(RuntimeUpdate::Fps(Some(fps)), |s| &mut s.fps),
-                    )
+                    self.save_field(RuntimeUpdate::Fps(Some(fps)), |s| &mut s.fps, false)
                 }
                 // Reset: the default now, and the key leaves the config.
                 (Self::LOG_LEVEL, Edit::Reset) if !sources.log_level.is_pinned() => {
                     (self.control.log_level.set)(DEFAULT_LOG_LEVEL)?;
-                    self.saved(
-                        self.control
-                            .clear(RuntimeUpdate::LogLevel(None), |s| &mut s.log_level),
-                    )
+                    self.save_field(RuntimeUpdate::LogLevel(None), |s| &mut s.log_level, true)
                 }
                 (Self::ZONE_OUTLINES, Edit::Reset) if !sources.debug_zones.is_pinned() => {
                     self.control.live.set_zone_outlines(false);
-                    self.saved(
-                        self.control
-                            .clear(RuntimeUpdate::DebugZones(None), |s| &mut s.debug_zones),
+                    self.save_field(
+                        RuntimeUpdate::DebugZones(None),
+                        |s| &mut s.debug_zones,
+                        true,
                     )
                 }
                 (Self::FPS, Edit::Reset) if !sources.fps.is_pinned() => {
                     self.control.live.set_fps(DEFAULT_FPS);
-                    self.saved(self.control.clear(RuntimeUpdate::Fps(None), |s| &mut s.fps))
+                    self.save_field(RuntimeUpdate::Fps(None), |s| &mut s.fps, true)
                 }
                 (_, edit) => Err(format!("{row} does not support {edit:?}")),
             }
@@ -217,15 +227,23 @@ mod tests {
         let section = DiagnosticsSection::new(control.clone());
 
         let rows = section.rows().await;
+        let lvls: Vec<String> = LOG_LEVELS.iter().map(|l| (*l).into()).collect();
         assert_eq!(
             row(&rows, DiagnosticsSection::LOG_LEVEL).control,
-            Control::Choice {
-                options: LOG_LEVELS.iter().map(|l| (*l).to_owned()).collect(),
-                selected: 2
-            }
+            Control::choice(lvls, 2)
         );
         let fps = row(&rows, DiagnosticsSection::FPS);
-        assert_eq!(fps.detail.as_deref(), Some("Set by TZE_HUD_FPS"));
+        assert!(
+            fps.detail.as_deref() == Some("Set by TZE_HUD_FPS")
+                && fps.control == Control::read_only("60 fps", true)
+        );
+        assert!(
+            row(&rows, DiagnosticsSection::ZONE_OUTLINES)
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("Default")
+        );
         assert!(
             section
                 .apply(DiagnosticsSection::FPS, Edit::Choose(0))
@@ -246,42 +264,33 @@ mod tests {
         assert!(control.live.zone_outlines());
         let saved = std::fs::read_to_string(&config).unwrap();
         assert!(saved.contains("log_level = \"debug\"") && saved.contains("debug_zones = true"));
-        assert_eq!(
-            row(&section.rows().await, DiagnosticsSection::LOG_LEVEL)
-                .detail
-                .as_deref(),
-            Some("Saved to config")
-        );
         let rows = section.rows().await;
-        assert!(row(&rows, DiagnosticsSection::LOG_LEVEL).reset);
+        let log = row(&rows, DiagnosticsSection::LOG_LEVEL);
+        assert!(log.detail.as_deref() == Some("Saved to config") && log.reset);
         assert!(
             !row(&rows, DiagnosticsSection::FPS).reset,
             "a pinned rate has no Reset"
         );
 
-        // Reset: the default now, the key out of the config, the source Default.
         section
             .apply(DiagnosticsSection::LOG_LEVEL, Edit::Reset)
             .await
             .unwrap();
-        assert_eq!(*level.lock().unwrap(), DEFAULT_LOG_LEVEL);
         assert!(
-            !std::fs::read_to_string(&config)
-                .unwrap()
-                .contains("log_level")
+            *level.lock().unwrap() == DEFAULT_LOG_LEVEL
+                && !std::fs::read_to_string(&config)
+                    .unwrap()
+                    .contains("log_level")
         );
         let log_row = row(&section.rows().await, DiagnosticsSection::LOG_LEVEL).clone();
-        assert_eq!(log_row.detail.as_deref(), Some("Default"));
-        assert!(!log_row.reset);
+        assert!(log_row.detail.as_deref() == Some("Default") && !log_row.reset);
         assert!(
             section
                 .apply(DiagnosticsSection::FPS, Edit::Reset)
                 .await
-                .is_err(),
-            "a pinned rate does not reset"
+                .is_err()
         );
 
-        // The config became unwritable: the outline still turns off now.
         std::fs::remove_file(&config).unwrap();
         let err = section
             .apply(DiagnosticsSection::ZONE_OUTLINES, Edit::Set(false))

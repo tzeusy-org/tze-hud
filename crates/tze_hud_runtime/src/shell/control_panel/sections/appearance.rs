@@ -63,11 +63,7 @@ impl Tokens {
     }
 
     fn saved_detail(&self) -> &'static str {
-        if self.save.is_some() {
-            "Saved to config"
-        } else {
-            "No config file; lasts until restart"
-        }
+        super::saved_note(self.save.is_some())
     }
 
     /// Apply `updates` to the table in effect now, then save them. A failed
@@ -79,6 +75,22 @@ impl Tokens {
     /// Apply `updates` live only (a preview); nothing is saved.
     async fn show(&self, updates: &[(&str, TokenUpdate)]) -> Result<(), String> {
         self.change_with(updates, Save::Never).await
+    }
+
+    async fn apply_text(&self, row: &str, key: &str, edit: Edit) -> Result<(), String> {
+        let text = match edit {
+            Edit::Text(text) => text,
+            Edit::Reset => String::new(),
+            Edit::Activate => return Ok(()),
+            edit => return Err(format!("{row} does not support {edit:?}")),
+        };
+        let v = text.trim();
+        let update = if v.is_empty() {
+            TokenUpdate::Remove
+        } else {
+            TokenUpdate::Set(v.to_owned())
+        };
+        self.change(&[(key, update)]).await
     }
 
     async fn change_with(&self, updates: &[(&str, TokenUpdate)], save: Save) -> Result<(), String> {
@@ -199,10 +211,7 @@ impl AppearanceSection {
 
     /// End a preview; the theme value it replaced, if one was showing.
     fn end_preview(&self) -> Option<Option<String>> {
-        self.before_preview
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        super::lock(&self.before_preview).take()
     }
 
     async fn apply_theme(&self, edit: Edit) -> Result<(), String> {
@@ -222,9 +231,7 @@ impl AppearanceSection {
                 let at = names.iter().position(|t| *t == showing).unwrap_or(0) as i64;
                 let n = names.len() as i64;
                 let update = theme((at + i64::from(step)).rem_euclid(n) as usize)?;
-                self.before_preview
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                super::lock(&self.before_preview)
                     .get_or_insert_with(|| self.tokens.table().get(THEME_KEY).cloned());
                 self.tokens.show(&[(THEME_KEY, update)]).await
             }
@@ -279,11 +286,7 @@ impl Section for AppearanceSection {
             let themes: Vec<&str> = builtin_theme_names().collect();
             let current = selected_theme_name(&table);
             // A preview shows on the row; Reset follows the kept theme.
-            let saved_theme = match &*self
-                .before_preview
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-            {
+            let saved_theme = match &*super::lock(&self.before_preview) {
                 Some(before) => before.clone(),
                 None => table.get(THEME_KEY).cloned(),
             };
@@ -291,10 +294,10 @@ impl Section for AppearanceSection {
                 Row::new(
                     Self::THEME,
                     "Theme",
-                    Control::Choice {
-                        options: themes.iter().map(|t| theme_title(t)).collect(),
-                        selected: themes.iter().position(|t| *t == current).unwrap_or(0),
-                    },
+                    Control::choice(
+                        themes.iter().map(|t| theme_title(t)).collect(),
+                        themes.iter().position(|t| *t == current).unwrap_or(0),
+                    ),
                 )
                 .detail(format!(
                     "←→ previews · Enter keeps · {}",
@@ -311,7 +314,7 @@ impl Section for AppearanceSection {
                     },
                 )
                 .detail(format!(
-                    "{}Applies now · {} · on top of Windows display scaling (widgets: zoom only)",
+                    "{}Applies now · {}",
                     windows_text_size_detail(&resolved),
                     self.tokens.saved_detail()
                 ))
@@ -339,16 +342,11 @@ impl Section for AppearanceSection {
                     Control::Toggle(backdrop_on),
                 )
                 .detail(format!(
-                    "A solid fill behind the subtitle zone, so streamed subtitles stand out · {}",
+                    "Solid backdrop behind subtitles · {}",
                     self.tokens.saved_detail()
                 ))
-                .keywords(&[
-                    "subtitle",
-                    "caption",
-                    "backdrop",
-                    "background",
-                    "stream",
-                ]),
+                .keywords(&["subtitle", "caption", "backdrop", "background", "stream"])
+                .resettable(backdrop_on),
             );
             for (key, label) in FONTS {
                 let set = table.get(key);
@@ -369,10 +367,7 @@ impl Section for AppearanceSection {
                     Row::new(
                         format!("{}{key}", Self::FONT_PREFIX),
                         label,
-                        Control::Field {
-                            text: family,
-                            confirm: None,
-                        },
+                        Control::field(family, None),
                     )
                     .detail(detail)
                     .keywords(&["font", "typeface", "family", "text"])
@@ -422,19 +417,7 @@ impl Section for AppearanceSection {
                 .strip_prefix(Self::FONT_PREFIX)
                 .filter(|key| FONTS.iter().any(|(k, _)| k == key))
                 .ok_or_else(unsupported)?;
-            let text = match edit {
-                Edit::Text(text) => text,
-                Edit::Reset => String::new(),
-                Edit::Activate => return Ok(()),
-                _ => return Err(unsupported()),
-            };
-            let family = text.trim();
-            let update = if family.is_empty() {
-                TokenUpdate::Remove
-            } else {
-                TokenUpdate::Set(family.to_owned())
-            };
-            self.tokens.change(&[(key, update)]).await
+            self.tokens.apply_text(row, key, edit).await
         })
     }
 }
@@ -484,64 +467,58 @@ impl Section for TokensSection {
             let theme = builtin_theme(theme_name).unwrap_or_default();
             let overrides = Self::overrides(&table);
             let os_reduces_motion = os_reduce_motion(&resolved);
+            let (reset_control, reset_detail) = match overrides.len() {
+                0 => (
+                    Control::read_only("None", false),
+                    format!("The {} theme as shipped", theme_title(theme_name)),
+                ),
+                n => {
+                    let w = if n == 1 { "override" } else { "overrides" };
+                    (
+                        Control::action(Some(format!(
+                            "Reset {n} {w}? Every override returns to the theme's values."
+                        ))),
+                        format!("{n} {w} · back to the theme's values"),
+                    )
+                }
+            };
             // Always drawn, so a broken override can always be undone.
             let mut rows = vec![
-                Row::new(
-                    Self::RESET_ALL,
-                    "Reset all overrides",
-                    Control::Action { confirm: None },
-                )
-                .detail(match overrides.len() {
-                    0 => format!(
-                        "None set · the {} theme as shipped",
-                        theme_title(theme_name)
-                    ),
-                    1 => "1 override · back to the theme's values".to_owned(),
-                    n => format!("{n} overrides · back to the theme's values"),
-                })
-                .keywords(&["reset", "tokens", "overrides", "defaults", "undo"]),
+                Row::new(Self::RESET_ALL, "Reset all overrides", reset_control)
+                    .detail(reset_detail)
+                    .keywords(&["reset", "tokens", "overrides", "defaults", "undo"]),
             ];
             for token in CANONICAL_TOKENS {
                 let key = token.key;
-                let detail = if table.contains_key(key) {
-                    format!(
-                        "Override · {} · Reset for the theme's",
-                        self.tokens.saved_detail()
-                    )
+                let source = if table.contains_key(key) {
+                    format!("Override · {}", self.tokens.saved_detail())
                 } else if os_reduces_motion && OS_MOTION_ZEROED_KEYS.contains(&key) {
-                    // The value's real source (hud-ljhku.13): the theme's
-                    // duration is zeroed by the OS motion layer.
                     "Windows animations off".to_owned()
                 } else if theme.contains_key(key) {
                     format!("From {}", theme_title(theme_name))
                 } else {
                     "Default".to_owned()
                 };
+                let val = resolved.get(key).cloned().unwrap_or_default();
                 rows.push(
                     Row::new(
                         format!("{}{key}", Self::PREFIX),
                         key,
-                        Control::Field {
-                            text: resolved.get(key).cloned().unwrap_or_default(),
-                            confirm: None,
-                        },
+                        Control::field(val, None),
                     )
-                    .detail(detail)
+                    .detail(format!("{source} · {}", token.description))
                     .keywords(&["token", "design token", "advanced"])
                     .resettable(overrides_default(&table, key)),
                 );
             }
-            // Hand-written overrides of keys the panel does not set (e.g.
-            // `portal.*` colors): shown so they can be seen and cleared.
+            // Hand-written overrides of keys the panel does not set (e.g. `portal.*` colors).
             for key in overrides.iter().filter(|k| !is_canonical(k)) {
+                let val = table.get(key).cloned().unwrap_or_default();
                 rows.push(
                     Row::new(
                         format!("{}{key}", Self::PREFIX),
                         key.clone(),
-                        Control::Field {
-                            text: table.get(key).cloned().unwrap_or_default(),
-                            confirm: None,
-                        },
+                        Control::field(val, None),
                     )
                     .detail("Override from the config file · Reset removes it")
                     .keywords(&["token", "design token", "advanced"])
@@ -575,19 +552,7 @@ impl Section for TokensSection {
                 .strip_prefix(Self::PREFIX)
                 .filter(|key| is_canonical(key) || self.tokens.table().contains_key(*key))
                 .ok_or_else(unsupported)?;
-            let text = match edit {
-                Edit::Text(text) => text,
-                Edit::Reset => String::new(),
-                Edit::Activate => return Ok(()),
-                _ => return Err(unsupported()),
-            };
-            let value = text.trim();
-            let update = if value.is_empty() {
-                TokenUpdate::Remove
-            } else {
-                TokenUpdate::Set(value.to_owned())
-            };
-            self.tokens.change(&[(key, update)]).await
+            self.tokens.apply_text(row, key, edit).await
         })
     }
 }
@@ -644,6 +609,10 @@ mod tests {
         rows.iter().find(|r| r.id == id).unwrap()
     }
 
+    async fn ok(s: &impl Section, id: &str, edit: Edit) {
+        s.apply(id, edit).await.unwrap();
+    }
+
     /// hud-ljhku.13 (review N2): with Windows animations off, the zeroed
     /// motion rows name that as their source, not the theme or default; an
     /// explicit override still reads as an override.
@@ -660,14 +629,13 @@ mod tests {
         assert_eq!(tokens.tokens.appearance.apply(edited).await, Ok(true));
         let rows = tokens.rows().await;
         let enter = row(&rows, "tokens.motion.enter.ms");
-        assert_eq!(enter.detail.as_deref(), Some("Windows animations off"));
-        assert_eq!(
-            enter.control,
-            Control::Field {
-                text: "0".into(),
-                confirm: None
-            }
+        assert!(
+            enter
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("Windows animations off · "))
         );
+        assert_eq!(enter.control, Control::field("0", None));
         assert!(
             row(&rows, "tokens.motion.exit.ms")
                 .detail
@@ -677,9 +645,12 @@ mod tests {
 
         let (_, tokens, _) = sections(Some(Ok(())));
         let rows = tokens.rows().await;
-        assert_ne!(
-            row(&rows, "tokens.motion.enter.ms").detail.as_deref(),
-            Some("Windows animations off")
+        assert!(
+            !row(&rows, "tokens.motion.enter.ms")
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("Windows animations off")
         );
     }
 
@@ -695,12 +666,17 @@ mod tests {
     async fn subtitle_backdrop_toggle_sets_its_token_and_saves() {
         let (appearance, _, saved) = sections(Some(Ok(())));
         let toggle = |rows: &[Row]| row(rows, "appearance.subtitle_backdrop").control.clone();
-        assert_eq!(toggle(&appearance.rows().await), Control::Toggle(false));
-        appearance
-            .apply("appearance.subtitle_backdrop", Edit::Set(true))
-            .await
-            .unwrap();
-        assert_eq!(toggle(&appearance.rows().await), Control::Toggle(true));
+        let rows = appearance.rows().await;
+        assert!(
+            toggle(&rows) == Control::Toggle(false)
+                && !row(&rows, "appearance.subtitle_backdrop").reset
+        );
+        ok(&appearance, "appearance.subtitle_backdrop", Edit::Set(true)).await;
+        let rows = appearance.rows().await;
+        assert!(
+            toggle(&rows) == Control::Toggle(true)
+                && row(&rows, "appearance.subtitle_backdrop").reset
+        );
         assert_eq!(
             appearance
                 .tokens
@@ -709,10 +685,12 @@ mod tests {
                 .map(String::as_str),
             Some("0.9")
         );
-        appearance
-            .apply("appearance.subtitle_backdrop", Edit::Set(false))
-            .await
-            .unwrap();
+        ok(
+            &appearance,
+            "appearance.subtitle_backdrop",
+            Edit::Set(false),
+        )
+        .await;
         assert_eq!(toggle(&appearance.rows().await), Control::Toggle(false));
         assert!(
             !appearance
@@ -736,10 +714,7 @@ mod tests {
             }
         );
         for _ in 0..2 {
-            appearance
-                .apply("appearance.zoom", Edit::Step(1))
-                .await
-                .unwrap();
+            ok(&appearance, "appearance.zoom", Edit::Step(1)).await;
         }
         assert_eq!(
             zoom(&appearance.rows().await),
@@ -750,89 +725,61 @@ mod tests {
         let px = tze_hud_config::tokens::px_scale(&appearance.tokens.appearance.live.resolved());
         assert!((px - 1.2).abs() < 1e-6, "every size follows: {px}");
         for _ in 0..40 {
-            appearance
-                .apply("appearance.zoom", Edit::Step(1))
-                .await
-                .unwrap();
+            ok(&appearance, "appearance.zoom", Edit::Step(1)).await;
         }
-        assert_eq!(
-            zoom(&appearance.rows().await),
-            Control::Stepper {
-                text: "300%".into()
-            },
-            "clamped to the range"
-        );
-        let zoom_row = |rows: &[Row]| {
-            rows.iter()
-                .find(|r| r.id == "appearance.zoom")
-                .unwrap()
-                .reset
-        };
+        let rows = appearance.rows().await;
         assert!(
-            zoom_row(&appearance.rows().await),
-            "a changed zoom offers Reset"
+            zoom(&rows)
+                == Control::Stepper {
+                    text: "300%".into()
+                }
+                && row(&rows, "appearance.zoom").reset
         );
-        appearance
-            .apply("appearance.zoom", Edit::Activate)
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.zoom", Edit::Activate).await;
         assert!(
             appearance.tokens.table().contains_key("ui.scale"),
             "Enter changes nothing"
         );
-        appearance
-            .apply("appearance.zoom", Edit::Reset)
-            .await
-            .unwrap();
-        assert!(!appearance.tokens.table().contains_key("ui.scale"));
-        assert!(!zoom_row(&appearance.rows().await));
+        ok(&appearance, "appearance.zoom", Edit::Reset).await;
+        assert!(
+            !appearance.tokens.table().contains_key("ui.scale")
+                && !row(&appearance.rows().await, "appearance.zoom").reset
+        );
         let saved = saved.lock().unwrap();
         assert_eq!(saved[0], r#"[("ui.scale", Set("1.1"))]"#);
         assert_eq!(saved[1], r#"[("ui.scale", Set("1.2"))]"#);
         assert_eq!(saved.last().unwrap(), r#"[("ui.scale", Remove)]"#);
-        // 110% to 300% is 20 saves, then Reset's: none once clamped.
         assert_eq!(saved.len(), 21, "{saved:?}");
     }
 
-    /// The Zoom row's value is the
-    /// owner's Zoom; the detail names the Windows text size and the
-    /// effective zoom only when text size is not 100%, with the 300% hold;
-    /// "text size" finds the row; −/+ and Reset change `ui.scale` alone.
+    /// The Zoom row's value is the owner's Zoom; the detail names Windows text size and effective zoom.
     #[tokio::test]
     async fn zoom_row_names_windows_text_size_and_the_effective_zoom() {
         let detail = |rows: &[Row]| row(rows, "appearance.zoom").detail.clone().unwrap();
         let (defaults, _, _) = sections(Some(Ok(())));
         let rows = defaults.rows().await;
         assert!(
-            detail(&rows).starts_with("Applies now"),
-            "{}",
-            detail(&rows)
+            detail(&rows).starts_with("Applies now")
+                && !detail(&rows).contains("Windows text size")
         );
-        assert!(!detail(&rows).contains("Windows text size"));
 
         let (appearance, _, saved) = sections_with(Some(Ok(())), || OsPreferences {
             text_scale: 1.25,
             ..OsPreferences::default()
         });
-        // Startup resolved without the reader; the first restyle reads it.
         for _ in 0..2 {
-            appearance
-                .apply("appearance.zoom", Edit::Step(-1))
-                .await
-                .unwrap();
+            ok(&appearance, "appearance.zoom", Edit::Step(-1)).await;
         }
         let rows = appearance.rows().await;
         assert_eq!(
             row(&rows, "appearance.zoom").control,
             Control::Stepper { text: "80%".into() }
         );
-        assert!(
-            detail(&rows).starts_with("Windows text size 125% · effective 100% · Applies now"),
-            "{}",
-            detail(&rows)
+        assert!(detail(&rows).starts_with("Windows text size 125% · effective 100% · Applies now"));
+        assert_eq!(
+            tze_hud_config::tokens::px_scale(&appearance.tokens.appearance.live.resolved()),
+            1.0
         );
-        let resolved = appearance.tokens.appearance.live.resolved();
-        assert_eq!(tze_hud_config::tokens::px_scale(&resolved), 1.0);
         assert!(
             crate::shell::control_panel::search::score(
                 "text size",
@@ -853,7 +800,7 @@ mod tests {
             ..OsPreferences::default()
         });
         for _ in 0..10 {
-            held.apply("appearance.zoom", Edit::Step(1)).await.unwrap();
+            ok(&held, "appearance.zoom", Edit::Step(1)).await;
         }
         let rows = held.rows().await;
         assert_eq!(
@@ -863,22 +810,17 @@ mod tests {
             }
         );
         assert!(
-            detail(&rows).starts_with("Windows text size 225% · effective 300% (held at 300%) · "),
-            "{}",
-            detail(&rows)
+            detail(&rows).starts_with("Windows text size 225% · effective 300% (held at 300%) · ")
         );
-        held.apply("appearance.zoom", Edit::Reset).await.unwrap();
+        ok(&held, "appearance.zoom", Edit::Reset).await;
         assert!(!held.tokens.table().contains_key("ui.scale"));
         assert_eq!(
             tze_hud_config::tokens::effective_scale(&held.tokens.appearance.live.resolved()),
-            2.25,
-            "Reset returns Zoom to 100%, not the text size"
+            2.25
         );
     }
 
-    /// A previewed theme restyles live without saving; leaving restores the
-    /// saved one, keeping saves it (already showing), and Reset goes back to
-    /// the default theme.
+    /// A previewed theme restyles live without saving; leaving restores the saved one.
     #[tokio::test]
     async fn a_theme_preview_restyles_without_saving_until_kept() {
         let (appearance, _, saved) = sections(Some(Ok(())));
@@ -886,101 +828,75 @@ mod tests {
         let d = themes.iter().position(|t| *t == DEFAULT_THEME).unwrap();
         let next = |k: usize| themes[(d + k) % themes.len()];
         assert!(themes.len() >= 3, "two steps land on a third theme");
-        let theme_row = |rows: Vec<Row>| {
-            rows.into_iter()
-                .find(|r| r.id == "appearance.theme")
-                .unwrap()
-        };
         let live = |a: &AppearanceSection| a.tokens.table().get(THEME_KEY).cloned();
 
-        appearance
-            .apply("appearance.theme", Edit::Preview(1))
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.theme", Edit::Preview(1)).await;
         assert_eq!(live(&appearance).as_deref(), Some(next(1)));
-        let row = theme_row(appearance.rows().await);
-        assert!(row.previews);
-        assert!(!row.reset, "Reset follows the saved theme, not the preview");
-        assert!(saved.lock().unwrap().is_empty(), "a preview saves nothing");
+        let rows = appearance.rows().await;
+        let r = row(&rows, "appearance.theme");
+        assert!(r.previews && !r.reset && saved.lock().unwrap().is_empty());
 
-        appearance
-            .apply("appearance.theme", Edit::Revert)
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.theme", Edit::Revert).await;
         assert_eq!(live(&appearance), None, "back to the unset theme");
 
-        // Steps walk from the theme showing; Keep saves what shows.
         for _ in 0..2 {
-            appearance
-                .apply("appearance.theme", Edit::Preview(1))
-                .await
-                .unwrap();
+            ok(&appearance, "appearance.theme", Edit::Preview(1)).await;
         }
         assert_eq!(live(&appearance).as_deref(), Some(next(2)));
-        appearance
-            .apply("appearance.theme", Edit::Keep)
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.theme", Edit::Keep).await;
         assert_eq!(
             saved.lock().unwrap().as_slice(),
-            [format!(r#"[("theme", Set("{}"))]"#, next(2))],
-            "keeping the shown preview saves it"
+            [format!(r#"[("theme", Set("{}"))]"#, next(2))]
         );
-        assert!(theme_row(appearance.rows().await).reset);
-        // Revert after keeping changes nothing.
-        appearance
-            .apply("appearance.theme", Edit::Revert)
-            .await
-            .unwrap();
+        assert!(row(&appearance.rows().await, "appearance.theme").reset);
+        ok(&appearance, "appearance.theme", Edit::Revert).await;
         assert_eq!(live(&appearance).as_deref(), Some(next(2)));
-        // Keep without a preview saves nothing more.
-        appearance
-            .apply("appearance.theme", Edit::Keep)
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.theme", Edit::Keep).await;
         assert_eq!(saved.lock().unwrap().len(), 1);
 
-        appearance
-            .apply("appearance.theme", Edit::Reset)
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.theme", Edit::Reset).await;
         assert_eq!(live(&appearance), None);
         assert_eq!(
             saved.lock().unwrap().last().unwrap(),
             r#"[("theme", Remove)]"#
         );
-        assert!(!theme_row(appearance.rows().await).reset);
+        assert!(!row(&appearance.rows().await, "appearance.theme").reset);
     }
 
-    /// The theme and a font apply live and save; clearing a font gives the
-    /// theme's back; a failed save keeps the change and says so.
+    /// The theme and a font apply live and save; clearing a font gives the theme's back.
     #[tokio::test]
     async fn theme_and_font_apply_live_and_save() {
         let (appearance, _, saved) = sections(Some(Ok(())));
         let themes: Vec<&str> = builtin_theme_names().collect();
         let blueprint = themes.iter().position(|t| *t == "blueprint").unwrap();
-        appearance
-            .apply("appearance.theme", Edit::Choose(blueprint))
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.theme", Edit::Choose(blueprint)).await;
         let rows = appearance.rows().await;
         assert_eq!(
             row(&rows, "appearance.theme").control,
-            Control::Choice {
-                options: themes.iter().map(|t| theme_title(t)).collect(),
-                selected: blueprint,
-            }
+            Control::choice(themes.iter().map(|t| theme_title(t)).collect(), blueprint)
         );
-        appearance
-            .apply("appearance.font.mono", Edit::Text(" Consolas ".into()))
-            .await
-            .unwrap();
-        let live = appearance.tokens.appearance.live.resolved();
-        assert_eq!(live.get("font.mono").map(String::as_str), Some("Consolas"));
-        appearance
-            .apply("appearance.font.mono", Edit::Text(String::new()))
-            .await
-            .unwrap();
+        ok(
+            &appearance,
+            "appearance.font.mono",
+            Edit::Text(" Consolas ".into()),
+        )
+        .await;
+        assert_eq!(
+            appearance
+                .tokens
+                .appearance
+                .live
+                .resolved()
+                .get("font.mono")
+                .map(String::as_str),
+            Some("Consolas")
+        );
+        ok(
+            &appearance,
+            "appearance.font.mono",
+            Edit::Text(String::new()),
+        )
+        .await;
         assert!(!appearance.tokens.table().contains_key("font.mono"));
         assert_eq!(
             *saved.lock().unwrap(),
@@ -1006,67 +922,58 @@ mod tests {
                 .table()
                 .get("font.sans")
                 .map(String::as_str),
-            Some("Segoe UI"),
-            "kept for the session"
+            Some("Segoe UI")
         );
     }
 
-    /// A token takes a value of its kind; an override shows as one and Reset
-    /// all removes every override but the theme.
+    /// A token takes a value of its kind; an override shows as one and Reset all removes every override but the theme.
     #[tokio::test]
     async fn tokens_override_reset_and_refuse_wrong_kinds() {
         let (appearance, tokens, saved) = sections(Some(Ok(())));
-        // Alt+T: the next theme.
-        appearance
-            .apply("appearance.theme", Edit::Choose(1))
-            .await
-            .unwrap();
+        ok(&appearance, "appearance.theme", Edit::Choose(1)).await;
         let err = tokens
             .apply("tokens.color.on_surface", Edit::Text("blue".into()))
             .await
             .unwrap_err();
         assert!(err.contains("color"), "{err}");
-        tokens
-            .apply("tokens.color.on_surface", Edit::Text("#ff0000".into()))
-            .await
-            .unwrap();
+        assert_eq!(
+            row(&tokens.rows().await, "tokens.reset_all").control,
+            Control::read_only("None", false)
+        );
+        ok(
+            &tokens,
+            "tokens.color.on_surface",
+            Edit::Text("#ff0000".into()),
+        )
+        .await;
         let rows = tokens.rows().await;
         let primary = row(&rows, "tokens.color.on_surface");
-        assert_eq!(
-            primary.control,
-            Control::Field {
-                text: "#ff0000".into(),
-                confirm: None,
-            }
-        );
+        assert!(primary.control == Control::field("#ff0000", None) && primary.reset);
         assert!(primary.detail.as_deref().unwrap().starts_with("Override"));
-        assert!(primary.reset, "an override offers Reset");
         assert!(!row(&rows, "tokens.color.on_surface.variant").reset);
+        let reset_all = row(&rows, "tokens.reset_all");
         assert!(
-            row(&rows, "tokens.reset_all")
+            reset_all
                 .detail
                 .as_deref()
                 .unwrap()
                 .starts_with("1 override")
         );
+        assert!(
+            matches!(&reset_all.control, Control::Action { confirm: Some(q) } if q.contains("1 override"))
+        );
 
-        // One row's Reset clears just that override.
-        tokens
-            .apply("tokens.color.on_surface", Edit::Reset)
-            .await
-            .unwrap();
+        ok(&tokens, "tokens.color.on_surface", Edit::Reset).await;
         assert!(!tokens.tokens.table().contains_key("color.on_surface"));
-        tokens
-            .apply("tokens.color.on_surface", Edit::Text("#ff0000".into()))
-            .await
-            .unwrap();
-        tokens
-            .apply("tokens.reset_all", Edit::Activate)
-            .await
-            .unwrap();
+        ok(
+            &tokens,
+            "tokens.color.on_surface",
+            Edit::Text("#ff0000".into()),
+        )
+        .await;
+        ok(&tokens, "tokens.reset_all", Edit::Activate).await;
         let table = tokens.tokens.table();
-        assert!(!table.contains_key("color.on_surface"));
-        assert!(table.contains_key(THEME_KEY), "the theme stays");
+        assert!(!table.contains_key("color.on_surface") && table.contains_key(THEME_KEY));
         assert_eq!(
             saved.lock().unwrap().last().unwrap(),
             r#"[("color.on_surface", Remove)]"#
