@@ -199,7 +199,8 @@ allows a feature signed before #1714 merged at **2026-11-26 17:38:19 UTC** to
 land with its measured growth above the effective ceiling. That entry records
 the signed spec, signing time and decision. The check matches new entries to
 the exact growth against the tested base and reports the applied amounts.
-Subsequent landings keep the entries as history and compare their own growth.
+Subsequent landings apply no credit from prior entries; settled entries
+remain in git history and may be pruned in an `owner-merge` compaction PR.
 
 Open delivery checks cover `just dev-run` (`hud-1dnk5.3`) and the
 Windows-first quickstart (`hud-1dnk5.4`).
