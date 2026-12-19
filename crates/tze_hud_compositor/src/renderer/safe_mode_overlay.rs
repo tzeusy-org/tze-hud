@@ -63,7 +63,11 @@ impl Compositor {
     /// Mirror the runtime's safe-mode flag; returns true when it changed (the
     /// caller must then repaint once, since no scene change accompanies it).
     pub fn set_safe_mode_overlay(&mut self, active: bool) -> bool {
-        std::mem::replace(&mut self.safe_mode_overlay, active) != active
+        let changed = std::mem::replace(&mut self.safe_mode_overlay, active) != active;
+        if changed {
+            self.invalidate_prepared_encode_cache();
+        }
+        changed
     }
 
     /// Overlay quads for the panel display when panel chrome is omitted (such

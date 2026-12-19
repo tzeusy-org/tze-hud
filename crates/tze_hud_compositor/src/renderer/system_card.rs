@@ -648,6 +648,7 @@ impl Compositor {
         }
         self.system_card = card;
         self.system_card_layout = None;
+        self.invalidate_prepared_encode_cache();
         true
     }
     pub fn set_debug_zone_tints(&mut self, on: bool) -> bool {

@@ -1847,6 +1847,8 @@ pub struct WidgetTextureEntry {
     pub last_rendered_params: HashMap<String, WidgetParameterValue>,
     /// The alternate whose pixels were successfully uploaded.
     pub(crate) dock_presentation: Option<Arc<DockPresentation>>,
+    /// Fingerprint of the last successful RGBA upload for any widget instance.
+    pub(crate) pixels_hash: Option<blake3::Hash>,
     /// Fingerprint of the last successful RGBA upload for a dock-owned instance.
     pub(crate) dock_pixels: Option<blake3::Hash>,
     /// Whether the current dock raster succeeded, even if older pixels remain drawable.
@@ -3581,12 +3583,14 @@ impl WidgetRenderer {
         );
 
         if uploaded {
+            let entry = self
+                .textures
+                .get_mut(instance_name)
+                .expect("uploaded texture");
+            let digest = blake3::hash(pixmap.data());
+            entry.pixels_hash = Some(digest);
             if dock_owned {
-                let entry = self
-                    .textures
-                    .get_mut(instance_name)
-                    .expect("uploaded texture");
-                entry.dock_pixels = Some(blake3::hash(pixmap.data()));
+                entry.dock_pixels = Some(digest);
                 entry.clipped_compact_label = match params.get("label") {
                     Some(WidgetParameterValue::String(label)) if clipped_label => {
                         Some(std::sync::Arc::from(label.as_str()))
@@ -3709,6 +3713,7 @@ impl WidgetRenderer {
                 dirty: false,
                 last_rendered_params: HashMap::new(),
                 dock_presentation: None,
+                pixels_hash: None,
                 dock_pixels: None,
                 dock_raster_current: false,
                 clipped_compact_label: None,

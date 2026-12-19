@@ -284,6 +284,9 @@ impl Compositor {
             self.image_texture_cache.clear();
             self.evict_unused_resident_image_textures(&std::collections::HashSet::new());
         }
+        if self.degradation_policy != policy {
+            self.invalidate_prepared_encode_cache();
+        }
         self.degradation_level = policy.level;
         self.degradation_policy = policy;
     }
