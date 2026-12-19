@@ -931,20 +931,29 @@ fn persist_element_store_in_background(
 }
 
 impl WinitApp {
-    /// Route a local submission through the complete native portal binding.
-    pub(super) fn submit_composer_reply(&mut self, tile_id: tze_hud_scene::SceneId, text: String) {
+    /// Route a local submission through the native portal binding.
+    /// Returns `false` when the portal rejected or could not accept the reply.
+    pub(super) fn submit_composer_reply(
+        &mut self,
+        tile_id: tze_hud_scene::SceneId,
+        text: String,
+    ) -> bool {
         let submitted_at_wall_us = self.state.portal_projection_driver.now_wall_us();
-        match self.state.portal_projection_driver.submit_reply_for_tile(
+        let accepted = match self.state.portal_projection_driver.submit_reply_for_tile(
             tile_id,
             text,
             submitted_at_wall_us,
         ) {
-            crate::portal::PortalReplyOutcome::NotPortal => {}
+            crate::portal::PortalReplyOutcome::NotPortal => true,
             crate::portal::PortalReplyOutcome::Handled(feedback) => {
                 tracing::debug!(?tile_id, ?feedback, "composer: portal submission handled");
+                feedback.is_some_and(|f| {
+                    f.feedback_state == tze_hud_portal::PortalInputFeedbackState::Accepted
+                })
             }
-        }
+        };
         self.reset_input_history_scroll_to_tail(tile_id);
+        accepted
     }
 
     /// Apply a retained Up only to the original live gesture. Generic input,
@@ -1140,20 +1149,7 @@ impl WinitApp {
         }
     }
 
-    /// Persist a durable, id-keyed geometry override for each `(SceneId, rect)`
-    /// pair and flush the element store to disk on a background thread.
-    ///
-    /// Used by the whole-portal resize path to give every group
-    /// member its own durable override after a viewer resize — the drag path
-    /// persists inline in [`Self::persist_drag_release`]. `rect` is absolute
-    /// display-pixel bounds; it is normalised to a `Relative` policy against the
-    /// supplied display size before being stored, matching how drag-release and
-    /// adapter republishes resolve geometry.
-    ///
-    /// A no-op (no lock, no disk write) when `members` is empty. Lock contention
-    /// on `shared_state` is logged and skipped: the transient in-session
-    /// `viewer_geometry_locked` set already keeps the group coherent this
-    /// session, and the next viewer gesture will retry the durable write.
+    /// Persist id-keyed relative geometry overrides for resized portal group members.
     pub(super) fn persist_portal_member_overrides(
         &mut self,
         members: &[(tze_hud_scene::SceneId, tze_hud_scene::types::Rect)],
@@ -1222,25 +1218,7 @@ impl WinitApp {
         PortalProjectionDrain::Completed { scene_changed }
     }
 
-    /// Remove stale resize, history and drag state. A busy lock defers the turn;
-    /// completion reports whether drag feedback changed so its frame is admitted.
-    ///
-    /// Called once per `about_to_wait` iteration.  Uses a two-phase approach:
-    ///
-    /// 1. **Eager drain** — drains `SceneGraph::recently_removed_tile_ids`
-    ///    (populated by `remove_tile_and_nodes` on every `DeleteTile` mutation)
-    ///    and removes each returned ID from both maps immediately. This is
-    ///    O(removed) and requires only the scene lock.
-    ///
-    /// 2. **Fallback sweep** — if `portal_resize_states` is still non-empty
-    ///    after the drain (e.g. entries that predated the drain queue, or
-    ///    entries whose tiles were removed while the lock was busy), a full
-    ///    `retain` sweep validates all remaining entries against the live tile
-    ///    set.  Uses `try_lock`; deferred to next iteration if lock is busy.
-    ///
-    /// The eager path handles the common case (each `DeleteTile` generates
-    /// exactly one removal notification).  The fallback prevents unbounded
-    /// accumulation in pathological cases.
+    /// Remove stale resize, history, and drag state (eager removal drain + fallback sweep).
     pub(super) fn prune_portal_resize_states(&mut self) -> PortalProjectionDrain {
         let original_window_is_live = self.primary_drag_window_is_live();
         let Ok(state) = self.state.shared_state.try_lock() else {
@@ -3276,21 +3254,7 @@ mod tests {
         );
     }
 
-    /// regression (deterministic): whole-portal pointer resize must
-    /// start from the frame's bottom-right affordance even when keyboard focus
-    /// is NOT on a scrollable pane.
-    ///
-    /// On the live OS-pointer path the initiating click-to-focus moves focus
-    /// onto the (non-scrollable) frame tile under the resize corner *before* the
-    /// resize handler runs. The old gate required the *focused* tile to be
-    /// scrollable (`scene.tile_scroll_config(focused_tile_id)?`), so the very
-    /// click that started the gesture also disqualified it — resize was inert
-    /// (Δw=Δh=0) while whole-portal move (which resolves the group from the tile
-    /// under the pointer) kept working. This test pins focus to the frame — the
-    /// exact post-click-to-focus state — and asserts the gesture still starts and
-    /// grows every member. The prior test
-    /// (`pointer_affordance_resize_scales_whole_portal_from_frame`) pre-focused
-    /// the scrollable composer and so never exercised this focus state.
+    /// Whole-portal pointer resize starts from the frame corner even when focus is on the frame.
     #[test]
     fn pointer_resize_starts_from_frame_corner_regardless_of_focused_pane() {
         let (mut scene, tab_id, frame_id, transcript_id, composer_id, _shield_id, mut fm) =
@@ -3736,19 +3700,7 @@ mod tests {
         );
     }
 
-    /// live-repro core: after a whole-portal resize, an ADAPTER
-    /// content republish must NOT snap the transcript back to its stale
-    /// attach-time wrap width. The resize scales `tile.bounds` + the node tree
-    /// and takes viewer geometry authority. But a republish replaces
-    /// the whole node tree via `set_tile_root`, and the compositor wraps
-    /// `TextMarkdownNode` text to `node.bounds.width` and clips to `tile.bounds`.
-    /// An adapter that republishes its stale (config-width) node bounds would
-    /// re-home the transcript to the old column — the fresh repro: text rendered
-    /// at the stale ~1720px wrap, overflowing the resized frame UNCLIPPED. The
-    /// node-bounds-authority fix reconciles the republished root to the tile's
-    /// viewer-defined bounds. Assert both the node width AND the draw-item wrap
-    /// width re-resolve to the resized pane (and never exceed it — the clip
-    /// contract) at the same `TextItem` seam the sibling reflow test uses.
+    /// Adapter republish with stale bounds keeps transcript wrapped to the resized pane while locked.
     #[test]
     fn adapter_republish_after_resize_keeps_transcript_wrapped_to_resized_pane() {
         use tze_hud_compositor::TextItem;
@@ -3988,17 +3940,7 @@ mod tests {
         );
     }
 
-    /// core: a multi-frame drag-move is a POSITION-ONLY mutation. It
-    /// must NOT bump `scene.version` (the sentinel the compositor's markdown /
-    /// truncation caches gate on) — otherwise every pointer delta invalidates the
-    /// content-shaped caches and forces a full re-hash / re-shape per frame, the
-    /// low-fps / flickery drag observed live. Instead each frame advances
-    /// `scene.geometry_epoch` so the present-gate still repaints the moved portal.
-    ///
-    /// Baseline (pre-fix) over a K-frame drag: `scene.version` advanced K times →
-    /// K content-cache re-primes. Fixed: `scene.version` advances 0 times → ZERO
-    /// re-primes, while position updates every frame (`geometry_epoch` +K, bounds
-    /// move each frame).
+    /// Multi-frame drag-move bumps `geometry_epoch` without bumping `scene.version`.
     #[test]
     fn drag_move_is_position_only_no_version_bump_repaints_each_frame() {
         let (mut scene, _tab_id, frame_id, transcript_id, composer_id, _shield_id, _fm) =

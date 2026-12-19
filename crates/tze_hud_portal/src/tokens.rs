@@ -1,11 +1,25 @@
 //! Portal visuals resolved from the runtime design-token map.
-use tze_hud_config::TimestampGranularity;
+use tze_hud_config::{
+    TimestampGranularity, resolve_portal_tokens,
+    tokens::{CANONICAL_TOKENS, DesignTokenMap, parse_color_hex, parse_numeric, px_scale},
+};
 use tze_hud_scene::Rgba;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PortalVisualTokens {
     pub frame_background: Rgba,
     pub frame_opacity: f32,
+    pub frame_radius_px: f32,
+    pub px_scale: f32,
+    pub line_height_multiplier: f32,
+    pub hint_font_size_px: f32,
+    pub muted_text_color: Rgba,
+    pub primary_color: Rgba,
+    pub primary_container_color: Rgba,
+    pub on_primary_container_color: Rgba,
+    pub surface_container_low: Rgba,
+    pub surface_container_high: Rgba,
+    pub outline_variant_color: Rgba,
     pub header_text_color: Rgba,
     pub header_font_size_px: f32,
     pub divider_color: Rgba,
@@ -56,25 +70,80 @@ impl Default for PortalVisualTokens {
         portal_visual_tokens_from_part_tokens(&tze_hud_config::PortalPartTokens::default())
     }
 }
+fn linear_color(color: &tze_hud_config::tokens::Rgba) -> Rgba {
+    let ch = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Rgba {
+        r: ch(color.r),
+        g: ch(color.g),
+        b: ch(color.b),
+        a: color.a,
+    }
+}
+
+pub fn portal_visual_tokens_from_map(map: &DesignTokenMap) -> PortalVisualTokens {
+    let mut t = portal_visual_tokens_from_part_tokens(&resolve_portal_tokens(map));
+    let scale = px_scale(map);
+    let canon = |k| {
+        CANONICAL_TOKENS
+            .iter()
+            .find(|d| d.key == k)
+            .map(|d| d.default_value)
+    };
+    let num = |k, fb| {
+        map.get(k)
+            .and_then(|v| parse_numeric(v))
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| canon(k).and_then(parse_numeric))
+            .unwrap_or(fb)
+    };
+    let col = |k, fb| {
+        map.get(k)
+            .and_then(|v| parse_color_hex(v))
+            .or_else(|| canon(k).and_then(parse_color_hex))
+            .map(|c| linear_color(&c))
+            .unwrap_or(fb)
+    };
+    t.px_scale = scale;
+    t.frame_radius_px = num("shape.l", 16.0) * scale;
+    t.line_height_multiplier = map
+        .get("portal.transcript.line_height_multiplier")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.4);
+    t.hint_font_size_px = num("type.label.m.size", 12.0) * scale;
+    t.muted_text_color = col("color.on_surface.variant", t.timestamp_color);
+    t.primary_color = col("color.primary", t.awaiting_reply_color);
+    t.primary_container_color = col("color.primary.container", t.frame_background);
+    t.on_primary_container_color = col("color.on_primary.container", t.header_text_color);
+    t.surface_container_low = col("color.surface.container.low", t.transcript_dim_background);
+    t.surface_container_high = col("color.surface.container.high", t.frame_background);
+    t.outline_variant_color = col("color.outline.variant", t.divider_color);
+    t
+}
+
 pub fn portal_visual_tokens_from_part_tokens(
     part: &tze_hud_config::PortalPartTokens,
 ) -> PortalVisualTokens {
-    let linear_channel = |encoded: f32| {
-        if encoded <= 0.04045 {
-            encoded / 12.92
-        } else {
-            ((encoded + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let linear_color = |color: &tze_hud_config::tokens::Rgba| Rgba {
-        r: linear_channel(color.r),
-        g: linear_channel(color.g),
-        b: linear_channel(color.b),
-        a: color.a,
-    };
     PortalVisualTokens {
         frame_background: linear_color(&part.frame_background),
         frame_opacity: part.frame_opacity,
+        frame_radius_px: 16.0,
+        px_scale: 1.0,
+        line_height_multiplier: 1.4,
+        hint_font_size_px: 12.0,
+        muted_text_color: linear_color(&part.timestamp_color),
+        primary_color: linear_color(&part.awaiting_reply_color),
+        primary_container_color: linear_color(&part.frame_background),
+        on_primary_container_color: linear_color(&part.header_text_color),
+        surface_container_low: linear_color(&part.transcript_dim_background),
+        surface_container_high: linear_color(&part.frame_background),
+        outline_variant_color: linear_color(&part.divider_color),
         header_text_color: linear_color(&part.header_text_color),
         header_font_size_px: part.header_font_size_px,
         divider_color: linear_color(&part.divider_color),

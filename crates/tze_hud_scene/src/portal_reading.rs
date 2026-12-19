@@ -1,10 +1,5 @@
-//! Portal reading geometry (hud-ljhku.2): links, glyph extents and fenced code
-//! blocks of a shaped OUTPUT document, plus the runtime decoration the
-//! compositor draws for selection, link hover/focus and the code copy button.
-//!
-//! All byte offsets index the document's plain text
-//! ([`PortalDocumentLayout::content`]); x is relative to the viewport's left
-//! edge and y is a document offset (subtract the scroll offset for the view).
+//! Portal reading geometry: links, glyph extents, fenced code blocks, and
+//! runtime reading decoration in tile-local pixels.
 
 use std::sync::Arc;
 
@@ -57,6 +52,8 @@ pub struct PortalReadingLayout {
     pub links: Arc<[PortalLink]>,
     /// Fenced code block contents, `[start, end)` without the trailing newline.
     pub code_blocks: Arc<[(usize, usize)]>,
+    /// Optional first-word language labels parallel to `code_blocks`.
+    pub code_langs: Arc<[Option<Arc<str>>]>,
     /// Glyphs in row order; row `i` owns `glyphs[row_glyphs[i]..row_glyphs[i + 1]]`.
     pub glyphs: Arc<[PortalGlyph]>,
     pub row_glyphs: Arc<[u32]>,
@@ -101,15 +98,11 @@ pub enum LinkFeedbackTarget {
 /// state only; a change repaints, never reshapes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PortalReadingDecor {
-    /// Selected plain-text range.
     pub selection: Option<(usize, usize)>,
-    /// Hovered or keyboard-focused link range (underlined).
     pub link: Option<(usize, usize)>,
-    /// The link target host and its tile-local hint anchor (below the link).
+    pub link_focused: bool,
     pub hint: Option<(String, Rect)>,
-    /// The shown link's press feedback, drawn in place of the host.
     pub hint_feedback: Option<LinkFeedbackState>,
-    /// The visible code copy button, if any.
     pub copy_button: Option<PortalCopyButton>,
 }
 
@@ -119,6 +112,7 @@ pub struct PortalCopyButton {
     pub block: usize,
     pub bounds: Rect,
     pub copied: bool,
+    pub failed: bool,
     pub focused: bool,
 }
 
@@ -130,7 +124,7 @@ impl PortalDocumentLayout {
             .min(self.content.len())
     }
 
-    fn row_bottom(&self, row: usize) -> f32 {
+    pub fn row_bottom(&self, row: usize) -> f32 {
         self.rows.get(row + 1).map_or(self.height, |r| r.1)
     }
 
@@ -286,22 +280,33 @@ impl PortalDocumentLayout {
             .map(|k| (start - k, end - k))
     }
 
-    /// Tile-local copy button for block `index` at `scroll_y`, `None` when its
-    /// first row is outside the viewport. Sized from the document line height.
+    /// Tile-local copy button for block `index`, pinned inside the viewport
+    /// while any row of the block is visible.
     pub fn copy_button_rect(&self, index: usize, scroll_y: f32) -> Option<Rect> {
-        let (start, _) = *self.reading.code_blocks.get(index)?;
-        let row = self.rows.iter().rposition(|(b, _)| *b <= start)?;
+        let (start, end) = *self.reading.code_blocks.get(index)?;
+        let first = self.rows.iter().rposition(|(b, _)| *b <= start)?;
+        let last = self
+            .rows
+            .iter()
+            .rposition(|(b, _)| *b <= end.saturating_sub(1).max(start))
+            .unwrap_or(first);
         let h = self.line_height.max(1.0);
         let w = (h * 4.0).min(self.viewport.width);
-        let y = self.rows[row].1 - scroll_y;
-        (y >= 0.0 && y + h <= self.viewport.height).then(|| {
-            Rect::new(
-                self.viewport.x + self.viewport.width - w,
-                self.viewport.y + y,
-                w,
-                h,
-            )
-        })
+        let top = self.rows[first].1 - scroll_y;
+        let bottom = self.row_bottom(last) - scroll_y;
+        if bottom <= 0.0 || top >= self.viewport.height || self.viewport.height < h {
+            return None;
+        }
+        let y = top
+            .max(0.0)
+            .min((bottom - h).max(0.0))
+            .min((self.viewport.height - h).max(0.0));
+        Some(Rect::new(
+            self.viewport.x + self.viewport.width - w,
+            self.viewport.y + y,
+            w,
+            h,
+        ))
     }
 }
 
@@ -424,48 +429,42 @@ mod tests {
     }
 
     #[test]
-    fn remap_keeps_text_through_appends_and_head_trim_and_drops_evicted() {
+    fn remap_keeps_text_through_appends_head_trim_and_byte_shifts() {
         let old = layout("alpha\nbeta\ngamma");
-        let sel = (6, 10);
-        assert_eq!(
-            old.remap_range(&layout("alpha\nbeta\ngamma\ndelta"), sel),
-            Some(sel)
-        );
-        assert_eq!(
-            old.remap_range(&layout("beta\ngamma\ndelta"), sel),
-            Some((0, 4))
-        );
-        assert_eq!(old.remap_range(&layout("gamma\ndelta"), sel), None);
+        for (next, want) in [
+            ("alpha\nbeta\ngamma\ndelta", Some((6, 10))),
+            ("beta\ngamma\ndelta", Some((0, 4))),
+            ("gamma\ndelta", None),
+        ] {
+            assert_eq!(old.remap_range(&layout(next), (6, 10)), want);
+        }
+        let dup = layout("a error 1\nb error 2\nc error 3");
+        assert_eq!(&dup.content[12..17], "error");
+        for (next, want) in [
+            ("b error 2\nc error 3\nd error 4", Some((2, 7))),
+            ("a error 1\nb warn 2\nc error 3", None),
+            ("a error 1\nb error 2\nc error 9", Some((12, 17))),
+        ] {
+            assert_eq!(dup.remap_range(&layout(next), (12, 17)), want);
+        }
     }
 
     #[test]
-    fn remap_follows_the_byte_shift_not_another_occurrence_of_the_text() {
-        // R2.2 S3 at the retention cap: every append trims the head, and the
-        // selected word repeats on other lines. It must stay on line b.
-        let old = layout("a error 1\nb error 2\nc error 3");
-        let sel = (12, 17); // "error" on line b
-        assert_eq!(&old.content[sel.0..sel.1], "error");
-        let trimmed = layout("b error 2\nc error 3\nd error 4");
-        assert_eq!(old.remap_range(&trimmed, sel), Some((2, 7)));
-        // Rewritten selected text (keyed replacement) drops the selection,
-        // even though the same word exists elsewhere.
-        let rewritten = layout("a error 1\nb warn 2\nc error 3");
-        assert_eq!(old.remap_range(&rewritten, sel), None);
-        // A change after the selection keeps the bytes.
-        let tail = layout("a error 1\nb error 2\nc error 9");
-        assert_eq!(old.remap_range(&tail, sel), Some(sel));
-    }
-
-    #[test]
-    fn copy_button_sits_at_the_block_top_right_only_when_visible() {
-        let mut l = layout("intro\ncode\nmore");
-        l.reading.code_blocks = vec![(6, 10)].into();
+    fn copy_button_pins_while_block_is_visible() {
+        let mut l = layout("intro\ncode1\ncode2\nmore");
+        l.reading.code_blocks = vec![(6, 17)].into();
         assert_eq!(
             l.copy_button_rect(0, 0.0),
             Some(Rect::new(320.0, 20.0, 80.0, 20.0))
         );
-        assert_eq!(l.copy_button_rect(0, 30.0), None, "scrolled above the view");
-        assert_eq!(l.copy_button_rect(1, 0.0), None);
+        assert_eq!(
+            l.copy_button_rect(0, 30.0),
+            Some(Rect::new(320.0, 0.0, 80.0, 20.0))
+        );
+        assert_eq!(
+            (l.copy_button_rect(0, 60.0), l.copy_button_rect(1, 0.0)),
+            (None, None)
+        );
     }
 
     #[test]

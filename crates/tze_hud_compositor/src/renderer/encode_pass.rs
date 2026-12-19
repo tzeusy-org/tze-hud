@@ -878,23 +878,69 @@ impl super::Compositor {
             None => return,
         };
 
-        if let NodeData::SolidColor(sc) = &node.data {
-            if let Some(radius) = sc.radius.filter(|r| *r > 0.0) {
-                let effective_y = self
-                    .tile_flow_offsets
-                    .get(&node_id)
-                    .copied()
-                    .unwrap_or(sc.bounds.y);
-                let (node_scroll_x, node_scroll_y) =
-                    scene.node_document_scroll_offset(tile.id, node_id, (scroll_x, scroll_y));
-                let rect = Rect::new(
-                    tile.bounds.x + sc.bounds.x - node_scroll_x,
-                    tile.bounds.y + effective_y - node_scroll_y,
-                    sc.bounds.width,
-                    sc.bounds.height,
-                );
+        let root_radius = self.tile_root_corner_radius(tile, scene);
+        let max_tile_r = (tile.bounds.width * 0.5)
+            .min(tile.bounds.height * 0.5)
+            .max(0.0);
+        let push_clipped =
+            |cmds: &mut Vec<RoundedRectDrawCmd>, rect: Rect, radius: f32, color: [f32; 4]| {
                 if let Some(clipped) = Self::clip_rect_to_tile(tile, rect) {
-                    let max_r = (rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+                    if radius > 0.0 {
+                        let max_r = (rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+                        cmds.push(RoundedRectDrawCmd {
+                            x: rect.x,
+                            y: rect.y,
+                            width: rect.width,
+                            height: rect.height,
+                            radius: radius.min(max_r),
+                            color,
+                            border: None,
+                            clip: Some(RoundedRectClip {
+                                x: clipped.x,
+                                y: clipped.y,
+                                width: clipped.width,
+                                height: clipped.height,
+                            }),
+                        });
+                    } else if let Some(rr) = root_radius {
+                        // Square interior seam clipped to the outer frame's rounded corners.
+                        cmds.push(RoundedRectDrawCmd {
+                            x: tile.bounds.x,
+                            y: tile.bounds.y,
+                            width: tile.bounds.width,
+                            height: tile.bounds.height,
+                            radius: rr.min(max_tile_r),
+                            color,
+                            border: None,
+                            clip: Some(RoundedRectClip {
+                                x: clipped.x,
+                                y: clipped.y,
+                                width: clipped.width,
+                                height: clipped.height,
+                            }),
+                        });
+                    }
+                }
+            };
+
+        let effective_y = self
+            .tile_flow_offsets
+            .get(&node_id)
+            .copied()
+            .unwrap_or_else(|| node.data.bounds().y);
+        let (node_scroll_x, node_scroll_y) =
+            scene.node_document_scroll_offset(tile.id, node_id, (scroll_x, scroll_y));
+
+        match &node.data {
+            NodeData::SolidColor(sc) => {
+                let own_radius = sc.radius.filter(|r| *r > 0.0).unwrap_or(0.0);
+                if own_radius > 0.0 || root_radius.is_some() {
+                    let rect = Rect::new(
+                        tile.bounds.x + sc.bounds.x - node_scroll_x,
+                        tile.bounds.y + effective_y - node_scroll_y,
+                        sc.bounds.width,
+                        sc.bounds.height,
+                    );
                     let color = super::tile_render::composer_backdrop_color(
                         scene,
                         tile.id,
@@ -903,26 +949,64 @@ impl super::Compositor {
                         &self.token_map,
                     )
                     .unwrap_or(sc.color);
-                    cmds.push(crate::pipeline::RoundedRectDrawCmd {
-                        x: rect.x,
-                        y: rect.y,
-                        width: rect.width,
-                        height: rect.height,
-                        radius: radius.min(max_r),
-                        color: self.gpu_color(Rgba {
-                            a: color.a * tile_opacity,
-                            ..color
-                        }),
-                        border: None,
-                        clip: Some(RoundedRectClip {
-                            x: clipped.x,
-                            y: clipped.y,
-                            width: clipped.width,
-                            height: clipped.height,
-                        }),
+                    let gpu = self.gpu_color(Rgba {
+                        a: color.a * tile_opacity,
+                        ..color
                     });
+                    push_clipped(cmds, rect, own_radius, gpu);
                 }
             }
+            NodeData::TextMarkdown(tm) if root_radius.is_some() => {
+                let ox = tile.bounds.x + tm.bounds.x - node_scroll_x;
+                let oy = tile.bounds.y + effective_y - node_scroll_y;
+                if let Some(bg) = tm.background {
+                    let bg = super::tile_render::composer_backdrop_color(
+                        scene,
+                        tile.id,
+                        tm.bounds,
+                        bg,
+                        &self.token_map,
+                    )
+                    .unwrap_or(bg);
+                    let gpu = self.gpu_color(Rgba {
+                        a: bg.a * tile_opacity,
+                        ..bg
+                    });
+                    push_clipped(
+                        cmds,
+                        Rect::new(ox, oy, tm.bounds.width, tm.bounds.height),
+                        0.0,
+                        gpu,
+                    );
+                }
+                for (r, gpu) in self.markdown_decoration_quads(
+                    tile,
+                    node_id,
+                    tm,
+                    effective_y,
+                    (node_scroll_x, node_scroll_y),
+                    tile_opacity,
+                    scene,
+                ) {
+                    push_clipped(cmds, r, 0.0, gpu);
+                }
+            }
+            NodeData::HitRegion(hr) if root_radius.is_some() => {
+                if scene.overlay.tile_composer_nodes.get(&tile.id) != Some(&node_id)
+                    && let Some(mut color) =
+                        super::tile_render::hit_region_tint(hr, node_id, scene, &self.token_map)
+                {
+                    color[3] *= tile_opacity;
+                    let rect = Rect::new(
+                        tile.bounds.x + hr.bounds.x - node_scroll_x,
+                        tile.bounds.y + effective_y - node_scroll_y,
+                        hr.bounds.width,
+                        hr.bounds.height,
+                    );
+                    push_clipped(cmds, rect, 0.0, self.gpu_color_raw(color));
+                }
+            }
+            _ => {}
         }
 
         for child_id in &node.children {

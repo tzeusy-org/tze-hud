@@ -1,69 +1,6 @@
-//! # windowed
-//!
-//! Windowed runtime — the production display path. Runs the full 8-stage frame
-//! pipeline with a real `winit` window and `wgpu` swapchain.
-//!
-//! ## Architecture
-//!
-//! - **Main thread**: winit event loop, Stage 1 input drain, Stage 2 local
-//!   feedback, surface.present() on `FrameReadySignal`.
-//! - **Compositor thread**: Stages 3–7 (scene commit → GPU submit). Owns
-//!   `wgpu::Device` and `wgpu::Queue` exclusively.
-//! - **Network thread(s)**: Tokio runtime for gRPC and MCP.
-//! - **Telemetry thread**: async structured emission.
-//!
-//! ## Window modes
-//!
-//! Two modes are supported, configured via `WindowedConfig::window.mode`:
-//!
-//! - **Fullscreen**: borderless fullscreen (`Fullscreen::Borderless`). The
-//!   compositor owns the entire display with an opaque background. All input
-//!   is captured (no passthrough).
-//!
-//! - **Overlay/HUD**: transparent, borderless, always-on-top window. Per-region
-//!   input passthrough is implemented via `Window::set_cursor_hittest()`:
-//!   - When the cursor is **inside** any active hit-region → `set_cursor_hittest(true)`
-//!     (window captures the event).
-//!   - When the cursor is **outside** all hit-regions → `set_cursor_hittest(false)`
-//!     (event passes through to the desktop).
-//!     This gives the same semantic as the XShape extension / wlr-layer-shell approach
-//!     while using winit's cross-platform API.
-//!
-//! ## Multiple monitors
-//!
-//! Overlay mode opens one window per connected monitor, all showing the one
-//! scene; see [`displays`]. Monitor hotplug and DPI changes create and tear
-//! down secondary windows; the primary window stays.
-//!
-//! ## Main thread event loop
-//!
-//! The winit event loop runs on the main thread (OS requirement on macOS).
-//! On each `WindowEvent::RedrawRequested`, the main thread:
-//! 1. Handles pending pointer and keyboard input on this thread.
-//! 2. Checks `FrameReadySignal` (tokio::sync::watch) for a compositor-ready signal.
-//! 3. Calls `surface.get_current_texture()` then `surface_texture.present()` if
-//!    a frame is ready.
-//!
-//! ## Input integration
-//!
-//! winit `WindowEvent` → `PointerEvent` or `KeyboardEvent`:
-//! - `CursorMoved`  → `PointerEvent { kind: Move, x, y }`
-//! - `MouseInput`   → `PointerEvent { kind: Down | Up, x, y }`
-//! - `KeyboardInput`→ `KeyboardEvent { key_code, logical_key, modifiers, pressed }`
-//!
-//! ## FrameReadySignal and surface.present()
-//!
-//! The compositor thread sends `true` on `FrameReadyTx` after GPU submit.
-//! The main thread loop detects the change (via `watch::Receiver::has_changed`)
-//! and calls `present_pending_frame()`.
-//!
-//! "The main thread SHALL hold
-//! the surface handle and be the only thread that calls surface.present()."
-//!
-//! ## Window resize
-//!
-//! On `WindowEvent::Resized`, the main thread calls `surface.reconfigure()`.
-//! The compositor thread picks up the new size on the next `surface.size()` call.
+//! Windowed runtime: winit event loop on the main thread (input, local feedback,
+//! `surface.present()`), compositor thread for GPU submit, Tokio network runtime,
+//! and multi-monitor overlay hit-test passthrough (`set_cursor_hittest`).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -102,22 +39,7 @@ use crate::widget_hover::WidgetHoverTracker;
 use crate::widget_runtime_registration::process_pending_widget_svgs;
 use crate::window::{HitRegion, WindowMode};
 
-/// RAII guard that raises the OS timer resolution to 1 ms for its lifetime.
-///
-/// On Windows the default scheduler timer granularity is ~15.6 ms, so the bare
-/// `std::thread::sleep` used for compositor frame pacing overshoots its deadline
-/// by up to a full timer tick. That quantization — not payload size — is the
-/// dominant source of the live present-budget misses recorded
-/// (present overhead p95 21 ms / max 56 ms against the 16.6 ms Windows lane
-/// budget, with near-identical payloads ranging 0→56 ms). `timeBeginPeriod(1)`
-/// cuts sleep granularity to ~1 ms, comfortably within budget.
-///
-/// A raised resolution keeps the system timer interrupt at ~1 kHz, so the
-/// compositor holds the guard only while it paces frames (see
-/// [`fine_timer_wanted`]) and drops it, calling `timeEndPeriod(1)`, before an
-/// idle wait and on any loop-exit path.
-///
-/// No-op on non-Windows targets, whose sleep granularity is already sub-ms.
+/// RAII guard raising Windows timer resolution to 1 ms (`timeBeginPeriod(1)`) while pacing frames.
 #[cfg(windows)]
 struct FramePacingTimerGuard {
     active: bool,
@@ -633,45 +555,15 @@ struct WindowedRuntimeState {
     portal_projection_driver: crate::portal::PortalDriver,
     /// `GET /admin/screenshot` requests for the compositor thread to serve.
     capture_inbox: crate::operator::screenshot::CaptureInbox,
-    /// Keyboard events deferred because the shared-state or scene lock was busy
-    /// at dispatch time.
-    ///
-    /// When `dispatch_key_down_event`, `dispatch_key_up_event`, or
-    /// `dispatch_character_event` cannot acquire the async Tokio mutex via
-    /// `try_lock`, the raw event is pushed here rather than blocking the
-    /// event-loop thread.  `drain_pending_keyboard_events` retries from
-    /// `about_to_wait` once per iteration, matching the sibling deferral
-    /// pattern in `drain_portal_projection`.
-    ///
-    /// In normal operation the queue is empty; it only accumulates under the
-    /// brief lock contention window caused by concurrent gRPC scene mutations.
-    /// The queue is unbounded but bounded in practice by the number of
-    /// keystrokes that arrive during a single lock-contention window.
+    /// Keyboard events deferred on lock contention; drained FIFO in `about_to_wait`.
     pending_keyboard_events: VecDeque<PendingKeyboardEvent>,
-    /// Wheel input that found the scene lock busy. Applied in
-    /// order on the next successful lock; consecutive notches at the same
-    /// pointer position coalesce, so the queue stays tiny.
+    /// Coalesced wheel input deferred on scene-lock contention.
     pending_scroll: VecDeque<lifecycle::RetainedScroll>,
-    /// A pointer Move found the scene lock busy. Hover and
-    /// hit-testing follow the latest position, so one flag suffices: the
-    /// retry replays a Move at the current cursor position.
+    /// Deferred pointer Move flag (replays at latest cursor position).
     pending_pointer_move: bool,
-    /// Pointer presses and releases that found the scene lock busy
-    ///. Unlike a Move, each is a discrete action at its own
-    /// position, so they replay in arrival order rather than coalescing.
+    /// Discrete pointer presses/releases deferred on scene-lock contention.
     pending_pointer_buttons: VecDeque<lifecycle::RetainedButton>,
-    /// Cumulative count of interactive-feedback scene updates dropped because the
-    /// main-thread `spin_acquire` timed out on the scene / shared-state lock
-    /// during a guaranteed-feedback gesture (drag-move / live resize) — the exact
-    /// symptom the lock-scope fix targets (see [`INTERACTION_LOCK_BUDGET`]).
-    ///
-    /// This is the confirmation lever for the fix: with the compositor no longer
-    /// holding the scene lock across the vsync-blocking present, this counter
-    /// should stay at 0 during a live drag. It is surfaced through the existing
-    /// best-effort `diag` log (throttled) and readable directly in tests.
-    ///
-    /// Incremented via interior mutability at the `spin_acquire` miss sites; the
-    /// borrow of this field ends before any `&mut self` work in the same tick.
+    /// Count of interactive-feedback scene updates dropped on `spin_acquire` timeout.
     interaction_feedback_lock_misses: std::sync::atomic::AtomicU64,
 }
 
@@ -979,7 +871,26 @@ impl WinitApp {
         let retained_pointer_changed = self.drain_retained_pointer_input();
         let edge_scroll_changed = self.settle_output_edge_scroll(Instant::now());
         let link_feedback_changed = self.settle_link_feedback(Instant::now());
-        let copy_feedback_changed = self.settle_copy_feedback(Instant::now());
+        let now = Instant::now();
+        let notif_copy = self.settle_copy_feedback(now);
+        let due = self
+            .state
+            .input_processor
+            .output_reading
+            .next_copy_feedback_expiry()
+            .is_some_and(|at| now >= at);
+        let portal_copy = due
+            && self.state.shared_state.try_lock().is_ok_and(|s| {
+                s.scene.try_lock().is_ok_and(|mut scene| {
+                    let ip = &mut self.state.input_processor;
+                    let expired = ip.output_reading.expire_copy_feedback(now);
+                    if expired {
+                        ip.sync_output_reading(&mut scene);
+                    }
+                    expired
+                })
+            });
+        let copy_feedback_changed = notif_copy || portal_copy;
         let reveal_changed = self.settle_notification_reveal(Instant::now());
         let go_to_changed = self.settle_go_to(Instant::now());
         let hold_changed = self.settle_notification_hold();
@@ -1261,6 +1172,17 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
         }
         // A shown link result ends once; an open handoff waits for its worker's wake.
         if let Some(at) = self.state.link_feedback.as_ref().and_then(|f| f.until) {
+            deadlines.push(Deadline::new(
+                at,
+                crate::idle_efficiency::RuntimeWakeupSource::AnimationDeadline,
+            ));
+        }
+        if let Some(at) = self
+            .state
+            .input_processor
+            .output_reading
+            .next_copy_feedback_expiry()
+        {
             deadlines.push(Deadline::new(
                 at,
                 crate::idle_efficiency::RuntimeWakeupSource::AnimationDeadline,

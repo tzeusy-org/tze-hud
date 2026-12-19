@@ -734,6 +734,13 @@ fn collect_focusable_nodes(
     if let Some(root_id) = root {
         collect_dfs(root_id, nodes, &mut result);
     }
+    // Keep composers first in tab order; other controls (drawer chrome) follow in tree order.
+    result.sort_by_key(|id| {
+        !matches!(
+            nodes.get(id).map(|n| &n.data),
+            Some(NodeData::HitRegion(hr)) if hr.accepts_composer_input
+        )
+    });
     result
 }
 

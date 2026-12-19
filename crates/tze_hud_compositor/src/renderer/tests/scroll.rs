@@ -189,7 +189,7 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
     };
     assert_eq!(
         (item.text.as_ref(), item.alignment),
-        ("3 unread", TextAlign::Center)
+        ("↓ 3 unread", TextAlign::Center)
     );
     let clip = Rect::new(
         item.clip_pixel_x,
@@ -200,8 +200,9 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
     assert!(clip.width <= 400.0 && clip.height <= 200.0 && item.pixel_y >= 100.0);
 
     let badge_interior = || {
-        let left = clip.x as u32 + 2;
-        let right = (clip.x + clip.width) as u32 - 2;
+        let inset_x = (clip.height * 0.5).ceil() as u32 + 1;
+        let left = clip.x as u32 + inset_x;
+        let right = (clip.x + clip.width) as u32 - inset_x;
         let top = clip.y as u32 + 2;
         let bottom = (clip.y + clip.height) as u32 - 2;
         (top..bottom).flat_map(move |y| (left..right).map(move |x| (x, y)))
@@ -271,7 +272,7 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
             "the higher tile masks the badge at {x},{y}"
         );
     }
-    let assert_regions = |c: &Compositor, scene: &mut SceneGraph, visible: bool, edge: f32| {
+    let assert_regions = |c: &mut Compositor, scene: &mut SceneGraph, visible: bool, edge: f32| {
         let (rects, labels) = c.collect_scroll_affordances(scene);
         c.populate_zone_hit_regions(scene, 480.0, 320.0);
         let hits: Vec<_> = scene
@@ -291,24 +292,24 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
                 .all(|hit| hit.bounds.x + hit.bounds.width <= edge)
         );
     };
-    assert_regions(&compositor, &mut scene, false, f32::INFINITY);
+    assert_regions(&mut compositor, &mut scene, false, f32::INFINITY);
     for (dragged, visible) in [(tile_id, true), (cover, false)] {
         scene.set_drag_active(dragged);
-        assert_regions(&compositor, &mut scene, visible, f32::INFINITY);
+        assert_regions(&mut compositor, &mut scene, visible, f32::INFINITY);
         scene.clear_drag_active(dragged);
     }
     scene.tiles.get_mut(&cover).unwrap().opacity = 0.0;
-    assert_regions(&compositor, &mut scene, true, f32::INFINITY);
+    assert_regions(&mut compositor, &mut scene, true, f32::INFINITY);
     scene.tiles.get_mut(&cover).unwrap().opacity = 1.0;
     scene.set_owner_hidden(tze_hud_scene::graph::visibility::SurfaceClasses {
         tiles: true,
         ..Default::default()
     });
-    assert_regions(&compositor, &mut scene, true, f32::INFINITY);
+    assert_regions(&mut compositor, &mut scene, true, f32::INFINITY);
     scene.set_owner_hidden(Default::default());
     let split = item.clip_pixel_x + item.clip_bounds_width / 2.0;
     scene.tiles.get_mut(&cover).unwrap().bounds.x = split;
-    assert_regions(&compositor, &mut scene, true, split);
+    assert_regions(&mut compositor, &mut scene, true, split);
     let (partial, without_badge) = capture_with_and_without_badge(&mut compositor, &mut scene);
     for (x, y) in badge_interior() {
         let expected = if (x as f32) < split {
@@ -344,7 +345,7 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
             "badge-test",
         )
         .unwrap();
-    assert_regions(&compositor, &mut scene, false, f32::INFINITY);
+    assert_regions(&mut compositor, &mut scene, false, f32::INFINITY);
 
     for unread in [1, 2] {
         scene.set_tile_unread_count(tile_id, unread);
@@ -352,10 +353,14 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
         let [label] = labels.as_slice() else {
             panic!("one unread label")
         };
-        assert_eq!(label.text.as_ref(), format!("{unread} unread"));
+        assert_eq!(label.text.as_ref(), format!("↓ {unread} unread"));
         let pixels = capture(&mut compositor, &mut scene);
-        let (left, top) = (label.clip_pixel_x as u32 + 2, label.clip_pixel_y as u32 + 2);
-        let right = (label.clip_pixel_x + label.clip_bounds_width) as u32 - 2;
+        let inset_x = (label.clip_bounds_height * 0.5).ceil() as u32 + 1;
+        let (left, top) = (
+            label.clip_pixel_x as u32 + inset_x,
+            label.clip_pixel_y as u32 + 2,
+        );
+        let right = (label.clip_pixel_x + label.clip_bounds_width) as u32 - inset_x;
         let bottom = (label.clip_pixel_y + label.clip_bounds_height) as u32 - 2;
         let fill = pixel_at(&pixels, 480, left, top);
         let glyphs = (top..bottom)
@@ -376,7 +381,7 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
 
     scene.set_tile_unread_count(tile_id, 5);
     scene.set_tile_follow_tail_at_tail(tile_id, true);
-    assert_regions(&compositor, &mut scene, false, f32::INFINITY);
+    assert_regions(&mut compositor, &mut scene, false, f32::INFINITY);
 }
 
 #[tokio::test]
@@ -624,7 +629,12 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
         let rounded: Vec<_> = compositor
             .collect_tile_rounded_rect_cmds(scene)
             .iter()
-            .map(|cmd| Rect::new(cmd.x, cmd.y, cmd.width, cmd.height))
+            .map(|cmd| {
+                cmd.clip
+                    .map_or(Rect::new(cmd.x, cmd.y, cmd.width, cmd.height), |c| {
+                        Rect::new(c.x, c.y, c.width, c.height)
+                    })
+            })
             .collect();
         for part in &scene.portal_surface(tile_id).unwrap().parts {
             // The divider is a square-corner quad outside the rounded pass.
@@ -741,7 +751,7 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
         let [badge] = labels.as_slice() else {
             panic!("native OUTPUT should have one unread badge at step {step}");
         };
-        assert_eq!(badge.text.as_ref(), "3 unread", "step {step}");
+        assert_eq!(badge.text.as_ref(), "↓ 3 unread", "step {step}");
         assert!(
             badge.pixel_x >= output_left,
             "badge is in OUTPUT at step {step}"
@@ -789,7 +799,12 @@ async fn expanded_portal_chrome_stays_fixed_while_document_content_scrolls_after
             display.contains("Line 55"),
             "a retained reading marker must survive append and the tail-to-scrollback transition; step={step}, display={display}"
         );
-        assert_eq!(item.clip_bounds_height, viewport.height);
+        assert!(
+            (item.clip_bounds_height - viewport.height).abs() < 1e-3,
+            "clip {} != viewport {}",
+            item.clip_bounds_height,
+            viewport.height
+        );
         assert!(
             item.bounds_height > document_height,
             "paint buffer must not be viewport bounded"

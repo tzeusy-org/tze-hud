@@ -174,6 +174,20 @@ pub(super) fn resolve_token_color(token_map: &HashMap<String, String>, key: &str
     token_map.get(key).and_then(|v| parse_hex_color(v))
 }
 
+/// Parse a non-negative finite numeric token scaled by `px_scale`.
+pub(super) fn scaled_token_f32(
+    token_map: &HashMap<String, String>,
+    key: &str,
+    default: f32,
+) -> f32 {
+    token_map
+        .get(key)
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(default)
+        * tze_hud_config::tokens::px_scale(token_map)
+}
+
 /// The canonical default of a numeric token in `tze_hud_config`'s
 /// `CANONICAL_TOKENS`, the one definition of every canonical default.
 pub(super) fn canonical_number(key: &str) -> f32 {
@@ -303,18 +317,18 @@ pub(super) fn resolve_jump_to_latest_tokens(
 ) -> tze_hud_input::JumpToLatestTokens {
     let defaults = tze_hud_input::JumpToLatestTokens::default();
 
-    // Color: "portal.jump_to_latest.color" as #RRGGBB[AA].
     let (color_r, color_g, color_b, color_a) =
-        if let Some(c) = resolve_token_color(token_map, "portal.jump_to_latest.color") {
-            (c.r, c.g, c.b, c.a)
-        } else {
-            (
-                defaults.color_r,
-                defaults.color_g,
-                defaults.color_b,
-                defaults.color_a,
-            )
-        };
+        resolve_token_color(token_map, "portal.jump_to_latest.color")
+            .or_else(|| resolve_token_color(token_map, "color.surface.container.highest"))
+            .map_or(
+                (
+                    defaults.color_r,
+                    defaults.color_g,
+                    defaults.color_b,
+                    defaults.color_a,
+                ),
+                |c| (c.r, c.g, c.b, c.a),
+            );
 
     let width_px = token_map
         .get("portal.jump_to_latest.width_px")
@@ -337,28 +351,25 @@ pub(super) fn resolve_jump_to_latest_tokens(
         .unwrap_or(defaults.margin_px)
         * px_scale(token_map);
 
-    // Unread-count badge text color: "portal.jump_to_latest.text_color" as
-    // #RRGGBB[AA]. `JumpToLatestTokens::text_*` carry STRAIGHT
-    // (non-linear) sRGB components — matching the struct's `color_*` default
-    // convention — so `parse_hex_color`'s linear output is converted back with
-    // `linear_to_srgb` before storage; the badge builder then encodes to sRGB u8
-    // by a plain scale (no curve).
     let (text_r, text_g, text_b, text_a) =
-        if let Some(c) = resolve_token_color(token_map, "portal.jump_to_latest.text_color") {
-            (
-                linear_to_srgb(c.r),
-                linear_to_srgb(c.g),
-                linear_to_srgb(c.b),
-                c.a,
-            )
-        } else {
-            (
-                defaults.text_r,
-                defaults.text_g,
-                defaults.text_b,
-                defaults.text_a,
-            )
-        };
+        resolve_token_color(token_map, "portal.jump_to_latest.text_color")
+            .or_else(|| resolve_token_color(token_map, "color.on_surface"))
+            .map_or(
+                (
+                    defaults.text_r,
+                    defaults.text_g,
+                    defaults.text_b,
+                    defaults.text_a,
+                ),
+                |c| {
+                    (
+                        linear_to_srgb(c.r),
+                        linear_to_srgb(c.g),
+                        linear_to_srgb(c.b),
+                        c.a,
+                    )
+                },
+            );
 
     let text_size_px = token_map
         .get("portal.jump_to_latest.text_size_px")
@@ -879,22 +890,16 @@ const COMPOSER_OVERLAY_DEFAULT_CARET_WIDTH_PX: f32 = 1.5;
 pub(super) fn resolve_composer_overlay_tokens(
     token_map: &HashMap<String, String>,
 ) -> ComposerOverlayTokens {
-    // Background (default: #0F1418 @ 1.0 alpha)
-    let (bg_r, bg_g, bg_b, bg_a) = resolve_token_color(token_map, "portal.composer.background")
-        .map(|c| (c.r, c.g, c.b, c.a))
-        .unwrap_or((0.059, 0.078, 0.094, 1.0));
-
-    // Text color (default: #E0E8F4)
-    let (text_r, text_g, text_b, text_a) =
-        resolve_token_color(token_map, "portal.composer.text_color")
-            .map(|c| (c.r, c.g, c.b, c.a))
-            .unwrap_or((0.878, 0.910, 0.957, 1.0));
-
-    // At-capacity indicator color (default: #B87333, muted amber)
+    let color_or = |key, hex| {
+        let c = resolve_token_color(token_map, key)
+            .or_else(|| parse_hex_color(hex))
+            .expect("valid default hex");
+        (c.r, c.g, c.b, c.a)
+    };
+    let (bg_r, bg_g, bg_b, bg_a) = color_or("portal.composer.background", "#0F1418");
+    let (text_r, text_g, text_b, text_a) = color_or("portal.composer.text_color", "#E0E8F4");
     let (at_capacity_r, at_capacity_g, at_capacity_b, at_capacity_a) =
-        resolve_token_color(token_map, "portal.composer.at_capacity_color")
-            .map(|c| (c.r, c.g, c.b, c.a))
-            .unwrap_or((0.722, 0.451, 0.200, 1.0));
+        color_or("portal.composer.at_capacity_color", "#B87333");
 
     // Selection highlight background (default: #3A7BD5 @ 0.45 alpha — blue tint)
     //
@@ -1088,32 +1093,23 @@ mod tests {
         }
     }
 
-    /// Both token paths supply linear fill to `gpu_color_raw`.
     #[test]
-    fn jump_to_latest_pill_fill_default_matches_token_set_color_space() {
-        let rgb = |token: tze_hud_input::JumpToLatestTokens| {
-            [token.color_r, token.color_g, token.color_b]
-        };
+    fn parse_hex_color_formats_and_jump_pill_color_space() {
+        let rgb = |t: tze_hud_input::JumpToLatestTokens| [t.color_r, t.color_g, t.color_b];
         let default = rgb(tze_hud_input::JumpToLatestTokens::default());
         assert_eq!(rgb(resolve_jump_to_latest_tokens(&token_map(&[]))), default);
-        let tokens = token_map(&[("portal.jump_to_latest.color", "#4A5568")]);
-        let set = rgb(resolve_jump_to_latest_tokens(&tokens));
+        let set = rgb(resolve_jump_to_latest_tokens(&token_map(&[(
+            "portal.jump_to_latest.color",
+            "#4A5568",
+        )])));
         let expected = parse_hex_color("#4A5568").unwrap();
-        let eps = 1e-6;
-        assert!(default[0] < 0x4A as f32 / 255.0 - eps);
-        for ((unset, set), linear) in default
+        assert!(default[0] < 0x4A as f32 / 255.0 - 1e-6);
+        for ((u, s), l) in default
             .into_iter()
             .zip(set)
             .zip([expected.r, expected.g, expected.b])
         {
-            assert!(
-                (unset - set).abs() < eps,
-                "default {unset}, explicit token {set}"
-            );
-            assert!(
-                (unset - linear).abs() < eps,
-                "default {unset}, linear {linear}"
-            );
+            assert!((u - s).abs() < 1e-6 && (u - l).abs() < 1e-6);
         }
     }
 

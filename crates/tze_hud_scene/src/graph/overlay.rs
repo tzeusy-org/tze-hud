@@ -297,20 +297,13 @@ pub struct RuntimeOverlayState {
     /// portal tile; drawn by the compositor, never serialized (hud-ljhku.2).
     #[serde(skip, default)]
     pub portal_reading: HashMap<SceneId, crate::portal_reading::PortalReadingDecor>,
-    /// Displayed (smoothed/lagged) scroll offsets per tile, published by the
-    /// compositor each frame while windowed scroll smoothing is active.
-    ///
-    /// During an in-flight smoothed scroll the renderer draws tile content at
-    /// the *displayed* offset from its `ScrollSmoother`, which lags the
-    /// authoritative target in [`tile_scroll_offsets`](Self::tile_scroll_offsets).
-    /// The hit-test path consults this map (via
-    /// [`SceneGraph::effective_tile_scroll_offset_local`]) so pointer queries
-    /// map against the same rows the operator actually sees mid-animation.
-    ///
-    /// Empty in headless/snap mode (smoothing disabled): hit-testing then falls
-    /// back to the authoritative offset, leaving deterministic tests unchanged.
-    ///
-    /// Ephemeral: skipped during serialization.
+    /// Hovered drawer tab tooltip `(tile_id, full_label, screen_tab_rect)`.
+    #[serde(skip, default)]
+    pub drawer_tooltip: Option<(SceneId, String, Rect)>,
+    /// Active drawer compact-spacing line-height multiplier override for transcripts.
+    #[serde(skip, default)]
+    pub portal_compact_line_height: Option<f32>,
+    /// Displayed (smoothed/lagged) scroll offsets per tile while scroll smoothing runs.
     #[serde(skip, default)]
     pub displayed_tile_scroll_offsets: HashMap<SceneId, (f32, f32)>,
     /// Follow-tail anchor state per tile (used by truncation-mode selection).

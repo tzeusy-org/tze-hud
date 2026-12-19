@@ -40,6 +40,7 @@ pub enum OutputKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDeliveryState {
+    Polled,
     Delivered,
 }
 
@@ -277,6 +278,10 @@ pub struct Portal {
     next_seq: u64,
     idle_deadline_us: Option<u64>,
     paused_liveness: Option<PausedLiveness>,
+    #[serde(default)]
+    pub last_submitted_input_id: Option<String>,
+    #[serde(default)]
+    pub latest_reply_acked: bool,
 }
 
 impl Portal {
@@ -731,6 +736,7 @@ impl PortalHub {
             portal.display_name = name;
         }
         if let Some(text) = p.text {
+            portal.latest_reply_acked = false;
             let replaced = p.key.as_ref().and_then(|k| {
                 portal
                     .transcript
@@ -834,6 +840,20 @@ impl PortalHub {
                 saved.idle_remaining_us = self.limits.degrade_after_us;
             }
             let before = portal.inputs.len();
+            if let Some(last_id) = portal.last_submitted_input_id.as_deref() {
+                let live = portal
+                    .inputs
+                    .iter()
+                    .any(|i| i.id == last_id && i.expires_us > now_us);
+                if live && ack.iter().any(|a| a == last_id) {
+                    portal.latest_reply_acked = true;
+                    portal.last_submitted_input_id = None;
+                    portal.dirty = true;
+                    changed = true;
+                } else if !live {
+                    portal.last_submitted_input_id = None;
+                }
+            }
             portal
                 .inputs
                 .retain(|i| !ack.contains(&i.id) && i.expires_us > now_us);
@@ -908,6 +928,8 @@ impl PortalHub {
         }
         self.next_input += 1;
         let id = format!("i{}", self.next_input);
+        portal.last_submitted_input_id = Some(id.clone());
+        portal.latest_reply_acked = false;
         portal.inputs.push_back(Input {
             id: id.clone(),
             text: text.clone(),
@@ -961,9 +983,12 @@ impl PortalHub {
         id: impl Into<String>,
         text: impl Into<String>,
     ) -> Result<(), PortalError> {
+        let id = id.into();
         let portal = self.live_mut(key)?;
+        portal.last_submitted_input_id = Some(id.clone());
+        portal.latest_reply_acked = false;
         portal.inputs.push_back(Input {
-            id: id.into(),
+            id,
             text: text.into(),
             at_us: 0,
             expires_us: u64::MAX,

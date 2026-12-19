@@ -1,34 +1,6 @@
 //! Runtime-owned bounded plain-text draft buffer for portal composer regions.
-//!
-//! ## Editing primitives
-//!
-//! - Character insert at cursor (from CharacterEvent).
-//! - Caret movement: character, word, line-start/end.
-//! - Selection: keyboard (shift + movement) and pointer.
-//! - Backspace / Delete: character-wise and word-wise (Ctrl/Alt + Backspace,
-//!   Ctrl/Alt + Delete).
-//! - Paste with UTF-8-boundary truncation at the cap; at-capacity feedback.
-//!
-//! ## Excluded operations
-//!
-//! - No IME composition (v1-reserved).
-//! - No undo/redo.
-//! - No rich text.
-//! - No multi-caret.
-//! - Editing keystrokes are never terminal input.
-//!
-//! ## Governance
-//!
-//! Under safe mode the draft suspends: `insert`, `paste`, and submit are
-//! rejected while `suspended == true`. Caret and selection queries still work
-//! (read-only) but mutations are no-ops. Draft content is subject to portal
-//! redaction policy (tracked by caller via `suspended`).
-//!
-//! # Size cap
-//!
-//! `ComposerDraft::new(cap)` enforces `cap ≤ MAX_DRAFT_BYTES` (65535). Paste
-//! and insert that would exceed the cap are truncated at a grapheme-cluster
-//! boundary; `EditOutcome::AtCapacity` reports truncation without exceeding the cap.
+//! Enforces `cap <= MAX_DRAFT_BYTES` (65,535), grapheme-aligned truncation, and
+//! safe-mode suspension (read-only queries allowed; mutations return `Suspended`).
 
 use tze_hud_scene::SceneId;
 use unicode_segmentation::UnicodeSegmentation;
@@ -42,17 +14,6 @@ pub(crate) const DEFAULT_DRAFT_CAP: usize = 4_096;
 // ─── Outcome types ────────────────────────────────────────────────────────────
 
 /// Outcome of a mutating draft operation.
-///
-/// `Mutated` — draft content or caret changed; re-render locally.
-///
-/// `Unchanged` — operation was a no-op (e.g. backspace at offset 0, move at
-/// boundary). No local render needed.
-///
-/// `AtCapacity` — a paste or insert was truncated at the byte cap. Draft
-/// contains the truncated prefix. Caller MUST render at-capacity feedback.
-///
-/// `Suspended` — the draft is suspended under safe mode; the operation was
-/// rejected without side effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditOutcome {
     /// Draft content or caret moved; re-render locally.
@@ -126,85 +87,26 @@ pub struct ComposerVisualLine {
     pub glyph_x: Vec<(usize, f32)>,
 }
 
-/// Vertical geometry of the RENDERED composer input box, in composer-node-local
-/// pixel space (y measured from the composer HitRegion's top edge — the same
-/// origin `ComposerVisualLayout::byte_at_point` receives its `y` in).
-///
-/// Published by the compositor (`Compositor::prime_composer_scroll_offset`) from
-/// its own `composer_input_box` geometry so the input layer never re-derives the
-/// box — the compositor is the single source of the box placement, and the two
-/// cannot drift.
-///
-/// # Why the input layer needs this
-///
-/// For a full-tile-HitRegion PROJECTION composer the HitRegion spans the WHOLE
-/// portal (click-anywhere-to-focus) but the draft renders in a
-/// short, BOTTOM-anchored input box (`box_y = region.y + region.height −
-/// box_height`). Splitting the full node height evenly
-/// across rows therefore maps a click on the
-/// visible text strip to `frac_y ≈ 1.0` → always the last row, leaving the upper
-/// visible rows unreachable. Mapping the click through THIS box instead makes
-/// every visible row hittable.
+/// Vertical geometry of the rendered composer input box in node-local pixels,
+/// published by the compositor so pointer hit-testing matches rendered rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ComposerInputBoxGeometry {
-    /// Node-local y (px) of the rendered input box's top edge.
     pub box_top: f32,
-    /// Rendered input box height (px). The visible text strip is
-    /// `[box_top, box_top + box_height]`.
     pub box_height: f32,
-    /// Node-local y (px) of VISUAL ROW 0's top edge, already shifted UP by the
-    /// vertical scroll offset (`box_top + content_inset − vscroll_px`). Because
-    /// rows are a uniform `line_height` tall, row `i`'s top is
-    /// `row0_top + i * line_height`; folding `vscroll_px` in here keeps the row
-    /// mapping exact even while the draft is scrolled (the vscroll drift the
-    /// even-split path below could not account for).
+    /// Node-local y of visual row 0 (`box_top + content_inset - vscroll_px`).
     pub row0_top: f32,
-    /// Per-visual-row height (px). Uniform across rows.
     pub line_height: f32,
-    /// Absolute index of the FIRST visual row inside the visible box (the
-    /// vertical scroll offset in rows, `vscroll_px / line_height`). Zero when the
-    /// draft has not scrolled.
     pub first_visible_row: usize,
-    /// Count of visual rows the box actually shows. Together with
-    /// `first_visible_row` this bounds the pointer hit-test to the VISIBLE window
-    /// `[first_visible_row, first_visible_row + visible_rows − 1]`, so a click in
-    /// the box's own top/bottom padding while scrolled resolves to the nearest
-    /// visible row instead of a clipped row above/below the window.
     pub visible_rows: usize,
 }
 
-/// The composer draft's wrapped layout: the ordered visual rows plus the draft
-/// length it was measured for (a staleness guard).
-///
-/// Local presentation state published from the compositor render thread to the
-/// input thread via a shared slot (mirrors the forward `LocalComposerState`
-/// channel). One-frame staleness is imperceptible for caret movement; when the
-/// draft changed since measurement (`text_len` mismatch) the input layer falls
-/// back to hard-newline vertical movement for that keystroke.
+/// Wrapped visual rows and staleness guard (`text_len`) published by the compositor.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComposerVisualLayout {
-    /// Visual rows, top to bottom.
     pub lines: Vec<ComposerVisualLine>,
-    /// Raw-draft byte length this layout was measured for.
     pub text_len: usize,
-    /// Rendered input-box vertical geometry, when the compositor published it
-    /// (the multi-line profile always does; `None` on the single-line profile
-    /// and until the first post-focus frame). Drives `byte_at_point`'s pointer-Y
-    /// → visual-row mapping; when `None`, `byte_at_point` falls back
-    /// to splitting the passed content height evenly across the rows.
     pub input_box: Option<ComposerInputBoxGeometry>,
-    /// Horizontal caret-follow scroll (px) applied when this layout was
-    /// rendered — single-line profile only; `0.0` for the multi-line profile
-    /// (which wraps instead of scrolling horizontally, finding 3).
-    ///
-    /// `glyph_x` / `x_at_cursor` are measured in UNSCROLLED draft space (the
-    /// natural single-line width, `Wrap::None`); consumers that need the
-    /// caret's actual on-screen x — e.g. the OS IME candidate-window anchor
-    /// (`composer_ime_caret_anchor`) — must subtract this to land in rendered
-    /// screen space, mirroring the chrome-layer caret quad's own
-    /// `caret_x - h_scroll_px` (`append_composer_caret_vertices`). The
-    /// pointer hit-test methods (`byte_at_point`/`byte_at_x`) consume
-    /// unscrolled coordinates; the runtime caller adds `h_scroll_px` first.
+    /// Horizontal caret-follow scroll (px) for the single-line profile (`0.0` when wrapped).
     pub h_scroll_px: f32,
 }
 
@@ -294,44 +196,12 @@ impl ComposerVisualLayout {
         }
     }
 
-    /// Raw byte nearest the point `(x, y)` in composer-NODE-local pixel space —
-    /// `y` measured from the composer HitRegion's top edge, `x` from the content
-    /// box's left after the caller has de-inset the horizontal margin (
-    /// pointer hit-test).
-    ///
-    /// Row selection: when the compositor published the rendered input-box
-    /// geometry ([`Self::input_box`], the multi-line PROJECTION path),
-    /// `y` is clamped into the visible box and mapped to a visual row through
-    /// `row0_top`/`line_height`, then clamped into the visible row window — so a
-    /// click on the short, bottom-anchored text strip of a TALL projection portal
-    /// lands on the row actually under the pointer, `row0_top`'s baked-in
-    /// `vscroll_px` keeps that exact while the draft is scrolled, and a click in
-    /// the box's own padding resolves to the nearest visible row rather than a
-    /// clipped one outside the window.
-    ///
-    /// Fallback (no published geometry — the single-line profile never publishes
-    /// one, and a multi-line composer may not yet on the first post-focus frame):
-    /// split `content_height` evenly across `self.lines`. That even split is
-    /// exact only while the box height equals the node height and nothing has
-    /// scrolled; it is the previous behavior, retained for the
-    /// no-geometry case.
-    ///
-    /// Either way, `x` maps to a byte via the selected row's real glyph geometry
-    /// ([`ComposerVisualLine::byte_at_x`]). Returns byte `0` when there are no
-    /// rows.
+    /// Raw byte nearest `(x, y)` in composer-node-local pixel space, using `input_box` when available.
     pub fn byte_at_point(&self, x: f32, y: f32, content_height: f32) -> usize {
         let Some(last) = self.lines.len().checked_sub(1) else {
             return 0;
         };
         let row = match self.input_box {
-            // Map the pointer Y through the RENDERED input box. Clamp
-            // into the visible strip first, then locate the row band. `row0_top`
-            // already folds in the vertical scroll, so a click while scrolled
-            // lands on the correct absolute row. Finally clamp the row into the
-            // VISIBLE window `[first_visible_row, last_visible]`: the box's own
-            // top/bottom padding (content inset) sits outside the text rows, so
-            // without this a padding click while scrolled would resolve to a
-            // clipped row just above/below the window and yank the caret there.
             Some(g) if g.line_height > 0.0 => {
                 let y_in_box = y.clamp(g.box_top, g.box_top + g.box_height);
                 let rel = y_in_box - g.row0_top;
@@ -358,20 +228,7 @@ impl ComposerVisualLayout {
 
 // ─── ComposerDraft ────────────────────────────────────────────────────────────
 
-/// Runtime-owned bounded plain-text draft buffer.
-///
-/// One `ComposerDraft` per focused composer region. The runtime creates it on
-/// focus-in; the manager keeps an unsent draft across focus-out.
-///
-/// Editing methods retain capacity and suspension detail in [`EditOutcome`].
-/// Submit returns a direct [`ComposerOutcome`].
-///
-/// # Invariants
-///
-/// - `text.len() <= cap <= MAX_DRAFT_BYTES`
-/// - `cursor` and `selection_anchor` are valid byte offsets into `text`
-/// - `cursor <= text.len()` and `selection_anchor <= text.len()`
-///
+/// Runtime-owned bounded plain-text draft buffer (`text.len() <= cap <= MAX_DRAFT_BYTES`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerDraft {
     text: String,
@@ -1007,6 +864,20 @@ impl ComposerDraft {
         ComposerOutcome::Submitted(text)
     }
 
+    /// Restore a submitted draft and caret/selection when delivery is rejected.
+    pub fn restore(&mut self, text: String, cursor: usize, selection_anchor: usize) {
+        self.text = text;
+        let snap = |i: usize| {
+            let mut b = i.min(self.text.len());
+            while !self.text.is_char_boundary(b) {
+                b -= 1;
+            }
+            b
+        };
+        self.cursor = snap(cursor);
+        self.selection_anchor = snap(selection_anchor);
+    }
+
     // ── Internal helpers ──────────────────────────────────────────────────
 
     fn delete_selection(&mut self) -> EditOutcome {
@@ -1030,21 +901,7 @@ impl Default for ComposerDraft {
 
 // ─── Unicode helpers ──────────────────────────────────────────────────────────
 
-/// Truncate `s` to at most `max_bytes`, cutting on a **grapheme-cluster boundary**.
-///
-/// # Why grapheme clusters and not char boundaries
-///
-/// Truncating at a bare char boundary can split multi-codepoint grapheme clusters
-/// (e.g. NFD `"e\u{0301}"`, emoji ZWJ sequences, or skin-tone modifiers). The
-/// result is a string that is valid UTF-8 but visually incomplete / semantically
-/// wrong. Since the composer cap guards *visible* content, we must truncate so that
-/// the last retained grapheme is whole.
-///
-/// Algorithm: iterate grapheme clusters from the front, accumulate byte lengths,
-/// stop when the next cluster would push us past `max_bytes`. Returns the largest
-/// grapheme-aligned prefix that fits within `max_bytes`.
-///
-/// paste truncated at a UTF-8 grapheme-cluster boundary at the cap.
+/// Truncate `s` to at most `max_bytes` on a grapheme-cluster boundary.
 fn truncate_at_utf8_boundary(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -1298,18 +1155,16 @@ impl ComposerDraftManager {
         }
     }
 
-    /// Route a pointer-down event to set the cursor position in the active
-    /// draft buffer.
-    ///
-    /// `anchor` and `cursor` are byte offsets into the draft text; callers are
-    /// responsible for computing them from the pointer position (e.g.
-    /// proportional to local_x / node width, scaled by `draft.text().len()`).
-    /// Both values are clamped and snapped to UTF-8 boundaries inside
-    /// `ComposerDraft::set_pointer_selection`.
-    ///
-    /// Returns `EditOutcome::Unchanged` when no composer is focused.
-    ///
-    /// pointer selection into the runtime-owned draft buffer.
+    /// Restore a rejected submission into the active draft.
+    pub fn restore_draft(&mut self, text: String, cursor: usize, selection_anchor: usize) -> bool {
+        let Some(draft) = self.draft.as_mut() else {
+            return false;
+        };
+        draft.restore(text, cursor, selection_anchor);
+        true
+    }
+
+    /// Route a pointer-down event to set the cursor position in the active draft.
     pub(crate) fn route_pointer_selection(&mut self, anchor: usize, cursor: usize) -> EditOutcome {
         let Some(draft) = self.draft.as_mut() else {
             return EditOutcome::Unchanged;
@@ -1317,30 +1172,7 @@ impl ComposerDraftManager {
         draft.set_pointer_selection(anchor, cursor)
     }
 
-    /// Route a key-down event into the active draft buffer.
-    ///
-    /// Interprets:
-    /// - `Backspace` → `draft.backspace()`
-    /// - `Delete` → `draft.delete_forward()`
-    /// - `Ctrl+Backspace` / `Alt+Backspace` → `draft.word_backspace()`
-    /// - `Ctrl+Delete` / `Alt+Delete` → `draft.word_delete_forward()`
-    /// - `ArrowLeft` → `draft.move_left()` (or `select_left` with Shift)
-    /// - `ArrowRight` → `draft.move_right()` (or `select_right` with Shift)
-    /// - `Home` → `draft.move_to_start()` (or `select_to_start` with Shift)
-    /// - `End` → `draft.move_to_end()` (or `select_to_end` with Shift)
-    /// - `Ctrl+ArrowLeft` → `draft.move_word_left()`
-    /// - `Ctrl+ArrowRight` → `draft.move_word_right()`
-    /// - `Shift+Ctrl+ArrowLeft` → `draft.select_word_left()` (extend by word)
-    /// - `Shift+Ctrl+ArrowRight` → `draft.select_word_right()` (extend by word)
-    /// - `ArrowUp` / `ArrowDown` → move the caret up/down one logical line at the
-    ///   preserved goal column (or extend the selection with `Shift`)
-    /// - `Space` → insert literal space
-    /// - `Enter` / `NumpadEnter` → submit the draft (non-empty, non-whitespace)
-    /// - `Ctrl+Enter` / `Shift+Enter` → insert a newline into the draft (multi-line)
-    ///
-    /// Returns an independent consumed flag and high-level local outcome.
-    /// `consumed = true` means the keystroke was handled by the draft (do NOT
-    /// forward to the agent as a raw `KeyDownEvent`).
+    /// Route a key-down event into the active draft buffer, returning `(consumed, outcome)`.
     pub fn route_key_down(
         &mut self,
         key_code: &str,
@@ -1839,18 +1671,29 @@ mod tests {
         assert_eq!(draft.text(), "partial!");
     }
 
+    #[test]
+    fn restore_draft_preserves_text_cursor_and_selection_on_rejection() {
+        let mut mgr = ComposerDraftManager::new();
+        let node = SceneId::new();
+        mgr.on_focus_gained(node, false);
+        assert_eq!(mgr.route_character("hello world"), EditOutcome::Mutated);
+        let (_, cur, anc) = (mgr.draft().unwrap().text().to_owned(), 5usize, 2usize);
+        let (_, outcome) = mgr.route_key_down("Enter", "Enter", false, false, false);
+        let ComposerOutcome::Submitted(text) = outcome else {
+            panic!("expected submit");
+        };
+        assert_eq!(mgr.draft().unwrap().text(), "");
+        assert!(mgr.restore_draft(text, cur, anc));
+        let d = mgr.draft().unwrap();
+        assert_eq!(
+            (d.text(), d.cursor(), d.selection_anchor()),
+            ("hello world", 5, 2)
+        );
+    }
+
     // ─── Keystroke non-passthrough ────────────────────────────────────────
 
-    /// editing keystrokes are never terminal input.
-    /// This is enforced by design — the draft buffer never routes to
-    /// a terminal / provider byte stream. The test confirms that after
-    /// editing operations, the draft contains only the locally rendered
-    /// content and nothing has been "forwarded."
-    ///
-    /// Insert operations reject any string containing control characters
-    /// (including `\r`/`\n`). The caller (input pipeline) receives individual
-    /// CharacterEvents that do not include line endings — those arrive as
-    /// KeyDown(Enter) and are handled as submit, never as character insert.
+    /// Editing keystrokes stay local; control characters are rejected on insert.
     #[test]
     fn editing_keystrokes_only_affect_local_draft() {
         let mut draft = ComposerDraft::new(DEFAULT_DRAFT_CAP);
@@ -1943,16 +1786,7 @@ mod tests {
 
     // ─── Grapheme-cluster cap boundary fix ──────────────────────────────────
 
-    /// Truncation at the byte cap must preserve whole grapheme clusters.
-    ///
-    /// NFD `"e\u{0301}"` (LATIN SMALL LETTER E + COMBINING ACUTE ACCENT) is a
-    /// 2-codepoint grapheme cluster (3 bytes: `0x65` + `0xcc` `0x81`). If the cap
-    /// falls in the middle of the combining accent, a naive char-boundary
-    /// truncation would produce `"e"` (dropping only the accent half) while a
-    /// grapheme-boundary truncation correctly drops the entire cluster.
-    ///
-    /// This test places the cap at exactly 2 bytes — the `e` (1 byte) and the
-    /// first byte of the combining accent — to verify the cluster is not split.
+    /// Cap truncation preserves whole grapheme clusters (NFD `"e\u{0301}"`).
     #[test]
     fn truncate_at_grapheme_boundary_nfd_combining_accent() {
         // "e\u{0301}" is U+0065 (1 byte) + U+0301 (2 bytes) = 3 bytes total.
@@ -1995,12 +1829,7 @@ mod tests {
         );
     }
 
-    /// Paste with a ZWJ emoji sequence at the cap boundary must not split it.
-    ///
-    /// A ZWJ sequence like "👨\u{200D}👩" is a 3-element grapheme cluster
-    /// (4 + 3 + 4 = 11 bytes).  Prepend 10 'a's (cap=15 → 5 bytes remaining for
-    /// the cluster) to verify the whole cluster is either kept or dropped, never
-    /// split.
+    /// Paste does not split a ZWJ emoji cluster at the cap boundary.
     #[test]
     fn paste_does_not_split_zwj_emoji_at_cap() {
         // ZWJ sequence: 👨 (U+1F468, 4 bytes) + ZWJ (U+200D, 3 bytes) + 👩 (U+1F469, 4 bytes)

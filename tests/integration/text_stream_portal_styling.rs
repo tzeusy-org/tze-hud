@@ -108,8 +108,10 @@ fn portal_node_uses_injected_visual_tokens() {
         .into_iter()
         .find(|t| t.content.contains("Alt+I to reply"))
         .unwrap();
-    assert_eq!(input.color, tokens.composer_text_color);
-    assert_eq!(input.font_size_px, 19.0);
+    assert_eq!(input.color, tokens.muted_text_color);
+    assert_eq!(input.font_size_px, tokens.hint_font_size_px);
+    assert_eq!(tokens.composer_text_color, Rgba::new(0.0, 1.0, 1.0, 1.0));
+    assert_eq!(tokens.composer_font_size_px, 19.0);
     assert!(expanded.composer.as_ref().unwrap().accepts_pointer);
     view.presentation = ProjectedPortalPresentation::Collapsed;
     let compact = render(&view, &tokens, DEFAULT_COMPACT_SIZE, 100);
@@ -153,8 +155,8 @@ fn per_turn_timestamps_render_stamp_and_token_sentinel() {
         appended_at_wall_us: 86_400_000_000,
     });
     for (granularity, expected) in [
-        ("per_turn", "23:59\nassistant output"),
-        ("grouped", "23:59\nassistant output"),
+        ("per_turn", "23:59 UTC\nassistant output"),
+        ("grouped", "23:59 UTC\nassistant output"),
         ("off", "assistant output"),
     ] {
         let token = tokens(&[
@@ -167,7 +169,7 @@ fn per_turn_timestamps_render_stamp_and_token_sentinel() {
         if granularity == "off" {
             assert!(!body.content.contains("23:59"));
         } else {
-            assert!(body.content.contains("00:00\nnext day"));
+            assert!(body.content.contains("00:00 UTC\nnext day"));
             assert!(
                 body.color_runs.iter().any(|r| r.start_byte == 0
                     && r.end_byte == 0
@@ -181,31 +183,17 @@ fn per_turn_timestamps_render_stamp_and_token_sentinel() {
 fn resize_and_interaction_changes_keep_surface_and_nodes_in_sync() {
     let mut view = build_expanded_state();
     let tokens = PortalVisualTokens::default();
-    let old_size = Size {
-        width: 720.0,
-        height: 360.0,
-    };
+    let sz = |width, height| Size { width, height };
+    let old_size = sz(720.0, 360.0);
     let old = render(&view, &tokens, old_size, 100);
     let old_bounds = transcript(&old).bounds;
-    let old_fonts: Vec<_> = text_nodes(&old)
-        .iter()
-        .map(|text| text.font_size_px)
-        .collect();
+    let old_fonts: Vec<_> = text_nodes(&old).iter().map(|t| t.font_size_px).collect();
     for size in [
         old_size,
         DEFAULT_PORTAL_SIZE,
-        Size {
-            width: 1280.0,
-            height: 720.0,
-        },
-        Size {
-            width: 180.0,
-            height: 140.0,
-        },
-        Size {
-            width: 900.0,
-            height: 600.0,
-        },
+        sz(1280.0, 720.0),
+        sz(180.0, 140.0),
+        sz(900.0, 600.0),
     ] {
         let rendered = render(&view, &tokens, size, 100);
         assert_eq!(rendered.root.children.len(), rendered.children.len());

@@ -304,28 +304,8 @@ fn restore_front_requeued_event(
     true
 }
 
-/// Bounded FIFO keyboard event drain helper.
-///
-/// Calls `dispatch` at most `limit` times — where `limit` is the queue length
-/// at the drain call-site, computed once by the caller.  Each call to `dispatch`
-/// may return:
-///
-/// - `ControlFlow::Continue(())` — the event was processed; keep draining.
-/// - `ControlFlow::Break(())` — stop immediately: either the active-tab mirror
-///   was momentarily busy (before the pop), or an inner-dispatch busy-defer pushed
-///   the event to the tail and `restore_front_requeued_event` moved it back to the
-///   front (so no later event can overtake it).
-///
-/// The `limit` bound (`for _ in 0..limit`, **not** `while !queue.is_empty()`) is
-/// the primary fix for the livelock: events that arrive *during* the
-/// drain — pushed by inner dispatch or from the OS event path — are deferred to the
-/// *next* `about_to_wait` cycle rather than processed in the same pass.  Without
-/// the bound, a producer that continuously enqueues events could prevent the drain
-/// from ever returning, turning a single `about_to_wait` tick into an unbounded
-/// dispatch storm.
-///
-/// Extracted from `drain_pending_keyboard_events` so the bounding invariant is
-/// independently testable without a full `WinitApp` state machine.
+/// Bounded FIFO keyboard drain helper: runs `dispatch` at most `limit` times,
+/// stopping on `ControlFlow::Break(())` so newly deferred events wait for next tick.
 fn drain_keyboard_queue_bounded<F>(limit: usize, mut dispatch: F)
 where
     F: FnMut() -> ControlFlow<()>,
@@ -472,6 +452,56 @@ impl WinitApp {
         self.dispatch_key_down_event_inner(raw, active_tab);
     }
 
+    pub(super) fn focused_drawer_iid(
+        &self,
+        scene: &tze_hud_scene::SceneGraph,
+        tab: tze_hud_scene::SceneId,
+    ) -> Option<String> {
+        let node_id = self.state.focus_manager.current_owner(tab).node_id()?;
+        match &scene.nodes.get(&node_id)?.data {
+            tze_hud_scene::NodeData::HitRegion(hr) if hr.interaction_id.starts_with("drawer:") => {
+                Some(hr.interaction_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn restore_drawer_focus(
+        fm: &mut tze_hud_input::FocusManager,
+        driver: &crate::portal::PortalDriver,
+        scene: &tze_hud_scene::SceneGraph,
+        tab: tze_hud_scene::SceneId,
+        iid: &str,
+    ) {
+        if let Some(active) = driver.active_conversation()
+            && let Some(nid) = Self::find_drawer_hit_node(scene, active, iid)
+                .or_else(|| Self::find_drawer_hit_node(scene, active, "drawer:settings"))
+        {
+            fm.focus_node_via_command(tab, active, nid, scene);
+        }
+    }
+
+    pub(super) fn find_drawer_hit_node(
+        scene: &tze_hud_scene::SceneGraph,
+        tile_id: tze_hud_scene::SceneId,
+        iid: &str,
+    ) -> Option<tze_hud_scene::SceneId> {
+        let root = scene.tiles.get(&tile_id)?.root_node?;
+        scene
+            .nodes
+            .get(&root)?
+            .children
+            .iter()
+            .copied()
+            .find(|cid| {
+                matches!(
+                    scene.nodes.get(cid).map(|n| &n.data),
+                    Some(tze_hud_scene::NodeData::HitRegion(hr))
+                        if hr.accepts_focus && hr.interaction_id == iid
+                )
+            })
+    }
+
     /// FIFO-ordered inner routing for a key-down event.
     ///
     /// Called by [`Self::dispatch_key_down_event`] (Stage-1) with the active tab
@@ -596,6 +626,7 @@ impl WinitApp {
         };
 
         if self.state.composer_preedit.is_none()
+            && self.state.answer_keyboard.focus.is_none()
             && !raw.modifiers.meta
             && let Some(id) = self.state.portal_projection_driver.active_conversation()
             && self
@@ -606,20 +637,44 @@ impl WinitApp {
                 .is_none_or(|focused| focused == id)
         {
             use crate::portal::DrawerAction;
-            let action = match (
-                raw.modifiers.alt,
-                raw.modifiers.ctrl,
-                raw.modifiers.shift,
-                raw.key_code.as_str(),
-            ) {
-                (true, false, false, "KeyI") => Some(DrawerAction::Select(id)),
-                (false, true, false, "KeyK" | "PageDown") => Some(DrawerAction::Next),
-                (false, true, true, "KeyK") | (false, true, false, "PageUp") => {
-                    Some(DrawerAction::Previous)
+            let bare_esc = is_escape_key(&raw.key, &raw.key_code)
+                && !raw.modifiers.ctrl
+                && !raw.modifiers.alt
+                && !raw.modifiers.shift;
+            let action = if bare_esc && self.state.portal_projection_driver.drawer_settings_open() {
+                Some(DrawerAction::Settings)
+            } else {
+                match (
+                    raw.modifiers.alt,
+                    raw.modifiers.ctrl,
+                    raw.modifiers.shift,
+                    raw.key_code.as_str(),
+                ) {
+                    (true, false, false, "KeyI") => Some(DrawerAction::Select(id)),
+                    (false, true, false, "KeyK" | "PageDown") => Some(DrawerAction::Next),
+                    (false, true, true, "KeyK") | (false, true, false, "PageUp") => {
+                        Some(DrawerAction::Previous)
+                    }
+                    _ => None,
+                }
+            };
+            let focused_drawer_node = match self.state.focus_manager.current_owner(tab_id) {
+                tze_hud_input::FocusOwner::Node { tile_id, node_id } if *tile_id == id => {
+                    Some(*node_id)
                 }
                 _ => None,
             };
-            if let Some(action) = action {
+            let key_for_focused_drawer = action.is_none()
+                && !self.state.input_processor.is_composer_active()
+                && focused_drawer_node.is_some()
+                && !raw.modifiers.alt
+                && !raw.modifiers.ctrl
+                && matches!(
+                    raw.key_code.as_str(),
+                    "Enter" | "Space" | "ArrowLeft" | "ArrowRight" | "Home" | "End"
+                );
+            if action.is_some() || key_for_focused_drawer {
+                let mut handled_drawer = false;
                 {
                     let Some(state) =
                         spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
@@ -639,27 +694,103 @@ impl WinitApp {
                     if !scene.tile_id_shown(id) || scene.tiles[&id].tab_id != tab_id {
                         return;
                     }
-                    self.state.notification_keydowns.insert(key_identity);
-                    if raw.repeat {
-                        return;
-                    }
-                    if let Some(next) = self
-                        .state
-                        .portal_projection_driver
-                        .drawer_action(&mut scene, action)
-                        && let Some(&node) = scene.overlay.tile_composer_nodes.get(&next)
-                    {
-                        self.state.input_processor.recover_composer_focus(
-                            &mut self.state.focus_manager,
-                            &mut scene,
-                            tab_id,
-                            next,
-                            node,
+                    let mut moved_focus = false;
+                    let focused_drawer_iid = self.focused_drawer_iid(&scene, tab_id);
+                    let tab_nav = focused_drawer_iid
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("drawer:tab:"))
+                        && matches!(
+                            raw.key_code.as_str(),
+                            "ArrowLeft" | "ArrowRight" | "Home" | "End"
                         );
+                    let resolved = action.or_else(|| {
+                        let iid = focused_drawer_iid.as_deref()?;
+                        let mapped = self
+                            .state
+                            .portal_projection_driver
+                            .drawer_action_for_interaction_id(iid)?;
+                        match raw.key_code.as_str() {
+                            "Enter" | "Space" => Some(mapped),
+                            "ArrowLeft" if iid.starts_with("drawer:tab:") => {
+                                Some(DrawerAction::Previous)
+                            }
+                            "ArrowRight" if iid.starts_with("drawer:tab:") => {
+                                Some(DrawerAction::Next)
+                            }
+                            "Home" if iid.starts_with("drawer:tab:") => Some(DrawerAction::First),
+                            "End" if iid.starts_with("drawer:tab:") => Some(DrawerAction::Last),
+                            "ArrowLeft" | "ArrowRight" => {
+                                let rev = raw.key_code == "ArrowLeft";
+                                self.state.input_processor.navigate_focus(
+                                    &mut self.state.focus_manager,
+                                    &mut scene,
+                                    tab_id,
+                                    rev,
+                                );
+                                moved_focus = true;
+                                None
+                            }
+                            _ => None,
+                        }
+                    });
+                    if moved_focus {
+                        self.state.notification_keydowns.insert(key_identity);
+                        handled_drawer = true;
+                    } else if let Some(action) = resolved {
+                        self.state.notification_keydowns.insert(key_identity);
+                        handled_drawer = true;
+                        if !raw.repeat {
+                            let next = self
+                                .state
+                                .portal_projection_driver
+                                .drawer_action(&mut scene, action);
+                            if matches!(action, DrawerAction::Close | DrawerAction::Minimize) {
+                                self.state.input_processor.clear_keyboard_focus(
+                                    &mut self.state.focus_manager,
+                                    &mut scene,
+                                    tab_id,
+                                );
+                            } else if tab_nav
+                                && let Some(next_id) = next
+                                && let Some(nid) = Self::find_drawer_hit_node(
+                                    &scene,
+                                    next_id,
+                                    &format!("drawer:tab:{next_id}"),
+                                )
+                            {
+                                self.state
+                                    .focus_manager
+                                    .focus_node_via_command(tab_id, next_id, nid, &scene);
+                            } else if let Some(next_id) = next
+                                && let Some(&node) = scene.overlay.tile_composer_nodes.get(&next_id)
+                            {
+                                self.state.input_processor.recover_composer_focus(
+                                    &mut self.state.focus_manager,
+                                    &mut scene,
+                                    tab_id,
+                                    next_id,
+                                    node,
+                                );
+                            } else if let Some(iid) = focused_drawer_iid.as_deref() {
+                                Self::restore_drawer_focus(
+                                    &mut self.state.focus_manager,
+                                    &self.state.portal_projection_driver,
+                                    &scene,
+                                    tab_id,
+                                    iid,
+                                );
+                            }
+                        }
                     }
                 }
-                self.push_local_composer_echo(Instant::now());
-                return;
+                if handled_drawer {
+                    if self.state.input_processor.is_composer_active() {
+                        self.push_local_composer_echo(Instant::now());
+                    } else {
+                        self.clear_local_composer_echo();
+                    }
+                    return;
+                }
             }
         }
 
@@ -890,9 +1021,12 @@ impl WinitApp {
                     let _ = crate::clipboard::write_text(&selected);
                 }
             }
-            // Capture the input-started-at instant for local-ack latency
-            // measurement on the composer keystroke path.
             let composer_input_started = Instant::now();
+            let prev_caret = self
+                .state
+                .input_processor
+                .composer_draft_snapshot()
+                .map(|(_, cursor, anchor, ..)| (cursor, anchor));
             let (consumed, outcome) = self.state.input_processor.route_key_down_to_composer(
                 &raw.key_code,
                 &raw.key,
@@ -902,25 +1036,39 @@ impl WinitApp {
             );
             let key_down_is_terminal =
                 matches!(outcome, tze_hud_input::ComposerOutcome::Submitted(_));
-            if let tze_hud_input::ComposerOutcome::Submitted(text) = outcome
+            let edited = matches!(outcome, tze_hud_input::ComposerOutcome::Edited);
+            if let tze_hud_input::ComposerOutcome::Submitted(text) = outcome {
+                let accepted = history_tile_id
+                    .is_some_and(|tid| self.submit_composer_reply(tid, text.clone()));
+                if !accepted && let Some((cursor, anchor)) = prev_caret {
+                    self.state
+                        .input_processor
+                        .restore_composer_draft(text, cursor, anchor);
+                }
+            }
+            if edited
                 && let Some(tile_id) = history_tile_id
+                && let Ok(state) = self.state.shared_state.try_lock()
+                && let Ok(mut scene) = state.scene.try_lock()
             {
-                self.submit_composer_reply(tile_id, text);
+                self.state
+                    .portal_projection_driver
+                    .clear_input_feedback_for_tile(tile_id, &mut scene);
             }
             if key_down_is_terminal {
-                self.clear_local_composer_echo();
+                if self.state.input_processor.is_composer_active() {
+                    self.push_local_composer_echo(composer_input_started);
+                } else {
+                    self.clear_local_composer_echo();
+                }
             }
             if consumed {
                 tracing::debug!(
                     key_code = %str_preview(&raw.key_code),
                     "composer: KeyDown consumed by draft manager"
                 );
-                // Push updated draft snapshot for local echo rendering.
-                // Guard: do NOT push after a terminal outcome — clear must win.
                 if !key_down_is_terminal {
                     self.push_local_composer_echo(composer_input_started);
-                    // typing should not leave the input-pane history
-                    // scrolled away from the viewer's own live draft.
                     if let Some(tile_id) = history_tile_id {
                         self.reset_input_history_scroll_to_tail(tile_id);
                     }
@@ -1942,9 +2090,14 @@ impl WinitApp {
                     outcome = ?outcome,
                     "composer: Character consumed by draft manager"
                 );
-                // Push the updated draft snapshot for local echo rendering
-                //. This is the Stage 2 "local feedback" path;
-                // no adapter round-trip.
+                if let Some(tile_id) = history_tile_id
+                    && let Ok(state) = self.state.shared_state.try_lock()
+                    && let Ok(mut scene) = state.scene.try_lock()
+                {
+                    self.state
+                        .portal_projection_driver
+                        .clear_input_feedback_for_tile(tile_id, &mut scene);
+                }
                 self.push_local_composer_echo(composer_input_started);
                 if let Some(tile_id) = history_tile_id {
                     self.reset_input_history_scroll_to_tail(tile_id);
@@ -1962,38 +2115,8 @@ impl WinitApp {
         }
     }
 
-    /// Retry keyboard events that were deferred in the previous iteration(s)
-    /// because the active-tab mirror was momentarily busy.
-    ///
-    /// Called from `about_to_wait` once per event-loop iteration, matching the
-    /// `drain_portal_projection` sibling pattern.  Each event is popped
-    /// from the front of `pending_keyboard_events` and routed through the
-    /// **inner** dispatch fns (`dispatch_*_event_inner`), NOT the public
-    /// Stage-1 entry.
-    ///
-    /// This bypass is the fix for the livelock: the public entry
-    /// re-queues any event when the queue is non-empty (the FIFO guard).  If the
-    /// drain called the public entry, a freshly-popped event would see the
-    /// remaining queued events and immediately re-queue itself to the back —
-    /// the queue would rotate front→back forever and never shrink, freezing
-    /// composer echo.  The inner fns skip the FIFO guard, so the drain (which is
-    /// itself the FIFO-ordered consumer) actually consumes each event.
-    ///
-    /// FIFO guarantee: the active tab is resolved once per pop.  If the mirror
-    /// is momentarily busy, the entire drain stops immediately — no later event
-    /// is allowed to skip ahead of an earlier one.
-    ///
-    /// Ordering: called before
-    /// `drain_portal_projection` so deferred keystrokes are retried before
-    /// portal-projection geometry is refreshed (no observable ordering
-    /// difference under normal operation, but consistent with event-arrival
-    /// order).
+    /// Retry deferred keyboard events in strict FIFO order via inner dispatch fns.
     pub(super) fn drain_pending_keyboard_events(&mut self) {
-        // Drain at most the number of events that were pending at entry so we
-        // don't loop forever if a genuine lock-busy defer re-grows the queue
-        // (e.g. the agent-routing namespace try_lock inside an inner fn).
-        // The bound lives inside `drain_keyboard_queue_bounded`.
-        // Keys queued after retained pointer input wait for it.
         let queued = self.state.pending_keyboard_events.len();
         let limit = self
             .state
@@ -2001,9 +2124,6 @@ impl WinitApp {
             .front()
             .map_or(queued, |front| front.keys_ahead.min(queued));
         drain_keyboard_queue_bounded(limit, || {
-            // Resolve the active tab before popping: if the mirror is busy, stop
-            // draining entirely to preserve strict FIFO order.  A later event
-            // must not be dispatched before an earlier one that is still blocked.
             let Some(active_tab) = self.active_tab_for_keyboard_dispatch() else {
                 return ControlFlow::Break(());
             };
@@ -2011,10 +2131,6 @@ impl WinitApp {
                 return ControlFlow::Break(());
             };
             let len_after_pop = self.state.pending_keyboard_events.len();
-            // Route through the inner fns (no FIFO guard) — see the doc comment.
-            // Calling the public entry here would re-queue the just-popped event
-            // (the remaining queue is non-empty), rotating front→back forever
-            // (the livelock).
             match event {
                 PendingKeyboardEvent::KeyDown(raw) => {
                     self.dispatch_key_down_event_inner(&raw, active_tab)
@@ -2029,10 +2145,6 @@ impl WinitApp {
                     self.reset_input_history_scroll_to_tail(tile_id)
                 }
             }
-            // Inner dispatch can still defer the popped event if a required
-            // namespace/composer delivery-context lookup is busy. Those paths
-            // append to the tail; move that retry back to the front and stop so
-            // later events cannot overtake it.
             if restore_front_requeued_event(&mut self.state.pending_keyboard_events, len_after_pop)
             {
                 ControlFlow::Break(())
@@ -2044,30 +2156,7 @@ impl WinitApp {
         self.note_keys_drained(drained);
     }
 
-    /// Read the active tab without blocking the event-loop thread on the scene
-    /// mutex.
-    ///
-    /// Returns:
-    /// - `None` — the (tiny, dedicated) mirror lock was momentarily contended;
-    ///   caller may defer to the next iteration.
-    /// - `Some(None)` — resolved; no active tab.
-    /// - `Some(Some(id))` — resolved; active tab found.
-    ///
-    /// This reads `SharedState.active_tab_mirror` — a lock-free-by-design
-    /// `std::sync::Mutex<Option<SceneId>>` that is updated whenever a writer
-    /// holding the scene changes `active_tab` (gRPC mutation apply, event-loop
-    /// tab switch).  It deliberately does NOT `try_lock` the scene Tokio mutex:
-    /// under sustained gRPC portal streaming that lock is held across mutation
-    /// batches, so the old try_lock kept failing and every composer keystroke
-    /// deferred — freezing the local echo and violating the "Local feedback
-    /// first" rule + the 4 ms input-to-local-ack budget. Composer
-    /// keystroke echo (the composer intercept in `dispatch_key_down_event`)
-    /// depends only on the lock-free `InputProcessor` plus this `tab_id`, so
-    /// removing the scene-lock dependency here fully unblocks it.
-    ///
-    /// A one-frame lag on the mirror across a tab switch is acceptable: the
-    /// scene remains the source of truth and the mirror reconverges on the next
-    /// refresh.
+    /// Read `active_tab_mirror` without locking the scene (`None` if mirror busy).
     pub(super) fn active_tab_for_keyboard_dispatch(
         &self,
     ) -> Option<Option<tze_hud_scene::SceneId>> {
@@ -3476,36 +3565,19 @@ mod tests {
         // Submit with Enter. The submission routes to the authority (echo path
         // skipped), so the direct submission reset must pin the tail.
         clock.advance_us(1);
-        app.dispatch_key_down_event_inner(
-            &RawKeyDownEvent {
-                key_code: "Enter".to_string(),
-                key: "Enter".to_string(),
-                modifiers: tze_hud_input::KeyboardModifiers::NONE,
-                repeat: false,
-                timestamp_mono_us: tze_hud_scene::MonoUs(2),
-            },
-            Some(tab_id),
-        );
+        let none = tze_hud_input::KeyboardModifiers::NONE;
+        app.dispatch_key_down_event_inner(&test_key_down("Enter", "Enter", none), Some(tab_id));
 
         let ready = handle.input_notify("test-agent").unwrap();
         let mut notified = std::pin::pin!(ready.notified());
         assert!(!notified.as_mut().enable());
         for key in ["Enter", "Space", "Enter", "Backspace"] {
-            app.dispatch_key_down_event_inner(
-                &RawKeyDownEvent {
-                    key_code: key.into(),
-                    key: key.into(),
-                    modifiers: tze_hud_input::KeyboardModifiers::NONE,
-                    repeat: false,
-                    timestamp_mono_us: tze_hud_scene::MonoUs(3),
-                },
-                Some(tab_id),
-            );
+            app.dispatch_key_down_event_inner(&test_key_down(key, key, none), Some(tab_id));
             app.dispatch_key_up_event_inner(
                 &RawKeyUpEvent {
                     key_code: key.into(),
                     key: key.into(),
-                    modifiers: tze_hud_input::KeyboardModifiers::NONE,
+                    modifiers: none,
                     timestamp_mono_us: tze_hud_scene::MonoUs(3),
                 },
                 Some(tab_id),
@@ -3637,38 +3709,17 @@ mod tests {
             assert!(scene.tile_scroll_offset_local(tile_id).1 < tail_after_first);
         }
         clock.advance_us(1);
-        app.dispatch_key_down_event_inner(
-            &RawKeyDownEvent {
-                key_code: "Enter".into(),
-                key: "Enter".into(),
-                modifiers: tze_hud_input::KeyboardModifiers::NONE,
-                repeat: false,
-                timestamp_mono_us: tze_hud_scene::MonoUs(6),
-            },
-            Some(tab_id),
-        );
-        assert!(
-            notified.as_mut().enable(),
-            "the second accepted reply signals owning-agent readiness"
-        );
+        app.dispatch_key_down_event_inner(&test_key_down("Enter", "Enter", none), Some(tab_id));
+        assert!(notified.as_mut().enable());
         let mut notified = std::pin::pin!(ready.notified());
         assert!(!notified.as_mut().enable());
         for key in ["Enter", "Space", "Enter", "Backspace"] {
-            app.dispatch_key_down_event_inner(
-                &RawKeyDownEvent {
-                    key_code: key.into(),
-                    key: key.into(),
-                    modifiers: tze_hud_input::KeyboardModifiers::NONE,
-                    repeat: false,
-                    timestamp_mono_us: tze_hud_scene::MonoUs(7),
-                },
-                Some(tab_id),
-            );
+            app.dispatch_key_down_event_inner(&test_key_down(key, key, none), Some(tab_id));
             app.dispatch_key_up_event_inner(
                 &RawKeyUpEvent {
                     key_code: key.into(),
                     key: key.into(),
-                    modifiers: tze_hud_input::KeyboardModifiers::NONE,
+                    modifiers: none,
                     timestamp_mono_us: tze_hud_scene::MonoUs(7),
                 },
                 Some(tab_id),
@@ -4058,60 +4109,20 @@ mod tests {
         assert!(!notified.as_mut().enable());
     }
 
-    #[test]
-    fn shell_reserved_ctrl_tab_does_not_resize_focused_portal() {
-        use tze_hud_input::{InputProcessor, KeyboardModifiers};
-
-        let (scene, tab_id, tile_id, focus_manager) = portal_scene_with_focus();
-        let mut app = make_windowed_keyboard_test_app(scene, focus_manager, InputProcessor::new());
-
-        let bounds = |app: &WinitApp| {
-            let shared = app
-                .state
-                .shared_state
-                .try_lock()
-                .expect("shared state must be available during key dispatch test");
-            let scene = shared
-                .scene
-                .try_lock()
-                .expect("scene must be available during key dispatch test");
-            scene.tiles.get(&tile_id).unwrap().bounds
-        };
-
-        let before = bounds(&app);
-        app.dispatch_key_down_event_inner(
-            &RawKeyDownEvent {
-                key_code: "Tab".to_string(),
-                key: "Tab".to_string(),
-                modifiers: KeyboardModifiers {
-                    ctrl: true,
-                    ..KeyboardModifiers::NONE
-                },
-                repeat: false,
-                timestamp_mono_us: tze_hud_scene::MonoUs(1),
-            },
-            Some(tab_id),
-        );
-        let after = bounds(&app);
-
-        assert_eq!(
-            after, before,
-            "shell-reserved Ctrl+Tab must not be consumed as a portal resize hotkey"
-        );
-        assert!(
-            app.state.portal_resize_states.is_empty(),
-            "shell-reserved shortcut must not create portal resize state"
-        );
+    fn test_key_down(code: &str, key: &str, modifiers: KeyboardModifiers) -> RawKeyDownEvent {
+        RawKeyDownEvent {
+            key_code: code.into(),
+            key: key.into(),
+            modifiers,
+            repeat: false,
+            timestamp_mono_us: MonoUs(1),
+        }
     }
 
-    #[test]
-    fn ctrl_resize_hotkey_is_captured_by_safe_mode_before_resizing() {
-        use std::sync::atomic::Ordering;
-
-        use tze_hud_input::{FocusManager, InputProcessor, KeyboardModifiers};
+    fn single_portal_keyboard_app(accepts_composer_input: bool) -> (SceneId, SceneId, WinitApp) {
+        use tze_hud_input::{FocusManager, InputProcessor};
         use tze_hud_scene::types::{HitRegionNode, TileScrollConfig};
-        use tze_hud_scene::{Node, NodeData, Rect, SceneGraph, SceneId};
-
+        use tze_hud_scene::{Node, NodeData, Rect, SceneGraph};
         let mut scene = SceneGraph::new(1920.0, 1080.0);
         let tab_id = scene.create_tab("Main", 0).unwrap();
         let lease_id = scene.grant_lease("portal-agent", 60_000);
@@ -4120,208 +4131,216 @@ mod tests {
                 tab_id,
                 "portal-agent",
                 lease_id,
-                Rect::new(100.0, 100.0, 400.0, 300.0),
+                Rect::new(100., 100., 400., 300.),
                 1,
             )
             .unwrap();
         scene
             .register_tile_scroll_config(tile_id, TileScrollConfig::vertical())
             .unwrap();
-
-        let composer_id = SceneId::new();
+        let node_id = SceneId::new();
         scene
             .set_tile_root(
                 tile_id,
                 Node {
                     layout: Default::default(),
-                    id: composer_id,
+                    id: node_id,
                     children: vec![],
                     data: NodeData::HitRegion(HitRegionNode {
-                        bounds: Rect::new(0.0, 0.0, 400.0, 60.0),
-                        interaction_id: "portal-composer".to_string(),
+                        bounds: Rect::new(0., 0., 400., 60.),
+                        interaction_id: "portal-surface".into(),
                         accepts_focus: true,
                         accepts_pointer: true,
-                        accepts_composer_input: true,
+                        accepts_composer_input,
                         ..Default::default()
                     }),
                 },
             )
             .unwrap();
-
-        let mut processor = InputProcessor::new();
-        let mut focus_manager = FocusManager::new();
-        let (_input_result, transition) = processor.process_with_focus(
+        let (mut processor, mut fm) = (InputProcessor::new(), FocusManager::new());
+        fm.add_tab(tab_id);
+        let (_, tr) = processor.process_with_focus(
             &tze_hud_input::PointerEvent {
-                x: 110.0,
-                y: 110.0,
+                x: 110.,
+                y: 110.,
                 kind: tze_hud_input::PointerEventKind::Down,
                 device_id: 1,
                 timestamp: None,
             },
             &mut scene,
-            &mut focus_manager,
+            &mut fm,
             tab_id,
         );
-        assert!(
-            transition.and_then(|t| t.gained).is_some(),
-            "pointer down must focus the composer node"
-        );
-
-        let mut app = make_windowed_keyboard_test_app(scene, focus_manager, processor);
-        app.state.safe_mode_atomic.store(true, Ordering::Release);
-
-        let bounds = |app: &WinitApp| {
-            let shared = app
-                .state
-                .shared_state
-                .try_lock()
-                .expect("shared state must be available during key dispatch test");
-            let scene = shared
-                .scene
-                .try_lock()
-                .expect("scene must be available during key dispatch test");
-            scene.tiles.get(&tile_id).unwrap().bounds
-        };
-
-        let before = bounds(&app);
-        app.dispatch_key_down_event(&RawKeyDownEvent {
-            key_code: "Equal".to_string(),
-            key: "=".to_string(),
-            modifiers: KeyboardModifiers {
-                ctrl: true,
-                ..KeyboardModifiers::NONE
-            },
-            repeat: false,
-            timestamp_mono_us: tze_hud_scene::MonoUs(1),
-        });
-        let after = bounds(&app);
-
-        assert_eq!(
-            after, before,
-            "safe mode must capture Ctrl+= before portal resize can mutate bounds"
-        );
-        assert!(
-            app.state.portal_resize_states.is_empty(),
-            "safe-mode-captured resize hotkey must not create resize state"
-        );
+        assert!(tr.and_then(|t| t.gained).is_some());
+        (
+            tab_id,
+            tile_id,
+            make_windowed_keyboard_test_app(scene, fm, processor),
+        )
     }
 
-    /// (e) Dispatch wiring: Ctrl+Shift+ArrowRight resizes the width of a portal
-    /// focused on a NON-composer surface, and is NOT stolen from the composer's
-    /// word-selection while the composer is active.
+    fn tile_bounds(app: &WinitApp, tile_id: SceneId) -> tze_hud_scene::Rect {
+        let shared = app.state.shared_state.try_lock().unwrap();
+        let scene = shared.scene.try_lock().unwrap();
+        scene.tiles.get(&tile_id).unwrap().bounds
+    }
+
+    #[test]
+    fn shell_reserved_ctrl_tab_does_not_resize_focused_portal() {
+        let (scene, tab_id, tile_id, fm) = portal_scene_with_focus();
+        let mut app =
+            make_windowed_keyboard_test_app(scene, fm, tze_hud_input::InputProcessor::new());
+        let before = tile_bounds(&app, tile_id);
+        let ctrl = KeyboardModifiers {
+            ctrl: true,
+            ..KeyboardModifiers::NONE
+        };
+        app.dispatch_key_down_event_inner(&test_key_down("Tab", "Tab", ctrl), Some(tab_id));
+        assert_eq!(tile_bounds(&app, tile_id), before);
+        assert!(app.state.portal_resize_states.is_empty());
+    }
+
+    #[test]
+    fn ctrl_resize_hotkey_is_captured_by_safe_mode_before_resizing() {
+        let (_tab_id, tile_id, mut app) = single_portal_keyboard_app(true);
+        app.state
+            .safe_mode_atomic
+            .store(true, std::sync::atomic::Ordering::Release);
+        let before = tile_bounds(&app, tile_id);
+        let ctrl = KeyboardModifiers {
+            ctrl: true,
+            ..KeyboardModifiers::NONE
+        };
+        app.dispatch_key_down_event(&test_key_down("Equal", "=", ctrl));
+        assert_eq!(tile_bounds(&app, tile_id), before);
+        assert!(app.state.portal_resize_states.is_empty());
+    }
+
     #[test]
     fn ctrl_shift_arrow_dispatch_respects_composer_focus() {
-        use tze_hud_input::{FocusManager, InputProcessor, KeyboardModifiers};
-        use tze_hud_scene::types::{HitRegionNode, TileScrollConfig};
-        use tze_hud_scene::{Node, NodeData, Rect, SceneGraph, SceneId};
-
-        // Single-tile portal with a focusable NON-composer control node.
-        let build = |accepts_composer_input: bool| {
-            let mut scene = SceneGraph::new(1920.0, 1080.0);
-            let tab_id = scene.create_tab("Main", 0).unwrap();
-            let lease_id = scene.grant_lease("portal-agent", 60_000);
-            let tile_id = scene
-                .create_tile(
-                    tab_id,
-                    "portal-agent",
-                    lease_id,
-                    Rect::new(100.0, 100.0, 400.0, 300.0),
-                    1,
-                )
-                .unwrap();
-            scene
-                .register_tile_scroll_config(tile_id, TileScrollConfig::vertical())
-                .unwrap();
-            let node_id = SceneId::new();
-            scene
-                .set_tile_root(
-                    tile_id,
-                    Node {
-                        layout: Default::default(),
-                        id: node_id,
-                        children: vec![],
-                        data: NodeData::HitRegion(HitRegionNode {
-                            bounds: Rect::new(0.0, 0.0, 400.0, 60.0),
-                            interaction_id: "portal-surface".to_string(),
-                            accepts_focus: true,
-                            accepts_pointer: true,
-                            accepts_composer_input,
-                            ..Default::default()
-                        }),
-                    },
-                )
-                .unwrap();
-
-            let mut processor = InputProcessor::new();
-            let mut focus_manager = FocusManager::new();
-            focus_manager.add_tab(tab_id);
-            // Focus the node via a pointer down (click-to-focus).
-            processor.process_with_focus(
-                &tze_hud_input::PointerEvent {
-                    x: 110.0,
-                    y: 110.0,
-                    kind: tze_hud_input::PointerEventKind::Down,
-                    device_id: 1,
-                    timestamp: None,
-                },
-                &mut scene,
-                &mut focus_manager,
-                tab_id,
-            );
-            (
-                tab_id,
-                tile_id,
-                make_windowed_keyboard_test_app(scene, focus_manager, processor),
-            )
+        let cs = KeyboardModifiers {
+            ctrl: true,
+            shift: true,
+            ..KeyboardModifiers::NONE
         };
+        let (tab1, tile1, mut app1) = single_portal_keyboard_app(false);
+        assert!(!app1.state.input_processor.is_composer_active());
+        let w1 = tile_bounds(&app1, tile1).width;
+        app1.dispatch_key_down_event_inner(
+            &test_key_down("ArrowRight", "ArrowRight", cs),
+            Some(tab1),
+        );
+        assert!(tile_bounds(&app1, tile1).width > w1);
 
-        let dispatch_ctrl_shift_arrow = |app: &mut WinitApp, tab_id, key_code: &str| {
-            app.dispatch_key_down_event_inner(
-                &RawKeyDownEvent {
-                    key_code: key_code.to_string(),
-                    key: key_code.to_string(),
-                    modifiers: KeyboardModifiers {
-                        ctrl: true,
-                        shift: true,
-                        ..KeyboardModifiers::NONE
-                    },
-                    repeat: false,
-                    timestamp_mono_us: tze_hud_scene::MonoUs(1),
-                },
+        let (tab2, tile2, mut app2) = single_portal_keyboard_app(true);
+        assert!(app2.state.input_processor.is_composer_active());
+        let w2 = tile_bounds(&app2, tile2).width;
+        app2.dispatch_key_down_event_inner(
+            &test_key_down("ArrowRight", "ArrowRight", cs),
+            Some(tab2),
+        );
+        assert_eq!(tile_bounds(&app2, tile2).width, w2);
+    }
+
+    #[test]
+    fn drawer_keyboard_esc_arrows_aa_focus_and_rejected_reply_restore() {
+        use tze_hud_portal::hub::{PortalKey, Publish};
+        let mut scene = tze_hud_scene::SceneGraph::new(1440., 900.);
+        let tab_id = scene.create_tab("Main", 0).unwrap();
+        let mut fm = tze_hud_input::FocusManager::new();
+        fm.add_tab(tab_id);
+        let mut app =
+            make_windowed_keyboard_test_app(scene, fm, tze_hud_input::InputProcessor::new());
+        let handle = app.state.portal_projection_driver.portal_handle();
+        let (k1, k2) = (PortalKey::new("a1", "p1"), PortalKey::new("a2", "p2"));
+        let now = app.state.portal_projection_driver.now_wall_us();
+        for (k, msg, dt) in [(&k1, "one", 0), (&k2, "two", 100)] {
+            let p = Publish {
+                text: Some(msg.into()),
+                ..Default::default()
+            };
+            handle.hub.lock().unwrap().publish(k, p, now + dt).unwrap();
+        }
+        app.drain_portal_projection();
+        app.sync_portal_tile_owners();
+        let active = |a: &WinitApp| a.state.portal_projection_driver.active_conversation();
+        let t1 = active(&app).unwrap();
+        let focus_drawer = |app: &mut WinitApp, tile_id: SceneId, iid: &str| {
+            let shared = app.state.shared_state.clone();
+            let guard = shared.try_lock().unwrap();
+            let scene = guard.scene.try_lock().unwrap();
+            let nid = WinitApp::find_drawer_hit_node(&scene, tile_id, iid).unwrap();
+            app.state
+                .focus_manager
+                .focus_node_via_command(tab_id, tile_id, nid, &scene);
+        };
+        let press = |a: &mut WinitApp, k: &str| {
+            a.dispatch_key_down_event_inner(
+                &test_key_down(k, k, KeyboardModifiers::NONE),
                 Some(tab_id),
             );
         };
-        let width = |app: &WinitApp, tile_id| {
-            let shared = app.state.shared_state.try_lock().unwrap();
-            let scene = shared.scene.try_lock().unwrap();
-            scene.tiles.get(&tile_id).unwrap().bounds.width
-        };
-
-        // Composer INACTIVE (non-composer surface focused): the chord resizes.
-        let (tab_id, tile_id, mut app) = build(false);
+        focus_drawer(&mut app, t1, "drawer:settings");
+        press(&mut app, "Enter");
+        assert!(app.state.portal_projection_driver.drawer_settings_open());
         assert!(
-            !app.state.input_processor.is_composer_active(),
-            "precondition: composer must be inactive for the non-composer surface"
+            app.state
+                .focus_manager
+                .current_owner(tab_id)
+                .node_id()
+                .is_some()
         );
-        let w0 = width(&app, tile_id);
-        dispatch_ctrl_shift_arrow(&mut app, tab_id, "ArrowRight");
-        assert!(
-            width(&app, tile_id) > w0,
-            "Ctrl+Shift+ArrowRight must grow width when the composer is inactive"
-        );
-
-        // Composer ACTIVE: the chord is NOT taken for resize (word-select wins).
-        let (tab_id2, tile_id2, mut app2) = build(true);
-        assert!(
-            app2.state.input_processor.is_composer_active(),
-            "precondition: composer must be active for the composer surface"
-        );
-        let w0b = width(&app2, tile_id2);
-        dispatch_ctrl_shift_arrow(&mut app2, tab_id2, "ArrowRight");
+        // Esc with active notification answer visit must NOT close the drawer Aa bar.
+        app.state.answer_keyboard.focus = Some(crate::windowed::answer_focus::AnswerFocus {
+            publication_id: SceneId::new(),
+            nested: false,
+        });
+        press(&mut app, "Escape");
+        assert!(app.state.portal_projection_driver.drawer_settings_open());
+        app.state.answer_keyboard.focus = None;
+        app.state.answer_keyboard.return_key = None;
+        app.state.notification_keydowns.clear();
+        focus_drawer(&mut app, t1, "drawer:settings");
+        press(&mut app, "Escape");
+        assert!(!app.state.portal_projection_driver.drawer_settings_open());
+        // ArrowRight on focused tab switches tab and keeps focus on the new active tab.
+        focus_drawer(&mut app, t1, &format!("drawer:tab:{t1}"));
+        press(&mut app, "ArrowRight");
+        let t2 = active(&app).unwrap();
+        assert_ne!(t2, t1);
         assert_eq!(
-            width(&app2, tile_id2),
-            w0b,
-            "Ctrl+Shift+ArrowRight must NOT resize while the composer is active (word-select preserved)"
+            app.state.focus_manager.current_owner(tab_id).tile_id(),
+            Some(t2)
         );
+        // Focused composer ArrowLeft moves caret without drawer hijack; rejected submit restores draft+caret.
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            let cnode = scene.overlay.tile_composer_nodes[&t2];
+            app.state.input_processor.recover_composer_focus(
+                &mut app.state.focus_manager,
+                &mut scene,
+                tab_id,
+                t2,
+                cnode,
+            );
+        }
+        app.state
+            .input_processor
+            .route_character_to_composer("keep me");
+        press(&mut app, "ArrowLeft");
+        assert_eq!(active(&app), Some(t2));
+        assert_eq!(
+            app.state
+                .input_processor
+                .composer_draft_snapshot()
+                .unwrap()
+                .1,
+            6
+        );
+        handle.hub.lock().unwrap().clear(&k2).unwrap();
+        press(&mut app, "Enter");
+        let (text, cursor, ..) = app.state.input_processor.composer_draft_snapshot().unwrap();
+        assert_eq!((text.as_str(), cursor), ("keep me", 6));
     }
 }

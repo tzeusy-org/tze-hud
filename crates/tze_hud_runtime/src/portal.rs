@@ -17,7 +17,7 @@ use tze_hud_portal::{
     PortalView, ProjectedPortalPresentation, ProjectionLifecycleState, TranscriptUnit,
     hub::{DeadlineKind, DrawerPlacement, Due, Portal, PortalStatus, Transition, Unit},
     render::{DEFAULT_PORTAL_SIZE, PortalRender, Size, render},
-    tokens::{PortalVisualTokens, portal_visual_tokens_from_part_tokens},
+    tokens::{PortalVisualTokens, portal_visual_tokens_from_map},
 };
 use tze_hud_scene::{
     Rect, SceneGraph,
@@ -114,6 +114,7 @@ struct Binding {
     tile_scene_id: Option<SceneId>,
     /// Outcome of the viewer's last composer submit.
     last_input_feedback: Option<PortalInputFeedback>,
+    composer_status: ComposerStatus,
 }
 
 impl Binding {
@@ -130,6 +131,7 @@ impl Binding {
             scene_lease_id: None,
             tile_scene_id: None,
             last_input_feedback: None,
+            composer_status: ComposerStatus::Ready,
         }
     }
 }
@@ -180,7 +182,7 @@ fn portal_state(
         // The portal exists because its agent published: it is connected.
         has_ever_connected: true,
         interaction_enabled: !degraded,
-        composer: ComposerStatus::Ready,
+        composer: entry.composer_status,
         display_name: Some(portal.display_name.clone()),
         lifecycle_state: Some(match portal.status {
             PortalStatus::Attached => ProjectionLifecycleState::Attached,
@@ -200,11 +202,13 @@ fn portal_state(
             .map(|u| unit(u, OutputKind::Viewer))
             .collect(),
         pending_input_count: Some(portal.inputs.len()),
-        latest_viewer_delivery_state: portal
-            .inputs
-            .back()
-            .filter(|i| i.delivered)
-            .map(|_| InputDeliveryState::Delivered),
+        latest_viewer_delivery_state: if portal.latest_reply_acked {
+            Some(InputDeliveryState::Delivered)
+        } else if portal.inputs.back().is_some_and(|i| i.delivered) {
+            Some(InputDeliveryState::Polled)
+        } else {
+            None
+        },
         last_input_feedback: entry.last_input_feedback.clone(),
     }
 }
@@ -287,7 +291,7 @@ impl PortalDriver {
     fn resolve_visual_tokens(&self) -> PortalVisualTokens {
         let resolved =
             tze_hud_config::tokens::resolve_tokens(&DesignTokenMap::new(), &self.token_overrides);
-        portal_visual_tokens_from_part_tokens(&resolve_portal_tokens(&resolved))
+        portal_visual_tokens_from_map(&resolved)
     }
 
     fn entry(&mut self, key: &PortalKey) -> &mut Binding {
@@ -419,6 +423,58 @@ impl PortalDriver {
             tracing::info!(portal = %key.id, "portal: viewer dismissed surface — reclaimed");
         }
         crate::shell::dismiss_tile(scene, tile_id)
+    }
+
+    /// Clear stale rejection feedback on a tile after the user edits their draft.
+    pub(crate) fn clear_input_feedback_for_tile(
+        &mut self,
+        tile_id: SceneId,
+        scene: &mut SceneGraph,
+    ) {
+        let Some(key) = self.key_for_tile(tile_id) else {
+            return;
+        };
+        if self
+            .entries
+            .get_mut(&key)
+            .is_some_and(|e| e.last_input_feedback.take().is_some())
+        {
+            self.render(&key, scene, self.now_wall_us());
+        }
+    }
+
+    fn sync_composer_statuses(
+        &mut self,
+        scene: &mut SceneGraph,
+        input_processor: &InputProcessor,
+        now_us: u64,
+    ) {
+        let focused = input_processor
+            .composer_draft_snapshot()
+            .map(|(_, _, _, at_capacity, node_id, _)| (node_id, at_capacity));
+        let mut changed = Vec::new();
+        for (key, entry) in &mut self.entries {
+            let next = entry
+                .tile_scene_id
+                .and_then(|tile_id| scene.overlay.tile_composer_nodes.get(&tile_id))
+                .and_then(|composer_node| {
+                    focused.and_then(|(node_id, at_cap)| {
+                        (*composer_node == node_id).then_some(if at_cap {
+                            ComposerStatus::AtCapacity
+                        } else {
+                            ComposerStatus::Composing
+                        })
+                    })
+                })
+                .unwrap_or(ComposerStatus::Ready);
+            if entry.composer_status != next {
+                entry.composer_status = next;
+                changed.push(key.clone());
+            }
+        }
+        for key in changed {
+            self.render(&key, scene, now_us);
+        }
     }
 
     /// Current wall-clock time (µs since the Unix epoch) from the driver's clock.
@@ -604,6 +660,7 @@ impl PortalDriver {
             self.restore_drawer(saved);
         }
         self.sync_drawer(scene, now_us);
+        self.sync_composer_statuses(scene, input_processor, now_us);
         input_processor.reconcile_portal_document_layouts(scene);
 
         // Orphan after rendering, so the degraded repaint lands first.
@@ -1006,15 +1063,21 @@ pub(crate) mod tests {
         assert_eq!(batch.items.len(), 1);
         assert_eq!(batch.items[0].text, "please summarize the current diff");
         assert_eq!(batch.items[0].portal, "p");
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), 200 + FRAME_US - 1);
+        let polled_content = tile_markdown(&scene, tile_id);
+        assert!(
+            polled_content.contains("Sent · awaiting ack") && !polled_content.contains("Delivered"),
+            "polled-but-unacked must not claim Delivered: {polled_content}"
+        );
         assert!(
             poll(&mut driver, vec![batch.items[0].id.clone()], 1_200)
                 .items
                 .is_empty()
         );
 
-        driver.drain_inner(&mut scene, &mut processor, Some(tab), 200 + FRAME_US);
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), 200 + 2 * FRAME_US);
         let content = tile_markdown(&scene, tile_id);
-        assert!(content.contains("Alt+I to reply"), "{content}");
+        assert!(content.contains("Delivered"), "{content}");
         assert!(
             content.contains("please summarize"),
             "the reply is echoed: {content}"
@@ -1024,7 +1087,8 @@ pub(crate) mod tests {
         assert!(!rejected_notify.as_mut().enable());
         let input_limit = driver.hub_mut().limits().input_item_bytes;
         let too_large = "x".repeat(input_limit + 1);
-        let rejected = submit(&mut driver, tile_id, &too_large, 200 + FRAME_US + 1);
+        let rejected_at = 200 + 3 * FRAME_US;
+        let rejected = submit(&mut driver, tile_id, &too_large, rejected_at);
         assert_eq!(rejected.feedback_state, PortalInputFeedbackState::Rejected);
         assert_eq!(
             rejected.error_code,
@@ -1038,9 +1102,8 @@ pub(crate) mod tests {
             .expect("rejected submission releases hub");
         assert_eq!(hub.get(&key("p")).unwrap().replies.len(), 1);
         assert!(hub.get(&key("p")).unwrap().inputs.is_empty());
-        assert!(hub.next_deadline().unwrap().at_us <= 200 + FRAME_US + 1);
+        assert!(hub.next_deadline().unwrap().at_us <= rejected_at);
         drop(hub);
-        let rejected_at = 200 + FRAME_US + 1;
         driver.drain_inner(&mut scene, &mut processor, Some(tab), rejected_at);
         let content = tile_markdown(&scene, tile_id);
         assert!(
@@ -2282,7 +2345,7 @@ pub(crate) mod tests {
                 let content = tile_markdown(&scene, *tile_id);
                 assert_eq!(content.matches(marker).count(), 1, "{content}");
                 assert!(
-                    content.contains("⊘ disconnected — stream stale"),
+                    content.contains("⊘ disconnected — waiting to reconnect"),
                     "{content}"
                 );
             }
@@ -2324,7 +2387,7 @@ pub(crate) mod tests {
                     "{content}"
                 );
                 assert!(
-                    !content.contains("⊘ disconnected — stream stale"),
+                    !content.contains("⊘ disconnected — waiting to reconnect"),
                     "{content}"
                 );
                 assert!(scene.lease_is_orphaned(&surfaces[1].1));
@@ -2482,5 +2545,94 @@ pub(crate) mod tests {
         driver.hub_mut().clear(&b).unwrap();
         drain(&mut driver, &mut scene, &mut processor, FRAME_US * 3);
         assert!(scene.tile_id_shown(first) && !scene.tiles.contains_key(&second));
+    }
+
+    #[test]
+    fn drawer_ux_hierarchy_offpage_unread_aa_narrow_and_feedback() {
+        let (mut driver, mut scene, tab, mut processor, _clock) = clocked();
+        let hit_ids = |s: &SceneGraph, tid| -> Vec<(String, Rect, bool)> {
+            let root = s.tiles[&tid].root_node.unwrap();
+            s.nodes[&root]
+                .children
+                .iter()
+                .filter_map(|c| match &s.nodes[c].data {
+                    NodeData::HitRegion(h) if h.interaction_id.starts_with("drawer:") => {
+                        Some((h.interaction_id.clone(), h.bounds, h.accepts_focus))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let p0 = PortalKey::new("agent-0", "same");
+        publish_for(&driver, &p0, "hi", 100);
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), 100);
+        let t0 = driver.active_conversation().unwrap();
+        // Single tab hides `›`, emits aligned Aa / − / × with >=24dp width at 240dp.
+        scene.tiles.get_mut(&t0).unwrap().bounds = Rect::new(20., 20., 240., 360.);
+        driver.drawer_action(&mut scene, DrawerAction::Settings);
+        let find_hit = |hits: &[(String, Rect, bool)], k: &str| {
+            hits.iter().find(|(id, _, _)| id == k).unwrap().1
+        };
+        let hits = hit_ids(&scene, t0);
+        assert!(!hits.iter().any(|(id, _, _)| id == "drawer:next"));
+        let (min_b, cls_b) = (
+            find_hit(&hits, "drawer:minimize"),
+            find_hit(&hits, "drawer:close"),
+        );
+        assert!(
+            cls_b.width >= 24.0 && cls_b.height >= 24.0 && cls_b.x >= min_b.x + min_b.width - 0.5
+        );
+        // Aa bar: dp readout, Compact sets real compact_line_height & >=8dp inset, manual resize clears restore.
+        assert!(tile_markdown(&scene, t0).contains("dp"));
+        driver.drawer_action(&mut scene, DrawerAction::Compact);
+        assert!(
+            scene
+                .overlay
+                .portal_compact_line_height
+                .is_some_and(|lh| lh < 1.4)
+        );
+        driver.drawer_action(&mut scene, DrawerAction::Fill);
+        assert!(tile_markdown(&scene, t0).contains("Restore"));
+        scene.tiles.get_mut(&t0).unwrap().bounds.width = 500.0;
+        driver.drawer.remember(&scene);
+        driver.drawer_action(&mut scene, DrawerAction::Compact);
+        assert!(tile_markdown(&scene, t0).contains("Fill"));
+        // 10 tabs with identical (project, topic): disambiguated + off-page unread '+N ›'.
+        for i in 1..10 {
+            let k = PortalKey::new(format!("agent-{i}"), "same");
+            publish_for(&driver, &k, &format!("msg {i}"), 200 + i * 10);
+        }
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), 500);
+        let md = tile_markdown(&scene, t0);
+        assert!(md.contains("›") && md.contains("+") && md.contains("#1"));
+        let hits10 = hit_ids(&scene, t0);
+        assert!(find_hit(&hits10, "drawer:next").width > find_hit(&hits10, "drawer:close").width);
+        // Minimize keeps font size constant (4.3 divisor) and disables composer pointer capture.
+        driver.drawer_action(&mut scene, DrawerAction::Minimize);
+        let comp_id = scene.overlay.tile_composer_nodes[&t0];
+        assert!(matches!(
+            &scene.nodes[&comp_id].data,
+            NodeData::HitRegion(h) if !h.accepts_pointer && h.bounds.width == 0.0
+        ));
+        let root = scene.tiles[&t0].root_node.unwrap();
+        let tab_font = scene.nodes[&root]
+            .children
+            .iter()
+            .find_map(|c| match &scene.nodes[c].data {
+                NodeData::TextMarkdown(tm) if tm.content.contains("**same**") => {
+                    Some(tm.font_size_px)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!((tab_font - driver.entries[&p0].tokens.header_font_size_px).abs() < 0.1);
+        // TooLarge names 4 KB and clear_input_feedback_for_tile clears it on edit.
+        driver.drawer_action(&mut scene, DrawerAction::Minimize);
+        let big = "x".repeat(driver.hub_mut().limits().input_item_bytes + 1);
+        submit(&mut driver, t0, &big, FRAME_US * 2);
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), FRAME_US * 2);
+        assert!(tile_markdown(&scene, t0).contains("4 KB"));
+        driver.clear_input_feedback_for_tile(t0, &mut scene);
+        assert!(!tile_markdown(&scene, t0).contains("not sent"));
     }
 }

@@ -26,6 +26,8 @@ const DEFAULT_DRAG_THRESHOLD_PX: f32 = 4.0;
 const DEFAULT_MULTI_CLICK: Duration = Duration::from_millis(500);
 /// The card rate limit: one launch per link per two seconds.
 const LINK_REPEAT: Duration = Duration::from_secs(2);
+/// How long a code-block Copy button shows "Copied" / "Copy failed".
+pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 /// Cadence of edge-drag auto-scroll ticks while held outside OUTPUT.
 pub const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -170,7 +172,7 @@ pub struct OutputReading {
     last_anchor: Option<(SceneId, usize)>,
     last_click: Option<(Instant, (f32, f32), SceneId, u8)>,
     launched: HashMap<(SceneId, Arc<str>), Instant>,
-    copied: Option<(SceneId, usize)>,
+    copied: Option<(SceneId, usize, bool, Instant)>,
     pub drag_threshold_px: f32,
     pub multi_click: Duration,
 }
@@ -315,13 +317,41 @@ impl OutputReading {
         tile: SceneId,
         layout: &PortalDocumentLayout,
         block: usize,
+        now: Instant,
     ) -> Option<ReadingEffect> {
         let (s, e) = *layout.reading.code_blocks.get(block)?;
-        self.copied = Some((tile, block));
+        self.copied = Some((tile, block, true, now + COPY_FEEDBACK_DURATION));
         layout
             .content
             .get(s..e)
             .map(|t| ReadingEffect::Copy(t.to_owned()))
+    }
+
+    /// Record whether the clipboard write for the latest code-block copy succeeded.
+    pub fn finish_copy(&mut self, ok: bool, now: Instant) -> bool {
+        if let Some((_, _, succeeded, until)) = self.copied.as_mut() {
+            let changed = *succeeded != ok;
+            *succeeded = ok;
+            *until = now + COPY_FEEDBACK_DURATION;
+            changed
+        } else {
+            false
+        }
+    }
+
+    /// Expiry deadline for the active "Copied"/"Copy failed" pill feedback.
+    pub fn next_copy_feedback_expiry(&self) -> Option<Instant> {
+        self.copied.map(|(_, _, _, until)| until)
+    }
+
+    /// Clear expired "Copied"/"Copy failed" feedback; returns whether state changed.
+    pub fn expire_copy_feedback(&mut self, now: Instant) -> bool {
+        if self.copied.is_some_and(|(_, _, _, until)| now >= until) {
+            self.copied = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Track hover without a press (cursor, underline, hint, copy button).
@@ -335,7 +365,7 @@ impl OutputReading {
         self.hover = tile
             .zip(layout)
             .and_then(|(t, l)| Some((t, target_at(l, scroll_y, p)?, p)));
-        if self.copied.is_some_and(|(t, b)| {
+        if self.copied.is_some_and(|(t, b, _, _)| {
             !self.button_shown(t, b, layout.filter(|_| tile == Some(t)), scroll_y)
         }) {
             self.copied = None;
@@ -675,7 +705,7 @@ impl OutputReading {
                 out.effect = self.open(press.tile, layout, i, now);
             }
             ReadingTarget::CopyButton(i) if released == Some(press.target) => {
-                out.effect = self.copy_block(press.tile, layout, i);
+                out.effect = self.copy_block(press.tile, layout, i, now);
             }
             _ => {}
         }
@@ -801,7 +831,7 @@ impl OutputReading {
     ) -> Option<ReadingEffect> {
         match self.focus.filter(|f| f.0 == tile)?.1 {
             ReadingStop::Link(i) => self.open(tile, layout, i, now),
-            ReadingStop::CopyButton(i) => self.copy_block(tile, layout, i),
+            ReadingStop::CopyButton(i) => self.copy_block(tile, layout, i, now),
         }
     }
 
@@ -967,16 +997,22 @@ impl OutputReading {
         let copy_button = (0..layout.reading.code_blocks.len())
             .find(|&b| self.button_shown(tile, b, Some(layout), scroll_y))
             .and_then(|block| {
+                let state = self
+                    .copied
+                    .filter(|(t, b, _, _)| *t == tile && *b == block)
+                    .map(|(_, _, ok, _)| ok);
                 Some(PortalCopyButton {
                     block,
                     bounds: layout.copy_button_rect(block, scroll_y)?,
-                    copied: self.copied == Some((tile, block)),
+                    copied: state == Some(true),
+                    failed: state == Some(false),
                     focused: self.focus == Some((tile, ReadingStop::CopyButton(block))),
                 })
             });
         PortalReadingDecor {
             selection,
             link: link.map(|l| (l.start, l.end)),
+            link_focused: matches!(self.focus, Some((t, ReadingStop::Link(_))) if t == tile),
             hint,
             hint_feedback,
             copy_button,
@@ -1818,5 +1854,31 @@ mod tests {
         );
         assert!(r.retain(|id| id != t).is_some());
         assert!(r.selection.is_none());
+    }
+
+    #[test]
+    fn copy_feedback_reverts_after_ttl_and_reports_failure() {
+        let mut l = layout("intro\nlet x = 1;\noutro");
+        l.reading.code_blocks = vec![(6, 16)].into();
+        let t = SceneId::new();
+        let mut r = OutputReading::default();
+        let btn = l.copy_button_rect(0, 0.0).unwrap();
+        let pt = (btn.x + 2.0, btn.y + 2.0);
+        let t0 = Instant::now();
+        r.pointer_move(Some(&l), 0.0, pt, t0, true);
+        r.pointer_down(t, &l, 0.0, pt, false, t0, true);
+        assert_eq!(
+            r.pointer_up(Some(&l), 0.0, pt, t0).effect,
+            Some(ReadingEffect::Copy("let x = 1;".into()))
+        );
+        assert!(!r.finish_copy(true, t0));
+        assert!(r.decor(t, &l, 0.0, None).copy_button.unwrap().copied);
+        assert!(r.next_copy_feedback_expiry().is_some());
+        assert!(r.expire_copy_feedback(t0 + Duration::from_secs(2)));
+        assert!(!r.decor(t, &l, 0.0, None).copy_button.unwrap().copied);
+        r.pointer_down(t, &l, 0.0, pt, false, t0, true);
+        let _ = r.pointer_up(Some(&l), 0.0, pt, t0);
+        assert!(r.finish_copy(false, t0));
+        assert!(r.decor(t, &l, 0.0, None).copy_button.unwrap().failed);
     }
 }

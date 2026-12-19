@@ -42,7 +42,7 @@ use super::token_colors::{
 use super::token_colors::{resolve_disconnect_badge_tokens, resolve_resize_grip_tokens};
 use super::{Compositor, CompositorDegradationPolicy, LocalComposerState};
 
-fn hit_region_tint(
+pub(super) fn hit_region_tint(
     region: &HitRegionNode,
     node_id: SceneId,
     scene: &SceneGraph,
@@ -69,68 +69,7 @@ fn hit_region_tint(
     (tint.a != 0.0).then_some(tint.to_array())
 }
 
-#[cfg(test)]
-mod hit_region_tint_tests {
-    use super::*;
-
-    #[test]
-    fn hit_region_tints_use_state_tokens_and_respect_local_overrides() {
-        let node_id = SceneId::new();
-        let mut region = HitRegionNode::default();
-        let mut scene = SceneGraph::new(320.0, 200.0);
-        let mut tokens = DesignTokenMap::new();
-        assert_eq!(hit_region_tint(&region, node_id, &scene, &tokens), None);
-
-        scene.hit_region_states.insert(
-            node_id,
-            HitRegionLocalState {
-                hovered: true,
-                ..HitRegionLocalState::new(node_id)
-            },
-        );
-        assert_eq!(
-            hit_region_tint(&region, node_id, &scene, &tokens),
-            Some([1.0, 1.0, 1.0, 0.1]),
-        );
-
-        tokens.extend(
-            [
-                ("tile.hit_region.hover.color", "#00FF00"),
-                ("tile.hit_region.hover.opacity", "0.6"),
-                ("tile.hit_region.pressed.color", "#FF0000"),
-                ("tile.hit_region.pressed.opacity", "0.35"),
-            ]
-            .map(|(key, value)| (key.to_owned(), value.to_owned())),
-        );
-        assert_eq!(
-            hit_region_tint(&region, node_id, &scene, &tokens),
-            Some([0.0, 1.0, 0.0, 0.6]),
-        );
-
-        scene.hit_region_states.get_mut(&node_id).unwrap().pressed = true;
-        assert_eq!(
-            hit_region_tint(&region, node_id, &scene, &tokens),
-            Some([1.0, 0.0, 0.0, 0.35]),
-        );
-
-        region.local_style.pressed_tint = Some(Rgba::new(0.0, 0.0, 1.0, 0.0));
-        assert_eq!(hit_region_tint(&region, node_id, &scene, &tokens), None);
-        region.local_style.pressed_tint = None;
-
-        tokens.insert("tile.hit_region.pressed.opacity".into(), "0".into());
-        assert_eq!(hit_region_tint(&region, node_id, &scene, &tokens), None);
-        tokens.insert("tile.hit_region.pressed.opacity".into(), "0.35".into());
-        tokens.insert("tile.hit_region.pressed.color".into(), "#FF000000".into());
-        assert_eq!(hit_region_tint(&region, node_id, &scene, &tokens), None);
-
-        tokens.insert("tile.hit_region.pressed.color".into(), "invalid".into());
-        tokens.insert("tile.hit_region.pressed.opacity".into(), "NaN".into());
-        assert_eq!(
-            hit_region_tint(&region, node_id, &scene, &tokens),
-            Some([0.0, 0.0, 0.0, 0.15]),
-        );
-    }
-}
+// (moved to unit_tests below)
 
 pub(super) fn composer_backdrop_color(
     scene: &SceneGraph,
@@ -189,17 +128,9 @@ pub(super) fn degradation_tile_opacity(opacity: f32, level: DegradationLevel) ->
 // stay in lockstep.
 
 /// Compute divider rectangles for transcript turn separators.
-///
-/// Pure geometry: for each thematic-break byte offset in `breaks`, count the
-/// newlines in `plain[..offset]` to find the break's blank-line index, then place
-/// a `thickness`-tall full-width rule centred vertically within that line. The
-/// origin (`origin_x`, `origin_y`) is the node's top-left in display space (tile
-/// and node bounds, minus scroll); `width` is the node width. Returns
-/// absolute-space `Rect`s the caller clips to the tile and fills with the token
-/// divider color.
-///
-/// Kept free-standing (no `self`, no GPU) so the line-counting / centring math is
-/// unit-testable without a headless compositor.
+/// Uses shaped `PortalDocumentLayout::rows` when available so wrapped prose
+/// above a break never causes upward drift; falls back to newline counting.
+#[cfg(test)]
 pub(super) fn transcript_separator_rects(
     plain: &str,
     breaks: &[usize],
@@ -209,6 +140,81 @@ pub(super) fn transcript_separator_rects(
     line_height: f32,
     thickness: f32,
 ) -> Vec<Rect> {
+    transcript_separator_rects_shaped(
+        plain,
+        breaks,
+        origin_x,
+        origin_y,
+        width,
+        line_height,
+        thickness,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clip_markdown_decorations(
+    parsed: &crate::markdown::ParsedMarkdown,
+    ox: f32,
+    oy: f32,
+    width: f32,
+    line_height: f32,
+    viewport: Rect,
+    shaped: Option<&tze_hud_scene::PortalDocumentLayout>,
+    code_spec: Option<(f32, f32, [f32; 4])>,
+    sep_spec: Option<(f32, [f32; 4])>,
+) -> Vec<(Rect, [f32; 4])> {
+    let mut out = Vec::new();
+    let clip = |r| clip_rect_to_viewport(r, viewport);
+    if let Some((mx, py, color)) = code_spec {
+        let rs = transcript_code_panel_rects(
+            parsed.plain_text.as_ref(),
+            &parsed.code_panels,
+            ox,
+            oy,
+            width,
+            line_height,
+            mx,
+            py,
+            shaped,
+        );
+        out.extend(rs.into_iter().filter_map(clip).map(|c| (c, color)));
+    }
+    if let Some((th, color)) = sep_spec {
+        let rs = transcript_separator_rects_shaped(
+            parsed.plain_text.as_ref(),
+            &parsed.thematic_breaks,
+            ox,
+            oy,
+            width,
+            line_height,
+            th,
+            shaped,
+        );
+        out.extend(rs.into_iter().filter_map(clip).map(|c| (c, color)));
+    }
+    out
+}
+
+pub(super) fn clip_rect_to_viewport(r: Rect, v: Rect) -> Option<Rect> {
+    let x0 = r.x.max(v.x);
+    let y0 = r.y.max(v.y);
+    let x1 = (r.x + r.width).min(v.x + v.width);
+    let y1 = (r.y + r.height).min(v.y + v.height);
+    (x1 > x0 && y1 > y0).then_some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transcript_separator_rects_shaped(
+    plain: &str,
+    breaks: &[usize],
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    line_height: f32,
+    thickness: f32,
+    layout: Option<&tze_hud_scene::PortalDocumentLayout>,
+) -> Vec<Rect> {
     let w = width.max(0.0);
     if w <= 0.0 || thickness <= 0.0 {
         return Vec::new();
@@ -216,34 +222,82 @@ pub(super) fn transcript_separator_rects(
     let mut rects = Vec::with_capacity(breaks.len());
     for &offset in breaks {
         let clamped = offset.min(plain.len());
-        // Line index of the divider's (blank) line = newlines before it.
-        let lines_before = plain[..clamped].chars().filter(|&c| c == '\n').count();
-        // Centre the rule within its line, then offset up by half its thickness.
-        let center_y = (lines_before as f32 + 0.5) * line_height;
-        let y = origin_y + center_y - thickness / 2.0;
-        rects.push(Rect::new(origin_x, y, w, thickness));
+        let center_y =
+            if let Some(l) = layout.filter(|l| *l.content == *plain && !l.rows.is_empty()) {
+                let row = l.rows.iter().rposition(|(b, _)| *b <= clamped).unwrap_or(0);
+                (l.rows[row].1 + l.row_bottom(row)) * 0.5
+            } else {
+                let lines_before = plain[..clamped].chars().filter(|&c| c == '\n').count();
+                (lines_before as f32 + 0.5) * line_height
+            };
+        rects.push(Rect::new(
+            origin_x,
+            origin_y + center_y - thickness * 0.5,
+            w,
+            thickness,
+        ));
     }
     rects
 }
 
-/// Resolve the sRGB-u8 base color for the composer draft line.
-///
-/// The base color fills every draft glyph not covered by a more specific styled
-/// run (caret / selection), so it is effectively the per-line color of the draft
-/// text:
-/// - a placeholder hint -> the dimmed `portal.composer.placeholder_color`;
-/// - a live draft **at capacity** -> the token-driven
-///   `portal.composer.at_capacity_color`. This is the precise,
-///   bounded, per-line at-capacity treatment that replaced the Phase-1
-///   zero-length color-run sentinel: the whole draft line takes the at-capacity
-///   hue the instant the byte cap is hit, reinforced by the 2px left-edge accent
-///   in [`Compositor::render_composer_overlay`];
-/// - a normal live draft -> `portal.composer.text_color`.
-///
-/// All three resolve from design tokens -- no literal color in the render path
-/// (section 6.1). Placeholder wins over at-capacity: a placeholder only shows for
-/// an EMPTY draft, which can never be at capacity, but resolving it first keeps
-/// the dimmed hint from ever flipping to the at-capacity hue.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transcript_code_panel_rects(
+    plain: &str,
+    panels: &[crate::markdown::CodePanelSpan],
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    line_height: f32,
+    margin_x: f32,
+    pad_y: f32,
+    layout: Option<&tze_hud_scene::PortalDocumentLayout>,
+) -> Vec<Rect> {
+    let panel_w = (width - margin_x * 2.0).max(0.0);
+    if panel_w <= 0.0 {
+        return Vec::new();
+    }
+    let shaped = layout.filter(|l| *l.content == *plain && !l.rows.is_empty());
+    let mut rects = Vec::new();
+    for panel in panels {
+        if !matches!(panel.kind, crate::markdown::CodePanelKind::Block) {
+            continue;
+        }
+        let s = panel.start_byte.min(plain.len());
+        let e = panel.end_byte.min(plain.len());
+        if s >= e || !plain.is_char_boundary(s) || !plain.is_char_boundary(e) {
+            continue;
+        }
+        let (y_off, h) = if let Some(l) = shaped {
+            let first = l.rows.iter().rposition(|(b, _)| *b <= s).unwrap_or(0);
+            let last_byte = plain[s..e]
+                .strip_suffix('\n')
+                .map_or(e, |t| s + t.len())
+                .saturating_sub(1)
+                .max(s);
+            let last = l
+                .rows
+                .iter()
+                .rposition(|(b, _)| *b <= last_byte)
+                .unwrap_or(first);
+            let top = l.rows[first].1 - pad_y;
+            let bottom = l.row_bottom(last) + pad_y;
+            (top, (bottom - top).max(0.0))
+        } else {
+            let before = plain[..s].chars().filter(|&c| c == '\n').count();
+            let lines = plain[s..e].lines().count().max(1);
+            (
+                before as f32 * line_height - pad_y,
+                lines as f32 * line_height + pad_y * 2.0,
+            )
+        };
+        if h > 0.0 {
+            rects.push(Rect::new(origin_x + margin_x, origin_y + y_off, panel_w, h));
+        }
+    }
+    rects
+}
+
+/// Resolve the sRGB-u8 base color for the composer draft line (placeholder > at-capacity > normal).
 pub(super) fn composer_draft_base_color(
     tokens: &ComposerOverlayTokens,
     at_capacity: bool,
@@ -532,37 +586,7 @@ impl Compositor {
     /// composer draft text — the SAME layer/primitive as the keyboard focus ring
     /// (`append_focus_ring_vertices`, immediately above).
     ///
-    /// Replaces the previous approach of inserting a `▌` (U+258C) glyph into the
-    /// rendered draft string: that glyph occupied width, so every blink toggle
-    /// shifted every trailing character by one glyph-width (visible jitter). The
-    /// draft text collected by `collect_composer_text_item` is now shaped RAW —
-    /// blink-invariant — and this quad marks the caret position independently, so
-    /// toggling it on/off never moves a single text pixel.
-    ///
-    /// No-op (emits nothing) when:
-    /// - no composer is active, or its owning tile cannot be located this frame;
-    /// - the empty-draft placeholder hint is showing (mirrors
-    ///   `collect_composer_text_item`'s placeholder gate — the placeholder is a
-    ///   static hint with no caret);
-    /// - the blink phase is hidden AND no selection is active. While a selection
-    ///   is active the caret marks the moving selection edge, so it stays solid
-    ///   (mirrors the previous "recolor caret glyph" gate exactly).
-    ///
-    /// Geometry:
-    /// - **Single-line profile** (`self.composer_layout.wrap == false`): x is the
-    ///   raw caret x stashed on `composer_layout.caret_x` by
-    ///   `prime_composer_scroll_offset` (from `measure_composer_caret`), shifted by
-    ///   the same horizontal caret-follow scroll the draft text uses
-    ///   (`h_scroll_px`) so the quad and the text never drift apart. y/height span
-    ///   the single input line.
-    /// - **Multi-line profile** (`wrap == true`): x/row come from the published
-    ///   `self.composer_visual_layout` (the reverse channel) —
-    ///   `x_at_cursor` / `line_of` — the SAME measurement the input layer's
-    ///   soft-wrap vertical-caret-movement uses, so the quad can never disagree
-    ///   with where the text pipeline actually painted the row. A stale layout
-    ///   (`text_len` mismatch against the current draft) is skipped rather than
-    ///   drawn at a wrong position, mirroring the input layer's own staleness
-    ///   guard.
+    /// Emit the focused composer caret quad on the chrome layer.
     pub(super) fn append_composer_caret_vertices(
         &self,
         scene: &SceneGraph,
@@ -576,11 +600,6 @@ impl Compositor {
         let Some(ref cs) = self.local_composer else {
             return;
         };
-        // Placeholder path: the empty-draft dimmed hint carries no caret (mirrors
-        // collect_composer_text_item's placeholder gate exactly).
-        if cs.text.is_empty() && cs.placeholder.as_deref().is_some_and(|p| !p.is_empty()) {
-            return;
-        }
         let has_selection = cs.selection_anchor != cs.cursor_byte;
         if !has_selection
             && !caret_visible_at(
@@ -591,9 +610,6 @@ impl Compositor {
             return;
         }
 
-        // Locate the tile + region the same way collect_composer_text_item /
-        // prime_composer_scroll_offset do: the first visible tile (by drag-boosted
-        // z-order) whose subtree contains the focused composer node.
         let Some(tile) = Self::sort_tiles_with_drag_boost(self.policy_visible_tiles(scene), scene)
             .into_iter()
             .find(|t| Self::composer_region_bounds(t, scene, cs.node_id).is_some())
@@ -609,22 +625,26 @@ impl Compositor {
         let line_height_multiplier =
             crate::markdown::MarkdownTokens::default().line_height_multiplier;
         let layout = self.composer_layout;
+        let anchor = self.composer_anchor(tile.id, scene, tokens.anchor);
         let input_box = Self::composer_input_box(
             region,
             font_size_px,
             line_height_multiplier,
             layout.visible_lines,
-            tokens.anchor,
+            anchor,
             tokens.content_inset_px,
         );
         let line_height = (font_size_px * line_height_multiplier).max(1.0);
         let content_inset = tokens.content_inset_px;
 
-        // Caret x/y, box-local (relative to the input box's top-left interior).
-        let (caret_x, caret_y, caret_h) = if layout.wrap {
-            // Multi-line profile: locate the caret's visual row + x via the
-            // published ComposerVisualLayout (channel) — the SAME
-            // measurement the input layer's soft-wrap navigation uses.
+        let (caret_x, caret_y, caret_h) = if cs.text.is_empty() {
+            let h = if layout.wrap {
+                line_height
+            } else {
+                (input_box.height - content_inset * 2.0).max(1.0)
+            };
+            (0.0, 0.0, h)
+        } else if layout.wrap {
             let Ok(guard) = self.composer_visual_layout.lock() else {
                 return;
             };
@@ -632,8 +652,6 @@ impl Compositor {
                 return;
             };
             if visual.text_len != cs.text.len() {
-                // Stale layout for this frame's draft — skip rather than draw at a
-                // wrong position (mirrors the input layer's staleness guard).
                 return;
             }
             let cursor = cs.cursor_byte.min(cs.text.len());
@@ -644,9 +662,6 @@ impl Compositor {
             let y = (line_idx as f32) * line_height - layout.vscroll_px;
             (x, y, line_height)
         } else {
-            // Single-line profile: caret_x was measured once in
-            // prime_composer_scroll_offset and stashed on composer_layout, shifted
-            // by the same horizontal caret-follow scroll the draft text uses.
             let x = layout.caret_x - layout.h_scroll_px;
             let one_line = (input_box.height - content_inset * 2.0).max(1.0);
             (x, 0.0, one_line)
@@ -663,17 +678,14 @@ impl Compositor {
             caret_width,
             caret_h,
         );
-
-        // caret_color is stored sRGB u8 (StyledRunItem-encoding); the
-        // flat-rect quad pipeline wants linear f32 like the focus ring / resize
-        // grip, so round-trip it back through srgb_to_linear.
+        let opacity = self.tile_effective_opacity(tile, scene);
         let [cr, cg, cb, ca] = tokens.caret_color;
         let to_linear_u8 = |v: u8| srgb_to_linear(v as f32 / 255.0);
         let caret_color = self.gpu_color_raw([
             to_linear_u8(cr),
             to_linear_u8(cg),
             to_linear_u8(cb),
-            ca as f32 / 255.0,
+            (ca as f32 / 255.0) * opacity,
         ]);
         Self::append_clipped_rect_vertices(tile, rect, sw, sh, caret_color, vertices);
     }
@@ -718,12 +730,13 @@ impl Compositor {
         let line_height_multiplier =
             crate::markdown::MarkdownTokens::default().line_height_multiplier;
         let layout = self.composer_layout;
+        let anchor = self.composer_anchor(tile.id, scene, tokens.anchor);
         let input_box = Self::composer_input_box(
             region,
             font_size_px,
             line_height_multiplier,
             layout.visible_lines,
-            tokens.anchor,
+            anchor,
             tokens.content_inset_px,
         );
         let line_height = (font_size_px * line_height_multiplier).max(1.0);
@@ -745,13 +758,14 @@ impl Compositor {
         } else {
             (layout.h_scroll_px, 0.0)
         };
+        let opacity = self.tile_effective_opacity(tile, scene);
         let [r, g, b, a] = tokens.preedit_underline_color;
         let to_linear_u8 = |v: u8| srgb_to_linear(v as f32 / 255.0);
         let color = self.gpu_color_raw([
             to_linear_u8(r),
             to_linear_u8(g),
             to_linear_u8(b),
-            a as f32 / 255.0,
+            (a as f32 / 255.0) * opacity,
         ]);
         let origin_x = input_box.x + tokens.content_inset_px - scroll_x;
         let origin_y = input_box.y + tokens.content_inset_px - scroll_y;
@@ -775,25 +789,7 @@ impl Compositor {
         }
     }
 
-    /// Dot rects for a resize-grip affordance: a diagonal dot-grid mark in the
-    /// `(left, top)` corner of `region`, occupying a `size_px` square. Portal
-    /// tiles use the bottom-right corner `(false, false)`; the pip zone's grip
-    /// uses whichever corner faces the display centre.
-    ///
-    /// The dots form the triangle of a 3×3 grid that hugs that corner (for
-    /// bottom-right, cells where `col + row >= 2`; other corners mirror it), so
-    /// the mark reads as a diagonal grip pointing at the resize corner — the
-    /// conventional window-grip glyph, shown here for bottom-right:
-    ///
-    /// ```text
-    ///     · · ●
-    ///     · ● ●
-    ///     ● ● ●
-    /// ```
-    ///
-    /// Each dot is a square inset within its grid cell. Returns all-zero rects
-    /// (dropped by [`Self::append_clipped_rect_vertices`], which discards
-    /// zero-area rects) when `size_px <= 0` so callers need no separate guard.
+    /// Six triangular dot rects for a `size_px` corner resize grip (mirrored by `(left, top)`).
     pub(super) fn resize_grip_dot_rects(
         region: Rect,
         size_px: f32,
@@ -834,26 +830,7 @@ impl Compositor {
         rects
     }
 
-    /// Emit the portal resize-grip affordance (vd-crude-resize-handle-grip) into
-    /// `vertices`: a token-colored dot-grid mark at the bottom-right resize
-    /// corner of every visible portal (scrollable) tile.
-    ///
-    /// Portal tiles are the only resizable surfaces — the pointer resize bands
-    /// are scoped to the focused portal (see `tze_hud_input::hit_affordance`) —
-    /// so the grip is drawn only on tiles that carry a runtime scroll config.
-    /// Geometry-only; it carries no transcript content and is redaction-safe.
-    ///
-    /// The mark is sized from `portal.window.resize_grip.size_px` and colored
-    /// from `portal.window.resize_grip.color`. The pointer-hover tint
-    /// (`hover_color`) is selected via
-    /// [`ResizeGripTokens::mark_color`](super::token_colors::ResizeGripTokens::mark_color):
-    /// the tile named by the runtime-plumbed [`resize_grip_hover`] slot — the
-    /// focused portal whose bottom-right resize corner the pointer is over
-    /// — renders in `hover_color`; every other grip stays resting.
-    /// Dots are clipped to the owning tile so an undersized tile never bleeds the
-    /// mark outside its bounds.
-    ///
-    /// [`resize_grip_hover`]: super::Compositor::resize_grip_hover
+    /// Emit the bottom-right portal resize-grip dot mark on visible scrollable tiles.
     pub(super) fn append_tile_resize_grip_vertices(
         &self,
         tile: &Tile,
@@ -960,11 +937,85 @@ impl Compositor {
     /// this way).
     ///
     /// [`tile_close_hover`]: super::Compositor::tile_close_hover
+    /// Shared code-panel backdrop and turn-separator quads for both SDF and flat passes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn markdown_decoration_quads(
+        &self,
+        tile: &Tile,
+        node_id: SceneId,
+        tm: &TextMarkdownNode,
+        effective_y: f32,
+        scroll: (f32, f32),
+        tile_opacity: f32,
+        scene: &SceneGraph,
+    ) -> Vec<(Rect, [f32; 4])> {
+        let md = &self.markdown_tokens;
+        if md.code_background.is_none() && md.separator_color.is_none() {
+            return Vec::new();
+        }
+        let Some(key) = self.node_key_cache.get(&node_id) else {
+            return Vec::new();
+        };
+        let cache = self.markdown_cache();
+        let Some(parsed) = cache.get_by_key(key) else {
+            return Vec::new();
+        };
+        let lh_mul = scene
+            .overlay
+            .portal_compact_line_height
+            .unwrap_or(parsed.line_height_multiplier);
+        let line_height = self.scaled_portal_font(tm.font_size_px, tile.id, scene) * lh_mul;
+        let shaped = scene
+            .overlay
+            .portal_document_layouts
+            .get(&(tile.id, PortalPartKind::Transcript))
+            .filter(|l| l.node_id == node_id);
+        let tint = |c: Rgba| {
+            self.gpu_color(Rgba {
+                a: c.a * tile_opacity,
+                ..c
+            })
+        };
+        let code_spec = md.code_background.map(|c| {
+            let s = resolve_tile_spacing_tokens(&self.token_map);
+            (s.code_panel_margin_x_px, s.code_panel_pad_y_px, tint(c))
+        });
+        let sep_spec = md
+            .separator_color
+            .map(|c| (md.separator_thickness_px.max(1.0), tint(c)));
+        let vx = tile.bounds.x + tm.bounds.x;
+        let vy = tile.bounds.y + effective_y;
+        let vp = Rect::new(vx, vy, tm.bounds.width, tm.bounds.height);
+        clip_markdown_decorations(
+            parsed,
+            vx - scroll.0,
+            vy - scroll.1,
+            tm.bounds.width,
+            line_height,
+            vp,
+            shaped,
+            code_spec,
+            sep_spec,
+        )
+    }
+
     pub(super) fn tile_close_target<'a>(&self, scene: &'a SceneGraph) -> Option<&'a Tile> {
         let id = self.tile_close_hover?;
-        self.policy_visible_tiles(scene)
-            .into_iter()
-            .find(|t| t.id == id && t.z_order < ZONE_TILE_Z_MIN)
+        self.policy_visible_tiles(scene).into_iter().find(|t| {
+            t.id == id
+                && t.z_order < ZONE_TILE_Z_MIN
+                && !t
+                    .root_node
+                    .and_then(|r| scene.nodes.get(&r))
+                    .is_some_and(|r| {
+                        r.children.iter().any(|c| {
+                            matches!(
+                                scene.nodes.get(c).map(|n| &n.data),
+                                Some(NodeData::HitRegion(hr)) if hr.interaction_id == "drawer:close"
+                            )
+                        })
+                    })
+        })
     }
 
     /// Emit the viewer close button's token-styled fill on the hovered tile
@@ -1199,29 +1250,27 @@ impl Compositor {
         sh: f32,
         tokens: &ComposerOverlayTokens,
     ) {
+        let opacity = self.tile_effective_opacity(tile, scene);
+        let accent_width = resolve_focus_ring_tokens(&self.token_map).width_px.max(1.0);
         for (cs, layout) in self.drawn_composers() {
             let Some(region) = Self::composer_region_bounds(tile, scene, cs.node_id) else {
                 continue;
             };
-            // Confine the composer chrome to the input box so it does not paint over
-            // the whole portal. The box grows upward with the wrapped-line
-            // count primed into `composer_layout`; `visible_lines == 1`
-            // keeps the single-line strip. Kept in lockstep with
-            // `collect_composer_text_item`, which anchors the draft to the same box.
             let line_height_multiplier =
                 crate::markdown::MarkdownTokens::default().line_height_multiplier;
             let font_size_px = self.composer_font(tokens.font_size_px, tile.id, scene);
+            let anchor = self.composer_anchor(tile.id, scene, tokens.anchor);
             let input_box = Self::composer_input_box(
                 region,
                 font_size_px,
                 line_height_multiplier,
                 layout.visible_lines,
-                tokens.anchor,
+                anchor,
                 tokens.content_inset_px,
             );
 
-            // Background fill.
-            let bg_color = [tokens.bg_r, tokens.bg_g, tokens.bg_b, tokens.bg_a];
+            let bg_color =
+                self.gpu_color_raw([tokens.bg_r, tokens.bg_g, tokens.bg_b, tokens.bg_a * opacity]);
             vertices.extend_from_slice(&rect_vertices(
                 input_box.x,
                 input_box.y,
@@ -1232,18 +1281,17 @@ impl Compositor {
                 bg_color,
             ));
 
-            // At-capacity left-edge accent (2px wide, full box height).
             if cs.at_capacity {
-                let accent = [
+                let accent = self.gpu_color_raw([
                     tokens.at_capacity_r,
                     tokens.at_capacity_g,
                     tokens.at_capacity_b,
-                    tokens.at_capacity_a,
-                ];
+                    tokens.at_capacity_a * opacity,
+                ]);
                 vertices.extend_from_slice(&rect_vertices(
                     input_box.x,
                     input_box.y,
-                    2.0,
+                    accent_width,
                     input_box.height,
                     sw,
                     sh,
@@ -1253,21 +1301,49 @@ impl Compositor {
         }
     }
 
-    // Native drawer hints carry the viewer's locally adjusted font and the
-    // bottom edge of the editable area. Raw tiles have no such contract.
-    fn composer_hint(scene: &SceneGraph, tile_id: SceneId) -> Option<&TextMarkdownNode> {
+    fn portal_part_text(
+        scene: &SceneGraph,
+        tile_id: SceneId,
+        part: PortalPartKind,
+    ) -> Option<&TextMarkdownNode> {
         let root = scene.tiles.get(&tile_id)?.root_node?;
         scene.nodes.get(&root)?.children.iter().find_map(|&id| {
-            let NodeData::TextMarkdown(hint) = &scene.nodes.get(&id)?.data else {
+            let NodeData::TextMarkdown(node) = &scene.nodes.get(&id)?.data else {
                 return None;
             };
-            (scene.portal_document_kind(tile_id, id) == Some(PortalPartKind::Composer))
-                .then_some(hint)
+            (scene.portal_document_kind(tile_id, id) == Some(part)).then_some(node)
         })
     }
 
+    fn composer_hint(scene: &SceneGraph, tile_id: SceneId) -> Option<&TextMarkdownNode> {
+        Self::portal_part_text(scene, tile_id, PortalPartKind::Composer)
+    }
+
+    fn composer_anchor(
+        &self,
+        tile_id: SceneId,
+        scene: &SceneGraph,
+        fallback: ComposerVerticalAnchor,
+    ) -> ComposerVerticalAnchor {
+        if self.token_map.contains_key("portal.composer.anchor") {
+            fallback
+        } else if Self::composer_hint(scene, tile_id).is_some() {
+            ComposerVerticalAnchor::Top
+        } else {
+            fallback
+        }
+    }
+
     fn composer_font(&self, fallback: f32, tile_id: SceneId, scene: &SceneGraph) -> f32 {
-        let base = Self::composer_hint(scene, tile_id).map_or(fallback, |hint| hint.font_size_px);
+        let base = if let Some(transcript) =
+            Self::portal_part_text(scene, tile_id, PortalPartKind::Transcript)
+        {
+            let default_tx =
+                tze_hud_config::resolve_portal_tokens(&self.token_map).transcript_font_size_px;
+            fallback * (transcript.font_size_px / default_tx.max(1.0))
+        } else {
+            Self::composer_hint(scene, tile_id).map_or(fallback, |hint| hint.font_size_px)
+        };
         self.scaled_portal_font(base, tile_id, scene)
     }
 
@@ -1305,42 +1381,7 @@ impl Compositor {
         ))
     }
 
-    /// Confine the rendered composer echo to a single input-line strip at the
-    /// BOTTOM of the composer region.
-    ///
-    /// The composer HitRegion published by the projection authority spans the
-    /// WHOLE portal (`resident_grpc::local_bounds_for_state` → `x:0, y:0, w, h`)
-    /// so a pointer-down anywhere in the portal focuses the composer.
-    /// That full-portal region is the correct *pointer/focus* target, but using
-    /// it verbatim as the echo's layout+clip box laid the single unwrapped draft
-    /// line across the entire portal width at the portal's TOP — reading live as
-    /// "the draft extends forever past the composer box". The clip was effective;
-    /// the box was simply the whole portal.
-    ///
-    /// This derives the actual composer *input box* from that region: one text
-    /// line tall (font line-height plus symmetric vertical padding equal to the
-    /// horizontal text margin), pinned to the bottom edge where a chat-style
-    /// composer belongs. Width and x are unchanged, so horizontal caret-follow is
-    /// unaffected; only the vertical placement + clip height shrink to one line.
-    /// For a composer region that is already ~one line tall (the intended
-    /// promotion-era structured composer node) the strip equals the region, so
-    /// behaviour there is unchanged.
-    /// Composer input box for `visible_lines` wrapped text lines within `region`.
-    ///
-    /// Height is `visible_lines` text lines plus symmetric vertical padding (equal
-    /// to the horizontal text margin), clamped to the region height.
-    /// `visible_lines == 1.0` reproduces the single input-line strip
-    /// exactly, so single-line behaviour is unchanged.
-    ///
-    /// Vertical placement is selected by `anchor`:
-    /// - [`ComposerVerticalAnchor::Bottom`] (default profile) — the box pins to the
-    ///   BOTTOM edge of the region and grows UPWARD. Growth is
-    ///   viewer-local: the box extends upward over the transcript, which yields the
-    ///   space by occlusion; the portal's outer geometry is untouched.
-    /// - [`ComposerVerticalAnchor::Top`] — the box pins to the TOP edge of the
-    ///   region so the draft caret rests at the pane's top-left content origin when
-    ///   empty and the text flows DOWNWARD as it grows, with NO teleport between the
-    ///   empty and non-empty states (exemplar two-pane input pane).
+    /// Derive the composer input box for `visible_lines` within `region`, anchored top or bottom.
     pub(super) fn composer_input_box(
         region: Rect,
         font_size_px: f32,
@@ -1387,26 +1428,7 @@ impl Compositor {
         None
     }
 
-    /// Recompute the active composer's per-frame layout into `self.composer_layout`,
-    /// ready for the following `collect_text_items` pass (single-line
-    /// caret-follow + multi-line wrap / upward growth / vertical scroll).
-    ///
-    /// Must be called once per frame BEFORE `collect_text_items` (it measures the
-    /// draft against the composer font via the mutable text rasterizer, which the
-    /// immutable collect path cannot do).  When no composer is active, the text
-    /// rasterizer is missing, or the composer region cannot be located, the layout
-    /// resets to [`ComposerLayout::default`] (single line, no scroll).
-    ///
-    /// Two profiles, selected by the `portal.composer.max_lines` token:
-    /// - **max_lines == 1** — single-line profile: measure the caret x and pin a
-    ///   horizontal scroll offset so the caret stays visible.
-    /// - **max_lines > 1** — multi-line profile: wrap-measure the draft to the box
-    ///   width, size the box to grow upward to at most `max_lines`, and pin a
-    ///   vertical scroll once the draft exceeds that bound.
-    ///
-    /// The measured window / margin / wrap width here mirror exactly the geometry
-    /// `collect_composer_text_item` uses to place the draft. Local presentation
-    /// state — no adapter round trip.
+    /// Recompute the active composer's per-frame scroll/wrap layout before `collect_text_items`.
     pub(crate) fn prime_composer_scroll_offset(&mut self, scene: &SceneGraph) {
         self.composer_layout = ComposerLayout::default();
         // Clear the reverse visual-layout channel by default; only the
@@ -1555,12 +1577,13 @@ impl Compositor {
         // Derive it from the SAME `composer_input_box` the render path uses so the
         // two cannot drift; node-local space (relative to `region.y`) matches the
         // `local_y` the runtime feeds `byte_at_point`.
+        let anchor = self.composer_anchor(tile_id, scene, tokens.anchor);
         let input_box = Self::composer_input_box(
             region,
             font_size_px,
             line_height_multiplier,
             visible_lines as f32,
-            tokens.anchor,
+            anchor,
             content_inset,
         );
         visual_layout.input_box = Some(tze_hud_input::ComposerInputBoxGeometry {
@@ -1622,12 +1645,13 @@ impl Compositor {
         // edge so it does not stretch across the portal. The box grows
         // upward with the wrapped-line count; `visible_lines == 1`
         // reproduces the single input-line strip.
+        let anchor = self.composer_anchor(tile.id, scene, tokens.anchor);
         let input_box = Self::composer_input_box(
             region,
             font_size_px,
             crate::markdown::MarkdownTokens::default().line_height_multiplier,
             layout.visible_lines,
-            tokens.anchor,
+            anchor,
             tokens.content_inset_px,
         );
 
@@ -1750,7 +1774,7 @@ impl Compositor {
             overflow: tze_hud_scene::types::TextOverflow::Clip,
             outline_color: None,
             outline_width: None,
-            opacity: 1.0,
+            opacity: self.tile_effective_opacity(tile, scene),
             color_runs: Box::new([]),
             styled_runs,
             line_height_multiplier: crate::markdown::MarkdownTokens::default()
@@ -1764,11 +1788,17 @@ impl Compositor {
     ///
     /// Scroll affordances draw after OUTPUT glyphs on their own text layer.
     pub(super) fn collect_scroll_affordances(
-        &self,
+        &mut self,
         scene: &SceneGraph,
     ) -> (Vec<RoundedRectDrawCmd>, Vec<TextItem>) {
         let tokens = resolve_jump_to_latest_tokens(&self.token_map);
         let indicator = resolve_scroll_indicator_tokens(&self.token_map);
+        let pill_radius =
+            super::token_colors::scaled_token_f32(&self.token_map, "shape.full", 999.0);
+        let outline = super::token_colors::resolve_token_color(&self.token_map, "color.outline");
+        let hairline =
+            super::token_colors::scaled_token_f32(&self.token_map, "stroke.border.width", 1.0)
+                .max(1.0);
         let mut rects = Vec::new();
         let mut items = Vec::new();
         for tile in Self::sort_tiles_with_drag_boost(self.policy_visible_tiles(scene), scene) {
@@ -1778,29 +1808,30 @@ impl Compositor {
                 continue;
             }
             if let Some(bounds) = self.jump_to_latest_bounds(tile, scene, &tokens, &indicator) {
-                let mut color = self.gpu_color_raw([
+                let opacity = self.tile_effective_opacity(tile, scene);
+                let color = self.gpu_color_raw([
                     tokens.color_r,
                     tokens.color_g,
                     tokens.color_b,
-                    tokens.color_a,
+                    tokens.color_a * opacity,
                 ]);
-                // Follow the tile's finite appearance/exit animation.
-                let opacity = self.tile_effective_opacity(tile, scene);
-                color[3] *= opacity;
-                if self.overlay_mode {
-                    for channel in &mut color[..3] {
-                        *channel *= opacity;
+                let border = outline.map(|mut c| {
+                    c.a *= opacity;
+                    crate::pipeline::RoundedRectBorder {
+                        width: hairline,
+                        color: self.gpu_color(c),
                     }
-                }
+                });
+                let radius = pill_radius.min(bounds.height * 0.5);
                 for region in &regions {
                     rects.push(RoundedRectDrawCmd {
                         x: bounds.x,
                         y: bounds.y,
                         width: bounds.width,
                         height: bounds.height,
-                        radius: 0.0,
+                        radius,
                         color,
-                        border: None,
+                        border,
                         clip: Some(RoundedRectClip {
                             x: region.x,
                             y: region.y,
@@ -1985,7 +2016,7 @@ impl Compositor {
             overflow: tze_hud_scene::types::TextOverflow::Clip,
             outline_color: None,
             outline_width: None,
-            opacity: 1.0,
+            opacity: self.tile_effective_opacity(tile, scene),
             color_runs: Box::new([]),
             styled_runs: Box::new([]),
             line_height_multiplier,
@@ -1993,22 +2024,7 @@ impl Compositor {
         })
     }
 
-    /// Resolve the per-frame vertical-flow layout: for every
-    /// `NodeLayout::VerticalFlow` node in the scene, stack its children and store
-    /// each child's resolved tile-local `y` in [`Self::tile_flow_offsets`], which
-    /// the `&self` geometry sites (`render_node`, the text-collect walks, and the
-    /// ellipsis-prime twin) read to substitute the resolved `y` for the child's
-    /// own `bounds.y`.
-    ///
-    /// Measuring wrapped child heights
-    /// needs a `&mut FontSystem` the `&self` geometry sites cannot reach, so it
-    /// runs once per frame BEFORE the geometry and text passes.
-    ///
-    /// Behavior-preserving early-out: a scene with no `VerticalFlow` node clears
-    /// the map and returns WITHOUT constructing a `FontSystem`, so the all-Absolute
-    /// hot path (every production scene today) pays only a cheap scan and every
-    /// geometry site falls back to `bounds.y` — byte-identical to before this
-    /// capability existed, including the ellipsis truncation-cache geometry.
+    /// Resolve per-frame `VerticalFlow` child y-offsets into `tile_flow_offsets` before geometry/text passes.
     pub(crate) fn prime_vertical_flow_layout(&mut self, scene: &SceneGraph) {
         self.tile_flow_offsets.clear();
         if !scene
@@ -2019,48 +2035,10 @@ impl Compositor {
             return;
         }
         let gap = resolve_section_gap_px(&self.token_map);
-        // Measure flow child heights against the RENDER rasterizer's OWN
-        // `FontSystem` — the same one that shapes the glyphs — so any
-        // agent-uploaded font loaded via `load_font_data` is reflected in the
-        // stacked heights, keeping "measured == painted" true for uploaded fonts
-        // too. Clone the token set first so the `&self.markdown_tokens` borrow ends
-        // before the rasterizer is taken mutably (mirrors
-        // the two-phase borrow discipline); the resolver
-        // gets a real `&MarkdownTokens` so markdown / attributed turns
-        // measure on the same basis the render constructors paint them.
-        //
-        // If the rasterizer is not yet initialized, fall back to a fresh
-        // `bundled_font_system()` (review fix) — matching this
-        // function's previous behavior for that state exactly. Flow
-        // resolution positions EVERY `VerticalFlow` child, not just text
-        // (`SolidColor` / `StaticImage` / `HitRegion` children read
-        // `tile_flow_offsets` too), so gating the whole resolve on
-        // rasterizer presence would silently drop stacking for non-text geometry
-        // that never needed a `FontSystem` in the first place — a real regression
-        // Codex caught on this PR versus the previous baseline, which ran
-        // unconditionally. There can be no agent-uploaded fonts to reflect when
-        // there is no rasterizer yet anyway, so the bundled fallback is exactly
-        // as accurate as the code it replaces.
+        // Use the render rasterizer's FontSystem (or bundled fallback) and cached markdown parses.
         let markdown_tokens = self.markdown_tokens.clone();
-        // measure markdown flow children against the commit-time cached
-        // parse the render path already produced, NOT a fresh per-frame parse
-        // (text-stream-portals MUST). Pin the render `MarkdownCache` snapshot (a
-        // cheap atomic `Arc` load) and build a `SceneId -> &ParsedMarkdown` lookup
-        // BEFORE the `&mut FontSystem` borrow below.
         let cache = self.markdown_cache();
-
-        // content over the async-parse threshold parses on the
-        // background worker, so the AUTHORITATIVE snapshot misses for several
-        // frames after a commit. Without self-heal, a large unchanged flow child
-        // would take the resolver's parse-on-miss fallback EVERY frame of that
-        // window. Mirror the render path (`collect_text_items_from_node`): before
-        // building the lookup, parse any missing flow markdown child ONCE with its
-        // scoped tokens and park it in `markdown_fallback_cache`, then consult that
-        // side cache alongside the authoritative one below. Large content then
-        // re-parses at most once per content version, not per frame. The
-        // `borrow_mut()` (populate) is scoped to a block so it is released before
-        // the `borrow()` (consult) — the render path's own `BorrowMutError`
-        // discipline.
+        // Self-heal missing async-parse markdown children once per version in the fallback cache.
         let flow_child_ids: std::collections::HashSet<SceneId> = scene
             .nodes
             .values()
@@ -2157,36 +2135,47 @@ impl Compositor {
         // the flat backdrop around it goes see-through.
         let tile_opacity = self.tile_effective_opacity(tile, scene);
 
+        let sdf_owns_tree = self.degradation_policy.level < DegradationLevel::Simplified
+            && self.tile_root_corner_radius(tile, scene).is_some();
         match &node.data {
             NodeData::SolidColor(sc) => {
-                let feedback =
-                    composer_backdrop_color(scene, tile.id, sc.bounds, sc.color, &self.token_map);
-                if !sc.radius.is_some_and(|r| r > 0.0)
-                    || (feedback.is_some()
-                        && self.degradation_policy.level >= DegradationLevel::Simplified)
-                {
-                    let color = feedback.unwrap_or(sc.color);
-                    Self::append_clipped_rect_vertices(
-                        tile,
-                        Rect::new(
-                            tile.bounds.x + sc.bounds.x - scroll_x,
-                            tile.bounds.y + effective_y - scroll_y,
-                            sc.bounds.width,
-                            sc.bounds.height,
-                        ),
-                        sw,
-                        sh,
-                        self.gpu_color(Rgba {
-                            a: color.a * tile_opacity,
-                            ..color
-                        }),
-                        vertices,
+                if sdf_owns_tree {
+                    // Drawn in tree order by `collect_tile_rounded_rect_cmds_from_node`.
+                } else {
+                    let feedback = composer_backdrop_color(
+                        scene,
+                        tile.id,
+                        sc.bounds,
+                        sc.color,
+                        &self.token_map,
                     );
+                    if !sc.radius.is_some_and(|r| r > 0.0)
+                        || (feedback.is_some()
+                            && self.degradation_policy.level >= DegradationLevel::Simplified)
+                    {
+                        let color = feedback.unwrap_or(sc.color);
+                        Self::append_clipped_rect_vertices(
+                            tile,
+                            Rect::new(
+                                tile.bounds.x + sc.bounds.x - scroll_x,
+                                tile.bounds.y + effective_y - scroll_y,
+                                sc.bounds.width,
+                                sc.bounds.height,
+                            ),
+                            sw,
+                            sh,
+                            self.gpu_color(Rgba {
+                                a: color.a * tile_opacity,
+                                ..color
+                            }),
+                            vertices,
+                        );
+                    }
                 }
             }
             NodeData::TextMarkdown(tm) => {
                 if self.text_rasterizer.is_some() {
-                    if let Some(bg) = tm.background {
+                    if !sdf_owns_tree && let Some(bg) = tm.background {
                         let bg =
                             composer_backdrop_color(scene, tile.id, tm.bounds, bg, &self.token_map)
                                 .unwrap_or(bg);
@@ -2207,128 +2196,18 @@ impl Compositor {
                             vertices,
                         );
                     }
-                    // Code panel backdrop quads: emitted behind fenced/indented code
-                    // blocks when the `color.code.background` design token is set.
-                    //
-                    // Phase-1 geometry approximation: glyph pixel positions are not
-                    // available in `render_node` (the geometry pass runs before the
-                    // text rasterizer), so block panels are positioned by counting
-                    // lines in the parsed plain text up to the panel byte range.
-                    // Inline panel pixel-exact geometry is deferred to Phase 2.
-                    if let Some(code_bg) = self.markdown_tokens.code_background {
-                        // Load the current snapshot lock-free; pinned
-                        // by the Arc for the lookup + panel emit below.
-                        let markdown_cache = self.markdown_cache();
-                        if let Some(key) = self.node_key_cache.get(&node_id) {
-                            if let Some(parsed) = markdown_cache.get_by_key(key) {
-                                // Match the portal-resize-scaled font the text
-                                // glyphs are laid out with: at the
-                                // default scale this is byte-identical to
-                                // `tm.font_size_px`, but under a whole-portal
-                                // resize the panel tracks the scaled line pitch
-                                // instead of drifting from the code it backs.
-                                let line_height =
-                                    self.scaled_portal_font(tm.font_size_px, tile.id, scene) * 1.4;
-                                // Code-panel backdrop geometry is token-driven
-                                // (portal.spacing.code_panel_*); defaults equal the
-                                // historical 4.0/2.0 literals (no visual regression).
-                                let tile_spacing = resolve_tile_spacing_tokens(&self.token_map);
-                                let panel_margin_x = tile_spacing.code_panel_margin_x_px;
-                                let panel_pad_y = tile_spacing.code_panel_pad_y_px;
-                                let plain = parsed.plain_text.as_ref();
-                                for panel in &parsed.code_panels {
-                                    use crate::markdown::CodePanelKind;
-                                    if !matches!(panel.kind, CodePanelKind::Block) {
-                                        // Inline panels require glyph-level layout;
-                                        // deferred to Phase 2.
-                                        continue;
-                                    }
-                                    let clamped_start = panel.start_byte.min(plain.len());
-                                    let clamped_end = panel.end_byte.min(plain.len());
-                                    if clamped_start >= clamped_end
-                                        || !plain.is_char_boundary(clamped_start)
-                                        || !plain.is_char_boundary(clamped_end)
-                                    {
-                                        continue;
-                                    }
-                                    // Count lines before the panel to get y-offset,
-                                    // and lines within the panel to get height.
-                                    // Use `.lines().count()` (not newline counting) so that a
-                                    // code block without a trailing newline (e.g. "a\nb") is
-                                    // correctly measured as 2 lines rather than 1.
-                                    let lines_before = plain[..clamped_start]
-                                        .chars()
-                                        .filter(|&c| c == '\n')
-                                        .count();
-                                    let lines_in_panel =
-                                        plain[clamped_start..clamped_end].lines().count().max(1);
-                                    let panel_y_offset =
-                                        lines_before as f32 * line_height - panel_pad_y;
-                                    let panel_height =
-                                        lines_in_panel as f32 * line_height + panel_pad_y * 2.0;
-                                    let panel_x =
-                                        tile.bounds.x + tm.bounds.x + panel_margin_x - scroll_x;
-                                    let panel_y =
-                                        tile.bounds.y + effective_y + panel_y_offset - scroll_y;
-                                    let panel_w = (tm.bounds.width - panel_margin_x * 2.0).max(0.0);
-                                    if panel_w > 0.0 && panel_height > 0.0 {
-                                        Self::append_clipped_rect_vertices(
-                                            tile,
-                                            Rect::new(panel_x, panel_y, panel_w, panel_height),
-                                            sw,
-                                            sh,
-                                            self.gpu_color(code_bg),
-                                            vertices,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Transcript turn separators: thin token-styled divider quads on
-                    // thematic-break (`---`) lines. Same line-counted
-                    // geometry approximation as code panels. Content-free geometry —
-                    // no text, so nothing is revealed under redaction (the transcript
-                    // units are zeroed upstream when redacted, removing the breaks).
-                    if let Some(sep_color) = self.markdown_tokens.separator_color {
-                        let markdown_cache = self.markdown_cache();
-                        if let Some(key) = self.node_key_cache.get(&node_id) {
-                            if let Some(parsed) = markdown_cache.get_by_key(key) {
-                                // Match the portal-resize-scaled font the text
-                                // glyphs use so the divider stays glued to the
-                                // entries it separates. No-op at the
-                                // default scale (scaled_portal_font returns the
-                                // base font unchanged); under a whole-portal
-                                // resize the divider tracks the scaled line pitch
-                                // instead of detaching further down the transcript.
-                                let line_height =
-                                    self.scaled_portal_font(tm.font_size_px, tile.id, scene) * 1.4;
-                                let thickness =
-                                    self.markdown_tokens.separator_thickness_px.max(1.0);
-                                let divider_color = self.gpu_color(Rgba {
-                                    a: sep_color.a * tile_opacity,
-                                    ..sep_color
-                                });
-                                let rects = transcript_separator_rects(
-                                    parsed.plain_text.as_ref(),
-                                    &parsed.thematic_breaks,
-                                    tile.bounds.x + tm.bounds.x - scroll_x,
-                                    tile.bounds.y + effective_y - scroll_y,
-                                    tm.bounds.width,
-                                    line_height,
-                                    thickness,
-                                );
-                                for rect in rects {
-                                    Self::append_clipped_rect_vertices(
-                                        tile,
-                                        rect,
-                                        sw,
-                                        sh,
-                                        divider_color,
-                                        vertices,
-                                    );
-                                }
-                            }
+                    if !sdf_owns_tree {
+                        let quads = self.markdown_decoration_quads(
+                            tile,
+                            node_id,
+                            tm,
+                            effective_y,
+                            (scroll_x, scroll_y),
+                            tile_opacity,
+                            scene,
+                        );
+                        for (rect, color) in quads {
+                            Self::append_clipped_rect_vertices(tile, rect, sw, sh, color, vertices);
                         }
                     }
                     // OUTPUT selection and link underline (hud-ljhku.2).
@@ -2392,33 +2271,26 @@ impl Compositor {
                 }
             }
             NodeData::HitRegion(hr) => {
-                // Idle hit regions are invisible. Hover and press draw the
-                // local tint or its design-token fallback over the sibling.
-                // The composer tints its existing pane to preserve coverage.
-                let tint = (scene.overlay.tile_composer_nodes.get(&tile.id) != Some(&node_id))
-                    .then(|| hit_region_tint(hr, node_id, scene, &self.token_map))
-                    .flatten();
-                if let Some(color) = tint {
-                    Self::append_clipped_rect_vertices(
-                        tile,
-                        Rect::new(
-                            tile.bounds.x + hr.bounds.x - scroll_x,
-                            tile.bounds.y + effective_y - scroll_y,
-                            hr.bounds.width,
-                            hr.bounds.height,
-                        ),
-                        sw,
-                        sh,
-                        self.gpu_color_raw(color),
-                        vertices,
-                    );
+                if !sdf_owns_tree {
+                    let tint = (scene.overlay.tile_composer_nodes.get(&tile.id) != Some(&node_id))
+                        .then(|| hit_region_tint(hr, node_id, scene, &self.token_map))
+                        .flatten();
+                    if let Some(color) = tint {
+                        Self::append_clipped_rect_vertices(
+                            tile,
+                            Rect::new(
+                                tile.bounds.x + hr.bounds.x - scroll_x,
+                                tile.bounds.y + effective_y - scroll_y,
+                                hr.bounds.width,
+                                hr.bounds.height,
+                            ),
+                            sw,
+                            sh,
+                            self.gpu_color_raw(color),
+                            vertices,
+                        );
+                    }
                 }
-
-                // The keyboard focus ring is NOT drawn here: it moved to the
-                // chrome-layer pass (`append_focus_ring_vertices`) so it
-                // renders above all agent content (input-model ) and covers
-                // tile-level / composer-less focus owners the per-node scene state
-                // cannot express.
             }
             NodeData::StaticImage(img) => {
                 // If a GPU texture is cached for this resource, emit a textured
@@ -2558,37 +2430,107 @@ fn heal_flow_markdown_fallback(
 }
 
 #[cfg(test)]
-mod resize_grip_tests {
+mod unit_tests {
     use super::*;
-    use crate::renderer::token_colors::{parse_hex_color, resolve_resize_grip_tokens};
-    use std::collections::HashMap;
+    use crate::markdown::{
+        CodePanelKind, CodePanelSpan, MarkdownCache, MarkdownTokens, PARSE_MARKDOWN_SUBSET_CALLS,
+    };
+    use crate::renderer::token_colors::{
+        parse_hex_color, resolve_composer_overlay_tokens, resolve_jump_to_latest_tokens,
+        resolve_resize_grip_tokens, resolve_token_color,
+    };
+    use std::collections::{HashMap, HashSet};
+    use tze_hud_scene::types::{
+        FontFamily, Node, NodeData, NodeLayout, Rect, Rgba, SceneId, TextAlign, TextMarkdownNode,
+        TextOverflow,
+    };
 
     #[test]
-    fn dots_anchor_bottom_right_and_form_diagonal() {
+    fn hit_region_tints_use_state_tokens_and_respect_local_overrides() {
+        let (node_id, mut region, mut scene, mut tokens) = (
+            SceneId::new(),
+            HitRegionNode::default(),
+            SceneGraph::new(320.0, 200.0),
+            DesignTokenMap::new(),
+        );
+        assert_eq!(hit_region_tint(&region, node_id, &scene, &tokens), None);
+        scene.hit_region_states.insert(
+            node_id,
+            HitRegionLocalState {
+                hovered: true,
+                ..HitRegionLocalState::new(node_id)
+            },
+        );
+        assert_eq!(
+            hit_region_tint(&region, node_id, &scene, &tokens),
+            Some([1.0, 1.0, 1.0, 0.1])
+        );
+        for (k, v) in [
+            ("tile.hit_region.hover.color", "#00FF00"),
+            ("tile.hit_region.hover.opacity", "0.6"),
+            ("tile.hit_region.pressed.color", "#FF0000"),
+            ("tile.hit_region.pressed.opacity", "0.35"),
+        ] {
+            tokens.insert(k.into(), v.into());
+        }
+        assert_eq!(
+            hit_region_tint(&region, node_id, &scene, &tokens),
+            Some([0.0, 1.0, 0.0, 0.6])
+        );
+        scene.hit_region_states.get_mut(&node_id).unwrap().pressed = true;
+        assert_eq!(
+            hit_region_tint(&region, node_id, &scene, &tokens),
+            Some([1.0, 0.0, 0.0, 0.35])
+        );
+        region.local_style.pressed_tint = Some(Rgba::new(0.0, 0.0, 1.0, 0.0));
+        assert_eq!(hit_region_tint(&region, node_id, &scene, &tokens), None);
+        region.local_style.pressed_tint = None;
+        for (k, v, want) in [
+            ("tile.hit_region.pressed.opacity", "0", None),
+            (
+                "tile.hit_region.pressed.opacity",
+                "0.35",
+                Some([1.0, 0.0, 0.0, 0.35]),
+            ),
+            ("tile.hit_region.pressed.color", "#FF000000", None),
+            ("tile.hit_region.pressed.color", "invalid", None),
+        ] {
+            tokens.insert(k.into(), v.into());
+            if v != "invalid" {
+                assert_eq!(hit_region_tint(&region, node_id, &scene, &tokens), want);
+            }
+        }
+        tokens.insert("tile.hit_region.pressed.opacity".into(), "NaN".into());
+        assert_eq!(
+            hit_region_tint(&region, node_id, &scene, &tokens),
+            Some([0.0, 0.0, 0.0, 0.15])
+        );
+    }
+
+    #[test]
+    fn dots_anchor_bottom_right_and_resize_grip_colors_switch_on_hover() {
         let region = Rect::new(50.0, 40.0, 300.0, 200.0);
-        let dots = Compositor::resize_grip_dot_rects(region, 30.0, (false, false));
         let mut columns = [0; 3];
-        for dot in dots {
-            assert!(dot.width > 0.0 && dot.height > 0.0);
-            assert!(dot.x >= 320.0 && dot.x + dot.width <= 350.0);
+        for dot in Compositor::resize_grip_dot_rects(region, 30.0, (false, false)) {
+            assert!(
+                dot.width > 0.0 && dot.height > 0.0 && dot.x >= 320.0 && dot.x + dot.width <= 350.0
+            );
             assert!(dot.y >= 210.0 && dot.y + dot.height <= 240.0);
             columns[((dot.x - 320.0) / 10.0).floor() as usize] += 1;
         }
         assert_eq!(columns, [1, 2, 3]);
         for size in [0.0, -5.0] {
-            let dots = Compositor::resize_grip_dot_rects(region, size, (false, false));
-            assert!(dots.iter().all(|d| d.width == 0.0 && d.height == 0.0));
+            assert!(
+                Compositor::resize_grip_dot_rects(region, size, (false, false))
+                    .iter()
+                    .all(|d| d.width == 0.0 && d.height == 0.0)
+            );
         }
-    }
-
-    #[test]
-    fn resize_grip_colors_resolve_tokens_and_switch_on_hover() {
-        let grip = resolve_resize_grip_tokens(&HashMap::new());
-        assert!(grip.size_px > 0.0);
-        for c in 0..3 {
-            assert!(grip.hover_color[c] > grip.color[c], "channel {c}");
-        }
-
+        let default_grip = resolve_resize_grip_tokens(&HashMap::new());
+        assert!(
+            default_grip.size_px > 0.0
+                && (0..3).all(|c| default_grip.hover_color[c] > default_grip.color[c])
+        );
         let grip = resolve_resize_grip_tokens(&HashMap::from([
             ("portal.window.resize_grip.size_px".into(), "20".into()),
             ("portal.window.resize_grip.color".into(), "#101010".into()),
@@ -2605,11 +2547,6 @@ mod resize_grip_tests {
             );
         }
     }
-}
-
-#[cfg(test)]
-mod lifecycle_accent_tests {
-    use super::*;
 
     #[test]
     fn accent_bar_clamps_width_folds_opacity_and_skips_invisible_bars() {
@@ -2621,65 +2558,118 @@ mod lifecycle_accent_tests {
             (0.0, 1.0, None),
             (4.0, 0.0, None),
         ] {
-            let accent = LifecycleAccent { color, width_px };
             assert_eq!(
-                Compositor::lifecycle_accent_bar_geom(rect, accent, opacity),
+                Compositor::lifecycle_accent_bar_geom(
+                    rect,
+                    LifecycleAccent { color, width_px },
+                    opacity
+                ),
                 expected
             );
         }
     }
-}
-
-#[cfg(test)]
-mod composer_draft_color_tests {
-    use super::composer_draft_base_color;
-    use crate::renderer::token_colors::{linear_to_srgb, resolve_composer_overlay_tokens};
-    use std::collections::HashMap;
 
     #[test]
     fn composer_color_distinguishes_normal_capacity_and_placeholder() {
-        let tokens = resolve_composer_overlay_tokens(&HashMap::new());
-        let expected = |r: f32, g: f32, b: f32, a: f32| {
-            let color = [r, g, b].map(|v| (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0 + 0.5) as u8);
-            [
-                color[0],
-                color[1],
-                color[2],
-                (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-            ]
-        };
-        let below = composer_draft_base_color(&tokens, false, false);
-        let at_cap = composer_draft_base_color(&tokens, true, false);
-        assert_eq!(
-            below,
-            expected(tokens.text_r, tokens.text_g, tokens.text_b, tokens.text_a)
-        );
+        let t = resolve_composer_overlay_tokens(&HashMap::new());
+        let u8c = |r, g, b, a| crate::text::rgba_to_srgb_u8(Rgba::new(r, g, b, a));
+        let below = composer_draft_base_color(&t, false, false);
+        let at_cap = composer_draft_base_color(&t, true, false);
+        assert_eq!(below, u8c(t.text_r, t.text_g, t.text_b, t.text_a));
         assert_eq!(
             at_cap,
-            expected(
-                tokens.at_capacity_r,
-                tokens.at_capacity_g,
-                tokens.at_capacity_b,
-                tokens.at_capacity_a
+            u8c(
+                t.at_capacity_r,
+                t.at_capacity_g,
+                t.at_capacity_b,
+                t.at_capacity_a
             )
         );
         assert_ne!(below, at_cap);
         assert_eq!(
-            composer_draft_base_color(&tokens, true, true),
-            tokens.placeholder_color
+            composer_draft_base_color(&t, true, true),
+            t.placeholder_color
         );
+        let bg = parse_hex_color("#0F1418").unwrap();
+        assert!((t.bg_r - bg.r).abs() < 1e-5 && (t.bg_g - bg.g).abs() < 1e-5);
     }
-}
 
-#[cfg(test)]
-mod flow_fallback_cache_tests {
-    use super::heal_flow_markdown_fallback;
-    use crate::markdown::{MarkdownCache, MarkdownTokens, PARSE_MARKDOWN_SUBSET_CALLS};
-    use std::collections::{HashMap, HashSet};
-    use tze_hud_scene::types::{
-        FontFamily, Node, NodeData, NodeLayout, Rect, Rgba, SceneId, TextAlign, TextMarkdownNode,
-        TextOverflow,
-    };
+    #[test]
+    fn shaped_code_panels_and_separators_follow_wrapped_rows_and_pills_pass_wcag_aa() {
+        let plain = "wrapped intro\n\ncode1\ncode2\n";
+        let NodeData::TextMarkdown(source) = markdown_node(SceneId::new(), plain).data else {
+            unreachable!()
+        };
+        let layout = tze_hud_scene::PortalDocumentLayout {
+            node_id: SceneId::new(),
+            signature: [0; 32],
+            source,
+            tile_size: (200., 200.),
+            font_scale: 1.,
+            viewport: Rect::new(0., 0., 200., 200.),
+            height: 120.,
+            line_height: 20.,
+            content: plain.into(),
+            rows: vec![(0, 0.), (8, 20.), (14, 40.), (15, 60.), (21, 80.)].into(),
+            reading: Default::default(),
+        };
+        let s =
+            transcript_separator_rects_shaped(plain, &[14], 0., 0., 200., 20., 2., Some(&layout));
+        assert_eq!(s, vec![Rect::new(0., 49., 200., 2.)]);
+        let span = CodePanelSpan {
+            start_byte: 15,
+            end_byte: 26,
+            kind: CodePanelKind::Block,
+        };
+        let p =
+            transcript_code_panel_rects(plain, &[span], 0., 0., 200., 20., 4., 2., Some(&layout));
+        assert_eq!(p, vec![Rect::new(4., 58., 192., 64.)]);
+        // Scrolled code panels & --- separators clip to transcript viewport and drop off-screen.
+        let md_tok = MarkdownTokens {
+            code_background: Some(Rgba::new(0.1, 0.1, 0.1, 1.)),
+            separator_color: Some(Rgba::new(0.3, 0.3, 0.3, 1.)),
+            ..Default::default()
+        };
+        let md = "```\na\nb\n```\n---\n```\nc\nd\n```\n---\n";
+        let parsed = crate::markdown::parse_markdown_subset(md, &md_tok);
+        let vp = Rect::new(30., 70., 260., 60.);
+        let (cs, ss) = (
+            Some((4., 2., [0.1, 0.1, 0.1, 1.])),
+            Some((2., [0.3, 0.3, 0.3, 1.])),
+        );
+        for sy in [0.0_f32, 35., 90., 500.] {
+            let qs = clip_markdown_decorations(
+                &parsed,
+                vp.x,
+                vp.y - sy,
+                vp.width,
+                20.,
+                vp,
+                None,
+                cs,
+                ss,
+            );
+            assert_eq!(qs.is_empty(), sy == 500.);
+            for (r, _) in qs {
+                assert!(r.x >= vp.x && r.y >= vp.y);
+                assert!(
+                    r.x + r.width <= vp.x + vp.width + 1e-4
+                        && r.y + r.height <= vp.y + vp.height + 1e-4
+                );
+            }
+        }
+        let lum = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let cr = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        for name in tze_hud_config::themes::builtin_theme_names() {
+            let map = tze_hud_config::themes::builtin_theme(name).unwrap();
+            let pill = resolve_jump_to_latest_tokens(&map);
+            let bg_l = lum(pill.color_r, pill.color_g, pill.color_b);
+            for role in ["color.on_surface", "color.success", "color.error"] {
+                let fg = resolve_token_color(&map, role).unwrap();
+                assert!(cr(lum(fg.r, fg.g, fg.b), bg_l) >= 4.5, "{name} {role}");
+            }
+        }
+    }
 
     fn markdown_node(id: SceneId, content: &str) -> Node {
         Node {
@@ -2704,18 +2694,12 @@ mod flow_fallback_cache_tests {
     fn heal_parses_large_content_at_most_once_across_repeated_calls() {
         let child = SceneId::new();
         let content = format!("# Heading\n{}", "lorem ipsum dolor sit amet ".repeat(200));
-        assert!(
-            content.len() > 4096,
-            "fixture exceeds the async parser threshold"
-        );
+        assert!(content.len() > 4096);
         let tokens = MarkdownTokens::default();
         let key = MarkdownCache::compute_key(&content, &tokens);
         let keys = HashMap::from([(child, key)]);
         let nodes = HashMap::from([(child, markdown_node(child, &content))]);
         let portal_flow = HashSet::from([child]);
-
-        // The authoritative snapshot starts cold. Repeated frames reuse one
-        // synchronous fallback parse. A warm authoritative snapshot needs none.
         let mut authoritative = MarkdownCache::new();
         for expected in [1, 0] {
             PARSE_MARKDOWN_SUBSET_CALLS.with(|count| count.set(0));
@@ -2735,35 +2719,21 @@ mod flow_fallback_cache_tests {
                     PARSE_MARKDOWN_SUBSET_CALLS.with(|count| count.get()),
                     expected
                 );
-                assert_eq!(fallback.len(), expected, "fallback cache occupancy");
+                assert_eq!(fallback.len(), expected);
                 assert_eq!(fallback.contains_key(&key), expected == 1);
             }
             authoritative.prime(&content, &tokens);
         }
     }
-}
-
-#[cfg(test)]
-mod degradation_opacity_tests {
-    use super::degradation_tile_opacity;
-    use tze_hud_scene::DegradationLevel;
 
     #[test]
     fn significant_degradation_preserves_hidden_tiles_and_opaques_visible_tiles() {
-        assert_eq!(
-            degradation_tile_opacity(0.0, DegradationLevel::Simplified),
-            0.0,
-            "durably hidden tiles must remain hidden when transparency is disabled"
-        );
-        assert_eq!(
-            degradation_tile_opacity(0.35, DegradationLevel::Simplified),
-            1.0,
-            "visible tiles must become opaque when transparency is disabled"
-        );
-        assert_eq!(
-            degradation_tile_opacity(0.35, DegradationLevel::Nominal),
-            0.35,
-            "nominal rendering must preserve fractional opacity"
-        );
+        for (op, lvl, want) in [
+            (0.0, DegradationLevel::Simplified, 0.0),
+            (0.35, DegradationLevel::Simplified, 1.0),
+            (0.35, DegradationLevel::Nominal, 0.35),
+        ] {
+            assert_eq!(degradation_tile_opacity(op, lvl), want);
+        }
     }
 }

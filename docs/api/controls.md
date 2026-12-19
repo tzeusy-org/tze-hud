@@ -127,18 +127,22 @@ and finishes the keyboard visit. A replaced or expired card cannot redirect a
 held key to a different card or the composer.
 
 **Conversation drawer.** Drag the centered grip above the tabs to move; resize
-from the lower right (top-left fixed). Pick a tab to resume its draft; the
-chevron advances conversations. With the portal focused, Alt+I focuses the
-composer, Ctrl+K / Ctrl+PageDown cycles forward, Ctrl+Shift+K / Ctrl+PageUp
-cycles back, Enter sends, and Shift+Enter inserts a newline. The composer sits
-below the shared chronological transcript; a previous-speaker preview appears
-when the latest exchange overflows. Use Aa for text size, compact spacing, fill,
-restore and reset; Minus collapses to the tab row (select a tab to expand);
-hover × hides the drawer until fresh output. An unread dot marks tabs with new
-output, and the transcript tracks its own unread count while reading older lines.
+from the lower right (top-left fixed). Tabs and controls (`›`, `Aa`, `−`, `×`,
+and the `Aa` bar) are keyboard-focusable (Tab, Left/Right/Home/End on tabs,
+Enter/Space) with hand cursor and hover/press feedback; `›` hides at one tab and
+shows `+N` and an unread dot for off-page sessions. With the portal focused,
+Alt+I focuses the composer, Ctrl+K / Ctrl+PageDown cycles forward, Ctrl+Shift+K
+/ Ctrl+PageUp cycles back, Enter sends (restoring the draft and caret on
+rejection; receipt reports Delivered on ACK), and Shift+Enter inserts a newline.
+The composer sits below the shared chronological transcript; a previous-speaker
+preview appears when the latest exchange overflows. Use Aa for text size (with
+dp readout), compact spacing, fill, restore (cleared on manual resize) and
+reset; `−` collapses to the tab row (select a tab to expand); `×` hides the
+drawer until fresh output. An unread dot marks tabs with new output, and the
+transcript tracks its own unread count while reading older lines.
 
-Esc unwinds one layer at a time (nested card/control focus → OUTPUT selection /
-link / Copy focus → composer selection → outer exit; in settings: edit/section →
+Esc unwinds one layer at a time (open `Aa` bar → nested card/control focus →
+OUTPUT selection / link / Copy focus → composer selection → outer exit; in
 search → close) without clearing unsent composer drafts (shown without a caret
 when unfocused until sent, cleared, or reclaimed). Answer-chord visits use Esc
 to leave without answering; key repeats, text and matching releases from card

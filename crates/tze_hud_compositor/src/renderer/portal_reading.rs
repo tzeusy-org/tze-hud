@@ -164,8 +164,7 @@ impl Compositor {
         }
     }
 
-    /// Selection and underline as content rounded rects, drawn after the
-    /// tile's rounded pane backdrops and before its glyphs.
+    /// Selection, link underline, and focused-link ring as content rounded rects.
     pub(super) fn collect_portal_reading_rects(
         &self,
         tile: &Tile,
@@ -189,105 +188,262 @@ impl Compositor {
                 clip: None,
             });
         }
+        if let Some((decor, layout)) = decorated(scene, tile.id, None)
+            && decor.link_focused
+            && let Some((start, end)) = decor.link
+            && let Some(mut focus) = resolve_portal_reading_tokens(&self.token_map).focus
+        {
+            focus.a *= opacity;
+            let view = Rect::new(
+                tile.bounds.x + layout.viewport.x,
+                tile.bounds.y + layout.viewport.y,
+                layout.viewport.width,
+                layout.viewport.height,
+            );
+            let ring_w = super::token_colors::resolve_focus_ring_tokens(&self.token_map).width_px;
+            for r in layout.range_rects(start, end) {
+                let placed = Rect::new(view.x + r.x, view.y + r.y - scroll_y, r.width, r.height);
+                if let Some(hit) = intersect(placed, view) {
+                    let pad = ring_w.max(1.0);
+                    let rx = (hit.x - pad).max(view.x);
+                    let ry = (hit.y - pad * 0.5).max(view.y);
+                    let rw = (hit.x + hit.width + pad).min(view.x + view.width) - rx;
+                    let rh = (hit.y + hit.height + pad * 0.5).min(view.y + view.height) - ry;
+                    if rw > 0.0 && rh > 0.0 {
+                        cmds.push(self.border_only_cmd(
+                            Rect::new(rx, ry, rw, rh),
+                            pad,
+                            ring_w,
+                            focus,
+                        ));
+                    }
+                }
+            }
+        }
     }
 
-    /// Copy button and link hint pills with their labels, above OUTPUT text.
+    /// Copy button, fenced-code language badge, and link hint pills above OUTPUT text.
     pub(super) fn collect_portal_reading_affordances(
-        &self,
+        &mut self,
         tile: &Tile,
         scene: &SceneGraph,
         rects: &mut Vec<RoundedRectDrawCmd>,
         items: &mut Vec<TextItem>,
     ) {
-        let Some((decor, _)) = decorated(scene, tile.id, None) else {
-            return;
-        };
         let pill = resolve_jump_to_latest_tokens(&self.token_map);
         let reading = resolve_portal_reading_tokens(&self.token_map);
+        let scale = tze_hud_config::tokens::px_scale(&self.token_map);
+        let shape_s = super::token_colors::scaled_token_f32(&self.token_map, "shape.s", 6.0);
+        let hairline =
+            super::token_colors::scaled_token_f32(&self.token_map, "stroke.border.width", 1.0)
+                .max(1.0);
+        let outline = resolve_token_color(&self.token_map, "color.outline");
         let opacity = self.tile_effective_opacity(tile, scene);
         let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         let text_color = [pill.text_r, pill.text_g, pill.text_b, pill.text_a].map(to_u8);
-        let link_color = [
-            super::token_colors::linear_to_srgb(reading.link.r),
-            super::token_colors::linear_to_srgb(reading.link.g),
-            super::token_colors::linear_to_srgb(reading.link.b),
-            reading.link.a,
-        ]
-        .map(to_u8);
-        let mut pill_at = |bounds: Rect, label: &str, color: [u8; 4], focused: bool| {
-            let mut fill =
-                self.gpu_color_raw([pill.color_r, pill.color_g, pill.color_b, pill.color_a]);
-            fill[3] *= opacity;
+        let role_u8 = |key, fb| {
+            resolve_token_color(&self.token_map, key).map_or(fb, crate::text::rgba_to_srgb_u8)
+        };
+        let success_color = role_u8("color.success", text_color);
+        let error_color = role_u8("color.error", text_color);
+        let muted_color = role_u8("color.on_surface.variant", text_color);
+        let font_size_px = pill.text_size_px.max(1.0);
+        let line_height_multiplier =
+            crate::markdown::MarkdownTokens::default().line_height_multiplier;
+        let pad_x = (font_size_px * 0.6).max(6.0 * scale);
+        let fill = self.gpu_color_raw([
+            pill.color_r,
+            pill.color_g,
+            pill.color_b,
+            pill.color_a * opacity,
+        ]);
+        let focus_gpu = reading.focus.map(|mut c| {
+            c.a *= opacity;
+            self.gpu_color(c)
+        });
+        let outline_gpu = outline.map(|mut c| {
+            c.a *= opacity;
+            self.gpu_color(c)
+        });
+        let scroll_y = self.display_tile_scroll_offset(scene, tile.id).1;
+        let has_rasterizer = self.text_rasterizer.is_some();
+        let mut measure = |label: &str| -> Option<f32> {
+            self.text_rasterizer.as_mut().map(|tr| {
+                tr.measure_single_line(label, font_size_px, FontFamily::SystemSansSerif, 400)
+            })
+        };
+        let make_text = |bounds: Rect,
+                         label: &str,
+                         size: f32,
+                         font_family: FontFamily,
+                         color: [u8; 4],
+                         alignment: TextAlign,
+                         overflow: TextOverflow| TextItem {
+            text: Arc::from(label),
+            pixel_x: bounds.x,
+            pixel_y: bounds.y + ((bounds.height - size * line_height_multiplier) / 2.0).max(0.0),
+            bounds_width: bounds.width.max(1.0),
+            bounds_height: bounds.height.max(1.0),
+            clip_pixel_x: bounds.x,
+            clip_pixel_y: bounds.y,
+            clip_bounds_width: bounds.width.max(1.0),
+            clip_bounds_height: bounds.height.max(1.0),
+            font_size_px: size,
+            font_family,
+            font_weight: 400,
+            color,
+            alignment,
+            overflow,
+            outline_color: None,
+            outline_width: None,
+            opacity,
+            color_runs: Box::new([]),
+            styled_runs: Box::new([]),
+            line_height_multiplier,
+            viewport: crate::overflow::TruncationViewport::HeadAnchored,
+        };
+        let mut push_pill = |bounds: Rect, label: &str, color: [u8; 4], focused: bool| {
+            let border = if focused {
+                focus_gpu.map(|color| RoundedRectBorder {
+                    width: underline_thickness(bounds.height) * 2.0,
+                    color,
+                })
+            } else {
+                outline_gpu.map(|color| RoundedRectBorder {
+                    width: hairline,
+                    color,
+                })
+            };
             rects.push(RoundedRectDrawCmd {
                 x: bounds.x,
                 y: bounds.y,
                 width: bounds.width,
                 height: bounds.height,
-                radius: bounds.height / 4.0,
+                radius: shape_s.min(bounds.height * 0.5),
                 color: fill,
-                border: focused
-                    .then_some(reading.focus)
-                    .flatten()
-                    .map(|c| RoundedRectBorder {
-                        width: underline_thickness(bounds.height) * 2.0,
-                        color: self.gpu_color(c),
-                    }),
+                border,
                 clip: None,
             });
-            if self.text_rasterizer.is_none() {
-                return;
+            if has_rasterizer {
+                items.push(make_text(
+                    bounds,
+                    label,
+                    font_size_px,
+                    FontFamily::SystemSansSerif,
+                    color,
+                    TextAlign::Center,
+                    TextOverflow::Ellipsis,
+                ));
             }
-            let font_size_px = pill.text_size_px.max(1.0);
-            let line_height_multiplier =
-                crate::markdown::MarkdownTokens::default().line_height_multiplier;
-            let line = font_size_px * line_height_multiplier;
-            items.push(TextItem {
-                text: Arc::from(label),
-                pixel_x: bounds.x,
-                pixel_y: bounds.y + ((bounds.height - line) / 2.0).max(0.0),
-                bounds_width: bounds.width.max(1.0),
-                bounds_height: bounds.height.max(1.0),
-                clip_pixel_x: bounds.x,
-                clip_pixel_y: bounds.y,
-                clip_bounds_width: bounds.width.max(1.0),
-                clip_bounds_height: bounds.height.max(1.0),
-                font_size_px,
-                font_family: FontFamily::SystemSansSerif,
-                font_weight: 400,
-                color,
-                alignment: TextAlign::Center,
-                overflow: TextOverflow::Clip,
-                outline_color: None,
-                outline_width: None,
-                opacity,
-                color_runs: Box::new([]),
-                styled_runs: Box::new([]),
-                line_height_multiplier,
-                viewport: crate::overflow::TruncationViewport::HeadAnchored,
-            });
         };
+        if let Some((tip_tile, tip_text, tab_rect)) = &scene.overlay.drawer_tooltip
+            && *tip_tile == tile.id
+        {
+            let h = (font_size_px * line_height_multiplier + 6.0 * scale).max(20.0 * scale);
+            let w = measure(tip_text)
+                .map_or(tab_rect.width, |tw| tw + pad_x * 2.0)
+                .min(tile.bounds.width.max(1.0));
+            let x = tab_rect
+                .x
+                .min(tile.bounds.x + tile.bounds.width - w)
+                .max(tile.bounds.x);
+            let y = tab_rect.y + tab_rect.height + 2.0 * scale;
+            push_pill(Rect::new(x, y, w, h), tip_text, text_color, false);
+        }
+        let Some((decor, layout)) = decorated(scene, tile.id, None) else {
+            return;
+        };
+        let decor = decor.clone();
+        let layout_view = layout.viewport;
+        let lang_badges: Vec<(String, Rect)> = layout
+            .reading
+            .code_blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(start, end))| {
+                let lang = layout.reading.code_langs.get(i)?.as_ref()?;
+                let first = layout.rows.iter().rposition(|(b, _)| *b <= start)?;
+                let last = layout
+                    .rows
+                    .iter()
+                    .rposition(|(b, _)| *b <= end.saturating_sub(1).max(start))
+                    .unwrap_or(first);
+                let top = layout.rows[first].1 - scroll_y;
+                let bottom = layout.row_bottom(last) - scroll_y;
+                let h = (layout_view.height - top).min(layout.line_height.max(1.0));
+                if bottom <= 0.0 || top >= layout_view.height || top < 0.0 || h <= 0.0 {
+                    return None;
+                }
+                let copy_w = decor
+                    .copy_button
+                    .as_ref()
+                    .filter(|b| b.block == i)
+                    .map_or(0.0, |b| b.bounds.width + 6.0);
+                Some((
+                    lang.to_string(),
+                    Rect::new(
+                        layout_view.x,
+                        layout_view.y + top,
+                        (layout_view.width - copy_w).max(0.0),
+                        h,
+                    ),
+                ))
+            })
+            .collect();
         let at = |r: Rect| Rect::new(tile.bounds.x + r.x, tile.bounds.y + r.y, r.width, r.height);
         if let Some(button) = &decor.copy_button {
-            let (label, color) = if button.copied {
-                ("Copied", link_color)
+            let (label, color) = if button.failed {
+                ("Copy failed", error_color)
+            } else if button.copied {
+                ("Copied", success_color)
             } else {
                 ("Copy", text_color)
             };
-            pill_at(at(button.bounds), label, color, button.focused);
+            let mut b = at(button.bounds);
+            if let Some(tw) = measure(label) {
+                let need = (tw + pad_x * 2.0).min(layout_view.width.max(1.0));
+                if need > b.width {
+                    b.x = (b.x + b.width - need).max(tile.bounds.x + layout_view.x);
+                    b.width = need;
+                }
+            }
+            push_pill(b, label, color, button.focused);
         }
         if let Some((host, anchor)) = &decor.hint {
-            // A pressed link says what happened in place of its host.
-            let failed = decor.hint_feedback == Some(LinkFeedbackState::Failed);
-            let color = failed
-                .then(|| self.token_map.get("color.error"))
-                .flatten()
-                .and_then(|hex| super::token_colors::parse_hex_color(hex))
-                .map_or(text_color, crate::text::rgba_to_srgb_u8);
-            let label = match decor.hint_feedback {
-                Some(state) => state.label(),
-                None => host.as_str(),
+            let (label, color) = match decor.hint_feedback {
+                Some(LinkFeedbackState::Failed) => (LinkFeedbackState::Failed.label(), error_color),
+                Some(state) => (state.label(), text_color),
+                None => (host.as_str(), text_color),
             };
-            pill_at(at(*anchor), label, color, false);
+            let mut b = at(*anchor);
+            if let Some(tw) = measure(label) {
+                let w = (tw + pad_x * 2.0).min(layout_view.width.max(1.0));
+                let max_x = tile.bounds.x + layout_view.x + layout_view.width - w;
+                b.width = w;
+                if b.x > max_x {
+                    b.x = max_x.max(tile.bounds.x);
+                }
+            }
+            push_pill(b, label, color, false);
+        }
+        if has_rasterizer {
+            for (lang, slot) in lang_badges {
+                let Some(tw) = measure(&lang) else { continue };
+                let w = (tw + pad_x).min(slot.width);
+                if w < font_size_px {
+                    continue;
+                }
+                let b = at(Rect::new(slot.x + slot.width - w, slot.y, w, slot.height));
+                items.push(make_text(
+                    b,
+                    &lang,
+                    (font_size_px * 0.85).max(1.0),
+                    FontFamily::SystemMonospace,
+                    muted_color,
+                    TextAlign::End,
+                    TextOverflow::Clip,
+                ));
+            }
         }
     }
 }
