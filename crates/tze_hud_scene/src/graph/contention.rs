@@ -70,21 +70,18 @@ pub fn apply_contention<R: ContentionRecord>(
 ) -> Result<Vec<R>, ValidationError> {
     let mut trimmed = Vec::new();
     match contention_policy {
-        ContentionPolicy::LatestWins => {
-            *publishes = vec![record];
-        }
-        ContentionPolicy::Replace => {
-            *publishes = vec![record];
+        ContentionPolicy::LatestWins | ContentionPolicy::Replace => {
+            publishes.clear();
+            publishes.push(record);
         }
         ContentionPolicy::Stack { max_depth } => {
             // Check publisher count limit before accepting the record. The
             // limit is per agent: session scopes share their agent's budget.
-            let agent = owner_agent(record.record_publisher_namespace());
-            let publisher_count = publishes
-                .iter()
-                .filter(|r| owner_agent(r.record_publisher_namespace()) == agent)
-                .count() as u32;
-            if publisher_count >= max_publishers {
+            if stack_limit_hit(
+                publishes,
+                record.record_publisher_namespace(),
+                max_publishers,
+            ) {
                 return Err(make_max_publishers_err(max_publishers));
             }
             publishes.push(record);
@@ -97,10 +94,10 @@ pub fn apply_contention<R: ContentionRecord>(
             }
         }
         ContentionPolicy::MergeByKey { max_keys } => {
-            let key = record.record_merge_key().unwrap_or("").to_string();
+            let key = record.record_merge_key().unwrap_or("");
             if let Some(pos) = publishes
                 .iter()
-                .position(|r| r.record_merge_key().unwrap_or("") == key.as_str())
+                .position(|r| r.record_merge_key().unwrap_or("") == key)
             {
                 publishes[pos] = record;
             } else {
@@ -116,4 +113,13 @@ pub fn apply_contention<R: ContentionRecord>(
         }
     }
     Ok(trimmed)
+}
+
+pub(crate) fn stack_limit_hit<R: ContentionRecord>(publishes: &[R], ns: &str, max: u32) -> bool {
+    let agent = owner_agent(ns);
+    publishes
+        .iter()
+        .filter(|r| owner_agent(r.record_publisher_namespace()) == agent)
+        .count() as u32
+        >= max
 }

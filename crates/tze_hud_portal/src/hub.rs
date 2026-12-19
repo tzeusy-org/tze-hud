@@ -705,20 +705,25 @@ impl PortalHub {
             return Err(PortalError::TooLarge { limit });
         }
         let retained = self.limits.retained_bytes;
-        let reattached = self
-            .portals
-            .get(key)
-            .is_some_and(|p| p.reclaimed_by_runtime);
-        if self.get(key).is_none() {
-            self.next_incarnation = self
-                .next_incarnation
-                .checked_add(1)
-                .ok_or(PortalError::InvalidArgument)?;
-            let mut portal = Portal::new(key.id.clone(), project.trim().to_owned(), now_us);
-            portal.incarnation = self.next_incarnation;
-            self.portals.insert(key.clone(), portal);
-        }
-        let portal = self.portals.get_mut(key).expect("attached above");
+        let mut reattached = false;
+        let portal = match self.portals.get_mut(key) {
+            Some(existing) if existing.live() => existing,
+            existing => {
+                reattached = existing.is_some();
+                self.next_incarnation = self
+                    .next_incarnation
+                    .checked_add(1)
+                    .ok_or(PortalError::InvalidArgument)?;
+                let mut portal = Portal::new(key.id.clone(), project.trim().to_owned(), now_us);
+                portal.incarnation = self.next_incarnation;
+                if let Some(slot) = existing {
+                    *slot = portal;
+                    slot
+                } else {
+                    self.portals.entry(key.clone()).or_insert(portal)
+                }
+            }
+        };
         let unread = portal.unread_output_count();
         portal.touch(now_us);
         portal.dirty = true;
@@ -885,8 +890,12 @@ impl PortalHub {
         text: String,
         now_us: u64,
     ) -> Result<String, PortalError> {
-        let limits = self.limits.clone();
-        let portal = self.live_mut(key)?;
+        let limits = &self.limits;
+        let portal = self
+            .portals
+            .get_mut(key)
+            .filter(|p| p.live())
+            .ok_or(PortalError::NotHeld)?;
         if text.len() > limits.input_item_bytes {
             return Err(PortalError::TooLarge {
                 limit: limits.input_item_bytes,
@@ -899,7 +908,6 @@ impl PortalHub {
         }
         self.next_input += 1;
         let id = format!("i{}", self.next_input);
-        let portal = self.live_mut(key)?;
         portal.inputs.push_back(Input {
             id: id.clone(),
             text: text.clone(),

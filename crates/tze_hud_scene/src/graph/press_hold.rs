@@ -51,32 +51,13 @@ impl SceneGraph {
     /// card uses the answer window, is unanswered and visible, the press
     /// began on it before the deadline, and the bound has not passed.
     pub fn notification_press_holds(&self, record: &ZonePublishRecord) -> bool {
-        let (Some(press), Some(expiry)) = (
+        press_holds_record(
             self.overlay.notification_press.as_ref(),
-            record.expires_at_wall_us,
-        ) else {
-            return false;
-        };
-        record.answer_window
-            && press.region.publication_id == record.publication_id
-            && press.region.zone_name == record.zone_name
-            && press.region.publisher_namespace == record.publisher_namespace
-            && press.began_wall_us < expiry
-            && self.now_wall_us() < expiry.saturating_add(NOTIFICATION_PRESS_HOLD_MAX_US)
-            && !self
-                .overlay
-                .notification_choices
-                .contains_key(&record.publication_id)
-            && !self.owner_hidden().zones
-    }
-
-    /// Whether `record` is still showing at `now`: before its effective
-    /// expiry (an open reply field has none), or held by the press in
-    /// progress.
-    pub(crate) fn publication_live(&self, record: &ZonePublishRecord, now: u64) -> bool {
-        self.zone_publication_expiry(record)
-            .is_none_or(|expiry| expiry > now)
-            || self.notification_press_holds(record)
+            &self.overlay.notification_choices,
+            self.owner_hidden().zones,
+            self.now_wall_us(),
+            record,
+        )
     }
 
     /// When `record` is next due to leave: its effective expiry, or the press
@@ -98,4 +79,24 @@ impl SceneGraph {
             .iter()
             .find(|record| self.notification_press_holds(record))
     }
+}
+
+pub(super) fn press_holds_record(
+    press: Option<&NotificationPress>,
+    choices: &std::collections::HashMap<crate::SceneId, String>,
+    hidden_zones: bool,
+    now_wall_us: u64,
+    record: &ZonePublishRecord,
+) -> bool {
+    let (Some(press), Some(expiry)) = (press, record.expires_at_wall_us) else {
+        return false;
+    };
+    !hidden_zones
+        && record.answer_window
+        && press.region.publication_id == record.publication_id
+        && press.region.zone_name == record.zone_name
+        && press.region.publisher_namespace == record.publisher_namespace
+        && press.began_wall_us < expiry
+        && now_wall_us < expiry.saturating_add(NOTIFICATION_PRESS_HOLD_MAX_US)
+        && !choices.contains_key(&record.publication_id)
 }

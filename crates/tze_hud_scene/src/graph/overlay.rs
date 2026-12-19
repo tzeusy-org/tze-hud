@@ -484,7 +484,7 @@ impl RuntimeOverlayState {
         self.notification_reply_scroll_row = None;
     }
 
-    pub(super) fn notification_reply_holding_expiry(&self) -> Option<SceneId> {
+    pub(crate) fn notification_reply_holding_expiry(&self) -> Option<SceneId> {
         self.notification_reply
             .as_ref()
             .filter(|reply| {

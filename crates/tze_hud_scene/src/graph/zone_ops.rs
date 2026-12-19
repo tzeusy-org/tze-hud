@@ -1,6 +1,6 @@
+use super::notification_reply::zone_publication_expiry;
 use super::notification_wait::is_unanswered_question;
 use super::*;
-use std::collections::hash_map::Entry;
 
 type AdmissionMeasure<'a> = dyn FnMut(&SceneGraph, &ZoneContent, Option<&str>, Option<&str>) + 'a;
 
@@ -95,70 +95,67 @@ impl SceneGraph {
         widget_name: &str,
         param_name: &str,
         decl: &crate::types::WidgetParameterDeclaration,
-        submitted_value: &crate::types::WidgetParameterValue,
-    ) -> Result<crate::types::WidgetParameterValue, ValidationError> {
+        submitted_value: &mut crate::types::WidgetParameterValue,
+    ) -> Result<(), ValidationError> {
         use crate::types::{WidgetParamConstraints, WidgetParamType, WidgetParameterValue};
 
         let empty_constraints = WidgetParamConstraints::default();
         let constraints = decl.constraints.as_ref().unwrap_or(&empty_constraints);
 
+        let invalid = |reason: String| ValidationError::WidgetParameterInvalidValue {
+            widget: widget_name.to_string(),
+            param: param_name.to_string(),
+            reason,
+        };
+
         match (&decl.param_type, submitted_value) {
             (WidgetParamType::Deadline, WidgetParameterValue::Deadline(d)) if d.valid() => {
                 // A supplied runtime snapshot is never an agent-set absolute
                 // time; the direction comes from the declaration.
-                Ok(WidgetParameterValue::Deadline(crate::WidgetDeadline {
+                *d = crate::WidgetDeadline {
                     counts_up: decl.deadline_counts_up(),
                     ..crate::WidgetDeadline::relative(d.ends_in_ms)
-                }))
+                };
+                Ok(())
             }
             (WidgetParamType::F32, WidgetParameterValue::F32(v)) => {
-                Self::validate_widget_f32_value(widget_name, param_name, decl, f64::from(*v))
-                    .map(WidgetParameterValue::F32)
+                *v = Self::validate_widget_f32_value(widget_name, param_name, decl, f64::from(*v))?;
+                Ok(())
             }
             (WidgetParamType::String, WidgetParameterValue::String(s)) => {
-                let mut max_bytes = constraints.string_max_bytes.unwrap_or(1024) as usize;
-                if max_bytes == 0 {
-                    max_bytes = 1024;
-                }
+                let max_bytes = constraints
+                    .string_max_bytes
+                    .filter(|&n| n != 0)
+                    .unwrap_or(1024) as usize;
                 if s.len() > max_bytes {
-                    return Err(ValidationError::WidgetParameterInvalidValue {
-                        widget: widget_name.to_string(),
-                        param: param_name.to_string(),
-                        reason: format!(
-                            "string value of {} bytes exceeds max_length of {}",
-                            s.len(),
-                            max_bytes
-                        ),
-                    });
+                    return Err(invalid(format!(
+                        "string value of {} bytes exceeds max_length of {}",
+                        s.len(),
+                        max_bytes
+                    )));
                 }
-                Ok(WidgetParameterValue::String(s.clone()))
+                Ok(())
             }
             (WidgetParamType::Color, WidgetParameterValue::Color(c)) => {
                 for (channel, value) in [("r", c.r), ("g", c.g), ("b", c.b), ("a", c.a)] {
                     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                        return Err(ValidationError::WidgetParameterInvalidValue {
-                            widget: widget_name.to_string(),
-                            param: param_name.to_string(),
-                            reason: format!("color.{channel} must be finite in 0..1 inclusive"),
-                        });
+                        return Err(invalid(format!(
+                            "color.{channel} must be finite in 0..1 inclusive"
+                        )));
                     }
                 }
-                Ok(WidgetParameterValue::Color(*c))
+                Ok(())
             }
             (WidgetParamType::Enum, WidgetParameterValue::Enum(v)) => {
                 if !constraints.enum_allowed_values.is_empty()
                     && !constraints.enum_allowed_values.contains(v)
                 {
-                    return Err(ValidationError::WidgetParameterInvalidValue {
-                        widget: widget_name.to_string(),
-                        param: param_name.to_string(),
-                        reason: format!(
-                            "must be one of {}",
-                            constraints.enum_allowed_values.join("|")
-                        ),
-                    });
+                    return Err(invalid(format!(
+                        "must be one of {}",
+                        constraints.enum_allowed_values.join("|")
+                    )));
                 }
-                Ok(WidgetParameterValue::Enum(v.clone()))
+                Ok(())
             }
             _ => Err(ValidationError::WidgetParameterTypeMismatch {
                 widget: widget_name.to_string(),
@@ -452,23 +449,26 @@ impl SceneGraph {
         let waiting_before: Vec<_> = self
             .notification_waits
             .keys()
-            .filter_map(|id| {
+            .filter(|id| {
                 self.zone_registry
                     .active_for_zone(zone_name)
                     .iter()
-                    .any(|r| r.publication_id == *id)
-                    .then_some(*id)
+                    .any(|r| r.publication_id == **id)
             })
+            .copied()
             .collect();
+        let scheduled_key = (notification && !self.scheduled_publications.is_empty())
+            .then(|| merge_key.clone())
+            .flatten();
         let label = self.session_labels.get(publisher_namespace);
-        let record = ZonePublishRecord {
+        let mut record = ZonePublishRecord {
             publication_id,
             answer_window: false,
             zone_name: zone_name.to_string(),
             publisher_namespace: publisher_namespace.to_string(),
             content,
             published_at_wall_us: now_us,
-            merge_key: merge_key.clone(),
+            merge_key,
             expires_at_wall_us: effective_expires_at,
             content_classification,
             breakpoints,
@@ -479,11 +479,11 @@ impl SceneGraph {
             window_token: label.and_then(|label| label.window_token.clone()),
             display: None,
         };
-        let mut record = record;
 
         let publishes = self.zone_registry.active_for_zone(zone_name);
+        let has_merge_key = record.merge_key.is_some();
         let replacement = notification.then_some(()).and_then(|()| {
-            merge_key.as_ref().and_then(|key| {
+            record.merge_key.as_ref().and_then(|key| {
                 publishes.iter().position(|old| {
                     old.publisher_namespace == publisher_namespace
                         && matches!(&old.content, ZoneContent::Notification(_))
@@ -530,22 +530,22 @@ impl SceneGraph {
         record.answer_window = answer_window && record.expires_at_wall_us.is_some();
         let now_us = record.published_at_wall_us;
         let expires_at = record.expires_at_wall_us;
-        let mut new_records = Vec::new();
-        let mut slot = self
+        let (mut new_records, mut inserted_new) = (Vec::new(), false);
+        let publishes = self
             .zone_registry
             .active_publishes
-            .entry(zone_name.to_string());
-        let publishes = match &mut slot {
-            Entry::Occupied(entry) => entry.get_mut(),
-            Entry::Vacant(_) => &mut new_records,
-        };
+            .get_mut(zone_name)
+            .unwrap_or_else(|| {
+                inserted_new = true;
+                &mut new_records
+            });
         let mut trimmed = Vec::new();
         if let Some(index) = replacement {
             // Keep the visual slot, but never transfer the old activation or
             // chosen-feedback identity. This also works at publisher capacity.
             publishes[index] = record;
         } else if notification
-            && merge_key.is_some()
+            && has_merge_key
             && let ContentionPolicy::MergeByKey { max_keys } = contention_policy
         {
             // Generic MergeByKey matches raw keys (and also serves widgets).
@@ -570,35 +570,39 @@ impl SceneGraph {
             )?;
         }
 
-        if let Entry::Vacant(entry) = slot {
-            entry.insert(new_records);
+        if inserted_new {
+            self.zone_registry
+                .active_publishes
+                .insert(zone_name.to_string(), new_records);
         }
 
-        if let Some(wait) = self.notification_waits.get_mut(&publication_id) {
-            wait.materialized = true;
-        }
-        for id in waiting_before
-            .into_iter()
-            .chain(std::iter::once(publication_id))
-        {
-            if !self
-                .zone_registry
-                .active_for_zone(zone_name)
-                .iter()
-                .any(|r| r.publication_id == id)
+        if !self.notification_waits.is_empty() {
+            if let Some(wait) = self.notification_waits.get_mut(&publication_id) {
+                wait.materialized = true;
+            }
+            for id in waiting_before
+                .into_iter()
+                .chain(std::iter::once(publication_id))
             {
-                let reason = if replaced_id == Some(id) {
-                    super::NotificationGone::Replaced
-                } else {
-                    super::NotificationGone::Displaced
-                };
-                self.finish_notification_wait(id, super::NotificationOutcome::Gone(reason));
+                if !self
+                    .zone_registry
+                    .active_for_zone(zone_name)
+                    .iter()
+                    .any(|r| r.publication_id == id)
+                {
+                    let reason = if replaced_id == Some(id) {
+                        super::NotificationGone::Replaced
+                    } else {
+                        super::NotificationGone::Displaced
+                    };
+                    self.finish_notification_wait(id, super::NotificationOutcome::Gone(reason));
+                }
             }
         }
         for victim in trimmed {
             self.queue_displaced_receipt(victim, now_us);
         }
-        if notification && let Some(key) = merge_key.as_deref() {
+        if let Some(key) = scheduled_key.as_deref() {
             self.cancel_scheduled_notification_key(
                 zone_name,
                 publisher_namespace,
@@ -626,24 +630,21 @@ impl SceneGraph {
     /// This helper is the canonical source of namespace→lease-state resolution
     /// used by all lease-enforcing zone publish paths.
     fn resolve_lease_state_for_namespace(&self, publisher_namespace: &str) -> Option<LeaseState> {
-        let all_leases_for_ns: Vec<_> = self
-            .leases
-            .values()
-            .filter(|l| l.namespace == publisher_namespace)
-            .map(|l| l.state)
-            .collect();
-
-        if all_leases_for_ns.is_empty() {
-            None
-        } else {
-            // Prefer Active; fall back to the first non-terminal; otherwise use first terminal.
-            all_leases_for_ns
-                .iter()
-                .copied()
-                .find(|&s| s == LeaseState::Active)
-                .or_else(|| all_leases_for_ns.iter().copied().find(|s| !s.is_terminal()))
-                .or_else(|| all_leases_for_ns.first().copied())
+        let mut fallback: Option<LeaseState> = None;
+        for lease in self.leases.values() {
+            if lease.namespace != publisher_namespace {
+                continue;
+            }
+            if lease.state == LeaseState::Active {
+                return Some(LeaseState::Active);
+            }
+            if (!lease.state.is_terminal() && fallback.is_none_or(LeaseState::is_terminal))
+                || fallback.is_none()
+            {
+                fallback = Some(lease.state);
+            }
         }
+        fallback
     }
 
     /// Publish content to a zone under `lease_id`, enforcing its state.
@@ -893,7 +894,7 @@ impl SceneGraph {
     pub fn publish_to_widget_for_origin(
         &mut self,
         widget_name: &str,
-        params: std::collections::HashMap<String, crate::types::WidgetParameterValue>,
+        mut params: std::collections::HashMap<String, crate::types::WidgetParameterValue>,
         publisher_namespace: &str,
         merge_key: Option<String>,
         transition_ms: u32,
@@ -902,30 +903,37 @@ impl SceneGraph {
         publication_origin: Option<SceneId>,
     ) -> Result<bool, ValidationError> {
         self.check_widget_publish_safe_mode(publisher_namespace)?;
-        let instance = self.named_widget_instance(widget_name)?.clone();
-
-        let definition = self
-            .widget_registry
+        let not_found = || ValidationError::WidgetNotFound {
+            name: widget_name.to_string(),
+        };
+        if self.is_dock_widget(widget_name) {
+            return Err(not_found());
+        }
+        let now = self.clock.now_us();
+        let reg = &mut self.widget_registry;
+        let instance = reg.instances.get_mut(widget_name).ok_or_else(not_found)?;
+        let definition = reg
             .definitions
             .get(&instance.widget_type_name)
-            .ok_or_else(|| ValidationError::WidgetNotFound {
-                name: widget_name.to_string(),
-            })?
-            .clone();
-
+            .ok_or_else(not_found)?;
+        Self::validate_widget_params_in_place(widget_name, definition, &mut params)?;
         let record = WidgetPublishRecord {
             ttl_paused_us: 0,
             widget_name: widget_name.to_string(),
             publisher_namespace: publisher_namespace.to_string(),
-            params: Self::validate_widget_params_for_definition(widget_name, &definition, &params)?,
-            published_at_wall_us: self.now_wall_us(),
+            params,
+            published_at_wall_us: now,
             merge_key,
             expires_at_wall_us,
             transition_ms,
             lease_id,
             publication_origin: publication_origin.filter(|_| lease_id.is_none()),
         };
-        self.commit_widget_publication(instance, &definition, record)
+        let pubs = &mut reg.active_publishes;
+        let durable = Self::commit_widget_record(instance, definition, pubs, record)?;
+        self.prune_origin_orphans();
+        self.version += 1;
+        Ok(durable)
     }
 
     pub(crate) fn check_widget_publish_safe_mode(
@@ -944,10 +952,10 @@ impl SceneGraph {
         Ok(())
     }
 
-    pub(crate) fn commit_widget_publication(
-        &mut self,
-        mut instance: WidgetInstance,
+    pub(crate) fn commit_widget_record(
+        instance: &mut WidgetInstance,
         definition: &WidgetDefinition,
+        active_publishes: &mut HashMap<String, Vec<WidgetPublishRecord>>,
         mut record: WidgetPublishRecord,
     ) -> Result<bool, ValidationError> {
         let widget_name = &instance.instance_name;
@@ -955,76 +963,77 @@ impl SceneGraph {
             .contention_override
             .unwrap_or(definition.default_contention_policy);
         let max_publishers = definition.max_publishers;
+        let (mut new_records, mut inserted_new) = (Vec::new(), false);
+        let publishes = active_publishes
+            .get_mut(widget_name.as_str())
+            .unwrap_or_else(|| {
+                inserted_new = true;
+                &mut new_records
+            });
 
         // Preserve an omitted deadline only within this publication's owner/key.
         // Store it in the record too, so later expiry/clear recomputation cannot
         // replace a running deadline with the relative schema default.
-        let previous = self
-            .widget_registry
-            .active_publishes
-            .get(widget_name)
-            .and_then(|records| {
-                records.iter().rev().find(|r| {
-                    r.publisher_namespace == record.publisher_namespace
-                        && r.merge_key == record.merge_key
-                        && r.lease_id == record.lease_id
-                        && r.publication_origin == record.publication_origin
-                })
-            });
+        let previous = publishes.iter().rev().find(|r| {
+            r.publisher_namespace == record.publisher_namespace
+                && r.merge_key == record.merge_key
+                && r.lease_id == record.lease_id
+                && r.publication_origin == record.publication_origin
+        });
         // Partial updates belong to this publication, not the shared instance.
-        // Keep ordinary model fields in the record so occupancy and cleanup can
-        // restore them. Deadlines retain their separate snapshot rules below.
-        if contention_policy != ContentionPolicy::Replace
-            && let Some(previous) = previous
-        {
-            for decl in &definition.parameter_schema {
-                if decl.audience != crate::WidgetParamAudience::Model
-                    || decl.param_type == WidgetParamType::Deadline
-                {
-                    continue;
-                }
-                if let Some(value) = previous.params.get(&decl.name) {
-                    record
-                        .params
-                        .entry(decl.name.clone())
-                        .or_insert_with(|| value.clone());
-                }
-            }
-        }
+        // Deadlines snapshot against publish time and inherit running values.
         for decl in &definition.parameter_schema {
-            if decl.param_type != WidgetParamType::Deadline
-                || decl.audience != crate::WidgetParamAudience::Model
-            {
+            if decl.audience != crate::WidgetParamAudience::Model {
                 continue;
             }
-            if let Some(WidgetParameterValue::Deadline(d)) = record.params.get_mut(&decl.name) {
-                d.snapshot(record.published_at_wall_us);
-            } else if let Some(WidgetParameterValue::Deadline(d)) =
-                previous.and_then(|r| r.params.get(&decl.name))
+            if decl.param_type == WidgetParamType::Deadline {
+                if let Some(WidgetParameterValue::Deadline(d)) = record.params.get_mut(&decl.name) {
+                    d.snapshot(record.published_at_wall_us);
+                } else if let Some(WidgetParameterValue::Deadline(d)) =
+                    previous.and_then(|r| r.params.get(&decl.name))
+                {
+                    record
+                        .params
+                        .insert(decl.name.clone(), WidgetParameterValue::Deadline(d.clone()));
+                } else if let WidgetParameterValue::Deadline(mut d) = decl.default_value.clone() {
+                    d.counts_up = decl.deadline_counts_up();
+                    d.snapshot(record.published_at_wall_us);
+                    record
+                        .params
+                        .insert(decl.name.clone(), WidgetParameterValue::Deadline(d));
+                }
+            } else if contention_policy != ContentionPolicy::Replace
+                && !record.params.contains_key(&decl.name)
+                && let Some(value) = previous.and_then(|p| p.params.get(&decl.name))
             {
-                record
-                    .params
-                    .insert(decl.name.clone(), WidgetParameterValue::Deadline(d.clone()));
-            } else if let WidgetParameterValue::Deadline(mut d) = decl.default_value.clone() {
-                d.counts_up = decl.deadline_counts_up();
-                d.snapshot(record.published_at_wall_us);
-                record
-                    .params
-                    .insert(decl.name.clone(), WidgetParameterValue::Deadline(d));
+                record.params.insert(decl.name.clone(), value.clone());
             }
         }
 
-        let mut new_records = Vec::new();
-        let mut slot = self
-            .widget_registry
-            .active_publishes
-            .entry(widget_name.clone());
-        let publishes = match &mut slot {
-            Entry::Occupied(entry) => entry.get_mut(),
-            Entry::Vacant(_) => &mut new_records,
-        };
-
-        let validated_params = record.params.clone();
+        if matches!(contention_policy, ContentionPolicy::Stack { .. })
+            && super::contention::stack_limit_hit(
+                publishes,
+                &record.publisher_namespace,
+                max_publishers,
+            )
+        {
+            return Err(ValidationError::WidgetMaxPublishersReached {
+                widget: widget_name.clone(),
+                max: max_publishers,
+            });
+        }
+        for (k, v) in &record.params {
+            match (instance.current_params.get_mut(k), v) {
+                (Some(WidgetParameterValue::String(dst)), WidgetParameterValue::String(src)) => {
+                    dst.clear();
+                    dst.push_str(src);
+                }
+                (Some(slot), _) => *slot = v.clone(),
+                (None, _) => {
+                    instance.current_params.insert(k.clone(), v.clone());
+                }
+            }
+        }
         apply_contention(
             publishes,
             record,
@@ -1036,20 +1045,9 @@ impl SceneGraph {
             },
             |_| false,
         )?;
-
-        if let Entry::Vacant(entry) = slot {
-            entry.insert(new_records);
+        if inserted_new {
+            active_publishes.insert(widget_name.clone(), new_records);
         }
-
-        instance.current_params.extend(validated_params);
-        if let Some(current) = self.widget_registry.instances.get_mut(widget_name) {
-            *current = instance;
-        } else {
-            self.widget_registry.register_instance(instance);
-        }
-        self.prune_publication_orphans();
-        self.version += 1;
-        // Return true for durable, false for ephemeral (caller decides whether to send ack)
         Ok(!definition.ephemeral)
     }
 
@@ -1062,26 +1060,20 @@ impl SceneGraph {
         &mut self,
         widget_name: &str,
         param_name: &str,
-        value: crate::types::WidgetParameterValue,
+        mut value: crate::types::WidgetParameterValue,
     ) -> Result<(), ValidationError> {
-        let instance = self
+        let not_found = || ValidationError::WidgetNotFound {
+            name: widget_name.to_string(),
+        };
+        let definitions = &self.widget_registry.definitions;
+        let inst = self
             .widget_registry
             .instances
-            .get(widget_name)
-            .ok_or_else(|| ValidationError::WidgetNotFound {
-                name: widget_name.to_string(),
-            })?
-            .clone();
-
-        let definition = self
-            .widget_registry
-            .definitions
-            .get(&instance.widget_type_name)
-            .ok_or_else(|| ValidationError::WidgetNotFound {
-                name: widget_name.to_string(),
-            })?
-            .clone();
-
+            .get_mut(widget_name)
+            .ok_or_else(not_found)?;
+        let definition = definitions
+            .get(&inst.widget_type_name)
+            .ok_or_else(not_found)?;
         let decl = definition
             .parameter_schema
             .iter()
@@ -1090,24 +1082,17 @@ impl SceneGraph {
                 widget: widget_name.to_string(),
                 param: param_name.to_string(),
             })?;
-
-        let mut validated =
-            Self::validate_widget_param_value(widget_name, param_name, decl, &value)?;
-        if let WidgetParameterValue::Deadline(d) = &mut validated {
-            d.snapshot(self.now_wall_us());
+        Self::validate_widget_param_value(widget_name, param_name, decl, &mut value)?;
+        if let WidgetParameterValue::Deadline(d) = &mut value {
+            d.snapshot(self.clock.now_us());
         }
-
-        if let Some(inst) = self.widget_registry.instances.get_mut(widget_name) {
-            inst.current_params
-                .insert(param_name.to_string(), validated);
-            self.prune_publication_orphans();
-            self.version += 1;
-            return Ok(());
+        if let Some(slot) = inst.current_params.get_mut(param_name) {
+            *slot = value;
+        } else {
+            inst.current_params.insert(param_name.to_string(), value);
         }
-
-        Err(ValidationError::WidgetNotFound {
-            name: widget_name.to_string(),
-        })
+        self.version += 1;
+        Ok(())
     }
 
     /// Validate without effects, so transports can reject before renewing a lease.
@@ -1135,28 +1120,34 @@ impl SceneGraph {
             .ok_or_else(|| ValidationError::WidgetNotFound { name: name.into() })
     }
 
+    pub(crate) fn validate_widget_params_in_place(
+        widget_name: &str,
+        definition: &WidgetDefinition,
+        params: &mut HashMap<String, WidgetParameterValue>,
+    ) -> Result<(), ValidationError> {
+        for (name, value) in params.iter_mut() {
+            let decl = definition
+                .parameter_schema
+                .iter()
+                .find(|d| d.name == *name)
+                .ok_or_else(|| ValidationError::WidgetUnknownParameter {
+                    widget: widget_name.to_string(),
+                    param: name.clone(),
+                })?;
+            Self::validate_widget_param_audience(widget_name, decl)?;
+            Self::validate_widget_param_value(widget_name, name, decl, value)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_widget_params_for_definition(
         widget_name: &str,
         definition: &WidgetDefinition,
         params: &HashMap<String, WidgetParameterValue>,
     ) -> Result<HashMap<String, WidgetParameterValue>, ValidationError> {
-        params
-            .iter()
-            .map(|(name, value)| {
-                let decl = definition
-                    .parameter_schema
-                    .iter()
-                    .find(|d| d.name == *name)
-                    .ok_or_else(|| ValidationError::WidgetUnknownParameter {
-                        widget: widget_name.to_string(),
-                        param: name.clone(),
-                    })?;
-                Ok((name.clone(), {
-                    Self::validate_widget_param_audience(widget_name, decl)?;
-                    Self::validate_widget_param_value(widget_name, name, decl, value)?
-                }))
-            })
-            .collect()
+        let mut validated = params.clone();
+        Self::validate_widget_params_in_place(widget_name, definition, &mut validated)?;
+        Ok(validated)
     }
 
     /// Clear all active publishes for a zone (regardless of publisher).
@@ -1204,7 +1195,6 @@ impl SceneGraph {
             held = true;
         }
         if held {
-            self.prune_publication_orphans();
             self.version += 1;
         }
         held
@@ -1243,7 +1233,6 @@ impl SceneGraph {
             held = true;
         }
         if held {
-            self.prune_publication_orphans();
             self.version += 1;
         }
         held
@@ -1740,8 +1729,21 @@ impl SceneGraph {
     /// Drop ephemeral feedback whenever its exact publication is gone, hidden or
     /// expired. Called by lifetime mutation owners and before input geometry.
     pub fn prune_notification_feedback(&mut self) {
-        let now = self.now_wall_us();
-        let hidden = self.owner_hidden().zones;
+        let ov = &self.overlay;
+        if ov.notification_reply.is_none()
+            && ov.notification_link_attempts.is_empty()
+            && ov.notification_go_to.is_empty()
+            && ov.notification_choices.is_empty()
+            && ov.zone_hit_regions.is_empty()
+            && ov.notification_reveal_regions.is_empty()
+            && ov.notification_reveal.is_none()
+            && ov.chrome_states.is_empty()
+            && ov.notification_focus.is_none()
+            && ov.notification_hold.is_none()
+        {
+            return;
+        }
+        let (now, hidden) = (self.clock.now_us(), self.owner_hidden().zones);
         if self
             .overlay
             .notification_reply
@@ -1753,119 +1755,94 @@ impl SceneGraph {
                         .active_publishes
                         .values()
                         .flatten()
-                        .any(|record| {
-                            record.publication_id == reply.publication_id
-                                && self
-                                    .zone_publication_expiry(record)
-                                    .is_none_or(|expiry| expiry > now)
+                        .any(|r| {
+                            r.publication_id == reply.publication_id
+                                && self.zone_publication_expiry(r).is_none_or(|e| e > now)
                         })
             })
         {
             self.overlay.clear_notification_reply();
             self.version += 1;
         }
-        // Showing publications, including one a reply field or a press holds
-        // past its deadline.
-        let live_ids: std::collections::HashSet<SceneId> = self
-            .zone_registry
-            .active_publishes
-            .values()
-            .flatten()
-            .filter(|r| self.publication_live(r, now))
-            .map(|r| r.publication_id)
-            .collect();
-        let live = |zone: &str, id: SceneId, publisher: &str| {
-            self.zone_registry.active_for_zone(zone).iter().any(|r| {
-                r.publication_id == id
-                    && r.publisher_namespace == publisher
-                    && self.publication_live(r, now)
-            })
+        let zone_publishes = &self.zone_registry.active_publishes;
+        let ov = &mut self.overlay;
+        let (reply_holding, owner_away) = (
+            ov.notification_reply_holding_expiry(),
+            ov.owner_away_at_wall_us.is_some(),
+        );
+        let (press, choices) = (ov.notification_press.as_ref(), &ov.notification_choices);
+        let is_live = |r: &ZonePublishRecord| {
+            zone_publication_expiry(r, reply_holding, choices, owner_away).is_none_or(|e| e > now)
+                || super::press_hold::press_holds_record(press, choices, hidden, now, r)
         };
-        let keys: std::collections::HashSet<_> = self
-            .overlay
-            .notification_choices
-            .keys()
-            .filter(|id| {
-                self.zone_registry
-                    .active_publishes
+        let choice_live = |id: &SceneId| {
+            zone_publishes
+                .values()
+                .flatten()
+                .any(|r| r.publication_id == *id && r.expires_at_wall_us.is_none_or(|e| e > now))
+        };
+        let actionable = |id: &SceneId| {
+            !(choices.contains_key(id) && choice_live(id))
+                && zone_publishes
                     .values()
                     .flatten()
-                    .any(|r| {
-                        r.publication_id == **id
-                            && r.expires_at_wall_us.is_none_or(|expiry| expiry > now)
-                    })
-            })
-            .cloned()
-            .collect();
-        let valid: std::collections::HashSet<_> = self
-            .overlay
-            .zone_hit_regions
-            .iter()
-            .filter(|r| {
-                // Native chrome shares this list but has no notification publication.
-                !matches!(
-                    r.kind,
-                    ZoneInteractionKind::Dismiss
-                        | ZoneInteractionKind::GoTo
-                        | ZoneInteractionKind::ReplyField
-                        | ZoneInteractionKind::Action { .. }
-                ) || (!hidden && live(&r.zone_name, r.publication_id, &r.publisher_namespace))
-            })
-            .map(|r| r.interaction_id.clone())
-            .collect();
-        let actionable = |id: &SceneId| live_ids.contains(id) && !keys.contains(id);
-        self.overlay
-            .notification_link_attempts
+                    .any(|r| r.publication_id == *id && is_live(r))
+        };
+        ov.notification_link_attempts
             .retain(|(id, _), _| actionable(id));
-        self.overlay
-            .notification_go_to
-            .retain(|id, _| actionable(id));
-        self.overlay
-            .notification_choices
-            .retain(|key, _| keys.contains(key));
-        self.overlay
-            .zone_hit_regions
-            .retain(|r| valid.contains(&r.interaction_id));
-        self.overlay
-            .notification_reveal_regions
+        ov.notification_go_to.retain(|id, _| actionable(id));
+        ov.notification_reveal_regions
             .retain(|region| !hidden && actionable(&region.target.publication_id));
-        if self.overlay.notification_reveal.is_some_and(|request| {
-            !self
-                .overlay
-                .notification_reveal_regions
+        ov.zone_hit_regions.retain(|r| {
+            !matches!(
+                r.kind,
+                ZoneInteractionKind::Dismiss
+                    | ZoneInteractionKind::GoTo
+                    | ZoneInteractionKind::ReplyField
+                    | ZoneInteractionKind::Action { .. }
+            ) || (!hidden
+                && zone_publishes.get(&r.zone_name).is_some_and(|list| {
+                    list.iter().any(|rec| {
+                        rec.publication_id == r.publication_id
+                            && rec.publisher_namespace == r.publisher_namespace
+                            && is_live(rec)
+                    })
+                }))
+        });
+        ov.notification_choices.retain(|id, _| choice_live(id));
+        if ov.notification_reveal.is_some_and(|req| {
+            !ov.notification_reveal_regions
                 .iter()
-                .any(|region| region.target == request.target)
+                .any(|r| r.target == req.target)
         }) {
-            self.overlay.notification_reveal = None;
-            self.overlay.notification_reveal_panel = None;
+            ov.notification_reveal = None;
+            ov.notification_reveal_panel = None;
             self.bump_geometry_epoch();
         }
-        self.overlay.chrome_states.retain(|id, _| {
+        let ov = &mut self.overlay;
+        let has_region = |rs: &[ZoneHitRegion], id: &str| rs.iter().any(|r| r.interaction_id == id);
+        let (hit_regions, choices) = (&ov.zone_hit_regions, &ov.notification_choices);
+        ov.chrome_states.retain(|id, _| {
             !id.starts_with("zone:")
-                || valid.contains(id)
-                || self
-                    .overlay
-                    .notification_choices
-                    .values()
-                    .any(|chosen| chosen == id)
+                || has_region(hit_regions, id)
+                || choices.values().any(|chosen| chosen == id)
         });
-        if self.overlay.notification_focus.as_ref().is_some_and(|id| {
-            !valid.contains(id)
-                && !self
-                    .overlay
+        let ov = &self.overlay;
+        let drop_focus = ov.notification_focus.as_ref().is_some_and(|id| {
+            !has_region(&ov.zone_hit_regions, id)
+                && !ov
                     .notification_reveal_regions
                     .iter()
-                    .any(|region| &region.focus_id == id)
-        }) {
+                    .any(|r| &r.focus_id == id)
+        });
+        if drop_focus {
             self.focus_notification(None);
         }
-        // A held control that was replaced, cleared, expired or hidden ends
-        // its hold with no callback.
-        if self
-            .overlay
+        let ov = &self.overlay;
+        if ov
             .notification_hold
             .as_ref()
-            .is_some_and(|hold| !valid.contains(&hold.region.interaction_id))
+            .is_some_and(|h| !has_region(&ov.zone_hit_regions, &h.region.interaction_id))
         {
             self.overlay.notification_hold = None;
             self.bump_geometry_epoch();
@@ -1891,13 +1868,7 @@ impl SceneGraph {
                 .any(|s| s.has_origin(origin))
     }
 
-    /// Keep orphan state bounded by the current publications, never request history.
-    pub(crate) fn prune_publication_orphans(&mut self) {
-        self.prune_notification_waits();
-        self.overlay
-            .zone_placements
-            .retain(|id, _| self.zone_registry.zones.values().any(|z| z.id == *id));
-        self.prune_notification_feedback();
+    pub(crate) fn prune_origin_orphans(&mut self) {
         if self.publication_orphans.is_empty() {
             return;
         }
@@ -1910,6 +1881,18 @@ impl SceneGraph {
         for origin in empty {
             self.publication_orphans.remove(&origin);
         }
+    }
+
+    /// Keep orphan state bounded by the current publications, never request history.
+    pub(crate) fn prune_publication_orphans(&mut self) {
+        if !self.notification_waits.is_empty() {
+            self.prune_notification_waits();
+        }
+        self.overlay
+            .zone_placements
+            .retain(|id, _| self.zone_registry.zones.values().any(|z| z.id == *id));
+        self.prune_notification_feedback();
+        self.prune_origin_orphans();
     }
 
     /// Clear only this resident origin's unleased active and scheduled content.
@@ -2015,7 +1998,7 @@ impl SceneGraph {
                     self.widget_registry.active_publishes.remove(widget_name);
                 }
                 self.refresh_widget_current_params(widget_name);
-                self.prune_publication_orphans();
+                self.prune_origin_orphans();
                 self.version += 1;
             }
         }
@@ -2070,30 +2053,41 @@ impl SceneGraph {
     ///
     /// Call this once per frame before rendering (Stage 4: Scene Commit).
     pub fn drain_expired_zone_publications(&mut self) -> usize {
-        let now_us = self.clock.now_us();
-        let mut total_removed = 0usize;
+        if self.zone_registry.active_publishes.is_empty() {
+            return 0;
+        }
+        let (now_us, reply_hold, away) = (
+            self.clock.now_us(),
+            self.overlay.notification_reply_holding_expiry(),
+            self.owner_away(),
+        );
+        let choices = &self.overlay.notification_choices;
         let expired: Vec<_> = self
             .zone_registry
             .active_publishes
             .values()
             .flatten()
-            .filter(|r| !self.publication_live(r, now_us))
+            .filter(|r| {
+                zone_publication_expiry(r, reply_hold, choices, away).is_some_and(|e| e <= now_us)
+                    && !self.notification_press_holds(r)
+            })
             .map(|r| r.publication_id)
             .collect();
+        if expired.is_empty() {
+            return 0;
+        }
         for &id in &expired {
             self.finish_notification_wait(
                 id,
                 super::NotificationOutcome::Gone(super::NotificationGone::Expired),
             );
         }
-
+        let mut total_removed = 0usize;
         for publishes in self.zone_registry.active_publishes.values_mut() {
             let before = publishes.len();
             publishes.retain(|r| !expired.contains(&r.publication_id));
             total_removed += before - publishes.len();
         }
-
-        // Clean up empty entries and bump version if anything changed.
         if total_removed > 0 {
             self.zone_registry
                 .active_publishes
@@ -2101,7 +2095,6 @@ impl SceneGraph {
             self.prune_publication_orphans();
             self.version += 1;
         }
-
         total_removed
     }
 
@@ -2220,7 +2213,7 @@ impl SceneGraph {
             for widget_name in touched_widgets {
                 self.refresh_widget_current_params(&widget_name);
             }
-            self.prune_publication_orphans();
+            self.prune_origin_orphans();
             self.version += 1;
         }
 
