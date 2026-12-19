@@ -524,43 +524,73 @@ mod tests {
             resolve_tokens(&DesignTokenMap::new(), &DesignTokenMap::new()),
             canonical
         );
+    }
 
-        // The intended Blueprint card is opaque highest, then ONE on_surface
-        // hover layer, then opaque variant text. Check the actual selected
-        // values in both blend spaces; no whole-surface opacity or pressed tint.
-        let blueprint = builtin_theme("blueprint").unwrap();
-        let selected = resolve_config_tokens(&tokens(&[(THEME_KEY, "blueprint")]));
-        for key in [
-            "color.surface.container.highest",
+    /// One `state.hover.opacity` layer of `color.on_surface`
+    /// keeps every text role >= 4.5:1, in linear light (the renderer's blend
+    /// space), on every opaque surface it hovers: the intended highest card
+    /// and the control panel (section cards, the panel behind its chips, and
+    /// caution tiles). The panel draws exactly one hover layer per pixel.
+    #[test]
+    fn hover_keeps_text_contrast_on_every_opaque_hovered_surface() {
+        const CARD: [&str; 6] = [
             "color.on_surface",
             "color.on_surface.variant",
-            "state.hover.opacity",
-        ] {
-            assert_eq!(selected[key], blueprint[key], "Blueprint must supply {key}");
+            "color.primary",
+            "color.error",
+            "color.success",
+            "color.caution",
+        ];
+        let surfaces: [(&str, &[&str]); 4] = [
+            (
+                "color.surface.container.highest",
+                &["color.on_surface", "color.on_surface.variant"],
+            ),
+            ("color.surface.container", &CARD),
+            (
+                "color.surface.container.high",
+                &["color.on_surface", "color.on_surface.variant"],
+            ),
+            ("color.caution.container", &["color.on_caution.container"]),
+        ];
+        // The one known palette gap, owner item nyotu13-blueprint-primary:
+        // Blueprint primary is 4.51:1 on its card unhovered, so any hover
+        // drops it below 4.5:1. Only an owner colour change can fix it.
+        const OWNER_PALETTE: &[(&str, &str, &str)] =
+            &[("blueprint", "color.surface.container", "color.primary")];
+        let mut failures = Vec::new();
+        for name in ["classic", "tonal-glass", "blueprint"] {
+            let t = resolve_config_tokens(&tokens(&[(THEME_KEY, name)]));
+            let rgb = |key: &str| opaque_rgb(&t[key]).map(linearize);
+            let hover = t["state.hover.opacity"].parse::<f64>().unwrap();
+            assert!((0.0..=0.3).contains(&hover), "{name} hover {hover}");
+            let layer = rgb("color.on_surface");
+            for (surface, texts) in surfaces {
+                let base = rgb(surface);
+                let bg: [f64; 3] =
+                    std::array::from_fn(|i| base[i] * (1.0 - hover) + layer[i] * hover);
+                for text in texts {
+                    let cr = contrast(rgb(text), bg);
+                    if OWNER_PALETTE.contains(&(name, surface, text)) {
+                        // Expires loudly: once the owner palette fix lands,
+                        // drop the exception.
+                        if cr >= 4.5 {
+                            failures.push(format!(
+                                "{name}: {text} on hovered {surface} now passes ({cr:.2}); \
+                                 remove its OWNER_PALETTE exception"
+                            ));
+                        }
+                        continue;
+                    }
+                    if cr < 4.5 {
+                        failures.push(format!(
+                            "{name}: {text} on hovered {surface} at {hover}: {cr:.2}"
+                        ));
+                    }
+                }
+            }
         }
-        let (highest, layer) = (
-            opaque_rgb(&selected["color.surface.container.highest"]),
-            opaque_rgb(&selected["color.on_surface"]),
-        );
-        let text = opaque_rgb(&selected["color.on_surface.variant"]).map(linearize);
-        let hover = selected["state.hover.opacity"].parse::<f64>().unwrap();
-        assert!((0.0..=1.0).contains(&hover));
-        for (space, hi, lay) in [
-            ("sRGB", highest, layer),
-            ("linear-light", highest.map(linearize), layer.map(linearize)),
-        ] {
-            let hovered: [f64; 3] = std::array::from_fn(|i| hi[i] * (1.0 - hover) + lay[i] * hover);
-            let bg = if space == "sRGB" {
-                hovered.map(linearize)
-            } else {
-                hovered
-            };
-            let cr = contrast(text, bg);
-            assert!(
-                cr >= 4.5,
-                "Blueprint opaque hovered highest/variant contrast in {space}: {cr}"
-            );
-        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Every built-in theme declares a complete semantic palette. Shared

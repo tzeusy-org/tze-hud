@@ -43,6 +43,9 @@ pub(crate) struct Row {
     pub previews: bool,
     /// Sub-row under an expanded disclosure, visually indented.
     pub indent: bool,
+    /// Under a closed disclosure: left out of the section card but still
+    /// found by search.
+    pub collapsed: bool,
     /// The row already shows its own waiting detail while an async edit runs.
     pub waiting: bool,
     /// Placeholder drawn inside an empty unfocused field (e.g. "Unbound").
@@ -64,6 +67,7 @@ impl Row {
             reset: false,
             previews: false,
             indent: false,
+            collapsed: false,
             waiting: false,
             placeholder: None,
         }
@@ -81,6 +85,13 @@ impl Row {
 
     pub(crate) fn indented(mut self) -> Self {
         self.indent = true;
+        self
+    }
+
+    /// Hide the row from its section card while `collapsed`; search still
+    /// finds it.
+    pub(crate) fn collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
         self
     }
 

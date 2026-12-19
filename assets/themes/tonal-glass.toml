@@ -37,7 +37,9 @@
 "color.on_error.container"        = "#FFDAD6"
 
 # ── State layers ────────────────────────────────────────────────────────────
-"state.hover.opacity"             = "0.08"
+# Highest hover that keeps every text role >= 4.5:1 in linear light on every
+# opaque hovered surface (limit: variant text on container.highest, 0.034).
+"state.hover.opacity"             = "0.034"
 "state.pressed.opacity"           = "0.12"
 "focus.ring.width"                = "2"
 "focus.ring.offset"               = "2"

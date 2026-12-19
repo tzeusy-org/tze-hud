@@ -953,7 +953,9 @@ height_pct = 1
         )
         .unwrap();
 
-        let tokens = default_tokens();
+        // The resolved table an empty `[design_tokens]` selects (the default
+        // theme), as startup and the live restyle below both use it.
+        let tokens = tze_hud_config::themes::resolve_config_tokens(&DesignTokenMap::new());
         let catalog = scan_all_bundles(std::slice::from_ref(&root), &tokens);
         let selected = catalog
             .iter()
@@ -983,8 +985,7 @@ height_pct = 1
             assets,
             warnings,
             dock,
-        } = init_widget_registry(&mut scene, &raw, None, &HashMap::new(), &default_tokens())
-            .unwrap();
+        } = init_widget_registry(&mut scene, &raw, None, &HashMap::new(), &tokens).unwrap();
         assert_eq!(warnings.items().len(), 1);
         assert_eq!(warnings.items()[0].code, "WIDGET_BUNDLE_NO_MANIFEST");
         assert!(

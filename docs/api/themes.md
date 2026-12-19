@@ -144,16 +144,21 @@ restart (or live from the control panel). Keep config
 overrides for values specific to one deployment. The visual design
 belongs in a theme.
 
-Blueprint uses a `0.01` hover opacity for its intended opaque highest card:
-`color.surface.container.highest` at alpha 1, then one `color.on_surface`
-hover layer, then opaque `color.on_surface.variant` text. The selected values
-meet unrounded 4.5:1 contrast in both sRGB and linear-light source-over models.
-This is a config-level composition contract, not evidence of a current hover
-consumer or a rendered screenshot. It does not certify a whole surface at
-`opacity.surface = 0.96` over white, primary-colored text, pressed or stacked
-layers, fades, or explicit config overrides. Surface opacity, pressed opacity
-and the other palette values remain unchanged; consumers must validate their
-actual composition.
+Each built-in theme's `state.hover.opacity` is the highest value at which one
+`color.on_surface` hover layer keeps every text role at 4.5:1 or more, in
+linear light (the renderer's blend space), on every opaque surface it hovers:
+the intended highest card and the control panel's cards, panel and caution
+tiles. Tonal Glass uses `0.034` (limit: `color.on_surface.variant` on
+`color.surface.container.highest`), Classic `0.025` (limit: `color.primary` on
+`color.surface.container`) and Blueprint `0.01`. The control panel draws the
+token as is, with no floor or boost, and exactly one hover layer under any
+pixel: a hovered part (Reset, a Choice arrow, a stepper button) tints itself
+and its row keeps only its focus ring. Blueprint's `color.primary` is 4.51:1
+on its card unhovered, so hovered primary text there falls just short; that
+is an owner palette item. This does not certify translucent surfaces
+(notification, alert and system cards over a light desktop), pressed layers,
+fades or explicit config overrides; consumers must validate their actual
+composition.
 
 Theme files accept canonical keys and the 42 existing portal color keys
 documented in `crates/tze_hud_config/src/portal_tokens.rs`, including

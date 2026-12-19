@@ -547,6 +547,19 @@ fn search_results<'a>(query: &str, sections: &'a [SectionRows]) -> Vec<(&'a Row,
         .collect()
 }
 
+/// The closed disclosure row a collapsed row `id` sits under: the nearest
+/// disclosure above it in its section.
+fn collapsed_parent(sections: &[SectionRows], id: &str) -> Option<String> {
+    sections.iter().find_map(|s| {
+        let at = s.rows.iter().position(|r| r.id == id && r.collapsed)?;
+        s.rows[..at]
+            .iter()
+            .rev()
+            .find(|r| matches!(r.control, Control::Disclosure { .. }))
+            .map(|r| r.id.clone())
+    })
+}
+
 /// Build the model the compositor draws, and the focus order, from `open`
 /// and the sections' current rows. Repairs focus when its row went away.
 pub(crate) fn build(
@@ -634,23 +647,17 @@ pub(crate) fn build(
     let body = if query.is_empty() {
         let mut cards = Vec::new();
         for (i, section) in listed.iter().enumerate() {
+            // Rows under a closed disclosure stay out of the card (search still finds them).
+            let shown = || section.rows.iter().filter(|r| !r.collapsed);
             nav.sections.push(nav.rows.len());
             cards.push(PanelSection {
                 id: section.id.to_owned(),
                 title: section.title.to_owned(),
                 key: (i < 9).then(|| format!("Alt+{}", i + 1)),
-                items: section
-                    .rows
-                    .iter()
-                    .map(|r| item_for(r, open, None))
-                    .collect(),
+                items: shown().map(|r| item_for(r, open, None)).collect(),
             });
-            nav.rows.extend(
-                section
-                    .rows
-                    .iter()
-                    .map(|r| (r.id.clone(), r.control.clone())),
-            );
+            nav.rows
+                .extend(shown().map(|r| (r.id.clone(), r.control.clone())));
         }
         PanelBody::Sections(cards)
     } else {
@@ -690,7 +697,13 @@ pub(crate) fn build(
         };
     }
     match &open.focus {
-        PanelFocus::Row(id) if nav.row_index(id).is_none() => open.focus = PanelFocus::Search,
+        // A row that just collapsed (an override reset under a closed
+        // disclosure) hands focus to the disclosure it now sits under.
+        PanelFocus::Row(id) if nav.row_index(id).is_none() => {
+            open.focus = collapsed_parent(sections, id)
+                .filter(|parent| nav.row_index(parent).is_some())
+                .map_or(PanelFocus::Search, PanelFocus::Row);
+        }
         PanelFocus::Tile(i) if *i >= nav.tiles.len() => open.focus = PanelFocus::Search,
         _ => {}
     }
@@ -2291,6 +2304,144 @@ mod tests {
                 && press(&mut open, &nav, Find).is_empty()
                 && open.focus == PanelFocus::Search
         );
+    }
+
+    /// Rows under a closed disclosure stay out of the section
+    /// card and the focus order, yet search still finds them; Enter and
+    /// Space on the focused disclosure open it.
+    #[test]
+    fn collapsed_rows_hide_from_the_card_but_search_finds_them() {
+        use PanelKey::*;
+        let tokens = |open: bool| {
+            vec![sec(
+                "tokens",
+                "Advanced tokens",
+                vec![
+                    Row::new(
+                        "tokens.reset_all",
+                        "Reset all overrides",
+                        Control::action(None),
+                    ),
+                    Row::new(
+                        "tokens.color.primary",
+                        "color.primary",
+                        Control::field("#123", None),
+                    )
+                    .resettable(true),
+                    Row::new(
+                        "tokens.all",
+                        "Other tokens (1)",
+                        Control::Disclosure {
+                            open,
+                            text: "Show".into(),
+                        },
+                    ),
+                    Row::new("tokens.shape.s", "shape.s", Control::field("6", None))
+                        .indented()
+                        .collapsed(!open),
+                ],
+            )]
+        };
+        let ids = |model: &ControlPanelModel| match &model.body {
+            PanelBody::Sections(cards) => cards[0].items.iter().map(|i| i.id.clone()).collect(),
+            PanelBody::Results { items, .. } => items.iter().map(|i| i.id.clone()).collect(),
+            _ => Vec::<String>::new(),
+        };
+        let c = ctx(None);
+        let mut open = Open::new(PANEL);
+        let closed = tokens(false);
+        let (model, nav) = build(&mut open, &closed, &c);
+        assert_eq!(
+            ids(&model),
+            ["tokens.reset_all", "tokens.color.primary", "tokens.all"]
+        );
+        assert!(
+            nav.row_index("tokens.shape.s").is_none(),
+            "not in the focus order"
+        );
+
+        open.focus = PanelFocus::Row("tokens.all".into());
+        let (model, nav) = build(&mut open, &closed, &c);
+        assert_eq!(
+            model.focus,
+            PanelFocus::Row("tokens.all".into()),
+            "focus shows on it"
+        );
+        assert!(model.hints.contains(&"Enter expand".to_owned()));
+        assert_eq!(
+            press(&mut open, &nav, Enter),
+            apply("tokens.all", Edit::Set(true))
+        );
+        assert_eq!(
+            press(&mut open, &nav, Space),
+            apply("tokens.all", Edit::Set(true))
+        );
+
+        let opened = tokens(true);
+        let (model, nav) = build(&mut open, &opened, &c);
+        assert_eq!(
+            ids(&model).last().map(String::as_str),
+            Some("tokens.shape.s")
+        );
+        assert!(nav.row_index("tokens.shape.s").is_some());
+        assert_eq!(
+            press(&mut open, &nav, Enter),
+            apply("tokens.all", Edit::Set(false))
+        );
+
+        let mut open = Open::new(PANEL);
+        let (_, nav) = build(&mut open, &closed, &c);
+        on_text(&mut open, &nav, "shape");
+        let (model, nav) = build(&mut open, &closed, &c);
+        assert_eq!(
+            ids(&model),
+            ["tokens.shape.s"],
+            "search reaches a collapsed token"
+        );
+        assert!(nav.row_index("tokens.shape.s").is_some());
+    }
+
+    /// Resetting an override (Delete or its Reset
+    /// link) while "Other tokens" is closed collapses the row; focus moves to
+    /// that disclosure rather than back to the search field.
+    #[test]
+    fn a_row_that_collapses_hands_focus_to_its_disclosure() {
+        let tokens = |overridden: bool| {
+            let shape = Row::new("tokens.shape.s", "shape.s", Control::field("6", None));
+            let disclosure = Row::new(
+                "tokens.all",
+                "Other tokens (1)",
+                Control::Disclosure {
+                    open: false,
+                    text: "Show".into(),
+                },
+            );
+            let rows = if overridden {
+                vec![shape.resettable(true), disclosure]
+            } else {
+                vec![disclosure, shape.indented().collapsed(true)]
+            };
+            vec![sec("tokens", "Advanced tokens", rows)]
+        };
+        let c = ctx(None);
+        for by_click in [false, true] {
+            let mut open = Open::new(PANEL);
+            open.focus = PanelFocus::Row("tokens.shape.s".into());
+            let (_, nav) = build(&mut open, &tokens(true), &c);
+            let effects = if by_click {
+                let link = PanelHitTarget::Row("tokens.shape.s".into(), PanelPart::Reset);
+                on_click(&mut open, &nav, &link, None)
+            } else {
+                press(&mut open, &nav, PanelKey::Delete)
+            };
+            assert_eq!(effects, apply("tokens.shape.s", Edit::Reset));
+            let (model, _) = build(&mut open, &tokens(false), &c);
+            assert_eq!(
+                model.focus,
+                PanelFocus::Row("tokens.all".into()),
+                "click={by_click}"
+            );
+        }
     }
 
     /// Empty sections are not listed; chips and Alt keys follow the listed
