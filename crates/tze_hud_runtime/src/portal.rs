@@ -91,10 +91,12 @@ fn next_portal_z_order(scene: &SceneGraph, tab_id: SceneId) -> u32 {
 mod drawer;
 pub(crate) use drawer::DrawerAction;
 
-fn fresh_portal_bounds(scene: &SceneGraph) -> Rect {
+/// Centred default rect: [`DEFAULT_PORTAL_SIZE`] is logical dp, scaled by
+/// physical px per dp and clamped to the display work area.
+fn fresh_portal_bounds(scene: &SceneGraph, px_scale: f32) -> Rect {
     let area = scene.display_area;
-    let width = DEFAULT_PORTAL_SIZE.width.min(area.width);
-    let height = DEFAULT_PORTAL_SIZE.height.min(area.height);
+    let width = (DEFAULT_PORTAL_SIZE.width * px_scale).min(area.width);
+    let height = (DEFAULT_PORTAL_SIZE.height * px_scale).min(area.height);
     Rect::new(
         area.x + (area.width - width) / 2.,
         area.y + (area.height - height) / 2.,
@@ -316,6 +318,11 @@ impl PortalDriver {
             .iter()
             .find(|(_, entry)| entry.tile_scene_id == Some(tile_id))
             .map(|(key, _)| key.clone())
+    }
+
+    /// Physical px per logical dp for the portal's display.
+    fn px_scale(&self) -> f32 {
+        tze_hud_config::tokens::px_scale(&self.token_overrides)
     }
 
     fn update_binding_tokens(&mut self, overrides: DesignTokenMap) {
@@ -786,7 +793,7 @@ impl PortalDriver {
         let bounds = self
             .drawer
             .bounds(scene)
-            .unwrap_or_else(|| fresh_portal_bounds(scene));
+            .unwrap_or_else(|| fresh_portal_bounds(scene, self.px_scale()));
         let z_order = next_portal_z_order(scene, host_tab);
         let entry = self.entry(key);
         match scene.create_tile(host_tab, PORTAL_DRIVER_NAMESPACE, lease_id, bounds, z_order) {
@@ -1830,11 +1837,65 @@ pub(crate) mod tests {
             driver.drain_inner(&mut scene, &mut processor, None, 200 + FRAME_US);
             assert_eq!(scene.tile_count(), 1);
             assert_eq!(lease(&driver, "p"), original_lease);
-            assert_eq!(
-                scene.tiles[&tile(&driver, "p")].bounds,
+            // 1440x1080 dp at 2 px/dp clamps to the whole 1920x1080 work area.
+            let expected = if scale == "1" {
                 Rect::new(250.0, 20.0, 1440.0, 1080.0)
-            );
+            } else {
+                Rect::new(10.0, 20.0, 1920.0, 1080.0)
+            };
+            assert_eq!(scene.tiles[&tile(&driver, "p")].bounds, expected);
         }
+    }
+
+    /// The default portal size is logical dp: it scales with physical px per
+    /// dp and clamps to the work area; a saved drawer rect is kept as is.
+    #[test]
+    fn default_portal_rect_is_dp_scaled_and_clamped_to_work_area() {
+        for (scale, area, expected) in [
+            ("1", (3840.0, 2160.0), (1440.0, 1080.0)),
+            ("1.5", (3840.0, 2160.0), (2160.0, 1620.0)),
+            ("2", (3840.0, 2160.0), (2880.0, 2160.0)),
+            ("2", (5120.0, 2880.0), (2880.0, 2160.0)),
+            ("1.5", (1366.0, 728.0), (1366.0, 728.0)),
+            ("1", (1280.0, 720.0), (1280.0, 720.0)),
+        ] {
+            let mut driver = PortalDriver::new(PortalHandle::default());
+            driver.update_binding_tokens(DesignTokenMap::from([(
+                "runtime.px_scale".into(),
+                scale.into(),
+            )]));
+            let mut scene = SceneGraph::new(area.0, area.1);
+            let tab = scene.create_tab("Main", 0).unwrap();
+            let mut processor = InputProcessor::new();
+            publish(&mut driver, "p", "hello", 100);
+            driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
+            let bounds = scene.tiles[&tile(&driver, "p")].bounds;
+            assert_eq!((bounds.width, bounds.height), expected, "scale {scale}");
+            assert!(bounds.is_within(&scene.display_area));
+            assert_eq!(bounds.x, (area.0 - expected.0) / 2.0, "centred");
+        }
+        let mut driver = PortalDriver::new(PortalHandle::default());
+        driver.update_binding_tokens(DesignTokenMap::from([(
+            "runtime.px_scale".into(),
+            "2".into(),
+        )]));
+        let saved = Rect::new(40.0, 50.0, 700.0, 500.0);
+        driver.restore_drawer(DrawerPlacement {
+            selected: 0,
+            bounds: saved,
+            closed: false,
+            minimized: false,
+        });
+        let mut scene = SceneGraph::new(3840.0, 2160.0);
+        let tab = scene.create_tab("Main", 0).unwrap();
+        let mut processor = InputProcessor::new();
+        publish(&mut driver, "p", "hello", 100);
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), 200);
+        assert_eq!(
+            scene.tiles[&tile(&driver, "p")].bounds,
+            saved,
+            "saved size wins"
+        );
     }
 
     /// A measured range shrink clamps reading position even when the source

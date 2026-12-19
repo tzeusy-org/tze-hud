@@ -555,6 +555,7 @@ impl PortalDriver {
     }
 
     pub(super) fn sync_drawer(&mut self, scene: &mut SceneGraph, now: u64) {
+        let px_scale = self.px_scale();
         let d = &mut self.drawer;
         let n = d.tabs.len();
         d.tabs.retain(|t| {
@@ -598,7 +599,7 @@ impl PortalDriver {
         scene.bump_geometry_epoch();
         let mut rect = d
             .bounds(scene)
-            .unwrap_or_else(|| fresh_portal_bounds(scene));
+            .unwrap_or_else(|| fresh_portal_bounds(scene, px_scale));
         d.expanded = Some(rect);
         if let Ok(mut hub) = self.portals.hub.lock() {
             hub.drawer = self.entries[&key]

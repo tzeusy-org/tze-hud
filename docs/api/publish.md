@@ -354,11 +354,13 @@ with `gone:"cleared"`.
   runtime reclaims it; another session's publish is `NOT_ALLOWED` naming the
   owner's label, and attaching after a reclaim reports `reattached: false`
   (it is that session's first attachment). Fresh expanded portals
-  request 1440×1080 before fitting each dimension to the display, subject to
-  the existing scaled legibility minima. Fitting adds reading room at the same
-  base font; compact portals remain 420×96. Existing live geometry and saved
-  overrides retain their current ownership. This size change is separate from
-  the portal theme migration and later owner visual acceptance.
+  request 1440×1080 logical dp, scaled by the display's px per dp
+  (`runtime.px_scale`) before fitting each dimension to the work area, subject
+  to the existing scaled legibility minima. At scale 2 that is 2880×2160 px
+  before fitting. Fitting adds reading room at the same base font; compact
+  portals remain 420×96. Existing live geometry and saved overrides retain
+  their current ownership and are not rescaled. Owner visual acceptance of the
+  portal size is still pending, separate from the portal theme migration.
   The native unread badge counts newly appended output units until the viewer
   reaches the measured OUTPUT tail. Render batches, keyed replacements and
   viewer replies do not inflate it; backscroll without new output keeps it clear.

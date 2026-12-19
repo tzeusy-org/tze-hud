@@ -89,7 +89,7 @@ status entry, notification stream or portal.
   ongoing exchange is useful and its presentation is accepted. The current
   default portal is owner-rejected (2026-11-04): drag makes it transparent
   (`hud-1wizi`). The latest owner size direction (2026-11-06) is 2× the width
-  and 3× the height at the existing base font: 1440×1080 before display fitting.
+  and 3× the height at the existing base font: 1440×1080 dp, scaled by display scale, before work-area fitting.
   Keep ordinary exchanges in chat until those defects are resolved;
   use the portal only for an explicit validation step meanwhile. Do not mirror
   every chat message or open a portal for each subagent. The owner's normal
