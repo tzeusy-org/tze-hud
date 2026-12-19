@@ -2234,6 +2234,95 @@ class ReplyLatencyPollTests(unittest.TestCase):
         self.assertNotIn("reply-latency-poll", g.TIER_W_ONLY)
         self.assertNotIn("reply-latency-poll", g.OVERLAY_SCENARIOS)
 
+    def test_scenario_reply_latency_poll_uses_perf_counter_for_both_paths(self) -> None:
+        for zero_delta in (False, True):
+            with self.subTest(zero_delta=zero_delta), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                run = mock.MagicMock()
+                run.injector = "sendinput"
+                run.out = out
+                run.timeline = []
+                run.smoke.url = "http://127.0.0.1:1/mcp"
+                run.psk = "test-psk"
+
+                perf_now = 100.0
+                portal_idx = 0
+                card_idx = 0
+                acked: list[str] = []
+                pending_card = False
+
+                def advance(dt: float) -> None:
+                    nonlocal perf_now
+                    if not zero_delta:
+                        perf_now += dt
+
+                def key(name: str) -> None:
+                    self.assertEqual(name, "Return")
+                    advance(0.0025)
+
+                def click() -> None:
+                    nonlocal pending_card
+                    pending_card = True
+                    advance(0.004)
+
+                run.inj.key.side_effect = key
+                run.inj.click.side_effect = click
+
+                session = mock.MagicMock()
+
+                def session_ok(tool: str, args: dict, **_kwargs: object) -> dict:
+                    nonlocal portal_idx, card_idx, pending_card
+                    if tool == "hud_publish":
+                        if args.get("key") == "step":
+                            return {"ok": True, "pending_input": 1 if pending_card else 0}
+                        return {"ok": True}
+                    if tool == "hud_input":
+                        if "ack" in args:
+                            acked.extend(args["ack"])
+                            pending_card = False
+                            return {"ok": True}
+                        if "wait_ms" in args:
+                            idx = portal_idx
+                            portal_idx += 1
+                            return {"items": [{"id": f"p-{idx:02d}", "text": f"poll-reply-{idx:02d}"}]}
+                        idx = card_idx
+                        card_idx += 1
+                        return {
+                            "items": [{
+                                "id": f"c-{idx:02d}",
+                                "key": f"latency-card-{idx:02d}",
+                                "action": f"latency-pick-{idx:02d}",
+                            }]
+                        }
+                    raise AssertionError(f"unexpected tool call: {tool}")
+
+                session.ok.side_effect = session_ok
+
+                with (
+                    mock.patch.object(g, "SessionSmoke", return_value=session),
+                    mock.patch.object(g.time, "monotonic", return_value=100.0),
+                    mock.patch.object(g.time, "perf_counter", side_effect=lambda: perf_now),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    if zero_delta:
+                        with self.assertRaisesRegex(g.ScenarioFailed, "portal_poll sample 0 latency bounds"):
+                            g.scenario_reply_latency_poll(run)
+                    else:
+                        g.scenario_reply_latency_poll(run)
+                session.end.assert_called_once_with()
+                if not zero_delta:
+                    self.assertEqual(
+                        acked,
+                        [f"p-{i:02d}" for i in range(10)] + [f"c-{i:02d}" for i in range(5)],
+                    )
+                    artifact = json.loads((out / "reply-latency-poll.json").read_text(encoding="utf-8"))
+                    self.assertEqual(artifact["injector"], "sendinput")
+                    self.assertEqual(artifact["portal_poll"]["n"], 10)
+                    self.assertEqual(artifact["card_publish_poll"]["n"], 5)
+                    self.assertEqual(artifact["combined"]["n"], 15)
+                    self.assertTrue(all(ms == 2.5 for ms in artifact["portal_poll"]["samples_ms"]))
+                    self.assertTrue(all(ms == 4.0 for ms in artifact["card_publish_poll"]["samples_ms"]))
+
 
 class CardReplyScenarioTests(unittest.TestCase):
     """hud-ljhku.18: scenario_card_reply verifies 1->4 row wrap growth, stationary button, cap, and submit."""

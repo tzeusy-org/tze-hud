@@ -4695,14 +4695,14 @@ def scenario_reply_latency_poll(run: Run) -> None:
             text = f"poll-reply-{i:02d}"
             run.type(text)
             run.expect(f"local echo {i}", on(portal, lambda p, n=len(text): p["input"]["draft_chars"] == n))
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.key("Return")
             got = session.ok(
                 "hud_input",
                 {"wait_ms": int(SETTLE_S * 1000), "max_items": 20},
                 timeout_s=10 + SETTLE_S,
             )
-            t1 = time.monotonic()
+            t1 = time.perf_counter()
             items = got.get("items") or []
             if len(items) != 1 or items[0].get("text") != text:
                 raise ScenarioFailed(f"portal_poll sample {i} exact reply", {"expected": text, "items": items})
@@ -4731,18 +4731,18 @@ def scenario_reply_latency_poll(run: Run) -> None:
             run.settle()
             run.point(f"{zone}/{key}/0")
             run.expect(f"hand over {key}/0", lambda st: st.get("cursor") == "hand")
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.click()
             deadline = t0 + SETTLE_S
             while True:
                 pub = session.ok("hud_publish", {"surface": portal, "key": "step", "content": f"step {i}"})
                 if pub.get("pending_input", 0) >= 1:
                     break
-                if time.monotonic() >= deadline:
+                if time.perf_counter() >= deadline:
                     raise ScenarioFailed(f"card_publish_poll sample {i} pending_input >= 1", {"publish": pub})
                 time.sleep(0.01)
             got = session.ok("hud_input", {"max_items": 20})
-            t1 = time.monotonic()
+            t1 = time.perf_counter()
             items = got.get("items") or []
             if len(items) != 1 or items[0].get("action") != cb or items[0].get("key") != key:
                 raise ScenarioFailed(f"card_publish_poll sample {i} callback item", {"expected": cb, "items": items})
@@ -4910,21 +4910,21 @@ def scenario_reply_latency_push(run: Run) -> None:
                 raise ScenarioFailed(f"portal_hook {event_name} failed", {"rc": res.returncode})
 
         def call_reply_hook(payload: bytes = b'{"tool_calls":[]}') -> tuple[dict | None, float]:
-            s0 = time.monotonic()
+            s0 = time.perf_counter()
             res = subprocess.run(
                 [sys.executable, "-I", "-S", str(reply_hook)],
                 input=payload, capture_output=True, timeout=2, env=env,
             )
-            ms = (time.monotonic() - s0) * 1000.0
+            ms = (time.perf_counter() - s0) * 1000.0
             if res.returncode != 0 or res.stderr:
                 raise ScenarioFailed("reply_hook failed", {"rc": res.returncode, "err": res.stderr.decode("utf-8", "replace")})
             return (json.loads(res.stdout) if res.stdout else None), ms
 
         def wait_push(deadline: float, label: str) -> tuple[dict, float, float]:
-            while time.monotonic() < deadline:
+            while time.perf_counter() < deadline:
                 got, hook_ms = call_reply_hook()
                 if got is not None:
-                    return got, time.monotonic(), hook_ms
+                    return got, time.perf_counter(), hook_ms
                 time.sleep(0.01)
             raise ScenarioFailed(f"{label} reply_hook timed out", {})
 
@@ -4946,7 +4946,7 @@ def scenario_reply_latency_push(run: Run) -> None:
             text = f"push-reply-{i:02d}"
             run.type(text)
             run.expect(f"push echo {i}", on(portal, lambda p, n=len(text): p["input"]["draft_chars"] == n))
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.key("Return")
             got, t1, hms = wait_push(t0 + SETTLE_S, f"portal_push {i}")
             expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {text}"
@@ -4981,7 +4981,7 @@ def scenario_reply_latency_push(run: Run) -> None:
             run.settle()
             run.point(f"{zone}/{key}/0")
             run.expect(f"hand over {key}/0", lambda st: st.get("cursor") == "hand")
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             run.inj.click()
             got, t1, hms = wait_push(t0 + SETTLE_S, f"card_push {i}")
             expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={key} action={cb}: (pressed)"
@@ -5015,7 +5015,7 @@ def scenario_reply_latency_push(run: Run) -> None:
         )
         run.settle()
         run.click(f"{zone}/{dkey}/close")
-        got, _, hms = wait_push(time.monotonic() + SETTLE_S, "card_dismiss")
+        got, _, hms = wait_push(time.perf_counter() + SETTLE_S, "card_dismiss")
         expected = f"Owner replied on the HUD (no ACK needed):\n{zone} key={dkey}: (dismissed)"
         if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
             raise ScenarioFailed("card_dismiss payload mismatch", {"expected": expected, "got": got})
@@ -5033,7 +5033,7 @@ def scenario_reply_latency_push(run: Run) -> None:
         sub_got, _ = call_reply_hook(b'{"agent_id":"sub-1","tool_calls":[]}')
         if sub_got is not None:
             raise ScenarioFailed("subagent PostToolBatch received owner reply", sub_got)
-        got, _, hms = wait_push(time.monotonic() + SETTLE_S, "subagent_guard_main")
+        got, _, hms = wait_push(time.perf_counter() + SETTLE_S, "subagent_guard_main")
         expected = f"Owner replied on the HUD (no ACK needed):\n{portal}: {guard}"
         if got != {"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": expected}}:
             raise ScenarioFailed("subagent guard main delivery mismatch", {"expected": expected, "got": got})
