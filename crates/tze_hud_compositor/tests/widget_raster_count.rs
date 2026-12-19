@@ -385,12 +385,16 @@ async fn builtin_compact_countdown_keeps_standalone_pixels_and_timer_cadence() {
     let mut scene = SceneGraph::new_with_clock(640.0, 248.0, clock.clone());
     let tab = scene.create_tab("Main", 0).unwrap();
     let kind = register_builtin_countdown_dock(&mut gpu.compositor, &mut scene);
+    // `configure_dock` below is the target-less, layout-only projection, so
+    // its rows draw from registry geometry. Production dock slots are placed
+    // and never fit to the standalone 360x76 card aspect; neither do these.
+    scene.widget_registry.natural_aspect_ratios.remove(&kind);
     register_instance(
         &mut scene,
         tab,
         &kind,
         "standalone",
-        Some(relative(0.0, 0.0, 360.0 / 640.0, 0.5)),
+        Some(relative(0.0, 0.0, 360.0 / 640.0, 76.0 / 248.0)),
         true,
     );
     let values = |label: &str, ms| {

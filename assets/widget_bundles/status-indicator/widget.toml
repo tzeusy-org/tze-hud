@@ -3,7 +3,7 @@
 # marker groups; agents keep their existing status/label/reason schema.
 
 name        = "status-indicator"
-version     = "3.0.0"
+version     = "3.1.0"
 description = "Status pill with selectable marker style and hover tooltip"
 default_contention_policy = "LatestWins"
 
@@ -77,6 +77,18 @@ online  = "{{token.color.success}}"
 away    = "{{token.color.caution}}"
 busy    = "{{token.color.caution}}"
 offline = "{{token.color.on_surface.variant}}"
+
+[[layers.bindings]]
+param            = "status"
+target_element   = "minimal-busy-bar"
+target_attribute = "opacity"
+mapping          = "discrete"
+
+[layers.bindings.value_map]
+online  = "{{token.state.hidden.opacity}}"
+away    = "{{token.state.hidden.opacity}}"
+busy    = "{{token.state.visible.opacity}}"
+offline = "{{token.state.hidden.opacity}}"
 
 [[layers.bindings]]
 param            = "status"

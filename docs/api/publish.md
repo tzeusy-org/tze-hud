@@ -307,6 +307,15 @@ with `gone:"cleared"`.
   declaring an owner-placed `main-countdown` instance; elapsed, KPI and stepper
   are available for owner configuration. A fractional count is rejected; a step above total
   fills every dot; the current dot uses primary/caution/success for active/blocked/done.
+  These four draw a 360×76 dp card with no tooltip canvas. Hovering the card
+  for 180 ms reveals the full label over the whole card (up to two
+  `type.body.m` lines at `type.body.m.line_height`, covering the value row
+  while shown) only when the visible label is clipped; a fitting label is
+  never repeated. Saved geometry whose displayed aspect is nearer the
+  older 360×124 canvas than the card is read as the card that canvas drew:
+  the old canvas is fitted into the box as before and its top 76/124 kept, so
+  the card stays put on any display. The config file is not rewritten, and
+  the next move or resize saves the card rect.
 
   `deadline` appears in discovery as `deadline<=24h`. Send integer relative
   milliseconds 0..86400000 (`ends_in_ms` in the countdown bundle); gRPC uses
@@ -354,11 +363,14 @@ with `gone:"cleared"`.
   runtime reclaims it; another session's publish is `NOT_ALLOWED` naming the
   owner's label, and attaching after a reclaim reports `reattached: false`
   (it is that session's first attachment). Fresh expanded portals
-  request 1440×1080 before fitting each dimension to the display, subject to
-  the existing scaled legibility minima. Fitting adds reading room at the same
-  base font; compact portals remain 420×96. Existing live geometry and saved
-  overrides retain their current ownership. This size change is separate from
-  the portal theme migration and later owner visual acceptance.
+  request 1440×1080 logical dp, scaled by the display's px per dp
+  (`runtime.px_scale`) before fitting each dimension to the primary display's
+  work area and centring it there (the taskbar-excluding area on Windows; the
+  whole display elsewhere), subject to the existing scaled legibility minima.
+  At scale 2 that is 2880×2160 px before fitting. Fitting adds reading room at the same base font; compact
+  portals remain 420×96. Existing live geometry and saved overrides retain
+  their current ownership and are not rescaled. Owner visual acceptance of the
+  portal size is still pending, separate from the portal theme migration.
   The native unread badge counts newly appended output units until the viewer
   reaches the measured OUTPUT tail. Render batches, keyed replacements and
   viewer replies do not inflate it; backscroll without new output keeps it clear.

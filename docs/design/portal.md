@@ -89,7 +89,8 @@ Start with **Compact spacing** to reduce the distance between lines and turns
 while keeping 16 px text. The 13–22 px text slider also scales code and the
 composer. The controls apply to every conversation until the page reloads.
 The native implementation should keep the opposite corner anchored on drag
-and apply display scaling to logical sizes. Preserve the native focused portal
+and apply display scaling to logical sizes: the 1440×1080 default is dp,
+scaled by display scale and clamped to the work area. Preserve the native focused portal
 resize shortcuts and leave global HUD Zoom independent.
 
 ## Formatting and context

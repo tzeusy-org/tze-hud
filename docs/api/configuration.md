@@ -234,7 +234,7 @@ declares a widget instance in config.
   rows are refused and live ones are kept undrawn.
 - **Countdown.** `dock:countdown` draws the bundle's compact 160×52 dp dock
   presentation with the same params, deadline and tick schedule as the
-  standalone 360×124 dp countdown, which is unchanged. The label
+  standalone 360×76 dp countdown card. The label
   (`type.body.m`) is on the first line and the readout (`type.readout`) on the
   second, both `color.on_surface` and inset by `space.s`; warning adds a
   `color.caution` triangle and error a `color.error` diamond at the end of the

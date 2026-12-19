@@ -1171,6 +1171,37 @@ impl super::WinitApp {
         self.dock_drawable(column)?.2.presented_dock_hover()
     }
 
+    /// The primary overlay's taskbar-excluding work area, relative to its
+    /// client origin, for fitting fresh portals. Only Windows reports one.
+    pub(super) fn primary_client_work_area(&self) -> Option<Rect> {
+        #[cfg(target_os = "windows")]
+        {
+            let window = self.state.window.as_deref()?;
+            let (_, monitor, work) =
+                crate::question_placement::Win32Probe::drawable_work_area(overlay_hwnd(window)?)?;
+            let client = dock_cursor_client(window)?;
+            let origin = client.origin?;
+            let bounds = Rect::new(
+                origin.x as f32,
+                origin.y as f32,
+                client.size.width as f32,
+                client.size.height as f32,
+            );
+            if !work.is_within(&monitor) {
+                return None;
+            }
+            let x = work.x.max(bounds.x);
+            let y = work.y.max(bounds.y);
+            let w = (work.x + work.width).min(bounds.x + bounds.width) - x;
+            let h = (work.y + work.height).min(bounds.y + bounds.height) - y;
+            (w > 0.0 && h > 0.0).then(|| Rect::new(x - bounds.x, y - bounds.y, w, h))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
     pub(super) fn dock_tooltip_work_area(
         &self,
         column: &tze_hud_scene::dock::DockPassiveColumn,

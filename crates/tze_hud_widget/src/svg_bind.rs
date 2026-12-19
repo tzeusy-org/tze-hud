@@ -398,21 +398,34 @@ pub fn hide_empty_svg_elements(
     svg: &str,
     params: &HashMap<String, WidgetParameterValue>,
 ) -> String {
-    const ATTR: &str = "data-hide-when-empty=\"";
-    let mut out = svg.to_owned();
-    let mut search = 0;
-    while let Some(rel) = out[search..].find(ATTR) {
-        let val_start = search + rel + ATTR.len();
-        let Some(val_len) = out[val_start..].find('"') else {
-            break;
-        };
-        let param = &out[val_start..val_start + val_len];
-        let empty = match params.get(param) {
+    hide_marked_svg_elements(svg, "data-hide-when-empty=\"", |param| {
+        match params.get(param) {
             Some(WidgetParameterValue::String(s)) => s.trim().is_empty(),
             None => true,
             _ => false,
+        }
+    })
+}
+
+/// Hide each `data-show-when-clipped="<element>"` element whose named text
+/// element was not truncated to fit its clip, so a reveal never repeats a
+/// label that is already fully visible.
+pub fn hide_unclipped_reveals(svg: &str, clipped: &std::collections::BTreeSet<&str>) -> String {
+    hide_marked_svg_elements(svg, "data-show-when-clipped=\"", |element| {
+        !clipped.contains(element)
+    })
+}
+
+/// Add `display="none"` to every element whose `attr` value satisfies `hide`.
+fn hide_marked_svg_elements(svg: &str, attr: &str, hide: impl Fn(&str) -> bool) -> String {
+    let mut out = svg.to_owned();
+    let mut search = 0;
+    while let Some(rel) = out[search..].find(attr) {
+        let val_start = search + rel + attr.len();
+        let Some(val_len) = out[val_start..].find('"') else {
+            break;
         };
-        if empty
+        if hide(&out[val_start..val_start + val_len])
             && let Some(tag_start) = out[..val_start].rfind('<')
             && let Some(tag_end_rel) = find_tag_end(&out[tag_start..])
         {
@@ -496,6 +509,12 @@ mod tests {
                 .collect(),
         );
         assert!(!filled_out.contains("display=\"none\""));
+        let reveal = r#"<svg><g id="r" data-show-when-clipped="label"><rect/></g></svg>"#;
+        assert!(hide_unclipped_reveals(reveal, &Default::default()).contains("display=\"none\""));
+        assert_eq!(
+            hide_unclipped_reveals(reveal, &["label"].into_iter().collect()),
+            reveal
+        );
         assert_eq!(
             escape_attr("Font \"Display\" & 'Mono'"),
             "Font &quot;Display&quot; &amp; &apos;Mono&apos;"

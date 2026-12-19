@@ -1191,6 +1191,7 @@ impl WinitApp {
     /// If the scene lock is busy, returns [`PortalProjectionDrain::Deferred`]
     /// so `about_to_wait` can arrange one release-driven availability wake.
     pub(super) fn drain_portal_projection(&mut self) -> PortalProjectionDrain {
+        let client_work_area = self.primary_client_work_area();
         let Ok(state) = self.state.shared_state.try_lock() else {
             tracing::trace!("portal drain deferred: shared_state lock busy");
             return PortalProjectionDrain::Deferred;
@@ -1202,6 +1203,17 @@ impl WinitApp {
         let tab_id = scene.active_tab;
         let scene_version_before = scene.version;
         let geometry_epoch_before = scene.geometry_epoch;
+        let origin = (scene.display_area.x, scene.display_area.y);
+        self.state
+            .portal_projection_driver
+            .set_work_area(client_work_area.map(|work| {
+                Rect::new(
+                    work.x + origin.0,
+                    work.y + origin.1,
+                    work.width,
+                    work.height,
+                )
+            }));
         self.state.portal_projection_driver.drain(
             &mut scene,
             &mut self.state.input_processor,

@@ -68,7 +68,9 @@ to both SVG radii. An owner changing pill/canvas dimensions must also keep
 `status.hover.height_pct` equal to pill height divided by canvas height so the
 hover target follows the visible pill.
 Online uses `color.success`, away/busy use `color.caution`, and offline uses
-`color.on_surface.variant`. Hover retains the clipped owner label and wrapped
+`color.on_surface.variant`. The minimal marker also tells away from busy by
+shape: busy masks a bar out of the dot (1.2 × 0.4 `status.marker.radius`),
+so the translucent pill shows through it. Hover retains the clipped owner label and wrapped
 reason tooltip; all geometry, paint, type and hover dwell come from tokens.
 Model parameters and their limits are unchanged.
 
