@@ -2693,7 +2693,11 @@ pub(super) mod panel_task_tests {
                         self.started.fetch_add(1, Ordering::SeqCst);
                     }
                     self.release.notified().await;
-                    Err("The prompt was declined".to_owned())
+                    if row == "slow.wait" {
+                        Ok(())
+                    } else {
+                        Err("The prompt was declined".to_owned())
+                    }
                 })
             }
         }

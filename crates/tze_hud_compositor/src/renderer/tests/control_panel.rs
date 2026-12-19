@@ -89,21 +89,31 @@ fn is_red(p: [u8; 4]) -> bool {
     p[0] > 200 && p[1] < 40 && p[2] < 40
 }
 
+async fn setup(w: u32, h: u32, red: bool) -> Option<(Compositor, HeadlessSurface, SceneGraph)> {
+    let (mut c, surface) = make_compositor_and_surface(w, h).await?;
+    c.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut scene = if red {
+        red_scene(w as f32, h as f32)
+    } else {
+        SceneGraph::new(w as f32, h as f32)
+    };
+    c.prime_markdown_cache(&scene);
+    c.prime_truncation_cache(&scene);
+    if red {
+        c.render_frame_headless(&mut scene, &surface);
+        c.portal_tile_anim_states.clear();
+    }
+    Some((c, surface, scene))
+}
+
 /// The open panel draws over the frame (a scrim over the whole surface and
 /// an opaque surface inside the inset), closing it restores the frame, and
 /// the admin capture never contains it (CP-2).
 #[tokio::test]
 async fn panel_draws_over_the_frame_and_capture_leaves_it_out() {
     let (w, h) = (640_u32, 400_u32);
-    let (mut compositor, surface) = require_gpu!(make_compositor_and_surface(w, h).await);
+    let (mut compositor, surface, mut scene) = require_gpu!(setup(w, h, true).await);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    compositor.init_text_renderer(format);
-    let mut scene = red_scene(w as f32, h as f32);
-    compositor.prime_markdown_cache(&scene);
-    compositor.prime_truncation_cache(&scene);
-    // Settle the tile fade-in so the red fill is opaque.
-    compositor.render_frame_headless(&mut scene, &surface);
-    compositor.portal_tile_anim_states.clear();
 
     let center = |px: &[u8]| crate::test_pixels::pixel_at(px, w, w / 2, h / 2);
     let corner = |px: &[u8]| crate::test_pixels::pixel_at(px, w, 4, 4);
@@ -239,34 +249,25 @@ async fn secondary_panel_draws_at_its_scale_and_leaves_pairing_on_primary() {
         (geometry.panel.x, geometry.panel.w),
         (48.0, side.width as f32 - 96.0)
     );
-    assert_ne!(compositor.frame_signature(&open, &side), closed_signature);
-    assert_eq!(
-        render(&mut compositor, &open, &primary, &primary_surface),
-        primary_pairing
-    );
-    // The card still hits on the primary; under a primary panel it is not
-    // drawn, so it captures nothing (hit geometry = drawn geometry).
     assert!(
-        compositor
-            .system_card_geometry(w as f32, h as f32)
-            .is_some()
+        compositor.frame_signature(&open, &side) != closed_signature
+            && render(&mut compositor, &open, &primary, &primary_surface) == primary_pairing
+            && compositor
+                .system_card_geometry(w as f32, h as f32)
+                .is_some()
     );
     compositor.set_control_panel(Some(panel()));
     assert_eq!(compositor.system_card_geometry(w as f32, h as f32), None);
     compositor.set_control_panel_on_display(Some(panel()), Some("DISPLAY3".into()));
-    assert_ne!(
-        render(&mut compositor, &open, &side, &side_surface),
-        side_clear
-    );
-    assert_eq!(
-        compositor
-            .capture_windowed_frame(&open, &side, format)
-            .unwrap()
-            .rgba,
-        side_clear
+    assert!(
+        render(&mut compositor, &open, &side, &side_surface) != side_clear
+            && compositor
+                .capture_windowed_frame(&open, &side, format)
+                .unwrap()
+                .rgba
+                == side_clear
     );
 
-    // A changed text layout reaches the secondary present ledger too.
     let mut typed = panel();
     typed.query = "pause".into();
     compositor.set_control_panel_on_display(Some(typed), Some("DISPLAY3".into()));
@@ -282,24 +283,16 @@ async fn secondary_panel_draws_at_its_scale_and_leaves_pairing_on_primary() {
         key: "Ctrl+Shift+F11".into(),
     }));
     let notice = compositor.build_windowed_frame(&mut scene, w, h);
-    assert_ne!(
-        render(&mut compositor, &notice, &primary, &primary_surface),
-        primary_pairing
+    assert!(
+        render(&mut compositor, &notice, &primary, &primary_surface) != primary_pairing
+            && render(&mut compositor, &notice, &side, &side_surface) == side_clear
+            && compositor.frame_signature(&notice, &side) == closed_signature
     );
-    assert_eq!(
-        render(&mut compositor, &notice, &side, &side_surface),
-        side_clear
-    );
-    assert_eq!(compositor.frame_signature(&notice, &side), closed_signature);
 }
 
-/// The panel's layout (and so the geometry the runtime hit-tests against) is
-/// cached: an unchanged model and size reuse it, and only a model change or
-/// a resize recomputes it (CP-11: idle costs nothing).
 #[tokio::test]
 async fn panel_layout_is_reused_until_the_model_or_size_changes() {
-    let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(640, 400).await);
-    compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let (mut compositor, _, _) = require_gpu!(setup(640, 400, false).await);
     compositor.set_control_panel(Some(panel()));
     let first = compositor.control_panel_geometry(640.0, 400.0).unwrap().0;
     assert_eq!(
@@ -311,14 +304,8 @@ async fn panel_layout_is_reused_until_the_model_or_size_changes() {
     typed.query = "pa".into();
     compositor.set_control_panel(Some(typed));
     let second = compositor.control_panel_geometry(640.0, 400.0).unwrap().0;
-    assert_ne!(second, first, "model change relays out");
     let (third, geometry) = compositor.control_panel_geometry(800.0, 400.0).unwrap();
-    assert_ne!(third, second, "resize relays out");
-    assert_eq!(
-        geometry.panel.w,
-        800.0 - 64.0,
-        "the panel spans the new width"
-    );
+    assert!(second != first && third != second && geometry.panel.w == 800.0 - 64.0);
 }
 
 /// Owner hiding (CP-6): a hidden tile and a hidden zone draw nothing, showing
@@ -386,45 +373,28 @@ async fn hidden_content_is_not_drawn_and_the_closed_notice_is() {
     assert!(zone_vertices(&compositor, &scene) > 0);
 
     scene.set_owner_hidden(SurfaceClasses::ALL);
-    // A visibility change bumps the scene version; production primes at
-    // commit each frame, so the test does too.
     compositor.prime_markdown_cache(&scene);
     compositor.prime_truncation_cache(&scene);
-    assert_eq!(
-        zone_vertices(&compositor, &scene),
-        0,
-        "a hidden zone emits nothing"
-    );
     compositor.render_frame_headless(&mut scene, &surface);
     let hidden = surface.read_pixels(&compositor.device);
-    assert!(
-        !is_red(center(&hidden)),
-        "a hidden tile is not drawn: {:?}",
-        center(&hidden)
-    );
     let bare = notice_at(&hidden);
     assert!(
-        compositor.image_bytes.contains_key(&image),
-        "a hidden zone's image survives eviction, to draw when shown"
+        zone_vertices(&compositor, &scene) == 0
+            && !is_red(center(&hidden))
+            && compositor.image_bytes.contains_key(&image)
     );
 
     let notice = crate::PanelNotice {
         text: "Everything hidden".into(),
         key: "Ctrl+Shift+F11".into(),
     };
-    assert!(compositor.set_closed_notice(Some(notice.clone())));
     assert!(
-        !compositor.set_closed_notice(Some(notice)),
-        "same notice: no repaint"
+        compositor.set_closed_notice(Some(notice.clone()))
+            && !compositor.set_closed_notice(Some(notice))
     );
     compositor.render_frame_headless(&mut scene, &surface);
     let noticed = surface.read_pixels(&compositor.device);
-    assert_ne!(notice_at(&noticed), bare, "the notice pill is drawn");
-    assert_eq!(
-        crate::test_pixels::pixel_at(&noticed, w, w / 2, h / 2),
-        crate::test_pixels::pixel_at(&hidden, w, w / 2, h / 2),
-        "the notice is a pill, not a full-screen layer"
-    );
+    assert!(notice_at(&noticed) != bare && center(&noticed) == center(&hidden));
 
     // Showing again draws the content as it is now.
     scene.set_owner_hidden(SurfaceClasses::NONE);
@@ -449,14 +419,8 @@ async fn hidden_content_is_not_drawn_and_the_closed_notice_is() {
 #[tokio::test]
 async fn capture_leaves_the_closed_notice_out() {
     let (w, h) = (640_u32, 400_u32);
-    let (mut compositor, surface) = require_gpu!(make_compositor_and_surface(w, h).await);
+    let (mut compositor, surface, mut scene) = require_gpu!(setup(w, h, true).await);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    compositor.init_text_renderer(format);
-    let mut scene = red_scene(w as f32, h as f32);
-    compositor.prime_markdown_cache(&scene);
-    compositor.prime_truncation_cache(&scene);
-    compositor.render_frame_headless(&mut scene, &surface);
-    compositor.portal_tile_anim_states.clear();
 
     let target = crate::FrameTarget::primary(w, h);
     let capture = |compositor: &mut Compositor, scene: &mut SceneGraph| {
@@ -521,11 +485,7 @@ async fn capture_leaves_the_closed_notice_out() {
 #[tokio::test]
 async fn status_dots_draw_filled_or_outlined_before_the_label() {
     let (w, h) = (640_u32, 400_u32);
-    let (mut compositor, surface) = require_gpu!(make_compositor_and_surface(w, h).await);
-    compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
-    let mut scene = SceneGraph::new(w as f32, h as f32);
-    compositor.prime_markdown_cache(&scene);
-    compositor.prime_truncation_cache(&scene);
+    let (mut compositor, surface, mut scene) = require_gpu!(setup(w, h, false).await);
     let id = "agents.manage:claude";
     let mut render = |status: Option<PanelTone>| {
         let mut m = panel();
@@ -573,11 +533,7 @@ async fn status_dots_draw_filled_or_outlined_before_the_label() {
 #[tokio::test]
 async fn connect_card_draws_the_prompt_well_and_its_rows() {
     let (w, h) = (1600_u32, 900_u32);
-    let (mut compositor, surface) = require_gpu!(make_compositor_and_surface(w, h).await);
-    compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
-    let mut scene = SceneGraph::new(w as f32, h as f32);
-    compositor.prime_markdown_cache(&scene);
-    compositor.prime_truncation_cache(&scene);
+    let (mut compositor, surface, mut scene) = require_gpu!(setup(w, h, false).await);
     let ro = |text: &str, mono: bool| PanelControl::ReadOnly {
         text: text.into(),
         mono,
@@ -672,13 +628,7 @@ async fn connect_card_draws_the_prompt_well_and_its_rows() {
 async fn panel_follows_each_theme_and_survives_invisible_text() {
     use tze_hud_config::themes::{builtin_theme_names, resolve_config_tokens};
     let (w, h) = (640_u32, 400_u32);
-    let (mut compositor, surface) = require_gpu!(make_compositor_and_surface(w, h).await);
-    compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
-    let mut scene = red_scene(w as f32, h as f32);
-    compositor.prime_markdown_cache(&scene);
-    compositor.prime_truncation_cache(&scene);
-    compositor.render_frame_headless(&mut scene, &surface);
-    compositor.portal_tile_anim_states.clear();
+    let (mut compositor, surface, mut scene) = require_gpu!(setup(w, h, true).await);
     let mut draw = |tokens: std::collections::HashMap<String, String>| {
         compositor.set_token_map(tokens);
         // As the frame loop does: new tokens re-prime at commit.

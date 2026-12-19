@@ -2399,9 +2399,11 @@ mod tests {
             1600.0,
             900.0,
         );
-        assert_eq!(l.geometry.panel, PanelRect::new(32.0, 32.0, 1536.0, 836.0));
-        assert_eq!((l.flat[0].w, l.flat[0].h), (1600.0, 900.0));
-        let tokens = HashMap::from([("control_panel.inset".to_string(), "64".to_string())]);
+        assert!(
+            l.geometry.panel == PanelRect::new(32.0, 32.0, 1536.0, 836.0)
+                && (l.flat[0].w, l.flat[0].h) == (1600.0, 900.0)
+        );
+        let tokens = HashMap::from([("control_panel.inset".into(), "64".into())]);
         let l = control_panel_layout(
             &tokens,
             &model(PanelBody::Sections(vec![])),
@@ -2412,8 +2414,6 @@ mod tests {
         assert_eq!(l.geometry.panel.x, 64.0);
     }
 
-    /// Quick tiles take column-sized slots: a lone tile stays compact, and
-    /// more tiles than slots share the row evenly.
     #[test]
     fn quick_tiles_take_column_sized_slots() {
         let tile_rects = |n: usize| {
@@ -2426,22 +2426,17 @@ mod tests {
                 .map(|i| hit_rect(&g, PanelHitTarget::Tile(i, PanelPart::Body)))
                 .collect::<Vec<_>>()
         };
-        let one = tile_rects(1);
+        let (one, six) = (tile_rects(1), tile_rects(6));
         assert!(
-            one[0].w >= 360.0 && one[0].w < 400.0,
-            "one of four slots: {}",
-            one[0].w
+            one[0].w >= 360.0
+                && one[0].w < 400.0
+                && six
+                    .windows(2)
+                    .all(|p| (p[0].w - p[1].w).abs() < 0.01 && p[1].x > p[0].x)
+                && six[5].x + six[5].w <= 1600.0 - 32.0
         );
-        let six = tile_rects(6);
-        assert!(
-            six.windows(2)
-                .all(|p| (p[0].w - p[1].w).abs() < 0.01 && p[1].x > p[0].x)
-        );
-        assert!(six[5].x + six[5].w <= 1600.0 - 32.0);
     }
 
-    /// Sections flow into as many `column.min_width` columns as fit, in
-    /// contiguous reading order.
     #[test]
     fn sections_flow_into_as_many_columns_as_fit() {
         let secs: Vec<_> = (0..6)
@@ -2479,58 +2474,47 @@ mod tests {
 
     #[test]
     fn balance_columns_is_contiguous_and_minimises_the_tallest_column() {
-        assert_eq!(
-            balance_columns(&[1.0, 1.0, 1.0, 1.0], 2, 0.0),
-            vec![0, 0, 1, 1]
+        assert!(
+            balance_columns(&[1.0, 1.0, 1.0, 1.0], 2, 0.0) == vec![0, 0, 1, 1]
+                && balance_columns(&[3.0, 1.0, 1.0, 1.0], 2, 0.0) == vec![0, 1, 1, 1]
+                && balance_columns(&[1.0], 3, 0.0) == vec![0]
+                && balance_columns(&[], 3, 0.0).is_empty()
+                && balance_columns(&[2.0, 5.0, 1.0, 1.0, 4.0, 2.0], 3, 1.0)
+                    .windows(2)
+                    .all(|w| w[0] <= w[1])
         );
-        assert_eq!(
-            balance_columns(&[3.0, 1.0, 1.0, 1.0], 2, 0.0),
-            vec![0, 1, 1, 1]
-        );
-        assert_eq!(balance_columns(&[1.0], 3, 0.0), vec![0]);
-        assert!(balance_columns(&[], 3, 0.0).is_empty());
-        let a = balance_columns(&[2.0, 5.0, 1.0, 1.0, 4.0, 2.0], 3, 1.0);
-        assert!(a.windows(2).all(|w| w[0] <= w[1]), "contiguous: {a:?}");
     }
 
-    /// Content taller than the viewport scrolls; the offset is clamped, rows
-    /// outside the viewport get no hit region, and `reveal` brings a row fully
-    /// into view.
     #[test]
     fn tall_content_scrolls_and_reveal_keeps_the_row_visible() {
         let mut m = model(PanelBody::Sections(vec![section("a", 30)]));
         let l = layout(&m, 1600.0, 900.0);
         let g = &l.geometry;
-        assert!(g.max_scroll > 0.0);
         let last = g.rows.last().unwrap().clone();
-        let hit_ids = |g: &ControlPanelGeometry| {
+        let hit_ids = |g: &ControlPanelGeometry| -> Vec<String> {
             g.hits
                 .iter()
                 .filter_map(|h| match &h.target {
                     PanelHitTarget::Row(id, PanelPart::Body) => Some(id.clone()),
                     _ => None,
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
-        assert!(!hit_ids(g).contains(&last.id), "off-screen row has no hit");
         let scroll = g.reveal(&last, 0.0);
-        assert!(scroll > 0.0 && scroll <= g.max_scroll);
-        assert!(last.bottom - scroll <= g.viewport_height + 0.01);
-        m.scroll_px = scroll;
-        assert!(hit_ids(&layout(&m, 1600.0, 900.0).geometry).contains(&last.id));
-        m.scroll_px = 1e9;
-        let clamped = layout(&m, 1600.0, 900.0);
         assert!(
-            hit_ids(&clamped.geometry).contains(&last.id),
-            "over-scroll clamps"
+            g.max_scroll > 0.0
+                && !hit_ids(g).contains(&last.id)
+                && scroll > 0.0
+                && scroll <= g.max_scroll
+                && last.bottom - scroll <= g.viewport_height + 0.01
+                && g.reveal(&g.rows[0], 0.0) == 0.0
         );
-        // Revealing a row already visible does not move.
-        let first = g.rows[0].clone();
-        assert_eq!(g.reveal(&first, 0.0), 0.0);
+        for s in [scroll, 1e9] {
+            m.scroll_px = s;
+            assert!(hit_ids(&layout(&m, 1600.0, 900.0).geometry).contains(&last.id));
+        }
     }
 
-    /// Points outside the panel pass through; inside, parts win over the row
-    /// body and empty space is still the panel's.
     #[test]
     fn hits_resolve_parts_first_and_pass_through_outside() {
         let m = one_sec(
@@ -2542,21 +2526,18 @@ mod tests {
             )],
         );
         let g = layout(&m, 1600.0, 900.0).geometry;
-        assert_eq!(g.hit(5.0, 5.0), None);
-        assert_eq!(
-            g.hit(g.panel.x + 2.0, g.panel.y + g.panel.h - 2.0),
-            Some(PanelHitTarget::Panel)
-        );
         let inc = PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Increment);
-        let plus = hit_rect(&g, inc.clone());
-        assert_eq!(
-            g.hit(plus.x + plus.w / 2.0, plus.y + plus.h / 2.0),
-            Some(inc)
+        let (plus, tile) = (
+            hit_rect(&g, inc.clone()),
+            hit_rect(&g, PanelHitTarget::Tile(0, PanelPart::Body)),
         );
-        let tile = hit_rect(&g, PanelHitTarget::Tile(0, PanelPart::Body));
-        assert_eq!(
-            g.hit(tile.x + 4.0, tile.y + 4.0),
-            Some(PanelHitTarget::Tile(0, PanelPart::Body))
+        assert!(
+            g.hit(5.0, 5.0).is_none()
+                && g.hit(g.panel.x + 2.0, g.panel.y + g.panel.h - 2.0)
+                    == Some(PanelHitTarget::Panel)
+                && g.hit(plus.x + plus.w / 2.0, plus.y + plus.h / 2.0) == Some(inc)
+                && g.hit(tile.x + 4.0, tile.y + 4.0)
+                    == Some(PanelHitTarget::Tile(0, PanelPart::Body))
         );
         // Field content, selection and the steady caret stay inside the
         // value box at either panel width, even for a long Unicode draft.
@@ -2637,7 +2618,7 @@ mod tests {
     fn search_caret_and_selection_follow_the_cursor() {
         let style = PanelStyle::resolve(&HashMap::new(), 1.0);
         let query = "pause agents";
-        let drawn = |cursor: usize, anchor: usize| {
+        let drawn = |cursor, anchor| {
             let mut m = model(PanelBody::Sections(Vec::new()));
             m.query = query.into();
             m.search_caret = Some(PanelCaret { cursor, anchor });
@@ -2653,9 +2634,9 @@ mod tests {
                         && s.rect.w <= style.ring.max(1.0) + 0.01
                         && inside(&s.rect)
                 })
-                .expect("caret drawn")
+                .expect("caret")
                 .rect;
-            let selection = l
+            let sel = l
                 .shapes
                 .iter()
                 .find(|s| s.fill == style.primary_container && inside(&s.rect))
@@ -2664,29 +2645,23 @@ mod tests {
                 .texts
                 .iter()
                 .find(|t| t.text.as_ref() == query)
-                .expect("query drawn")
+                .expect("query")
                 .pixel_x;
-            (caret.x, selection, text_x)
+            (caret.x, sel, text_x)
         };
-        let (start, none, text_x) = drawn(0, 0);
-        let (middle, _, _) = drawn(5, 5);
-        let (end, _, _) = drawn(query.len(), query.len());
-        assert!(
-            none.is_none() && start < middle && middle < end,
-            "{start} {middle} {end}"
-        );
-        let (caret, selection, _) = drawn(5, 0);
-        let selection = selection.expect("selection drawn");
+        let ((start, none, text_x), (middle, _, _), (end, _, _)) =
+            (drawn(0, 0), drawn(5, 5), drawn(query.len(), query.len()));
+        assert!(none.is_none() && start < middle && middle < end);
+        let (caret, sel, _) = drawn(5, 0);
+        let sel = sel.expect("selection drawn");
         assert!(
             (caret - middle).abs() < 0.01
-                && (selection.x - text_x).abs() <= 1.0
-                && (selection.x + selection.w + 1.0 - middle).abs() <= 1.0
+                && (sel.x - text_x).abs() <= 1.0
+                && (sel.x + sel.w + 1.0 - middle).abs() <= 1.0
+                && drawn(0, 5).1 == Some(sel)
         );
-        assert_eq!(drawn(0, 5).1, Some(selection));
     }
 
-    /// A changed row draws a `Reset` link left of its control, with its own
-    /// hit; an unchanged row has none.
     #[test]
     fn a_changed_row_has_a_reset_link_beside_its_control() {
         let hits = |reset| {
@@ -2703,18 +2678,16 @@ mod tests {
         let reset = PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Reset);
         assert!(!hits(false).hits.iter().any(|h| h.target == reset));
         let g = hits(true);
-        let link = hit_rect(&g, reset.clone());
-        let minus = hit_rect(
-            &g,
-            PanelHitTarget::Row("appearance.zoom".into(), PanelPart::Decrement),
+        let (link, minus) = (
+            hit_rect(&g, reset.clone()),
+            row_hit(&g, "appearance.zoom", PanelPart::Decrement),
         );
-        assert!(link.x + link.w <= minus.x && link.w >= 24.0 && link.h >= 24.0);
-        assert_eq!(
-            g.hit(link.x + link.w / 2.0, link.y + link.h / 2.0),
-            Some(reset)
+        assert!(
+            link.x + link.w <= minus.x
+                && link.w >= 24.0
+                && link.h >= 24.0
+                && g.hit(link.x + link.w / 2.0, link.y + link.h / 2.0) == Some(reset)
         );
-
-        // Choice chevrons have >=24dp hits, hover tint, and clamped long text.
         let long = "DEL0001-VERY-LONG-EDID-DISPLAY-KEY-THAT-MUST-NOT-CRUSH-LABELS";
         let ro = PanelControl::ReadOnly {
             text: long.into(),
@@ -2742,57 +2715,57 @@ mod tests {
         );
         let row = row_hit(&l.geometry, "layout.z", PanelPart::Body);
         for name in ["Notifications display", "Window"] {
-            let lbl = l.texts.iter().find(|t| t.text.as_ref() == name).unwrap();
             assert!(
-                lbl.bounds_width >= row.w * 0.45,
-                "{name} crushed: {}",
-                lbl.bounds_width
+                l.texts
+                    .iter()
+                    .find(|t| t.text.as_ref() == name)
+                    .unwrap()
+                    .bounds_width
+                    >= row.w * 0.45
             );
         }
     }
 
-    /// An override that makes text unreadable on the panel falls back to the
-    /// default pair; legible overrides are honoured.
     #[test]
     fn illegible_color_overrides_fall_back_to_defaults() {
-        let bad = HashMap::from([
-            ("color.on_surface".into(), "#222833".into()),
-            ("color.surface.container.high".into(), "#232934".into()),
-        ]);
-        let s = PanelStyle::resolve(&bad, 1.0);
-        for fill in [s.surface, s.card, s.field] {
-            assert!(
-                contrast(s.on_surface, fill) >= MIN_TEXT_CONTRAST
-                    && contrast(s.on_surface_variant, fill) >= MIN_TEXT_CONTRAST
-            );
-        }
+        let tok = |p: &[(&str, &str)]| {
+            p.iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect::<HashMap<String, String>>()
+        };
         let s = PanelStyle::resolve(
-            &HashMap::from([("color.surface.container".into(), "#B0B4BA".into())]),
+            &tok(&[
+                ("color.on_surface", "#222833"),
+                ("color.surface.container.high", "#232934"),
+            ]),
             1.0,
         );
+        assert!(
+            [s.surface, s.card, s.field]
+                .into_iter()
+                .all(|f| contrast(s.on_surface, f) >= MIN_TEXT_CONTRAST
+                    && contrast(s.on_surface_variant, f) >= MIN_TEXT_CONTRAST)
+        );
+        let s = PanelStyle::resolve(&tok(&[("color.surface.container", "#B0B4BA")]), 1.0);
         assert!(contrast(s.on_surface_variant, s.card) >= MIN_TEXT_CONTRAST);
-        let caution = HashMap::from([
-            ("color.on_caution.container".into(), "#4B3B11".into()),
-            ("color.on_surface".into(), "#FFFFFF".into()),
-        ]);
-        let s = PanelStyle::resolve(&caution, 1.0);
+        let white = parse_hex_color("#FFFFFF").unwrap();
+        let s = PanelStyle::resolve(
+            &tok(&[
+                ("color.on_caution.container", "#4B3B11"),
+                ("color.on_surface", "#FFFFFF"),
+            ]),
+            1.0,
+        );
         assert!(
             contrast(s.on_caution_container, s.caution_container) >= MIN_TEXT_CONTRAST
-                && s.on_surface == parse_hex_color("#FFFFFF").unwrap()
-        );
-        assert_eq!(
-            PanelStyle::resolve(
-                &HashMap::from([("color.on_surface".into(), "#FFFFFF".into())]),
-                1.0
-            )
-            .on_surface,
-            parse_hex_color("#FFFFFF").unwrap()
+                && s.on_surface == white
+                && PanelStyle::resolve(&tok(&[("color.on_surface", "#FFFFFF")]), 1.0).on_surface
+                    == white
         );
 
-        // Blueprint Toggle ON knob, Danger badge border, scrollbar/borders, stroke.border.width, wrapping.
-        let mut bp = tze_hud_config::themes::resolve_config_tokens(&HashMap::from([
-            ("theme".into(), "blueprint".into()),
-            ("stroke.border.width".into(), "2".into()),
+        let mut bp = tze_hud_config::themes::resolve_config_tokens(&tok(&[
+            ("theme", "blueprint"),
+            ("stroke.border.width", "2"),
         ]));
         let bs = PanelStyle::resolve(&bp, 1.0);
         assert!(
@@ -2805,16 +2778,21 @@ mod tests {
             text: "Failed".into(),
             tone: PanelTone::Danger,
         });
-        let sec = one_sec(
-            "a",
-            vec![danger, item("a.off", "Off", PanelControl::Toggle(false))],
+        let l = control_panel_layout(
+            &bp,
+            &one_sec(
+                "a",
+                vec![danger, item("a.off", "Off", PanelControl::Toggle(false))],
+            ),
+            1280.0,
+            720.0,
+            &mut estimate_width,
         );
-        let l = control_panel_layout(&bp, &sec, 1280.0, 720.0, &mut estimate_width);
-        assert!(l.shapes.iter().any(|sh| sh.fill == bs.on_primary_container));
         assert!(
-            l.shapes
-                .iter()
-                .any(|sh| sh.fill == bs.error_container && sh.border == Some((2.0, bs.error)))
+            l.shapes.iter().any(|sh| sh.fill == bs.on_primary_container)
+                && l.shapes
+                    .iter()
+                    .any(|sh| sh.fill == bs.error_container && sh.border == Some((2.0, bs.error)))
         );
         bp.insert("runtime.px_scale".into(), "2".into());
         let mut big = model(PanelBody::Sections(vec![section("a", 2)]));
@@ -2834,42 +2812,39 @@ mod tests {
             })
             .collect();
         big.state_line = "3 agents · 2 portals".into();
-        for (tok, sw) in [(&HashMap::new(), 1280.0), (&bp, 1920.0)] {
-            let l = control_panel_layout(tok, &big, sw, 1080.0, &mut estimate_width);
+        for (t, sw) in [(&HashMap::new(), 1280.0), (&bp, 1920.0)] {
+            let l = control_panel_layout(t, &big, sw, 1080.0, &mut estimate_width);
             let p = l.geometry.panel;
             assert!(
                 l.geometry
                     .hits
                     .iter()
                     .all(|h| h.rect.x + h.rect.w <= p.x + p.w + 0.5)
+                    && l.texts
+                        .iter()
+                        .find(|t| t.text.as_ref() == "3 agents · 2 portals")
+                        .unwrap()
+                        .bounds_width
+                        >= 100.0
             );
-            let st = l
-                .texts
-                .iter()
-                .find(|t| t.text.as_ref() == "3 agents · 2 portals")
-                .expect("state_line");
-            assert!(st.bounds_width >= 100.0);
         }
     }
 
-    /// Sizes follow tokens and scale, within a legible clamp.
     #[test]
     fn sizes_follow_tokens_and_scale_within_a_legible_clamp() {
-        let base = PanelStyle::resolve(&HashMap::new(), 1.0);
-        assert_eq!(base.body.size, 14.0);
-        assert_eq!(PanelStyle::resolve(&HashMap::new(), 1.5).body.size, 21.0);
-        assert_eq!(
-            PanelStyle::resolve(&HashMap::new(), 50.0).body.size,
-            42.0,
-            "scale clamps to 3x"
+        let sz = |t: &[(&str, &str)], sc| {
+            let map = t.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            PanelStyle::resolve(&map, sc).body.size
+        };
+        assert!(
+            sz(&[], 1.0) == 14.0
+                && sz(&[], 1.5) == 21.0
+                && sz(&[], 50.0) == 42.0
+                && sz(&[("type.body.m.size", "3")], 1.0) == 12.0
+                && sz(&[("type.body.m.size", "18")], 1.0) == 18.0
         );
-        let tiny = HashMap::from([("type.body.m.size".to_string(), "3".to_string())]);
-        assert_eq!(PanelStyle::resolve(&tiny, 1.0).body.size, 12.0);
-        let big = HashMap::from([("type.body.m.size".to_string(), "18".to_string())]);
-        assert_eq!(PanelStyle::resolve(&big, 1.0).body.size, 18.0);
     }
 
-    /// Results list rows carry their section as context and keep ids unique.
     #[test]
     fn results_and_empty_bodies_lay_out() {
         let mut found = item(
@@ -2890,39 +2865,34 @@ mod tests {
             900.0,
         )
         .geometry;
-        assert_eq!(g.rows.len(), 1);
         let empty = layout(
             &model(PanelBody::Empty("No settings match “x”".into())),
             1600.0,
             900.0,
         );
-        assert!(empty.geometry.rows.is_empty());
         assert!(
-            empty
-                .texts
-                .iter()
-                .any(|t| t.text.contains("No settings match"))
+            g.rows.len() == 1
+                && empty.geometry.rows.is_empty()
+                && empty
+                    .texts
+                    .iter()
+                    .any(|t| t.text.contains("No settings match"))
         );
     }
 
-    /// Connect (CP-13): the prompt block sits beside its rows on a wide
-    /// panel and above them on a narrow one; every row is hit-testable and
-    /// focusable, and the status line and banners draw.
     #[test]
     fn connect_body_puts_the_rows_beside_or_under_the_prompt() {
-        let card = PanelConnect {
+        let mut card = PanelConnect {
             title: "Connect an agent".into(),
             subtitle: "Paste this into any agent session.".into(),
             block: (0..18).map(|i| format!("prompt line {i}")).collect(),
             items: ["connect.name", "connect.code", "connect.copy"]
-                .into_iter()
                 .map(|id| item(id, id, PanelControl::Action))
-                .collect(),
+                .into(),
             status: Some(("Copied. Waiting for a to pair…".into(), PanelTone::Success)),
             banners: vec!["Tailscale isn't up".into()],
         };
         let wide = layout(&model(PanelBody::Connect(card.clone())), 1600.0, 2000.0);
-        assert_eq!(wide.geometry.rows.len(), 3);
         let block_y = |l: &ControlPanelLayout| {
             l.texts
                 .iter()
@@ -2934,7 +2904,9 @@ mod tests {
             row_hit(&wide.geometry, "connect.name", PanelPart::Body),
             block_y(&wide),
         );
-        assert!(name.x > line.pixel_x && name.y < line.pixel_y + 50.0);
+        assert!(
+            wide.geometry.rows.len() == 3 && name.x > line.pixel_x && name.y < line.pixel_y + 50.0
+        );
         for text in [
             "Copied. Waiting for a to pair…",
             "Tailscale isn't up",
@@ -2943,19 +2915,16 @@ mod tests {
             assert!(wide.texts.iter().any(|t| &*t.text == text), "{text} drawn");
         }
         let long_banner = "Windows Firewall blocks tailnet agents. Until it allows them the prompt won't work: Network above opens Remote agents.";
-        let mut narrow_card = card;
-        narrow_card.banners = vec![long_banner.into()];
-        let narrow = layout(&model(PanelBody::Connect(narrow_card)), 700.0, 2000.0);
+        card.banners = vec![long_banner.into()];
+        let narrow = layout(&model(PanelBody::Connect(card)), 700.0, 2000.0);
         assert!(
             row_hit(&narrow.geometry, "connect.name", PanelPart::Body).y > block_y(&narrow).pixel_y
-        );
-        assert!(
-            narrow
-                .texts
-                .iter()
-                .filter(|t| long_banner.contains(t.text.as_ref()) && !t.text.is_empty())
-                .count()
-                >= 2
+                && narrow
+                    .texts
+                    .iter()
+                    .filter(|t| long_banner.contains(t.text.as_ref()) && !t.text.is_empty())
+                    .count()
+                    >= 2
         );
     }
 }

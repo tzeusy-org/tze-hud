@@ -481,12 +481,22 @@ impl RestartHandle {
     /// Start a restart in the background and return at once. The caller
     /// answers 202; the outcome shows up in [`Self::last_json`].
     pub fn request(&self) -> Result<(), RestartError> {
+        struct InFlight(Arc<RestartInner>, Option<BusyGuard>);
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                if let Some(guard) = self.1.take() {
+                    self.0.in_flight.store(false, Ordering::Release);
+                    drop(guard);
+                }
+            }
+        }
         let guard = self.0.busy.try_acquire().ok_or(RestartError::Busy)?;
         self.0.in_flight.store(true, Ordering::Release);
-        let inner = Arc::clone(&self.0);
-        let spawned = std::thread::Builder::new()
+        let mut inflight = InFlight(Arc::clone(&self.0), Some(guard));
+        std::thread::Builder::new()
             .name("restart".into())
             .spawn(move || {
+                let inner = &inflight.0;
                 let result = replace(
                     &inner.spawn,
                     inner.timeout,
@@ -502,18 +512,12 @@ impl RestartHandle {
                 }
                 *inner.last.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(result.map_err(|e| e.to_string()));
-                if ok {
+                if ok && let Some(guard) = inflight.1.take() {
                     guard.keep();
-                } else {
-                    inner.in_flight.store(false, Ordering::Release);
-                    drop(guard);
                 }
-            });
-        if spawned.is_err() {
-            self.0.in_flight.store(false, Ordering::Release);
-            return Err(RestartError::Unavailable);
-        }
-        Ok(())
+            })
+            .map(|_| ())
+            .map_err(|_| RestartError::Unavailable)
     }
 
     /// `last_restart` for `/admin/status`: `null` until a restart finishes.
