@@ -144,11 +144,12 @@ restart (or live from the control panel). Keep config
 overrides for values specific to one deployment. The visual design
 belongs in a theme.
 
-Blueprint uses a `0.01` hover opacity and Classic a visible `0.06` for the intended opaque highest card:
+Blueprint uses a `0.01` hover opacity and Classic a visible `0.05` for the intended opaque highest card:
 `color.surface.container.highest` at alpha 1, then one `color.on_surface`
 hover layer, then opaque `color.on_surface.variant` text. The selected values
 meet unrounded 4.5:1 contrast in both sRGB and linear-light source-over models
-(the renderer blends in linear light; Classic at `0.08` would drop to 4.26:1).
+(the renderer blends in linear light). Classic's `0.05` also keeps 4.5:1 on the
+control panel's opaque surfaces, whose small targets draw hover at 1.5x.
 This is a config-level composition contract, not evidence of a current hover
 consumer or a rendered screenshot. It does not certify a whole surface at
 `opacity.surface = 0.96` over white, primary-colored text, pressed or stacked

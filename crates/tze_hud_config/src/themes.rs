@@ -529,8 +529,16 @@ mod tests {
         // layer, then opaque variant text. Check the actual selected values in
         // both blend spaces (the renderer blends in linear light); no
         // whole-surface opacity or pressed tint. Classic's hover must also stay
-        // visible (hud-nyotu.14): 0.06 keeps 4.89:1, 0.08 drops to 4.26:1.
-        for (name, min_hover) in [("blueprint", 0.0), ("classic", 0.06)] {
+        // visible (hud-nyotu.14), and also holds on the control panel's opaque
+        // surfaces as the panel draws them today: hover clamped to at least
+        // 0.04, and x1.5 on small targets (Choice arrows, Reset). Blueprint's
+        // panel hover is the owner item nyotu13-blueprint-hover.
+        const PANEL_SURFACES: [&str; 3] = [
+            "color.surface.container.high",
+            "color.surface.container",
+            "color.surface.container.low",
+        ];
+        for (name, min_hover, panel) in [("blueprint", 0.0, false), ("classic", 0.05, true)] {
             let theme = builtin_theme(name).unwrap();
             let selected = resolve_config_tokens(&tokens(&[(THEME_KEY, name)]));
             for key in [
@@ -541,32 +549,42 @@ mod tests {
             ] {
                 assert_eq!(selected[key], theme[key], "{name} must supply {key}");
             }
-            let (highest, layer) = (
-                opaque_rgb(&selected["color.surface.container.highest"]),
-                opaque_rgb(&selected["color.on_surface"]),
-            );
+            let layer = opaque_rgb(&selected["color.on_surface"]);
             let text = opaque_rgb(&selected["color.on_surface.variant"]).map(linearize);
             let hover = selected["state.hover.opacity"].parse::<f64>().unwrap();
             assert!(
                 (min_hover..=1.0).contains(&hover),
                 "{name} hover opacity {hover} below visible floor {min_hover}"
             );
-            for (space, hi, lay) in [
-                ("sRGB", highest, layer),
-                ("linear-light", highest.map(linearize), layer.map(linearize)),
-            ] {
-                let hovered: [f64; 3] =
-                    std::array::from_fn(|i| hi[i] * (1.0 - hover) + lay[i] * hover);
-                let bg = if space == "sRGB" {
-                    hovered.map(linearize)
-                } else {
-                    hovered
-                };
-                let cr = contrast(text, bg);
-                assert!(
-                    cr >= 4.5,
-                    "{name} opaque hovered highest/variant contrast in {space}: {cr}"
-                );
+            let panel_hover = hover.clamp(0.04, 0.3);
+            let mut cases = vec![("color.surface.container.highest", hover, true)];
+            if panel {
+                for key in PANEL_SURFACES {
+                    cases.push((key, panel_hover, false));
+                    cases.push((key, (panel_hover * 1.5).min(0.25), false));
+                }
+            }
+            for (key, alpha, check_srgb) in cases {
+                let surface = opaque_rgb(&selected[key]);
+                let mut spaces =
+                    vec![("linear-light", surface.map(linearize), layer.map(linearize))];
+                if check_srgb {
+                    spaces.push(("sRGB", surface, layer));
+                }
+                for (space, hi, lay) in spaces {
+                    let hovered: [f64; 3] =
+                        std::array::from_fn(|i| hi[i] * (1.0 - alpha) + lay[i] * alpha);
+                    let bg = if space == "sRGB" {
+                        hovered.map(linearize)
+                    } else {
+                        hovered
+                    };
+                    let cr = contrast(text, bg);
+                    assert!(
+                        cr >= 4.5,
+                        "{name} hovered {key} at {alpha}: variant contrast in {space}: {cr}"
+                    );
+                }
             }
         }
     }
