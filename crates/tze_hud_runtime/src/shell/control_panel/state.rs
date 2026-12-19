@@ -547,6 +547,19 @@ fn search_results<'a>(query: &str, sections: &'a [SectionRows]) -> Vec<(&'a Row,
         .collect()
 }
 
+/// The closed disclosure row a collapsed row `id` sits under: the nearest
+/// disclosure above it in its section.
+fn collapsed_parent(sections: &[SectionRows], id: &str) -> Option<String> {
+    sections.iter().find_map(|s| {
+        let at = s.rows.iter().position(|r| r.id == id && r.collapsed)?;
+        s.rows[..at]
+            .iter()
+            .rev()
+            .find(|r| matches!(r.control, Control::Disclosure { .. }))
+            .map(|r| r.id.clone())
+    })
+}
+
 /// Build the model the compositor draws, and the focus order, from `open`
 /// and the sections' current rows. Repairs focus when its row went away.
 pub(crate) fn build(
@@ -684,7 +697,13 @@ pub(crate) fn build(
         };
     }
     match &open.focus {
-        PanelFocus::Row(id) if nav.row_index(id).is_none() => open.focus = PanelFocus::Search,
+        // A row that just collapsed (an override reset under a closed
+        // disclosure) hands focus to the disclosure it now sits under.
+        PanelFocus::Row(id) if nav.row_index(id).is_none() => {
+            open.focus = collapsed_parent(sections, id)
+                .filter(|parent| nav.row_index(parent).is_some())
+                .map_or(PanelFocus::Search, PanelFocus::Row);
+        }
         PanelFocus::Tile(i) if *i >= nav.tiles.len() => open.focus = PanelFocus::Search,
         _ => {}
     }
@@ -2311,7 +2330,7 @@ mod tests {
                     .resettable(true),
                     Row::new(
                         "tokens.all",
-                        "All tokens (1)",
+                        "Other tokens (1)",
                         Control::Disclosure {
                             open,
                             text: "Show".into(),
@@ -2380,6 +2399,49 @@ mod tests {
             "search reaches a collapsed token"
         );
         assert!(nav.row_index("tokens.shape.s").is_some());
+    }
+
+    /// hud-nyotu.15 review M1: resetting an override (Delete or its Reset
+    /// link) while "Other tokens" is closed collapses the row; focus moves to
+    /// that disclosure rather than back to the search field.
+    #[test]
+    fn a_row_that_collapses_hands_focus_to_its_disclosure() {
+        let tokens = |overridden: bool| {
+            let shape = Row::new("tokens.shape.s", "shape.s", Control::field("6", None));
+            let disclosure = Row::new(
+                "tokens.all",
+                "Other tokens (1)",
+                Control::Disclosure {
+                    open: false,
+                    text: "Show".into(),
+                },
+            );
+            let rows = if overridden {
+                vec![shape.resettable(true), disclosure]
+            } else {
+                vec![disclosure, shape.indented().collapsed(true)]
+            };
+            vec![sec("tokens", "Advanced tokens", rows)]
+        };
+        let c = ctx(None);
+        for by_click in [false, true] {
+            let mut open = Open::new(PANEL);
+            open.focus = PanelFocus::Row("tokens.shape.s".into());
+            let (_, nav) = build(&mut open, &tokens(true), &c);
+            let effects = if by_click {
+                let link = PanelHitTarget::Row("tokens.shape.s".into(), PanelPart::Reset);
+                on_click(&mut open, &nav, &link, None)
+            } else {
+                press(&mut open, &nav, PanelKey::Delete)
+            };
+            assert_eq!(effects, apply("tokens.shape.s", Edit::Reset));
+            let (model, _) = build(&mut open, &tokens(false), &c);
+            assert_eq!(
+                model.focus,
+                PanelFocus::Row("tokens.all".into()),
+                "click={by_click}"
+            );
+        }
     }
 
     /// Empty sections are not listed; chips and Alt keys follow the listed

@@ -430,7 +430,7 @@ fn is_canonical(key: &str) -> bool {
 
 pub(crate) struct TokensSection {
     tokens: Tokens,
-    /// The "All tokens" disclosure is open (closed by default).
+    /// The "Other tokens" disclosure is open (closed by default).
     all_open: std::sync::Mutex<bool>,
 }
 
@@ -543,7 +543,7 @@ impl Section for TokensSection {
             rows.push(
                 Row::new(
                     Self::ALL,
-                    format!("All tokens ({n})"),
+                    format!("Other tokens ({n})"),
                     Control::Disclosure {
                         open,
                         text: if open { "Hide" } else { "Show" }.into(),
@@ -652,7 +652,7 @@ mod tests {
     }
 
     /// hud-nyotu.15: Advanced tokens lists overrides first, then one closed
-    /// "All tokens (N)" disclosure over every other canonical token; the
+    /// "Other tokens (N)" disclosure over every other canonical token; the
     /// collapsed rows still come back for search, and Set opens/closes it.
     #[tokio::test]
     async fn advanced_tokens_collapse_behind_a_disclosure_overrides_first() {
@@ -669,7 +669,7 @@ mod tests {
                 text: "Show".into()
             }
         );
-        assert_eq!(rows[1].label, format!("All tokens ({n})"));
+        assert_eq!(rows[1].label, format!("Other tokens ({n})"));
         assert!(rows[2..].iter().all(|r| r.collapsed && r.indent));
 
         let edited: DesignTokenMap = [("theme", "classic"), ("shape.s", "4")]
@@ -684,7 +684,7 @@ mod tests {
             ["tokens.reset_all", "tokens.shape.s", "tokens.all"]
         );
         assert!(!rows[1].collapsed && !rows[1].indent);
-        assert_eq!(rows[2].label, format!("All tokens ({})", n - 1));
+        assert_eq!(rows[2].label, format!("Other tokens ({})", n - 1));
 
         ok(&tokens, "tokens.all", Edit::Set(true)).await;
         let rows = tokens.rows().await;

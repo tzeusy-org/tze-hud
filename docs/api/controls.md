@@ -370,7 +370,9 @@ the pointer leaves. A 12 dp hit row contains the small pill, separated from the
 card by `space.s` (8 dp); the continuous hover envelope includes that gap without
 capturing it. The row clamps to the display edges; a row (tile, widget or
 zone) that would land on a shown alert banner flips below its element, so the
-banner's controls keep their clicks. Portal header bands
+banner's controls keep their clicks; when there is no room below (an element
+reaching the display bottom) the row clamps onto the element's own bottom edge
+instead. Portal header bands
 keep their full input area and yield to header controls. Notification hover uses
 the painted stack, including gaps, rather than empty logical zone space; bodies
 remain click-through. Hover is local and repaints only on entry/exit, with no
@@ -436,9 +438,10 @@ closing the panel puts the saved theme back. A click on the theme keeps
 its choice at once. Advanced tokens lists every
 canonical token with its value and where it comes from (the theme, the
 canonical default, or an override). Active overrides come first; every
-other canonical token sits behind one "All tokens (N)" disclosure, closed
+other canonical token sits behind one "Other tokens (N)" disclosure, closed
 by default, which Enter, Space or a click opens and closes (Left/Right
-close/open). Search still finds the tokens inside it while it is closed.
+close/open). Search still finds the tokens inside it while it is closed;
+resetting an override while it is closed moves focus to the disclosure.
 Typing a value of the token's kind
 overrides it, an empty value or Reset removes the override, and "Reset all
 overrides" removes every override but the theme. Overrides of other keys

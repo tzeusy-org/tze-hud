@@ -1887,6 +1887,27 @@ async fn drag_hit_row_flips_below_an_element_flush_under_the_alert_banner() {
         other => panic!("expected the tile's drag handle, got {other:?}"),
     }
 
+    // A tall element flush under the banner and reaching the display bottom
+    // has no room below: the row clamps onto its own bottom edge, still off
+    // the banner (review m1, accepted behaviour).
+    let tall = Rect::new(tile_x, tile_rect.y, w, sh - tile_rect.y);
+    scene.tiles.get_mut(&tile_id).unwrap().bounds = tall;
+    populate_drag_handles(&compositor, &mut scene, sw, sh);
+    let clamped = scene
+        .overlay
+        .drag_handle_hit_regions
+        .iter()
+        .find(|r| r.element_id == tile_id)
+        .unwrap();
+    assert_eq!(
+        clamped.bounds.y + clamped.bounds.height,
+        sh,
+        "{:?}",
+        clamped.bounds
+    );
+    assert!(!clamped.bounds.intersects(&banner.bounds));
+    assert!(clamped.bounds.y >= tall.y, "inside its own element");
+
     // Away from the banner the handle stays above its element.
     let free = Rect::new(tile_x, 400.0, w, h);
     scene.tiles.get_mut(&tile_id).unwrap().bounds = free;
