@@ -451,7 +451,7 @@ fn shipped_bundles_load_and_bind() {
             "gauge" => 128.0 / 132.0,
             "progress-bar" => 320.0 / 50.0,
             "status-indicator" => 320.0 / 124.0,
-            _ => 360.0 / 124.0,
+            _ => 360.0 / 76.0,
         };
         let got_aspect = bundle
             .natural_aspect_ratio()

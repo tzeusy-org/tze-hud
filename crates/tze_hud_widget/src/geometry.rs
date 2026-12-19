@@ -72,7 +72,33 @@ pub fn resolve_widget_drawn_rect(
         .natural_aspect_ratios
         .get(&instance.widget_type_name)
         .copied();
-    Some(fit_rect_to_aspect(Rect::new(x, y, w, h), aspect))
+    let rect = Rect::new(x, y, w, h);
+    Some(
+        legacy_card_rect(&instance.widget_type_name, rect, aspect)
+            .unwrap_or_else(|| fit_rect_to_aspect(rect, aspect)),
+    )
+}
+
+/// Viewbox aspect of the 360x124 card canvases that baked a hover tooltip
+/// below the 360x76 card (countdown, elapsed, kpi and stepper before 1.1.0).
+const LEGACY_TOOLTIP_CANVAS_ASPECT: f32 = 360.0 / 124.0;
+const LEGACY_TOOLTIP_CANVAS_TYPES: [&str; 4] = ["countdown", "elapsed", "kpi", "stepper"];
+
+/// Read saved geometry from the old tooltip canvas as the card it drew: keep
+/// the top-left and width, take the card's height. Only the drawn rect
+/// changes; the saved geometry is never rewritten, and the next drag or
+/// resize saves the card rect itself.
+fn legacy_card_rect(widget_type: &str, rect: Rect, natural: Option<f32>) -> Option<Rect> {
+    let natural = natural.filter(|a| a.is_finite() && *a > 0.0)?;
+    let legacy = LEGACY_TOOLTIP_CANVAS_ASPECT;
+    let matches = |a: f32, b: f32| (a - b).abs() <= 1e-3 * b;
+    if !LEGACY_TOOLTIP_CANVAS_TYPES.contains(&widget_type)
+        || matches(natural, legacy)
+        || !matches(rect.width / rect.height, legacy)
+    {
+        return None;
+    }
+    Some(Rect::new(rect.x, rect.y, rect.width, rect.width / natural))
 }
 
 /// Physical pixel raster dimensions `(width, height)` for a standalone widget,
@@ -219,6 +245,46 @@ mod tests {
             resolve_widget_pixel_size(&reg_s, &inst_s, 1920, 1080),
             Some((240, 93))
         );
+    }
+
+    #[test]
+    fn legacy_tooltip_canvas_geometry_reads_as_its_card() {
+        // 540x186 (1.5x the old 360x124 canvas) at (96, 216) on 3840x2160.
+        let saved = rel(
+            96.0 / 3840.0,
+            216.0 / 2160.0,
+            540.0 / 3840.0,
+            186.0 / 2160.0,
+        );
+        let card = 360.0 / 76.0;
+        for widget_type in ["countdown", "elapsed", "kpi", "stepper"] {
+            let (reg, inst) = registry_with(widget_type, Some(card), saved);
+            let drawn = resolve_widget_drawn_rect(&reg, &inst, 3840.0, 2160.0).unwrap();
+            assert!((drawn.x - 96.0).abs() < 1e-2, "{widget_type}: {drawn:?}");
+            assert!((drawn.y - 216.0).abs() < 1e-2, "{widget_type}: {drawn:?}");
+            assert!(
+                (drawn.width - 540.0).abs() < 1e-2,
+                "{widget_type}: {drawn:?}"
+            );
+            assert!(
+                (drawn.height - 114.0).abs() < 1e-2,
+                "{widget_type}: {drawn:?}"
+            );
+            // The saved policy itself is untouched.
+            assert_eq!(inst.geometry_override, Some(saved));
+        }
+        // Geometry saved at the new card aspect, other types, and a bundle that
+        // still ships the old canvas keep the ordinary fit.
+        let fresh = rel(0.025, 0.1, 540.0 / 3840.0, 114.0 / 2160.0);
+        let (reg, inst) = registry_with("kpi", Some(card), fresh);
+        let drawn = resolve_widget_drawn_rect(&reg, &inst, 3840.0, 2160.0).unwrap();
+        assert!((drawn.height - 114.0).abs() < 1e-2 && (drawn.y - 216.0).abs() < 1e-2);
+        let (reg, inst) = registry_with("gauge", Some(card), saved);
+        let drawn = resolve_widget_drawn_rect(&reg, &inst, 3840.0, 2160.0).unwrap();
+        assert!((drawn.y - (216.0 + (186.0 - 114.0) * 0.5)).abs() < 1e-2);
+        let (reg, inst) = registry_with("kpi", Some(360.0 / 124.0), saved);
+        let drawn = resolve_widget_drawn_rect(&reg, &inst, 3840.0, 2160.0).unwrap();
+        assert!((drawn.height - 186.0).abs() < 1e-2);
     }
 
     #[test]

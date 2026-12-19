@@ -49,6 +49,16 @@
       cy="{{token.status.marker.y}}"
       r="{{token.status.marker.radius}}"
       fill="{{token.color.on_surface.variant}}"/>
+    <!-- Busy cuts a bar through the dot, so away and busy differ by shape. -->
+    <rect
+      id="minimal-busy-bar"
+      transform="translate({{token.status.marker.x}} {{token.status.marker.y}})"
+      x="-3"
+      y="-1"
+      width="6"
+      height="2"
+      fill="{{token.color.surface.container.low}}"
+      opacity="{{token.state.hidden.opacity}}"/>
   </g>
   <g id="system-group" opacity="{{token.state.visible.opacity}}">
     <circle

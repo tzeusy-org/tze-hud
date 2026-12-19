@@ -1,8 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="360" height="124" viewBox="0 0 360 124">
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="76" viewBox="0 0 360 76">
 <defs>
 <clipPath id="label-clip"><rect x="16" y="4" width="296" height="32"/></clipPath>
 <clipPath id="value-clip"><rect x="16" y="36" width="284" height="34"/></clipPath>
-<clipPath id="tooltip-clip"><rect x="16" y="84" width="328" height="38"/></clipPath>
 </defs>
 <rect id="card" data-role="backdrop" x="0.5" y="0.5" width="359" height="75" rx="{{token.shape.m}}" fill="{{token.color.surface.container.high}}" fill-opacity="{{token.opacity.surface}}" stroke="{{token.color.outline.variant}}" stroke-width="{{token.stroke.border.width}}"/>
 <g clip-path="url(#label-clip)"><text id="label" x="16" y="27" font-family="{{token.type.title.m.family}}, sans-serif" font-size="{{token.type.title.m.size}}" font-weight="{{token.type.title.m.weight}}" fill="{{token.color.on_surface}}"></text></g>
@@ -12,6 +11,6 @@
 <g id="trend-up" opacity="0"><path id="glyph-up" d="M 320.5 60.5 V 42.5 M 314.5 48.5 L 320.5 42.5 L 326.5 48.5" fill="none" stroke="{{token.color.primary}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
 <g id="trend-down" opacity="0"><path id="glyph-down" d="M 320.5 42.5 V 60.5 M 314.5 54.5 L 320.5 60.5 L 326.5 54.5" fill="none" stroke="{{token.color.primary}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
 <g id="trend-flat" opacity="1"><path id="glyph-flat" d="M 312.5 51.5 H 328.5" fill="none" stroke="{{token.color.primary}}" stroke-width="2" stroke-linecap="round"/></g>
-<g id="tooltip" opacity="0"><rect x="0.5" y="82.5" width="359" height="41" rx="{{token.shape.s}}" fill="{{token.color.surface.container.highest}}" stroke="{{token.color.outline.variant}}" stroke-width="{{token.stroke.border.width}}"/>
-<g clip-path="url(#tooltip-clip)"><text id="tooltip-label" x="16" y="109" font-family="{{token.type.body.m.family}}, sans-serif" font-size="{{token.type.body.m.size}}" font-weight="{{token.type.body.m.weight}}" fill="{{token.color.on_surface}}"></text></g>
+<g id="tooltip" opacity="0"><g id="label-reveal" data-show-when-clipped="label"><rect x="0.5" y="0.5" width="359" height="43" rx="{{token.shape.m}}" fill="{{token.color.surface.container.highest}}" stroke="{{token.color.outline.variant}}" stroke-width="{{token.stroke.border.width}}"/>
+<text id="tooltip-label" x="16" y="20" data-wrap-width="328" data-wrap-lines="2" data-wrap-line-height="16" font-family="{{token.type.body.m.family}}, sans-serif" font-size="{{token.type.body.m.size}}" font-weight="{{token.type.body.m.weight}}" fill="{{token.color.on_surface}}"></text></g>
 </g></svg>

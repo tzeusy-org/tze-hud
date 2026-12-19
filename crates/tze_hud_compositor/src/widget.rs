@@ -1167,6 +1167,7 @@ fn contains_unsupported_primitive_svg(svg_text: &str) -> bool {
         "<tspan",
         "data-hide-when-empty=",
         "data-wrap-width=",
+        "data-show-when-clipped=",
     ]
     .iter()
     .any(|needle| svg_text.contains(needle))
@@ -2301,13 +2302,30 @@ fn wrap_svg_text_if_configured(out: &str, element_id: &str, raw: &str) -> Option
 }
 
 /// Apply `data-hide-when-empty`, wrap `data-wrap-width` text elements into
-/// bounded `<tspan>` lines, and truncate any single-line bound `text-content`
-/// element that overflows its SVG `clip-path` at a grapheme boundary with `…`.
+/// bounded `<tspan>` lines, truncate any single-line bound `text-content`
+/// element that overflows its SVG `clip-path` at a grapheme boundary with `…`,
+/// and hide each `data-show-when-clipped` reveal whose element was not truncated.
 fn ellipsize_clipped_svg_text(
     svg: &str,
     bindings: &[WidgetBinding],
     param_constraints: &HashMap<String, (f32, f32)>,
     params: &HashMap<String, WidgetParameterValue>,
+) -> String {
+    let mut truncated = BTreeSet::new();
+    let out = ellipsize_svg_text(svg, bindings, param_constraints, params, &mut truncated);
+    if !out.contains("data-show-when-clipped=") {
+        return out;
+    }
+    let truncated = truncated.iter().map(String::as_str).collect();
+    tze_hud_widget::svg_bind::hide_unclipped_reveals(&out, &truncated)
+}
+
+fn ellipsize_svg_text(
+    svg: &str,
+    bindings: &[WidgetBinding],
+    param_constraints: &HashMap<String, (f32, f32)>,
+    params: &HashMap<String, WidgetParameterValue>,
+    truncated_ids: &mut BTreeSet<String>,
 ) -> String {
     let mut out = if svg.contains("data-hide-when-empty=") {
         hide_empty_svg_elements(svg, params)
@@ -2392,6 +2410,7 @@ fn ellipsize_clipped_svg_text(
                 .is_some_and(|e| e.left >= clip_left - 0.5 && e.right <= clip_right)
         });
         let truncated = candidate_for(best);
+        truncated_ids.insert(binding.target_element.clone());
         out = apply_svg_attribute(
             &out,
             &binding.target_element,
@@ -4401,6 +4420,156 @@ mod text_fit_tests {
             ("value".to_string(), string("<ok & fine>")),
         ]);
         assert!(clipped_text_params(&layers, &HashMap::new(), &fits).is_empty());
+    }
+
+    /// The card bundles carry no tooltip canvas: hover reveals the full label
+    /// over the card only when the visible label is clipped.
+    fn svg_text_extract(svg: &str, id: &str) -> String {
+        let pos = svg.find(&format!("id=\"{id}\"")).unwrap();
+        let open = svg[pos..].find('>').unwrap() + pos + 1;
+        let close = svg[open..].find("</").unwrap() + open;
+        svg[open..close].to_owned()
+    }
+
+    #[test]
+    fn card_bundles_reveal_full_label_only_when_clipped() {
+        let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+        let s = |v: &str| WidgetParameterValue::String(v.into());
+        let strip_tags = |raw: &str| {
+            let mut text = String::new();
+            let mut in_tag = false;
+            for c in raw.chars() {
+                match c {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    c if !in_tag => text.push(c),
+                    _ => {}
+                }
+            }
+            text
+        };
+        for name in ["countdown", "elapsed", "kpi", "stepper"] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/widget_bundles")
+                .join(name);
+            let tze_hud_widget::loader::BundleScanResult::Ok(b) =
+                tze_hud_widget::loader::load_bundle_dir_with_tokens(&dir, &tokens)
+            else {
+                panic!("{name} bundle must load");
+            };
+            let layer = b.definition.layers[0].clone();
+            let svg = String::from_utf8(b.svg_contents[&layer.svg_file].clone()).unwrap();
+            assert!(
+                svg.contains("viewBox=\"0 0 360 76\""),
+                "{name}: card-only canvas"
+            );
+            let hover = b.definition.hover_behavior.as_ref().unwrap();
+            assert_eq!(
+                hover.trigger_rect.height_pct, 1.0,
+                "{name}: whole card hovers"
+            );
+            let prepare = |label: &str| {
+                let params: HashMap<_, _> = [
+                    ("label".to_string(), s(label)),
+                    (
+                        "tooltip_visible".to_string(),
+                        WidgetParameterValue::F32(1.0),
+                    ),
+                ]
+                .into();
+                let bound = bound_widget_svg(&svg, &layer.bindings, &HashMap::new(), &params);
+                ellipsize_clipped_svg_text(&bound, &layer.bindings, &HashMap::new(), &params)
+            };
+            let reveal_hidden = |prep: &str| {
+                let pos = prep.find("id=\"label-reveal\"").unwrap();
+                let end = pos + prep[pos..].find('>').unwrap();
+                prep[pos..end].contains("display=\"none\"")
+            };
+            let tooltip_text = |prep: &str| {
+                let pos = prep.find("id=\"tooltip-label\"").unwrap();
+                let open = prep[pos..].find('>').unwrap() + pos + 1;
+                let close = prep[open..].find("</text>").unwrap() + open;
+                strip_tags(&prep[open..close])
+            };
+
+            let long = "WWWWWWWWWWWWWWWWWWWWWWWW";
+            assert_eq!(long.len(), 24, "the label limit");
+            let prep = prepare(long);
+            assert!(
+                svg_text_extract(&prep, "label").ends_with(crate::overflow::ELLIPSIS),
+                "{name}: the visible label clips"
+            );
+            assert!(!reveal_hidden(&prep), "{name}: clipped label is revealed");
+            assert_eq!(
+                tooltip_text(&prep).replace(' ', ""),
+                long,
+                "{name}: reveal shows the whole label"
+            );
+            let tree = resvg::usvg::Tree::from_str(&prep, &widget_usvg_options()).unwrap();
+            let ext = svg_text_clip_and_extents(&tree, "tooltip-label").unwrap();
+            assert!(
+                ext.right <= 360.0 - 16.0 + 0.5,
+                "{name}: reveal stays in the card"
+            );
+
+            let short = prepare("Build");
+            assert_eq!(svg_text_extract(&short, "label"), "Build");
+            assert!(
+                reveal_hidden(&short),
+                "{name}: a fitting label is not repeated"
+            );
+        }
+    }
+
+    /// Minimal markers share `color.caution` for away and busy, so busy must
+    /// differ by shape: its bar cuts the dot's centre to the pill colour.
+    #[test]
+    fn minimal_status_marker_distinguishes_away_and_busy_by_shape() {
+        let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/widget_bundles/status-indicator");
+        let tze_hud_widget::loader::BundleScanResult::Ok(b) =
+            tze_hud_widget::loader::load_bundle_dir_with_tokens(&dir, &tokens)
+        else {
+            panic!("status-indicator bundle must load");
+        };
+        let layer = b.definition.layers[0].clone();
+        let svg = String::from_utf8(b.svg_contents[&layer.svg_file].clone()).unwrap();
+        let number = |key: &str| tokens[key].parse::<f32>().unwrap();
+        let (cx, cy, r) = (
+            number("status.marker.x"),
+            number("status.marker.y"),
+            number("status.marker.radius"),
+        );
+        let raster = |status: &str| {
+            let params: HashMap<_, _> = [
+                (
+                    "theme".to_string(),
+                    WidgetParameterValue::Enum("minimal".into()),
+                ),
+                (
+                    "status".to_string(),
+                    WidgetParameterValue::Enum(status.into()),
+                ),
+            ]
+            .into();
+            let bound = bound_widget_svg(&svg, &layer.bindings, &HashMap::new(), &params);
+            let prep =
+                ellipsize_clipped_svg_text(&bound, &layer.bindings, &HashMap::new(), &params);
+            let tree = resvg::usvg::Tree::from_str(&prep, &widget_usvg_options()).unwrap();
+            let size = tree.size().to_int_size();
+            rasterize_single_svg_layer(&prep, size.width(), size.height()).unwrap()
+        };
+        let pixel = |map: &tiny_skia::Pixmap, x: f32, y: f32| {
+            let p = map.pixel(x as u32, y as u32).unwrap();
+            [p.red(), p.green(), p.blue(), p.alpha()]
+        };
+        let (away, busy) = (raster("away"), raster("busy"));
+        // Same colour on the dot's rim: colour alone cannot tell them apart.
+        let rim = (cx, cy - r + 1.0);
+        assert_eq!(pixel(&away, rim.0, rim.1), pixel(&busy, rim.0, rim.1));
+        // The centre differs: away is a solid dot, busy carries the bar.
+        assert_ne!(pixel(&away, cx, cy), pixel(&busy, cx, cy), "busy bar");
     }
 
     #[test]

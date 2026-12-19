@@ -401,7 +401,7 @@ mod tests {
             "countdown"
         );
         for (kind, file, view_box) in [
-            ("countdown", "card.svg", "0 0 360 124"),
+            ("countdown", "card.svg", "0 0 360 76"),
             ("progress-bar", "track.svg", "0 0 320 50"),
             ("progress-bar", "fill.svg", "0 0 320 50"),
         ] {
