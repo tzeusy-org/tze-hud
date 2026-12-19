@@ -252,17 +252,25 @@ rust = 6
                 self.write("scripts/ci/size_targets.toml", TARGETS + receipt)
                 self.assertEqual(self.report("--base", "HEAD")[0], 2)
 
-    def test_inflight_history_cannot_be_changed_or_removed(self):
+    def test_inflight_history_cannot_be_amended_but_settled_entries_can_be_pruned(self):
         self.write("scripts/ci/size_targets.toml", TARGETS + inflight())
         self.git("add", ".")
         self.git("-c", "user.name=Size Gate", "-c", "user.email=gate@example.invalid",
                  "-c", "commit.gpgSign=false", "commit", "-qm", "Land the receipt")
-        for amendment in (TARGETS, TARGETS + inflight(lines=2)):
-            with self.subTest(amendment=amendment):
-                self.write("scripts/ci/size_targets.toml", amendment)
-                status, _, err = self.report("--base", "HEAD")
-                self.assertEqual(status, 2)
-                self.assertIn("existing in-flight size allowance for engine must stay unchanged", err)
+        # Amending an existing in-flight entry in place still fails closed.
+        self.write("scripts/ci/size_targets.toml", TARGETS + inflight(lines=2))
+        status, _, err = self.report("--base", "HEAD")
+        self.assertEqual(status, 2)
+        self.assertIn("existing in-flight size allowance for engine must stay unchanged", err)
+        # Pruning a settled in-flight entry succeeds with zero credit and still blocks growth.
+        self.write("scripts/ci/size_targets.toml", TARGETS)
+        status, out, err = self.report("--base", "HEAD")
+        self.assertEqual((status, err), (0, ""))
+        self.assertNotIn("In-flight allowances applied", out)
+        self.write("crates/a/src/lib.rs", "// a\n" * 7)
+        status, _, err = self.report("--base", "HEAD")
+        self.assertEqual(status, 1)
+        self.assertIn("engine (rust) grew from 10 to 11 lines above its 5-line ceiling", err)
 
     def test_inflight_cannot_join_a_target_change_or_bank_unused_growth(self):
         self.write("crates/a/src/lib.rs", "// a\n" * 7)

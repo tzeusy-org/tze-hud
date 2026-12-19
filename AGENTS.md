@@ -174,9 +174,10 @@ checked out. Its lock serializes hooks, not other Cargo processes.
   decision in the PR and entry, including the signing date or exact time.
   Match the measured positive growth against the tested base for each metric
   above its effective ceiling. The entry applies only to the landing that
-  adds it. Preserve previous entries as evidence. An independent reviewer
-  verifies the signature, scope and measured delta. Specs signed from the
-  cutoff onward follow the ordinary size rule.
+  adds it. Existing entries stay unchanged while present; settled entries
+  remain in git history and may be pruned in an `owner-merge` compaction PR.
+  An independent reviewer verifies the signature, scope and measured delta.
+  Specs signed from the cutoff onward follow the ordinary size rule.
 - `main` takes no direct merges: the `main merge queue` ruleset requires every PR to land through the queue, so the older `gh pr merge <N> --squash [--delete-branch]` recipes no longer apply. Enqueue instead (CI / Build below) and confirm the landing with `gh pr view <N> --json state,mergedAt`.
 - `beads-pr-reviewer-worker`: automated reviewer threads (Copilot, Gemini) are left by bots and count toward `UNRESOLVED_COUNT`; they must be replied to and resolved before merge just like human threads.
 - `beads-pr-reviewer-worker`: the `list_review_threads.py` helper may return 0 threads even when threads exist; always verify with `evaluate_merge_readiness.py` or `gh api repos/.../pulls/<N>/comments` before treating unresolved count as zero.
