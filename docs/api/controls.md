@@ -433,11 +433,15 @@ live without saving it; Enter keeps it, and Esc, moving off the row or
 closing the panel puts the saved theme back. A click on the theme keeps
 its choice at once. Advanced tokens lists every
 canonical token with its value and where it comes from (the theme, the
-canonical default, or an override); typing a value of the token's kind
+canonical default, or an override). Active overrides come first; every
+other canonical token sits behind one "All tokens (N)" disclosure, closed
+by default, which Enter, Space or a click opens and closes (Left/Right
+close/open). Search still finds the tokens inside it while it is closed.
+Typing a value of the token's kind
 overrides it, an empty value or Reset removes the override, and "Reset all
 overrides" removes every override but the theme. Overrides of other keys
 written in the file (such as `portal.*` colors) are listed after the
-canonical tokens and can only be reset. Each change restyles the
+canonical overrides and can only be reset. Each change restyles the
 HUD on its next frame and is saved to `[design_tokens]` with the file's
 comments kept; when the save fails (a read-only file) the change lasts the
 session and the row shows the error and the path. The panel keeps its own

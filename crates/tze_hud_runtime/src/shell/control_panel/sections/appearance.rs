@@ -430,16 +430,25 @@ fn is_canonical(key: &str) -> bool {
 
 pub(crate) struct TokensSection {
     tokens: Tokens,
+    /// The "All tokens" disclosure is open (closed by default).
+    all_open: std::sync::Mutex<bool>,
 }
 
 impl TokensSection {
     const PREFIX: &'static str = "tokens.";
     const RESET_ALL: &'static str = "tokens.reset_all";
+    /// Disclosure over every canonical token that is not overridden.
+    const ALL: &'static str = "tokens.all";
 
     pub(crate) fn new(appearance: Arc<Appearance>, save: Option<TokenWriter>) -> Self {
         Self {
             tokens: Tokens { appearance, save },
+            all_open: std::sync::Mutex::new(false),
         }
+    }
+
+    fn all_open(&self) -> std::sync::MutexGuard<'_, bool> {
+        super::lock(&self.all_open)
     }
 
     /// The table's overrides: every key but the theme selector.
@@ -488,7 +497,9 @@ impl Section for TokensSection {
                     .detail(reset_detail)
                     .keywords(&["reset", "tokens", "overrides", "defaults", "undo"]),
             ];
-            for token in CANONICAL_TOKENS {
+            // Overrides first, then every other canonical token behind one
+            // closed disclosure that search still reaches.
+            let canonical_row = |token: &tze_hud_config::tokens::CanonicalToken| {
                 let key = token.key;
                 let source = if table.contains_key(key) {
                     format!("Override · {}", self.tokens.saved_detail())
@@ -500,17 +511,19 @@ impl Section for TokensSection {
                     "Default".to_owned()
                 };
                 let val = resolved.get(key).cloned().unwrap_or_default();
-                rows.push(
-                    Row::new(
-                        format!("{}{key}", Self::PREFIX),
-                        key,
-                        Control::field(val, None),
-                    )
-                    .detail(format!("{source} · {}", token.description))
-                    .keywords(&["token", "design token", "advanced"])
-                    .resettable(overrides_default(&table, key)),
-                );
-            }
+                Row::new(
+                    format!("{}{key}", Self::PREFIX),
+                    key,
+                    Control::field(val, None),
+                )
+                .detail(format!("{source} · {}", token.description))
+                .keywords(&["token", "design token", "advanced"])
+                .resettable(overrides_default(&table, key))
+            };
+            let (overridden, rest): (Vec<_>, Vec<_>) = CANONICAL_TOKENS
+                .iter()
+                .partition(|t| table.contains_key(t.key));
+            rows.extend(overridden.into_iter().map(canonical_row));
             // Hand-written overrides of keys the panel does not set (e.g. `portal.*` colors).
             for key in overrides.iter().filter(|k| !is_canonical(k)) {
                 let val = table.get(key).cloned().unwrap_or_default();
@@ -525,6 +538,24 @@ impl Section for TokensSection {
                     .resettable(true),
                 );
             }
+            let open = *self.all_open();
+            let n = rest.len();
+            rows.push(
+                Row::new(
+                    Self::ALL,
+                    format!("All tokens ({n})"),
+                    Control::Disclosure {
+                        open,
+                        text: if open { "Hide" } else { "Show" }.into(),
+                    },
+                )
+                .detail("Every design token the theme or defaults set · search finds them too")
+                .keywords(&["token", "design token", "advanced", "all"]),
+            );
+            rows.extend(
+                rest.into_iter()
+                    .map(|t| canonical_row(t).indented().collapsed(!open)),
+            );
             rows
         })
     }
@@ -547,6 +578,13 @@ impl Section for TokensSection {
                     return Ok(());
                 }
                 return self.tokens.change(&updates).await;
+            }
+            if row == Self::ALL {
+                let Edit::Set(open) = edit else {
+                    return Err(unsupported());
+                };
+                *self.all_open() = open;
+                return Ok(());
             }
             let key = row
                 .strip_prefix(Self::PREFIX)
@@ -611,6 +649,53 @@ mod tests {
 
     async fn ok(s: &impl Section, id: &str, edit: Edit) {
         s.apply(id, edit).await.unwrap();
+    }
+
+    /// hud-nyotu.15: Advanced tokens lists overrides first, then one closed
+    /// "All tokens (N)" disclosure over every other canonical token; the
+    /// collapsed rows still come back for search, and Set opens/closes it.
+    #[tokio::test]
+    async fn advanced_tokens_collapse_behind_a_disclosure_overrides_first() {
+        let (_, tokens, _) = sections(Some(Ok(())));
+        let ids = |rows: &[Row]| rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let rows = tokens.rows().await;
+        let n = CANONICAL_TOKENS.len();
+        assert_eq!(rows.len(), n + 2, "every canonical token is still a row");
+        assert_eq!(ids(&rows[..2]), ["tokens.reset_all", "tokens.all"]);
+        assert_eq!(
+            rows[1].control,
+            Control::Disclosure {
+                open: false,
+                text: "Show".into()
+            }
+        );
+        assert_eq!(rows[1].label, format!("All tokens ({n})"));
+        assert!(rows[2..].iter().all(|r| r.collapsed && r.indent));
+
+        let edited: DesignTokenMap = [("theme", "classic"), ("shape.s", "4")]
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        assert_eq!(tokens.tokens.appearance.apply(edited).await, Ok(true));
+        let rows = tokens.rows().await;
+        assert_eq!(rows.len(), n + 2, "an override is not listed twice");
+        assert_eq!(
+            ids(&rows[..3]),
+            ["tokens.reset_all", "tokens.shape.s", "tokens.all"]
+        );
+        assert!(!rows[1].collapsed && !rows[1].indent);
+        assert_eq!(rows[2].label, format!("All tokens ({})", n - 1));
+
+        ok(&tokens, "tokens.all", Edit::Set(true)).await;
+        let rows = tokens.rows().await;
+        assert!(matches!(
+            rows[2].control,
+            Control::Disclosure { open: true, .. }
+        ));
+        assert!(rows[3..].iter().all(|r| !r.collapsed && r.indent));
+        ok(&tokens, "tokens.all", Edit::Set(false)).await;
+        assert!(tokens.rows().await[3..].iter().all(|r| r.collapsed));
+        assert!(tokens.apply("tokens.all", Edit::Activate).await.is_err());
     }
 
     /// hud-ljhku.13 (review N2): with Windows animations off, the zeroed
