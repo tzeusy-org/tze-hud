@@ -3,7 +3,6 @@
 //! which build is running. Version and the restart/update outcomes are the
 //! facts `/admin/status` reports.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tze_hud_compositor::PanelTone;
@@ -22,8 +21,6 @@ pub(crate) struct SystemSection {
     control: Option<RuntimeControl>,
     /// What the last Install update did, until the panel closes.
     note: Mutex<Option<String>>,
-    /// Restart now was confirmed and handoff is running.
-    restarting: AtomicBool,
     /// Start-at-sign-in as last read (`refresh`).
     autostart: Arc<Mutex<Option<Result<bool, String>>>>,
     /// When the panel last read it.
@@ -115,9 +112,7 @@ impl SystemSection {
         let mut rows = Vec::new();
         let action = |id, label, confirm| Row::new(id, label, Control::action(confirm));
         if let Some(restart) = &control.restart {
-            let last = restart.last_json();
-            let restarting = self.restarting.load(Ordering::Acquire) && last["error"].is_null();
-            let row = if restarting {
+            let row = if restart.in_flight() {
                 Row::new(
                     Self::RESTART,
                     "Restart now",
@@ -127,7 +122,7 @@ impl SystemSection {
                 .waiting(true)
             } else {
                 let pending = control.pending();
-                let detail = Self::restart_detail(&last, pending.len());
+                let detail = Self::restart_detail(&restart.last_json(), pending.len());
                 let prompt = "Restart the HUD now? Agents' content clears and they reconnect.";
                 action(Self::RESTART, "Restart now", Some(prompt.into()))
                     .detail(detail)
@@ -253,9 +248,7 @@ impl Section for SystemSection {
                     restart.request().map_err(|e| match e {
                         RestartError::Busy => "A restart or update is already running".to_owned(),
                         RestartError::Unavailable => "Could not start the restart".to_owned(),
-                    })?;
-                    self.restarting.store(true, Ordering::Release);
-                    Ok(())
+                    })
                 }
                 (Self::UPDATE, Edit::Activate) => self.install_update(control).await,
                 (Self::AUTOSTART, Edit::Set(on)) => self.set_autostart(control, on).await,
@@ -275,7 +268,6 @@ impl Section for SystemSection {
     fn opened(&self) {
         *lock(&self.checked) = None;
         *lock(&self.note) = None;
-        self.restarting.store(false, Ordering::Release);
     }
 
     fn refresh(&self) -> BoxFuture<'_, ()> {
@@ -340,17 +332,60 @@ mod tests {
             );
         }
         *section.note.lock().unwrap() = Some("Last manual check matched this build".into());
-        section.restarting.store(true, Ordering::Release);
         section.opened();
-        assert!(
-            section.note.lock().unwrap().is_none() && !section.restarting.load(Ordering::Acquire)
-        );
+        assert!(section.note.lock().unwrap().is_none());
         assert!(
             short_path(std::path::Path::new(
                 r"C:\Users\owner\AppData\Local\tze_hud\config\tze_hud.toml"
             ))
             .ends_with(r"config\tze_hud.toml")
         );
+        // Restarting… persists across reopen and shows again on retry after a failed restart.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let restart = crate::operator::handoff::RestartHandle::with_spawner(
+            Box::new(move |_| {
+                let _ = rx.lock().unwrap().recv();
+                Err(std::io::Error::other("bad config"))
+            }),
+            Arc::new(|| {}),
+            std::time::Duration::from_secs(1),
+            Default::default(),
+        );
+        control.restart = Some(restart.clone());
+        let sec = SystemSection::new(Some(control.clone()));
+        let rrow = || {
+            sec.rows_for(&control, false)
+                .into_iter()
+                .find(|r| r.id == SystemSection::RESTART)
+                .unwrap()
+        };
+        let wait_done = async |r: &crate::operator::handoff::RestartHandle| {
+            while r.in_flight() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        sec.apply(SystemSection::RESTART, Edit::Activate)
+            .await
+            .unwrap();
+        assert!(rrow().detail.as_deref() == Some("Restarting…") && rrow().waiting);
+        sec.opened();
+        assert_eq!(rrow().detail.as_deref(), Some("Restarting…"));
+        tx.send(()).unwrap();
+        wait_done(&restart).await;
+        assert!(
+            rrow()
+                .detail
+                .as_deref()
+                .unwrap()
+                .starts_with("Last restart failed:")
+        );
+        sec.apply(SystemSection::RESTART, Edit::Activate)
+            .await
+            .unwrap();
+        assert_eq!(rrow().detail.as_deref(), Some("Restarting…"));
+        tx.send(()).unwrap();
+        wait_done(&restart).await;
     }
 
     fn launch(control: &RuntimeControl) -> Vec<(String, String, Option<String>)> {

@@ -434,6 +434,7 @@ struct RestartInner {
     quit: Quit,
     timeout: Duration,
     busy: Busy,
+    in_flight: AtomicBool,
     last: Mutex<Option<Result<Ready, String>>>,
 }
 
@@ -468,16 +469,22 @@ impl RestartHandle {
             quit,
             timeout,
             busy,
+            in_flight: AtomicBool::new(false),
             last: Mutex::new(None),
         }))
+    }
+
+    pub fn in_flight(&self) -> bool {
+        self.0.in_flight.load(Ordering::Acquire)
     }
 
     /// Start a restart in the background and return at once. The caller
     /// answers 202; the outcome shows up in [`Self::last_json`].
     pub fn request(&self) -> Result<(), RestartError> {
         let guard = self.0.busy.try_acquire().ok_or(RestartError::Busy)?;
+        self.0.in_flight.store(true, Ordering::Release);
         let inner = Arc::clone(&self.0);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("restart".into())
             .spawn(move || {
                 let result = replace(
@@ -486,27 +493,27 @@ impl RestartHandle {
                     || (inner.quit)(),
                     inner.busy.live.get(),
                 );
-                // Serialize publication with a fast retry before freeing Busy.
-                let mut last = inner.last.lock().unwrap_or_else(|e| e.into_inner());
+                let ok = result.is_ok();
                 match &result {
-                    // Stay busy: this instance is shutting down.
                     Ok(ready) => {
-                        tracing::info!(
-                            pid = ready.pid,
-                            "restart: replacement ready, shutting down"
-                        );
-                        guard.keep();
+                        tracing::info!(pid = ready.pid, "restart: replacement ready, shutting down")
                     }
-                    Err(e) => {
-                        tracing::error!(error = %e, "restart failed; staying up");
-                        // Free before `last` is visible: a retry may follow it.
-                        drop(guard);
-                    }
+                    Err(e) => tracing::error!(error = %e, "restart failed; staying up"),
                 }
-                *last = Some(result.map_err(|e| e.to_string()));
-            })
-            .map(|_| ())
-            .map_err(|_| RestartError::Unavailable)
+                *inner.last.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(result.map_err(|e| e.to_string()));
+                if ok {
+                    guard.keep();
+                } else {
+                    inner.in_flight.store(false, Ordering::Release);
+                    drop(guard);
+                }
+            });
+        if spawned.is_err() {
+            self.0.in_flight.store(false, Ordering::Release);
+            return Err(RestartError::Unavailable);
+        }
+        Ok(())
     }
 
     /// `last_restart` for `/admin/status`: `null` until a restart finishes.

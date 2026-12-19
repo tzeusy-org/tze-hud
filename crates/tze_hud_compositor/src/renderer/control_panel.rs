@@ -736,7 +736,11 @@ impl Painter<'_, '_> {
         }
         if let Some(c) = caret {
             let cx = text_x + self.width(field_prefix(text, c.cursor), ty, mono);
-            let x = if mono { cx } else { (cx + 1.0).min(right) };
+            let x = if mono {
+                cx
+            } else {
+                (cx + 1.0).min((right - s.ring.max(1.0)).max(clip.x))
+            };
             let r = PanelRect::new(x, cy - ty.size * 0.6, s.ring.max(1.0), ty.size * 1.2);
             self.shape(r, 0.0, s.primary, None, Some(clip));
         }

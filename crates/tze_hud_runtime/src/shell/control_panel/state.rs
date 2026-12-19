@@ -305,12 +305,17 @@ impl Open {
     /// Record whether the last field submission succeeded; on validation
     /// failure, restore the user's draft selected in place for inline correction.
     pub(crate) fn applied(&mut self, row: &str, ok: bool) {
-        let Some(mut edit) = self.submitted.take().filter(|e| e.row == row) else {
+        if self.submitted.as_ref().is_none_or(|e| e.row != row) {
             return;
-        };
-        if !ok && self.editing.is_none() && self.focus == PanelFocus::Row(row.to_owned()) {
+        }
+        if let Some(mut edit) = self.submitted.take()
+            && !ok
+            && self.editing.is_none()
+            && self.focus == PanelFocus::Row(row.to_owned())
+        {
             edit.draft.select_all();
             self.editing = Some(edit);
+            self.selected_field = Some(row.to_owned());
         }
     }
 
@@ -1086,11 +1091,12 @@ pub(crate) fn on_key(
     key: PanelKey,
     geometry: Option<&ControlPanelGeometry>,
 ) -> Vec<Effect> {
+    use PanelKey::*;
     let row_index = match &open.focus {
         PanelFocus::Row(id) => nav.row_index(id),
         _ => None,
     };
-    if key == PanelKey::Find {
+    if key == Find {
         open.clear_edit();
         open.confirming = None;
         open.typing_search = false;
@@ -1098,7 +1104,7 @@ pub(crate) fn on_key(
         open.search.select_all();
         return Vec::new();
     }
-    if !matches!(key, PanelKey::Enter | PanelKey::Space | PanelKey::Escape) {
+    if !matches!(key, Enter | Space | Escape) {
         open.confirming = None;
     }
     if let Some(effects) = field_key(open, nav, key) {
@@ -1108,28 +1114,19 @@ pub(crate) fn on_key(
         return effects;
     }
     let key = match key {
-        PanelKey::SelectLeft => PanelKey::Left,
-        PanelKey::SelectRight => PanelKey::Right,
-        PanelKey::SelectHome => PanelKey::Home,
-        PanelKey::SelectEnd => PanelKey::End,
-        PanelKey::SelectAll | PanelKey::Copy | PanelKey::Cut | PanelKey::Paste => {
-            return Vec::new();
-        }
+        SelectLeft => Left,
+        SelectRight => Right,
+        SelectHome => Home,
+        SelectEnd => End,
+        SelectAll | Copy | Cut | Paste => return Vec::new(),
         key => key,
     };
-    if key == PanelKey::Escape && typing_name(open) {
+    if key == Escape && typing_name(open) {
         // Connect has always used Esc to leave its local setup form.
         open.editing = None;
         open.selected_field = None;
     }
-    if !matches!(
-        key,
-        PanelKey::Enter
-            | PanelKey::Space
-            | PanelKey::Backspace
-            | PanelKey::Delete
-            | PanelKey::Escape
-    ) {
+    if !matches!(key, Enter | Space | Backspace | Delete | Escape) {
         open.editing = None;
         open.selected_field = None;
     }
@@ -1137,17 +1134,7 @@ pub(crate) fn on_key(
     // an automatic result into an explicitly selected control.
     if matches!(
         key,
-        PanelKey::Enter
-            | PanelKey::Up
-            | PanelKey::Down
-            | PanelKey::Left
-            | PanelKey::Right
-            | PanelKey::Tab
-            | PanelKey::BackTab
-            | PanelKey::Home
-            | PanelKey::End
-            | PanelKey::PageUp
-            | PanelKey::PageDown
+        Enter | Up | Down | Left | Right | Tab | BackTab | Home | End | PageUp | PageDown
     ) {
         open.typing_search = false;
     }
@@ -1377,15 +1364,8 @@ pub(crate) fn on_key(
                 return act(open, nav, quick.row, Gesture::Activate, By::Key);
             }
         }
-        PanelKey::SelectLeft
-        | PanelKey::SelectRight
-        | PanelKey::SelectHome
-        | PanelKey::SelectEnd
-        | PanelKey::SelectAll
-        | PanelKey::Find
-        | PanelKey::Copy
-        | PanelKey::Cut
-        | PanelKey::Paste => {}
+        SelectLeft | SelectRight | SelectHome | SelectEnd | SelectAll | Find | Copy | Cut
+        | Paste => {}
         PanelKey::ZoomIn | PanelKey::ZoomOut => {
             let quick = QUICK_ACTIONS
                 .iter()
@@ -1455,7 +1435,9 @@ fn reset(open: &mut Open, nav: &Nav, id: &str) -> Vec<Effect> {
 /// Unfiltered fields take typing directly. Search results need explicit
 /// selection; merely focusing the first match must keep type-to-search.
 fn editing_field(open: &Open, nav: &Nav, id: &str) -> bool {
-    (open.query().is_empty() || open.selected_field.as_deref() == Some(id))
+    (open.query().is_empty()
+        || open.selected_field.as_deref() == Some(id)
+        || open.editing.as_ref().is_some_and(|e| e.row == id))
         && matches!(nav.control(id), Some(Control::Field { .. }))
 }
 
@@ -1847,56 +1829,22 @@ mod tests {
                 );
             }
         }
-        // Closed.
-        assert_eq!(
-            on_chord(None, false, PAUSE),
-            outcome(Some(true), Open(PAUSE), false)
-        );
-        assert_eq!(
-            on_chord(None, false, PANEL),
-            outcome(None, Open(PANEL), false)
-        );
-        // Pairing opens the panel, agents running, at Connect an agent.
-        assert_eq!(on_chord(None, false, PAIR), outcome(None, Open(PAIR), true));
-        // Opened by the pause chord: pressing it again resumes and closes.
-        assert_eq!(
-            on_chord(Some(PAUSE), true, PAUSE),
-            outcome(Some(false), Close, false)
-        );
-        // ...but if the owner resumed from the panel, it pauses and stays.
-        assert_eq!(
-            on_chord(Some(PAUSE), false, PAUSE),
-            outcome(Some(true), Keep, false)
-        );
-        // Opened by the panel chord: the pause chord only toggles.
-        assert_eq!(
-            on_chord(Some(PANEL), false, PAUSE),
-            outcome(Some(true), Keep, false)
-        );
-        assert_eq!(
-            on_chord(Some(PANEL), true, PAUSE),
-            outcome(Some(false), Keep, false)
-        );
-        // The panel chord always closes, resuming if paused.
-        assert_eq!(
-            on_chord(Some(PANEL), true, PANEL),
-            outcome(Some(false), Close, false)
-        );
-        assert_eq!(
-            on_chord(Some(PAUSE), true, PANEL),
-            outcome(Some(false), Close, false)
-        );
-        assert_eq!(
-            on_chord(Some(PANEL), false, PANEL),
-            outcome(None, Close, false)
-        );
-        // On an open panel it shows Connect and leaves the pause alone.
-        assert_eq!(on_chord(Some(PAUSE), true, PAIR), outcome(None, Keep, true));
-        // Opened by pairing, the pause chord pauses without closing.
-        assert_eq!(
-            on_chord(Some(PAIR), false, PAUSE),
-            outcome(Some(true), Keep, false)
-        );
+        for (by, paused, chord, want) in [
+            (None, false, PAUSE, outcome(Some(true), Open(PAUSE), false)),
+            (None, false, PANEL, outcome(None, Open(PANEL), false)),
+            (None, false, PAIR, outcome(None, Open(PAIR), true)),
+            (Some(PAUSE), true, PAUSE, outcome(Some(false), Close, false)),
+            (Some(PAUSE), false, PAUSE, outcome(Some(true), Keep, false)),
+            (Some(PANEL), false, PAUSE, outcome(Some(true), Keep, false)),
+            (Some(PANEL), true, PAUSE, outcome(Some(false), Keep, false)),
+            (Some(PANEL), true, PANEL, outcome(Some(false), Close, false)),
+            (Some(PAUSE), true, PANEL, outcome(Some(false), Close, false)),
+            (Some(PANEL), false, PANEL, outcome(None, Close, false)),
+            (Some(PAUSE), true, PAIR, outcome(None, Keep, true)),
+            (Some(PAIR), false, PAUSE, outcome(Some(true), Keep, false)),
+        ] {
+            assert_eq!(on_chord(by, paused, chord), want);
+        }
     }
 
     fn toggle(id: &str, on: bool) -> Row {
@@ -1984,6 +1932,7 @@ mod tests {
     /// saves; Esc cancels both; the same value saves at once.
     #[test]
     fn a_confirmed_field_asks_once_before_saving_a_change() {
+        use PanelKey::*;
         let rows = vec![sec(
             "network",
             "Network",
@@ -2008,55 +1957,53 @@ mod tests {
         let (_, nav) = shown(&mut open);
 
         on_text(&mut open, &nav, "9191");
-        assert!(
-            press(&mut open, &nav, PanelKey::Enter).is_empty(),
-            "the first Enter writes nothing"
-        );
+        assert!(press(&mut open, &nav, Enter).is_empty());
         let (item, nav) = shown(&mut open);
-        assert_eq!(item.detail.as_deref(), Some("Change the MCP port?"));
-        assert_eq!(item.detail_tone, PanelTone::Danger);
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Enter),
-            apply("network.mcp_port", Edit::Text("9191".into())),
-            "the second Enter saves what was typed"
+        assert!(
+            item.detail.as_deref() == Some("Change the MCP port?")
+                && item.detail_tone == PanelTone::Danger
         );
-        assert_eq!(open.confirming, None);
+        assert!(
+            press(&mut open, &nav, Enter) == apply("network.mcp_port", Edit::Text("9191".into()))
+                && open.confirming.is_none()
+        );
 
         on_text(&mut open, &nav, "9292");
-        assert!(press(&mut open, &nav, PanelKey::Enter).is_empty());
-        assert!(press(&mut open, &nav, PanelKey::Escape).is_empty());
-        assert_eq!(
-            (open.editing.clone(), open.confirming.clone()),
-            (None, None)
+        assert!(
+            press(&mut open, &nav, Enter).is_empty()
+                && press(&mut open, &nav, Escape).is_empty()
+                && open.editing.is_none()
+                && open.confirming.is_none()
         );
 
         on_text(&mut open, &nav, "9090");
         assert_eq!(
-            press(&mut open, &nav, PanelKey::Enter),
-            apply("network.mcp_port", Edit::Text("9090".into())),
-            "an unchanged value does not ask"
+            press(&mut open, &nav, Enter),
+            apply("network.mcp_port", Edit::Text("9090".into()))
         );
 
-        // Filtering does not weaken the field's confirmation or cancel.
         let mut open = Open::new(PANEL);
         let (_, nav) = shown(&mut open);
         on_text(&mut open, &nav, "MCP");
         let (_, nav) = shown(&mut open);
         click_row(&mut open, &nav, "network.mcp_port");
         on_text(&mut open, &nav, "9191");
-        assert!(press(&mut open, &nav, PanelKey::Enter).is_empty());
+        assert!(press(&mut open, &nav, Enter).is_empty());
         let (item, _) = shown(&mut open);
         assert!(item.detail_tone == PanelTone::Danger && item.badge.is_some());
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Enter),
-            apply("network.mcp_port", Edit::Text("9191".into()))
+        assert!(
+            press(&mut open, &nav, Enter) == apply("network.mcp_port", Edit::Text("9191".into()))
+                && open.query() == "MCP"
         );
-        assert_eq!(open.query(), "MCP");
         click_row(&mut open, &nav, "network.mcp_port");
         on_text(&mut open, &nav, "9292");
-        assert!(press(&mut open, &nav, PanelKey::Enter).is_empty());
-        assert!(press(&mut open, &nav, PanelKey::Escape).is_empty());
-        assert!(open.editing.is_none() && open.confirming.is_none() && open.query() == "MCP");
+        assert!(
+            press(&mut open, &nav, Enter).is_empty()
+                && press(&mut open, &nav, Escape).is_empty()
+                && open.editing.is_none()
+                && open.confirming.is_none()
+                && open.query() == "MCP"
+        );
     }
 
     /// A field row takes typing while focused: the first key replaces the
@@ -2171,12 +2118,24 @@ mod tests {
                 apply("network.mcp_port", Edit::Text("9191".into()))
             );
             assert_eq!(open.query(), "MCP port");
+            // Unrelated async completion must not drop pending submitted draft.
+            open.applied("network.remote", true);
+            open.applied("network.mcp_port", false);
             open.error = Some(("network.mcp_port".into(), "Invalid port".into()));
-            let (item, _) = shown(&mut open);
+            let (item, nav) = shown(&mut open);
             assert!(
                 item.detail_tone == PanelTone::Danger
                     && item.detail.as_deref() == Some("Invalid port")
+                    && open.editing.as_ref().map(|e| e.draft.text()) == Some("9191")
             );
+            // Inline edit on restored draft works while search query is active.
+            on_text(&mut open, &nav, "9292");
+            assert_eq!(open.query(), "MCP port");
+            assert_eq!(
+                press(&mut open, &nav, PanelKey::Enter),
+                apply("network.mcp_port", Edit::Text("9292".into()))
+            );
+            open.applied("network.mcp_port", true);
 
             // No new selection after save: typing resumes searching.
             on_text(&mut open, &nav, "x");
@@ -2229,25 +2188,21 @@ mod tests {
             assert!(open.query() == "MCP portx" && open.editing.is_none());
         }
 
+        use PanelKey::*;
         let mut open = Open::new(PANEL);
         let (_, nav) = shown(&mut open);
         on_text(&mut open, &nav, "MCP");
         let (_, nav) = shown(&mut open);
-        assert!(press(&mut open, &nav, PanelKey::Space).is_empty());
+        assert!(press(&mut open, &nav, Space).is_empty());
         on_text(&mut open, &nav, "port");
-        assert_eq!(
-            open.query(),
-            "MCP port",
-            "Space in an automatically focused field keeps searching"
-        );
+        assert_eq!(open.query(), "MCP port");
 
-        // Once deliberately selected, a field edits at its local caret.
         let mut saved = Vec::new();
         for (value, keys) in [
-            ("abcd", vec![PanelKey::Left]),
-            ("abcd", vec![PanelKey::Home]),
-            ("abcd", vec![PanelKey::Left, PanelKey::Delete]),
-            ("a👩‍💻e\u{301}z", vec![PanelKey::Left]),
+            ("abcd", vec![Left]),
+            ("abcd", vec![Home]),
+            ("abcd", vec![Left, Delete]),
+            ("a👩‍💻e\u{301}z", vec![Left]),
         ] {
             let mut open = Open::new(PANEL);
             let (_, nav) = shown(&mut open);
@@ -2257,31 +2212,30 @@ mod tests {
                 assert!(press(&mut open, &nav, key).is_empty());
             }
             on_text(&mut open, &nav, "X");
-            saved.push(press(&mut open, &nav, PanelKey::Enter));
+            saved.push(press(&mut open, &nav, Enter));
         }
         assert_eq!(
             saved,
             ["abcXd", "Xabcd", "abcX", "a👩‍💻e\u{301}Xz"]
                 .map(|t| apply("network.mcp_port", Edit::Text(t.into())))
         );
-        // Overflow is explicit and cannot be saved until shortened.
         let mut open = Open::new(PANEL);
         let (_, nav) = shown(&mut open);
         click_row(&mut open, &nav, "network.mcp_port");
         on_text(&mut open, &nav, &"x".repeat(MAX_DRAFT_BYTES + 1));
         assert_eq!(shown(&mut open).0.detail_tone, PanelTone::Danger);
-        press(&mut open, &nav, PanelKey::End);
-        press(&mut open, &nav, PanelKey::Delete);
-        assert!(press(&mut open, &nav, PanelKey::Enter).is_empty());
-        press(&mut open, &nav, PanelKey::Backspace);
+        for k in [End, Delete] {
+            press(&mut open, &nav, k);
+        }
+        assert!(press(&mut open, &nav, Enter).is_empty());
+        press(&mut open, &nav, Backspace);
         assert_eq!(
-            press(&mut open, &nav, PanelKey::Enter),
+            press(&mut open, &nav, Enter),
             apply(
                 "network.mcp_port",
                 Edit::Text("x".repeat(MAX_DRAFT_BYTES - 1))
             )
         );
-        // Failed validation preserves draft selected in place with error; Space selects without wiping; Ctrl+F focuses Search.
         let hint_secs = vec![sec(
             "network",
             "Network",
@@ -2290,41 +2244,36 @@ mod tests {
                     .detail("0–65535"),
             ],
         )];
+        let first = |o: &mut Open| {
+            let (m, nav) = built_with(o, &hint_secs);
+            let PanelBody::Sections(c) = m.body else {
+                unreachable!()
+            };
+            (c[0].items[0].clone(), nav)
+        };
         let mut open = Open::new(PANEL);
         open.focus = PanelFocus::Row("network.mcp_port".into());
-        let (_, nav) = built_with(&mut open, &hint_secs);
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Space),
-            apply("network.mcp_port", Edit::Activate)
-        );
+        let (_, nav) = first(&mut open);
         assert!(
-            open.editing.is_none() && open.selected_field.as_deref() == Some("network.mcp_port")
+            press(&mut open, &nav, Space) == apply("network.mcp_port", Edit::Activate)
+                && open.editing.is_none()
+                && open.selected_field.as_deref() == Some("network.mcp_port")
         );
         on_text(&mut open, &nav, "bad");
-        let (m, nav) = built_with(&mut open, &hint_secs);
-        let PanelBody::Sections(c) = &m.body else {
-            unreachable!()
-        };
-        assert_eq!(
-            c[0].items[0].detail.as_deref(),
-            Some("Enter saves · Esc cancels · 0–65535")
-        );
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Enter),
-            apply("network.mcp_port", Edit::Text("bad".into()))
+        let (it, nav) = first(&mut open);
+        assert!(
+            it.detail.as_deref() == Some("Enter saves · Esc cancels · 0–65535")
+                && press(&mut open, &nav, Enter)
+                    == apply("network.mcp_port", Edit::Text("bad".into()))
         );
         open.error = Some(("network.mcp_port".into(), "Invalid port".into()));
         open.applied("network.mcp_port", false);
-        let (m, nav) = built_with(&mut open, &hint_secs);
-        let PanelBody::Sections(c) = &m.body else {
-            unreachable!()
-        };
+        let (it, nav) = first(&mut open);
         assert!(
-            matches!(&c[0].items[0].control, PanelControl::Field { text, caret: Some(_) } if text == "bad")
-        );
-        assert_eq!(c[0].items[0].detail.as_deref(), Some("Invalid port"));
-        assert!(
-            press(&mut open, &nav, PanelKey::Find).is_empty() && open.focus == PanelFocus::Search
+            matches!(&it.control, PanelControl::Field { text, caret: Some(_) } if text == "bad")
+                && it.detail.as_deref() == Some("Invalid port")
+                && press(&mut open, &nav, Find).is_empty()
+                && open.focus == PanelFocus::Search
         );
     }
 
@@ -2407,36 +2356,39 @@ mod tests {
             press(&mut o, &n, PanelKey::Enter),
             apply("appearance.zoom", Edit::Step(1))
         );
+        assert_eq!(
+            press(&mut o, &n, PanelKey::Alt('t')),
+            apply("appearance.theme", Edit::Preview(1))
+        );
+        let mut five_bp = five.clone();
+        five_bp[2].rows[1].control =
+            Control::choice(vec!["Tonal Glass".into(), "Blueprint".into()], 1);
+        assert_eq!(
+            built_with(&mut o, &five_bp).0.tiles[3].detail.as_deref(),
+            Some("Blueprint · Enter keeps · Esc restores")
+        );
     }
 
     /// The keyboard walks search → tiles → rows in reading order and back.
     #[test]
     fn arrow_keys_walk_search_tiles_and_rows() {
+        use PanelKey::*;
         let mut open = Open::new(PANEL);
         let (_, nav) = built(&mut open);
-        press(&mut open, &nav, PanelKey::Down);
-        assert_eq!(open.focus, PanelFocus::Tile(0));
-        press(&mut open, &nav, PanelKey::Down);
-        assert_eq!(open.focus, PanelFocus::Row("agents.pause".into()));
-        press(&mut open, &nav, PanelKey::Down);
-        press(&mut open, &nav, PanelKey::Down);
-        assert_eq!(
-            open.focus,
-            PanelFocus::Row("input.pause_chord".into()),
-            "crosses sections"
-        );
-        press(&mut open, &nav, PanelKey::End);
-        press(&mut open, &nav, PanelKey::Down);
-        assert_eq!(
-            open.focus,
-            PanelFocus::Row("input.extra".into()),
-            "stops at the end"
-        );
-        press(&mut open, &nav, PanelKey::Home);
-        press(&mut open, &nav, PanelKey::Up);
-        assert_eq!(open.focus, PanelFocus::Tile(0));
-        press(&mut open, &nav, PanelKey::Up);
-        assert_eq!(open.focus, PanelFocus::Search);
+        for (k, want) in [
+            (Down, PanelFocus::Tile(0)),
+            (Down, PanelFocus::Row("agents.pause".into())),
+            (Down, PanelFocus::Row("agents.clear".into())),
+            (Down, PanelFocus::Row("input.pause_chord".into())),
+            (End, PanelFocus::Row("input.extra".into())),
+            (Down, PanelFocus::Row("input.extra".into())),
+            (Home, PanelFocus::Row("agents.pause".into())),
+            (Up, PanelFocus::Tile(0)),
+            (Up, PanelFocus::Search),
+        ] {
+            press(&mut open, &nav, k);
+            assert_eq!(open.focus, want);
+        }
     }
 
     /// Tab cycles groups; Alt+N jumps to a section and scrolls it into view.
@@ -2495,35 +2447,25 @@ mod tests {
         let (_, nav) = built(&mut open);
         let focus = |open: &mut Open, id: &str| open.focus = PanelFocus::Row(id.into());
         focus(&mut open, "agents.pause");
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Enter),
-            apply("agents.pause", Edit::Set(true))
-        );
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Left),
-            apply("agents.pause", Edit::Set(false))
+        assert!(
+            press(&mut open, &nav, PanelKey::Enter) == apply("agents.pause", Edit::Set(true))
+                && press(&mut open, &nav, PanelKey::Left)
+                    == apply("agents.pause", Edit::Set(false))
         );
         focus(&mut open, "input.theme");
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Left),
-            apply("input.theme", Edit::Choose(2))
-        );
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Space),
-            apply("input.theme", Edit::Choose(1))
+        assert!(
+            press(&mut open, &nav, PanelKey::Left) == apply("input.theme", Edit::Choose(2))
+                && press(&mut open, &nav, PanelKey::Space) == apply("input.theme", Edit::Choose(1))
         );
         focus(&mut open, "input.zoom");
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Right),
-            apply("input.zoom", Edit::Step(1))
+        assert!(
+            press(&mut open, &nav, PanelKey::Right) == apply("input.zoom", Edit::Step(1))
+                && press(&mut open, &nav, PanelKey::Enter).is_empty()
         );
-        assert!(press(&mut open, &nav, PanelKey::Enter).is_empty());
         focus(&mut open, "input.pause_chord");
-        assert!(press(&mut open, &nav, PanelKey::Enter).is_empty());
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Alt('t')),
-            Vec::new(),
-            "no theme row yet"
+        assert!(
+            press(&mut open, &nav, PanelKey::Enter).is_empty()
+                && press(&mut open, &nav, PanelKey::Alt('t')).is_empty()
         );
     }
 
@@ -2774,45 +2716,34 @@ mod tests {
     /// clipboard keys work, without acting on the automatic result.
     #[test]
     fn search_text_selects_and_edits_at_its_caret() {
+        use PanelKey::*;
         let caret = |cursor, anchor| Some(PanelCaret { cursor, anchor });
         let mut open = Open::new(PANEL);
         let (model, nav) = built(&mut open);
-        assert_eq!(
-            model.search_caret,
-            caret(0, 0),
-            "an empty search shows its caret"
-        );
+        assert_eq!(model.search_caret, caret(0, 0));
         on_text(&mut open, &nav, "pause");
         let (model, nav) = built(&mut open);
         let result = open.focus.clone();
         assert!(matches!(result, PanelFocus::Row(_)) && model.search_caret == caret(5, 5));
 
-        assert!(press(&mut open, &nav, PanelKey::SelectAll).is_empty());
+        assert!(press(&mut open, &nav, SelectAll).is_empty());
         assert_eq!(built(&mut open).0.search_caret, caret(5, 0));
-        for key in [
-            PanelKey::SelectLeft,
-            PanelKey::SelectRight,
-            PanelKey::SelectHome,
-        ] {
+        for key in [SelectLeft, SelectRight, SelectHome] {
             assert!(press(&mut open, &nav, key).is_empty() && open.focus == result);
         }
-        for k in [
-            PanelKey::SelectEnd,
-            PanelKey::SelectLeft,
-            PanelKey::SelectLeft,
-        ] {
+        for k in [SelectEnd, SelectLeft, SelectLeft] {
             press(&mut open, &nav, k);
         }
         assert_eq!(built(&mut open).0.search_caret, caret(3, 0));
 
         on_text(&mut open, &nav, "PAU");
         assert_eq!(open.query(), "PAUse");
-        press(&mut open, &nav, PanelKey::SelectAll);
+        press(&mut open, &nav, SelectAll);
         on_text(&mut open, &nav, "theme");
         let (_, nav) = built(&mut open);
         assert!(open.query() == "theme" && open.focus == PanelFocus::Row("input.theme".into()));
-        press(&mut open, &nav, PanelKey::SelectAll);
-        assert!(press(&mut open, &nav, PanelKey::Backspace).is_empty());
+        press(&mut open, &nav, SelectAll);
+        assert!(press(&mut open, &nav, Backspace).is_empty());
         let (model, nav) = built(&mut open);
         assert!(
             open.query().is_empty()
@@ -2822,34 +2753,31 @@ mod tests {
 
         on_text(&mut open, &nav, "pase");
         open.focus = PanelFocus::Search;
-        press(&mut open, &nav, PanelKey::Left);
-        press(&mut open, &nav, PanelKey::Left);
+        for k in [Left, Left] {
+            press(&mut open, &nav, k);
+        }
         on_text(&mut open, &nav, "u");
         assert_eq!(open.query(), "pause");
         open.focus = PanelFocus::Search;
-        press(&mut open, &nav, PanelKey::Home);
-        press(&mut open, &nav, PanelKey::Delete);
+        for k in [Home, Delete] {
+            press(&mut open, &nav, k);
+        }
         assert_eq!(open.query(), "ause");
         open.focus = PanelFocus::Search;
-        press(&mut open, &nav, PanelKey::End);
+        press(&mut open, &nav, End);
         assert_eq!(built(&mut open).0.search_caret, caret(4, 4));
 
-        press(&mut open, &nav, PanelKey::SelectAll);
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Copy),
+        press(&mut open, &nav, SelectAll);
+        let clip_copy = |cut| {
             vec![Effect::Copy {
                 target: ClipTarget::Search,
                 text: "ause".into(),
-                cut: false
+                cut,
             }]
-        );
-        assert_eq!(
-            press(&mut open, &nav, PanelKey::Cut),
-            vec![Effect::Copy {
-                target: ClipTarget::Search,
-                text: "ause".into(),
-                cut: true
-            }]
+        };
+        assert!(
+            press(&mut open, &nav, Copy) == clip_copy(false)
+                && press(&mut open, &nav, Cut) == clip_copy(true)
         );
         let from = ClipSnapshot::of(&open, &ClipTarget::Search).unwrap();
         assert!(from.matches(&open));
@@ -2857,7 +2785,7 @@ mod tests {
         assert!(open.query().is_empty() && !from.matches(&open));
         let (_, nav) = built(&mut open);
         assert_eq!(
-            press(&mut open, &nav, PanelKey::Paste),
+            press(&mut open, &nav, Paste),
             vec![Effect::Paste {
                 target: ClipTarget::Search
             }]
@@ -2871,14 +2799,18 @@ mod tests {
             Some("Clipboard is busy")
         );
         let (_, nav) = built(&mut open);
-        press(&mut open, &nav, PanelKey::SelectAll);
+        press(&mut open, &nav, SelectAll);
         assert_eq!(built(&mut open).0.notice, None);
 
         let (_, nav) = built(&mut open);
-        press(&mut open, &nav, PanelKey::SelectHome);
-        press(&mut open, &nav, PanelKey::Down);
-        assert!(open.focus == PanelFocus::Row("agents.pause".into()) && !open.typing_search);
-        assert_eq!(built(&mut open).0.search_caret, None);
+        for k in [SelectHome, Down] {
+            press(&mut open, &nav, k);
+        }
+        assert!(
+            open.focus == PanelFocus::Row("agents.pause".into())
+                && !open.typing_search
+                && built(&mut open).0.search_caret.is_none()
+        );
         on_text(&mut open, &nav, "!");
         assert_eq!(open.query(), "pause agents!");
     }

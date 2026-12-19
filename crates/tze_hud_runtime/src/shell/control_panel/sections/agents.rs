@@ -538,54 +538,41 @@ mod tests {
         *section.expanded() = None;
 
         let row = section.answer_row().unwrap();
-        assert_eq!(row.label, "Questions wait for an answer");
-        assert_eq!(
-            row.control,
-            Control::Choice {
-                options: ["15 s", "30 s", "1 min", "2 min", "5 min"]
-                    .map(str::to_owned)
-                    .to_vec(),
-                selected: 2,
-            }
+        assert!(
+            row.label == "Questions wait for an answer"
+                && row.control
+                    == Control::choice(
+                        ["15 s", "30 s", "1 min", "2 min", "5 min"]
+                            .map(str::to_owned)
+                            .to_vec(),
+                        2
+                    )
+                && row.keywords == ["question", "choice", "answer", "timeout", "wait"]
+                && row.detail.unwrap().ends_with(" · Default")
+                && !row.reset
         );
-        assert_eq!(
-            row.keywords,
-            ["question", "choice", "answer", "timeout", "wait"]
-        );
-        assert!(row.detail.unwrap().ends_with(" · Default"));
-        assert!(!row.reset);
         for index in [0, 1, 2, 3, 4, 4] {
             section
                 .apply(AgentsSection::ANSWER_WINDOW, Edit::Choose(index))
                 .await
                 .unwrap();
             let expected = ANSWER_CHOICES[index];
-            assert_eq!(
-                control.live.publication_defaults.answer_window_ms(),
-                expected
-            );
-            let saved = std::fs::read_to_string(&config).unwrap();
-            assert_eq!(
-                tze_hud_config::runtime_section(&saved)
+            let saved_ms =
+                tze_hud_config::runtime_section(&std::fs::read_to_string(&config).unwrap())
                     .unwrap()
-                    .answer_window_ms,
-                Some(expected)
-            );
+                    .answer_window_ms;
             let restarted = crate::launch::LiveSettings::new(60, false, Default::default())
-                .with_answer_window(
-                    tze_hud_config::runtime_section(&saved)
-                        .unwrap()
-                        .answer_window_ms
-                        .unwrap(),
-                );
-            assert_eq!(restarted.publication_defaults.answer_window_ms(), expected);
+                .with_answer_window(saved_ms.unwrap());
             assert!(
-                section
-                    .answer_row()
-                    .unwrap()
-                    .detail
-                    .unwrap()
-                    .ends_with(" · Saved to config")
+                control.live.publication_defaults.answer_window_ms() == expected
+                    && saved_ms == Some(expected)
+                    && restarted.publication_defaults.answer_window_ms() == expected
+                    && section
+                        .answer_row()
+                        .unwrap()
+                        .detail
+                        .unwrap()
+                        .ends_with(" · Saved to config")
             );
         }
         for _ in 0..2 {
@@ -593,22 +580,22 @@ mod tests {
                 .apply(AgentsSection::ANSWER_WINDOW, Edit::Reset)
                 .await
                 .unwrap();
-            assert_eq!(control.live.publication_defaults.answer_window_ms(), 60_000);
             assert!(
-                !std::fs::read_to_string(&config)
-                    .unwrap()
-                    .contains("answer_window_ms")
+                control.live.publication_defaults.answer_window_ms() == 60_000
+                    && !std::fs::read_to_string(&config)
+                        .unwrap()
+                        .contains("answer_window_ms")
+                    && control.sources().answer_window_ms == Source::Default
             );
-            assert_eq!(control.sources().answer_window_ms, Source::Default);
         }
         control
             .live
             .publication_defaults
             .set_answer_window_ms(12_345);
-        let custom = section.answer_row().unwrap();
-        assert!(
-            matches!(custom.control, Control::Choice { options, selected } if options[selected] == "12345 ms")
-        );
+        assert!(matches!(
+            section.answer_row().unwrap().control,
+            Control::Choice { options, selected } if options[selected] == "12345 ms"
+        ));
         control.sources.lock().unwrap().answer_window_ms = Source::Flag("test pin");
         for edit in [Edit::Choose(0), Edit::Reset] {
             assert!(
@@ -619,7 +606,6 @@ mod tests {
             );
         }
         control.sources.lock().unwrap().answer_window_ms = Source::Config;
-        // The same failed writer used for no-file/read-only config behavior.
         control.config_path = None;
         control.write = Arc::new(|_| Err("no config file to save to".into()));
         let section = AgentsSection::new(section.pause, None, false, Some(control.clone()));
@@ -631,8 +617,10 @@ mod tests {
                     .unwrap_err(),
                 "no config file to save to"
             );
-            assert_eq!(control.live.publication_defaults.answer_window_ms(), 12_345);
-            assert_eq!(control.sources().answer_window_ms, Source::Config);
+            assert!(
+                control.live.publication_defaults.answer_window_ms() == 12_345
+                    && control.sources().answer_window_ms == Source::Config
+            );
         }
     }
 

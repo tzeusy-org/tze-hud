@@ -487,6 +487,14 @@ mod tests {
                 .contains("Remote Desktop")
         );
         capture.set_remote(false);
+        capture.apply_all([(0, ())], |_, _| Err("denied".into()));
+        let rows = section.rows().await;
+        let failed = capture_row(&rows).unwrap();
+        assert!(
+            failed.detail_tone == PanelTone::Danger
+                && failed.badge.as_ref().map(|b| (b.text.as_str(), b.tone))
+                    == Some(("Failed", PanelTone::Danger))
+        );
 
         section
             .apply(VisibilitySection::CAPTURE, Edit::Reset)

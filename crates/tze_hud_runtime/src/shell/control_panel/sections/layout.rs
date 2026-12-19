@@ -496,6 +496,10 @@ impl Section for LayoutSection {
                     .collect();
                 zones.sort();
                 let mut rendered = HashMap::new();
+                let detail = format!(
+                    "Applies live · {}",
+                    super::saved_note(self.save_display.is_some())
+                );
                 for zone in zones {
                     let mut keys: Vec<_> = std::iter::once(None)
                         .chain(monitors.iter().map(|monitor| Some(monitor.key.clone())))
@@ -525,10 +529,7 @@ impl Section for LayoutSection {
                     rendered.insert(id.clone(), keys);
                     rows.push(
                         Row::new(id, label, Control::choice(options, selected))
-                            .detail(format!(
-                                "Applies live · {}",
-                                super::saved_note(self.save_display.is_some())
-                            ))
+                            .detail(detail.clone())
                             .keywords(kw)
                             .resettable(selected != 0),
                     );
@@ -668,23 +669,22 @@ mod tests {
         assert_eq!(row.label, "New questions appear on");
         assert_eq!(
             row.control,
-            Control::Choice {
-                options: [
+            Control::choice(
+                [
                     "Focused window's monitor",
                     "Under the pointer",
                     "Notification display"
                 ]
                 .map(str::to_owned)
                 .to_vec(),
-                selected: 0,
-            }
+                0,
+            )
         );
         assert_eq!(
             row.keywords,
             ["question", "monitor", "display", "placement", "where"]
         );
-        assert!(row.detail.unwrap().contains("primary unless moved below"));
-        assert!(!row.reset);
+        assert!(row.detail.unwrap().contains("primary unless moved below") && !row.reset);
         let saved = || {
             tze_hud_config::runtime_section(&std::fs::read_to_string(&config).unwrap())
                 .unwrap()
@@ -696,20 +696,20 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(saved().as_deref(), Some(expected));
-            assert_eq!(
-                control.live.publication_defaults.question_placement(),
-                QuestionPlacement::ALL[index]
+            assert!(
+                control.live.publication_defaults.question_placement()
+                    == QuestionPlacement::ALL[index]
+                    && layout.question_row().unwrap().reset
             );
-            assert!(layout.question_row().unwrap().reset);
         }
         layout
             .apply(LayoutSection::QUESTIONS, Edit::Reset)
             .await
             .unwrap();
-        assert_eq!(saved(), None);
-        assert_eq!(
-            control.live.publication_defaults.question_placement(),
-            QuestionPlacement::Focused
+        assert!(
+            saved().is_none()
+                && control.live.publication_defaults.question_placement()
+                    == QuestionPlacement::Focused
         );
         // A failed save changes nothing live.
         control.write = Arc::new(|_| Err("no config file to save to".into()));
@@ -720,12 +720,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(
-            control.live.publication_defaults.question_placement(),
-            QuestionPlacement::Focused
+        assert!(
+            control.live.publication_defaults.question_placement() == QuestionPlacement::Focused
+                && section().question_row().is_none()
         );
-        // Without runtime settings there is no row.
-        assert!(section().question_row().is_none());
     }
 
     #[tokio::test]
@@ -792,71 +790,66 @@ instance_id = "dock"
         assert!(shared.lock().await.dock_projection().is_none());
         let rows = layout.rows().await;
         let row = |id| rows.iter().find(|row| row.id == id).unwrap();
-        let accepts = row(LayoutSection::DOCK_ACCEPTS);
-        let clear = row(LayoutSection::DOCK_CLEAR);
-        assert_eq!(accepts.label, "Dock accepts");
-        assert_eq!(
-            accepts.control,
-            Control::ReadOnly {
-                text: "progress-bar, countdown".into(),
-                mono: false,
-            }
+        let (accepts, clear) = (
+            row(LayoutSection::DOCK_ACCEPTS),
+            row(LayoutSection::DOCK_CLEAR),
         );
-        assert!(layout.apply(&accepts.id, Edit::Reset).await.is_err());
-        assert_eq!(clear.label, "Dock clears after");
-        assert_eq!(
-            clear.control,
-            Control::Choice {
-                options: [
-                    "5 s", "10 s", "30 s", "1 min", "5 min", "15 min", "1 h", "8 s"
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-                selected: 7,
-            }
+        assert!(
+            accepts.label == "Dock accepts"
+                && accepts.control == Control::read_only("progress-bar, countdown", false)
+                && layout.apply(&accepts.id, Edit::Reset).await.is_err()
         );
-        assert!(clear.reset);
-        assert!(clear.detail.as_deref().unwrap().contains("Saved to config"));
+        assert!(
+            clear.label == "Dock clears after"
+                && clear.control
+                    == Control::choice(
+                        [
+                            "5 s", "10 s", "30 s", "1 min", "5 min", "15 min", "1 h", "8 s"
+                        ]
+                        .map(str::to_owned)
+                        .to_vec(),
+                        7,
+                    )
+                && clear.reset
+                && clear.detail.as_deref().unwrap().contains("Saved to config")
+        );
 
-        // R10.10 S5: "Session rows" starts at Collapsed, applies live, saves to [dock] roster,
+        // R10.10 S5: "Dock session rows" starts at Collapsed, applies live, saves to [dock] roster,
         // and Reset restores Collapsed.
         let session_rows = row(LayoutSection::DOCK_ROSTER);
-        assert_eq!(session_rows.label, "Dock session rows");
-        assert_eq!(
-            session_rows.control,
-            Control::Choice {
-                options: ["Collapsed", "Expanded", "Off"].map(str::to_owned).to_vec(),
-                selected: 0,
-            }
+        assert!(
+            session_rows.label == "Dock session rows"
+                && session_rows.control
+                    == Control::choice(
+                        ["Collapsed", "Expanded", "Off"].map(str::to_owned).to_vec(),
+                        0
+                    )
+                && !session_rows.reset
         );
-        assert!(!session_rows.reset);
+        let roster_saved = || {
+            toml::from_str::<RawConfig>(&std::fs::read_to_string(&config).unwrap())
+                .unwrap()
+                .dock
+                .unwrap()
+                .roster
+        };
         layout
             .apply(LayoutSection::DOCK_ROSTER, Edit::Choose(1))
             .await
             .unwrap();
-        assert_eq!(
-            shared.lock().await.dock_roster_mode(),
-            Some(tze_hud_scene::dock::DockRosterMode::Expanded)
-        );
-        let saved_expanded: RawConfig =
-            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        assert_eq!(
-            saved_expanded.dock.unwrap().roster,
-            tze_hud_config::dock::DockRosterMode::Expanded
+        assert!(
+            shared.lock().await.dock_roster_mode()
+                == Some(tze_hud_scene::dock::DockRosterMode::Expanded)
+                && roster_saved() == tze_hud_config::dock::DockRosterMode::Expanded
         );
         layout
             .apply(LayoutSection::DOCK_ROSTER, Edit::Reset)
             .await
             .unwrap();
-        assert_eq!(
-            shared.lock().await.dock_roster_mode(),
-            Some(tze_hud_scene::dock::DockRosterMode::Collapsed)
-        );
-        let saved_reset: RawConfig =
-            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
-        assert_eq!(
-            saved_reset.dock.unwrap().roster,
-            tze_hud_config::dock::DockRosterMode::Collapsed
+        assert!(
+            shared.lock().await.dock_roster_mode()
+                == Some(tze_hud_scene::dock::DockRosterMode::Collapsed)
+                && roster_saved() == tze_hud_config::dock::DockRosterMode::Collapsed
         );
 
         let report = |target: &str, x| DisplayReport {
@@ -889,10 +882,6 @@ instance_id = "dock"
         assert!(rows.iter().any(|row| row.id == "layout.dock.clear"));
         assert!(!rows.iter().any(|row| row.id.starts_with("layout.dock:")));
 
-        layout
-            .apply(LayoutSection::DOCK_CLEAR, Edit::Choose(4))
-            .await
-            .unwrap();
         let saved = || std::fs::read_to_string(&config).unwrap();
         let saved_ms = || {
             toml::from_str::<RawConfig>(&saved())
@@ -901,52 +890,51 @@ instance_id = "dock"
                 .unwrap()
                 .auto_clear_ms
         };
-        assert_eq!(saved_ms(), 300_000);
+        layout
+            .apply(LayoutSection::DOCK_CLEAR, Edit::Choose(4))
+            .await
+            .unwrap();
         assert!(
-            saved().contains(
-                r#"accepts = ["progress-bar", "countdown", "progress-bar"] # keep roster"#
-            )
+            saved_ms() == 300_000
+                && saved().contains(
+                    r#"accepts = ["progress-bar", "countdown", "progress-bar"] # keep roster"#
+                )
         );
         {
             let mut scene = shared.lock().await;
-            assert_eq!(scene.version, version);
-            assert_eq!(expiry(&scene), 8_000_000);
-            assert!(scene.hold_dock_widget("agent", "progress-bar", 0));
-            assert_eq!(expiry(&scene), 8_000_000);
-            assert_eq!(publish(&mut scene), id);
-            assert_eq!(expiry(&scene), 300_000_000);
+            assert!(scene.version == version && expiry(&scene) == 8_000_000);
+            assert!(
+                scene.hold_dock_widget("agent", "progress-bar", 0) && expiry(&scene) == 8_000_000
+            );
+            assert!(publish(&mut scene) == id && expiry(&scene) == 300_000_000);
         }
         appearance.queue_display_report(report("TWO", -1920.0));
-        assert!(appearance.apply_display_report().await);
         assert!(
-            appearance
-                .apply(HashMap::from([("dock.caption.width".into(), "100".into())]))
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            shared.lock().await.dock_auto_clear_ms().unwrap().get(),
-            300_000
+            appearance.apply_display_report().await
+                && appearance
+                    .apply(HashMap::from([("dock.caption.width".into(), "100".into())]))
+                    .await
+                    .unwrap()
+                && shared.lock().await.dock_auto_clear_ms().unwrap().get() == 300_000
         );
         layout
             .apply(LayoutSection::DOCK_CLEAR, Edit::Reset)
             .await
             .unwrap();
-        assert!(!saved().contains("auto_clear_ms"));
-        assert_eq!(saved_ms(), DEFAULT_AUTO_CLEAR_MS);
         assert!(
-            !layout
-                .rows()
-                .await
-                .iter()
-                .find(|row| row.id == LayoutSection::DOCK_CLEAR)
-                .unwrap()
-                .reset
+            !saved().contains("auto_clear_ms")
+                && saved_ms() == DEFAULT_AUTO_CLEAR_MS
+                && !layout
+                    .rows()
+                    .await
+                    .iter()
+                    .find(|r| r.id == LayoutSection::DOCK_CLEAR)
+                    .unwrap()
+                    .reset
         );
         {
             let mut scene = shared.lock().await;
-            assert_eq!(expiry(&scene), 300_000_000);
-            assert_eq!(publish(&mut scene), id);
+            assert!(expiry(&scene) == 300_000_000 && publish(&mut scene) == id);
             assert_eq!(expiry(&scene), DEFAULT_AUTO_CLEAR_MS * 1_000);
         }
         std::fs::write(&config, "[runtime]\nprofile = \"full-display\"\n").unwrap();
@@ -954,10 +942,43 @@ instance_id = "dock"
             .apply(LayoutSection::DOCK_CLEAR, Edit::Choose(0))
             .await
             .unwrap_err();
-        assert!(error.starts_with("Applied until restart; not saved:"));
-        let scene = shared.lock().await;
-        assert_eq!(scene.dock_auto_clear_ms().unwrap().get(), 5_000);
-        assert_eq!(expiry(&scene), DEFAULT_AUTO_CLEAR_MS * 1_000);
+        {
+            let scene = shared.lock().await;
+            assert!(
+                error.starts_with("Applied until restart; not saved:")
+                    && scene.dock_auto_clear_ms().unwrap().get() == 5_000
+                    && expiry(&scene) == DEFAULT_AUTO_CLEAR_MS * 1_000
+            );
+        }
+
+        // Zone display rows offer Reset when non-default and Edit::Reset restores Primary.
+        let dc = DisplayControl::new(Default::default());
+        let mon = |k: &str, primary| crate::shell::control_panel::displays::MonitorChoice {
+            key: k.into(),
+            base: None,
+            primary,
+        };
+        dc.publish_monitors(vec![mon("M1", true), mon("M2", false)]);
+        let zl = LayoutSection::new(
+            shared,
+            Default::default(),
+            None,
+            Some(dc),
+            None,
+            Default::default(),
+        );
+        let zrow = |rows: &[Row]| {
+            rows.iter()
+                .find(|r| r.id.starts_with("layout.zone.notification-area."))
+                .unwrap()
+                .clone()
+        };
+        let z0 = zrow(&zl.rows().await);
+        assert!(!z0.reset && z0.label == "Notifications display");
+        zl.apply(&z0.id, Edit::Choose(2)).await.unwrap();
+        assert!(zrow(&zl.rows().await).reset);
+        zl.apply(&z0.id, Edit::Reset).await.unwrap();
+        assert!(!zrow(&zl.rows().await).reset);
     }
 
     #[test]

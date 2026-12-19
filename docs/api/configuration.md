@@ -246,7 +246,7 @@ declares a widget instance in config.
   its schema; the row-shape rule then measures it.
 - **Session roster.** `[dock] roster` accepts `"collapsed"` (default),
   `"expanded"` or `"off"` (`"off"` keeps the widget-only dock above), and
-  Control Panel → Layout exposes **Session rows** (`Collapsed` / `Expanded` /
+  Control Panel → Layout exposes **Dock session rows** (`Collapsed` / `Expanded` /
   `Off`, live and saved to `[dock] roster`, Reset restores `Collapsed`). Every
   live scoped MCP session that is not a linked sibling
   (`_meta["tze.hud/parent"]`) gets exactly one row: its widget row while it
