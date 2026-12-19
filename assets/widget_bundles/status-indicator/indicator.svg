@@ -28,8 +28,9 @@
       y="84"
       width="288"
       height="39"/></clipPath>
-    <!-- Busy cuts a bar out of the minimal dot (the pill shows through), so
-         away and busy differ by shape. Unit geometry scales with the radius. -->
+    <!-- Mask luminance, not paint: busy cuts a bar out of the minimal dot (the
+         pill shows through), so away and busy differ by shape. Unit geometry
+         scales with the radius. -->
     <mask
       id="minimal-busy-cut"
       maskUnits="userSpaceOnUse"
@@ -42,7 +43,7 @@
         y="0"
         width="{{token.status.width}}"
         height="{{token.status.height}}"
-        fill="#ffffff"/>
+        fill="white"/>
       <rect
         id="minimal-busy-bar"
         transform="translate({{token.status.marker.x}} {{token.status.marker.y}}) scale({{token.status.marker.radius}})"
@@ -50,7 +51,7 @@
         y="-0.2"
         width="1.2"
         height="0.4"
-        fill="#000000"
+        fill="black"
         opacity="{{token.state.hidden.opacity}}"/>
     </mask>
   </defs>
