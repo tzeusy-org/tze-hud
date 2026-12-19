@@ -727,29 +727,33 @@ pub(crate) struct PreparedTextPass {
     pub(crate) inline_verts: Vec<RectVertex>,
 }
 
-pub(crate) struct EncodeInputs {
-    /// Background-layer SDF rounded-rect commands (drawn between the Clear pass
-    /// and the tile/content/chrome flat-rect pass).
-    rr_background: Vec<RoundedRectDrawCmd>,
-    /// Background-layer text pass (occluded by tiles/content/chrome).
+pub(crate) struct EncodeInputs<'a> {
+    rr_background: &'a [RoundedRectDrawCmd],
     text_background: Option<PreparedTextPass>,
-    /// Per-tile SDF rounded-rect commands in drag-boosted z-order.
-    tile_rr: Vec<Vec<RoundedRectDrawCmd>>,
-    /// Per-tile prepared text passes in drag-boosted z-order.
+    tile_rr: &'a [Vec<RoundedRectDrawCmd>],
     tile_text: Vec<Option<PreparedTextPass>>,
-    /// Content-layer SDF commands, drawn before Chrome flat geometry.
-    rr_content: Vec<RoundedRectDrawCmd>,
-    /// Content-layer text pass (above tiles, below Chrome).
+    rr_content: &'a [RoundedRectDrawCmd],
     text_content: Option<PreparedTextPass>,
-    /// Chrome SDF tail, drawn after Chrome flat geometry.
-    rr_post: Vec<RoundedRectDrawCmd>,
-    /// Chrome-layer text pass (above tiles and Content zones).
+    rr_post: &'a [RoundedRectDrawCmd],
     text_chrome: Option<PreparedTextPass>,
-    /// Whether the system card's text was prepared on the overlay text layer and
-    /// must be replayed by [`Compositor::encode_system_card_pass`].
     render_card_text: bool,
-    affordance_rects: Vec<RoundedRectDrawCmd>,
+    affordance_rects: &'a [RoundedRectDrawCmd],
     render_affordance_text: bool,
+}
+
+/// Borrowed view of [`EncodeSources`] or [`TargetView`] slices for glyphon prepare.
+pub(crate) struct EncodeSourceRefs<'a> {
+    pub(crate) rr_background: &'a [RoundedRectDrawCmd],
+    pub(crate) text_background: &'a [TextItem],
+    pub(crate) tile_rr: &'a [Vec<RoundedRectDrawCmd>],
+    pub(crate) tile_text: &'a [Vec<TextItem>],
+    pub(crate) rr_content: &'a [RoundedRectDrawCmd],
+    pub(crate) text_content: &'a [TextItem],
+    pub(crate) rr_post: &'a [RoundedRectDrawCmd],
+    pub(crate) text_chrome: &'a [TextItem],
+    pub(crate) affordance_items: &'a [TextItem],
+    pub(crate) affordance_rects: &'a [RoundedRectDrawCmd],
+    pub(crate) card_items: &'a [TextItem],
 }
 
 /// Scene-read inputs for the encode stage, before any glyphon prepare, in
@@ -773,6 +777,24 @@ pub(crate) struct EncodeSources {
     pub(crate) notice_items: usize,
 }
 
+impl EncodeSources {
+    pub(super) fn as_refs(&self) -> EncodeSourceRefs<'_> {
+        EncodeSourceRefs {
+            rr_background: &self.rr_background,
+            text_background: &self.text_background,
+            tile_rr: &self.tile_rr,
+            tile_text: &self.tile_text,
+            rr_content: &self.rr_content,
+            text_content: &self.text_content,
+            rr_post: &self.rr_post,
+            text_chrome: &self.text_chrome,
+            affordance_items: &self.affordance_items,
+            affordance_rects: &self.affordance_rects,
+            card_items: &self.card_items,
+        }
+    }
+}
+
 /// The borrowed geometry plan consumed by the layer-order regression tests.
 #[cfg(test)]
 enum GeometryPass<'a> {
@@ -788,12 +810,12 @@ enum GeometryPass<'a> {
 }
 
 #[cfg(test)]
-fn geometry_pass_plan(
-    inputs: &EncodeInputs,
+fn geometry_pass_plan<'a>(
+    inputs: &EncodeInputs<'a>,
     vertex_count: usize,
     bg_vertex_count: usize,
     chrome_vertex_start: usize,
-) -> [GeometryPass<'_>; 6] {
+) -> [GeometryPass<'a>; 6] {
     let bg_end = bg_vertex_count.min(vertex_count);
     let chrome_start = chrome_vertex_start.clamp(bg_end, vertex_count);
     [
@@ -802,7 +824,7 @@ fn geometry_pass_plan(
             clear: true,
         },
         GeometryPass::RoundedRects {
-            cmds: &inputs.rr_background,
+            cmds: inputs.rr_background,
             layer: LayerAttachment::Background,
         },
         GeometryPass::Flat {
@@ -810,7 +832,7 @@ fn geometry_pass_plan(
             clear: false,
         },
         GeometryPass::RoundedRects {
-            cmds: &inputs.rr_content,
+            cmds: inputs.rr_content,
             layer: LayerAttachment::Content,
         },
         GeometryPass::Flat {
@@ -818,7 +840,7 @@ fn geometry_pass_plan(
             clear: false,
         },
         GeometryPass::RoundedRects {
-            cmds: &inputs.rr_post,
+            cmds: inputs.rr_post,
             layer: LayerAttachment::Chrome,
         },
     ]
@@ -2872,36 +2894,9 @@ impl Compositor {
     /// flat-rect vertices and no overlay-mode clear quad); the Background
     /// SDF pass still runs before the tile/content/chrome pass.
     // All arguments serve distinct roles in the GPU encode pass: vertex data,
-    // frame target, scene snapshot, surface dimensions, pipeline selector, and
-    // the Background vertex split index.  No natural grouping exists that would
-    // reduce the count without creating an ad-hoc context struct.
-    #[allow(clippy::too_many_arguments)]
-    /// Perform every scene read the GPU encode stage needs, returning an owned
-    /// [`EncodeInputs`].
-    ///
-    /// This is the scene-read half of the former monolithic `encode_frame`:
-    /// rounded-rect command collection, composer/viewer-echo layout priming,
-    /// text-item collection, and the glyphon prepare (Phase A/B). It borrows
-    /// `&SceneGraph` and mutates `self` (rasterizer / caches) but never touches
-    /// the swapchain surface, so it can run entirely under the scene lock and
-    /// BEFORE the vsync-blocking `acquire_frame()`.
-    ///
-    /// The matching encode half is [`Compositor::encode_from_inputs`], which is
-    /// scene-free and runs after the lock is dropped.
-    fn collect_encode_inputs(
-        &mut self,
-        scene: &SceneGraph,
-        surf_w: u32,
-        surf_h: u32,
-    ) -> EncodeInputs {
-        let sources = self.collect_encode_sources(scene, surf_w, surf_h, true);
-        self.prepare_encode_inputs(sources, (surf_w, surf_h))
-    }
-
-    /// The scene-read half of [`Self::collect_encode_inputs`]: rounded-rect
-    /// commands and text items, in canvas pixels, without glyphon prepare.
-    /// The windowed build keeps these so each display window prepares its own
-    /// view after the scene lock is dropped.
+    /// Collect rounded-rect commands and text items in canvas pixels, without
+    /// glyphon prepare. The windowed build keeps these so each display window
+    /// prepares its own view after the scene lock is dropped.
     fn collect_encode_sources(
         &mut self,
         scene: &SceneGraph,
@@ -2969,14 +2964,14 @@ impl Compositor {
         }
     }
 
-    /// The glyphon-prepare half of [`Self::collect_encode_inputs`], for one
-    /// `surf_w`×`surf_h` target whose items are already in its pixel space.
-    fn prepare_encode_inputs(
+    /// Glyphon-prepare half of the encode pipeline for one `surf_w`×`surf_h`
+    /// target whose items are already in its pixel space.
+    fn prepare_encode_inputs<'a>(
         &mut self,
-        sources: EncodeSources,
+        sources: EncodeSourceRefs<'a>,
         (surf_w, surf_h): (u32, u32),
-    ) -> EncodeInputs {
-        let EncodeSources {
+    ) -> EncodeInputs<'a> {
+        let EncodeSourceRefs {
             rr_background,
             text_background,
             tile_rr,
@@ -2988,7 +2983,6 @@ impl Compositor {
             card_items,
             affordance_rects,
             affordance_items,
-            ..
         } = sources;
         let sw = surf_w as f32;
         let sh = surf_h as f32;
@@ -3006,12 +3000,12 @@ impl Compositor {
             if let Some(ref mut tr) = self.text_rasterizer {
                 tr.update_viewport(&self.queue, surf_w, surf_h);
                 let mut groups: Vec<&[TextItem]> = Vec::with_capacity(tile_count + 3);
-                groups.push(&text_background);
-                for items in &tile_text {
+                groups.push(text_background);
+                for items in tile_text {
                     groups.push(items);
                 }
-                groups.push(&text_content);
-                groups.push(&text_chrome);
+                groups.push(text_content);
+                groups.push(text_chrome);
                 tr.prepare_text_groups(&self.device, &self.queue, &groups)
             } else {
                 vec![None; tile_count + 3]
@@ -3061,7 +3055,7 @@ impl Compositor {
         // (no card) means no prepare and no extra pass.
         let render_card_text = match self.text_rasterizer {
             Some(ref mut tr) if !card_items.is_empty() => {
-                match tr.prepare_overlay_text_items(&self.device, &self.queue, &card_items) {
+                match tr.prepare_overlay_text_items(&self.device, &self.queue, card_items) {
                     Ok(_) => true,
                     Err(e) => {
                         tracing::warn!(error = %e, "system card text prepare failed");
@@ -3075,7 +3069,7 @@ impl Compositor {
         let render_affordance_text = self.text_rasterizer.as_mut().is_some_and(|tr| {
             !affordance_items.is_empty()
                 && tr
-                    .prepare_affordance_text_items(&self.device, &self.queue, &affordance_items)
+                    .prepare_affordance_text_items(&self.device, &self.queue, affordance_items)
                     .map_err(|e| tracing::warn!(error = %e, "affordance text prepare failed"))
                     .is_ok()
         });
@@ -3146,6 +3140,27 @@ impl Compositor {
         }
     }
 
+    pub(super) fn begin_load_pass<'a>(
+        encoder: &'a mut wgpu::CommandEncoder,
+        view: &'a wgpu::TextureView,
+        label: &'static str,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        })
+    }
+
     fn encode_prepared_text_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -3159,10 +3174,7 @@ impl Compositor {
         let Some(ref tr) = self.text_rasterizer else {
             return;
         };
-        // ── Inline backdrop pass (Phase 2) ────────────────
-        // Render pixel-exact backdrop quads for inline code spans BEFORE
-        // the glyphon glyph pass so backdrops appear behind the glyphs.
-        // Uses LoadOp::Load to preserve geometry pixels.
+        // Render inline code-span backdrop quads before glyphs (LoadOp::Load).
         if !prepared.inline_verts.is_empty() {
             let inline_buf = self
                 .device
@@ -3171,20 +3183,8 @@ impl Compositor {
                     contents: bytemuck::cast_slice(&prepared.inline_verts),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
-            let mut inline_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("inline_backdrop_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut inline_pass =
+                Self::begin_load_pass(encoder, frame_view, "inline_backdrop_pass");
             if use_overlay_pipeline || self.use_opaque_rect_pipeline() {
                 inline_pass.set_pipeline(&self.clear_pipeline);
             } else {
@@ -3194,20 +3194,7 @@ impl Compositor {
             inline_pass.draw(0..prepared.inline_verts.len() as u32, 0..1);
         }
 
-        let mut text_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("text_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut text_pass = Self::begin_load_pass(encoder, frame_view, "text_pass");
         if let Err(e) = tr.render_text_group_pass(prepared.group_idx, &mut text_pass) {
             tracing::warn!(error = %e, "text render failed — frame continues without text");
         }
@@ -3228,7 +3215,7 @@ impl Compositor {
         &mut self,
         vertices: &[RectVertex],
         frame_view: &wgpu::TextureView,
-        inputs: &EncodeInputs,
+        inputs: &EncodeInputs<'_>,
         textured_cmds: &[TexturedDrawCmd],
         surf_w: u32,
         surf_h: u32,
@@ -3278,7 +3265,7 @@ impl Compositor {
             use_overlay_pipeline,
             "frame_pass_bg",
         );
-        self.encode_rounded_rect_pass(&mut encoder, frame_view, &inputs.rr_background, sw, sh);
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, inputs.rr_background, sw, sh);
         signature_current &= self.encode_image_pass(
             &mut encoder,
             frame_view,
@@ -3341,7 +3328,7 @@ impl Compositor {
             use_overlay_pipeline,
             "frame_pass_content",
         );
-        self.encode_rounded_rect_pass(&mut encoder, frame_view, &inputs.rr_content, sw, sh);
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, inputs.rr_content, sw, sh);
         signature_current &= self.encode_image_pass(
             &mut encoder,
             frame_view,
@@ -3367,7 +3354,7 @@ impl Compositor {
             use_overlay_pipeline,
             "frame_pass_chrome",
         );
-        self.encode_rounded_rect_pass(&mut encoder, frame_view, &inputs.rr_post, sw, sh);
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, inputs.rr_post, sw, sh);
         signature_current &= self.encode_image_pass(
             &mut encoder,
             frame_view,
@@ -3389,24 +3376,12 @@ impl Compositor {
             tr.trim_atlas();
         }
 
-        self.encode_rounded_rect_pass(&mut encoder, frame_view, &inputs.affordance_rects, sw, sh);
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, inputs.affordance_rects, sw, sh);
         if inputs.render_affordance_text
             && let Some(ref tr) = self.text_rasterizer
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scroll_affordance_text"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let mut pass =
+                Self::begin_load_pass(&mut encoder, frame_view, "scroll_affordance_text");
             if let Err(e) = tr.render_affordance_text_pass(&mut pass) {
                 tracing::warn!(error = %e, "affordance text render failed");
             }
@@ -3428,31 +3403,18 @@ impl Compositor {
         frame_view: &wgpu::TextureView,
         card_vertices: &[RectVertex],
         card_rounded_rects: &[crate::pipeline::RoundedRectDrawCmd],
-        inputs: &EncodeInputs,
+        render_card_text: bool,
         (sw, sh): (f32, f32),
     ) {
         self.encode_drag_handle_pass(encoder, frame_view, card_vertices);
         self.encode_rounded_rect_pass(encoder, frame_view, card_rounded_rects, sw, sh);
-        if !inputs.render_card_text {
+        if !render_card_text {
             return;
         }
         let Some(ref tr) = self.text_rasterizer else {
             return;
         };
-        let mut text_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("system_card_text_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+        let mut text_pass = Self::begin_load_pass(encoder, frame_view, "system_card_text_pass");
         if let Err(e) = tr.render_overlay_text_pass(&mut text_pass) {
             tracing::warn!(error = %e, "system card text render failed");
         }
@@ -3460,12 +3422,6 @@ impl Compositor {
 
     /// Encode one frame's GPU command buffer directly from the scene (the
     /// headless / chrome-render convenience wrapper).
-    ///
-    /// Behaviourally identical to the pre-split monolith: it simply threads the
-    /// scene through [`Compositor::collect_encode_inputs`] (scene reads) and then
-    /// [`Compositor::encode_from_inputs`] (GPU encode). The windowed present path
-    /// does NOT use this wrapper — it calls the two halves separately so it can
-    /// drop the scene lock between them.
     #[allow(clippy::too_many_arguments)]
     fn encode_frame(
         &mut self,
@@ -3481,14 +3437,13 @@ impl Compositor {
         tiles_vertex_end: usize,
         chrome_vertex_start: usize,
         dock_captions: &[TextItem],
-    ) -> (wgpu::CommandEncoder, u64, EncodeInputs, bool) {
-        let inputs = if dock_captions.is_empty() {
-            self.collect_encode_inputs(scene, surf_w, surf_h)
-        } else {
-            let mut sources = self.collect_encode_sources(scene, surf_w, surf_h, true);
+    ) -> (wgpu::CommandEncoder, u64, bool, bool) {
+        let mut sources = self.collect_encode_sources(scene, surf_w, surf_h, true);
+        if !dock_captions.is_empty() {
             sources.text_chrome.extend_from_slice(dock_captions);
-            self.prepare_encode_inputs(sources, (surf_w, surf_h))
-        };
+        }
+        let inputs = self.prepare_encode_inputs(sources.as_refs(), (surf_w, surf_h));
+        let render_card_text = inputs.render_card_text;
         let (encoder, encode_us, signature_current) = self.encode_from_inputs(
             vertices,
             frame_view,
@@ -3502,7 +3457,7 @@ impl Compositor {
             tiles_vertex_end,
             chrome_vertex_start,
         );
-        (encoder, encode_us, inputs, signature_current)
+        (encoder, encode_us, render_card_text, signature_current)
     }
 }
 

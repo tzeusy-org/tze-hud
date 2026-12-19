@@ -1105,6 +1105,7 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
     let mut list_items = Vec::new();
     let mut thematic_breaks = Vec::new();
     let mut code_blocks = Vec::new();
+    let mut chars_buf: Vec<char> = Vec::new();
     let mut prev_was_empty = true;
     let mut lines = content.lines().peekable();
     while let Some(raw) = lines.next() {
@@ -1189,8 +1190,13 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
             };
             let start = plain.len();
             let prev_len = spans.len();
-            let chars: Vec<char> = heading_text.chars().collect();
-            process_inline(&chars, &mut plain, &mut spans, tokens, Some(&attr));
+            if has_inline_markup(heading_text) {
+                chars_buf.clear();
+                chars_buf.extend(heading_text.chars());
+                process_inline(&chars_buf, &mut plain, &mut spans, tokens, Some(&attr));
+            } else {
+                plain.push_str(heading_text);
+            }
             fill_gaps_with_base(&attr, start, plain.len(), prev_len, &mut spans);
             if tokens.heading_margin_bottom >= 1.0 {
                 plain.push('\n');
@@ -1224,7 +1230,7 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
             }
             let start = plain.len();
             let indent_level = ((spaces / 2).min(4)) as u8;
-            plain.push_str(&"  ".repeat(usize::from(indent_level)));
+            plain.push_str(&"        "[..usize::from(indent_level) * 2]);
             plain.push_str(bullet);
             list_items.push(ListItemSpan {
                 item_start_byte: start,
@@ -1238,8 +1244,13 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
         } else {
             raw
         };
-        let chars: Vec<char> = text.chars().collect();
-        process_inline(&chars, &mut plain, &mut spans, tokens, None);
+        if has_inline_markup(text) {
+            chars_buf.clear();
+            chars_buf.extend(text.chars());
+            process_inline(&chars_buf, &mut plain, &mut spans, tokens, None);
+        } else {
+            plain.push_str(text);
+        }
     }
 
     // Normalise: sort spans and remove zero-length ones.
@@ -1339,6 +1350,20 @@ fn is_thematic_break(line: &str) -> bool {
 /// nesting levels; this cap stops recursion well before the ~1 MiB stack
 /// limit on the Windows main thread.
 const MAX_INLINE_DEPTH: usize = 100;
+
+/// Fast byte check: true iff `s` can trigger any construct in [`process_inline_inner`]
+/// (`![`, `[`, `` ` ``, `*`, `_`, or `<https://` / bare `https://` autolinks).
+fn has_inline_markup(s: &str) -> bool {
+    let mut has_colon = false;
+    for &b in s.as_bytes() {
+        match b {
+            b'*' | b'_' | b'`' | b'[' => return true,
+            b':' => has_colon = true,
+            _ => {}
+        }
+    }
+    has_colon && s.contains("https://")
+}
 
 /// Process inline markdown constructs within a single paragraph/heading/list
 /// item `chars` and append the result to `out`, emitting styled spans.

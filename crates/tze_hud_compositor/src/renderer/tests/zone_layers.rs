@@ -560,7 +560,8 @@ async fn test_three_pass_ordering_independent_of_registration_order() {
     let (flat, _, bg_end, chrome_start) =
         compositor.build_frame_vertices(&layered, 1280.0, 720.0, &mut FrameTelemetry::new(0));
     assert_eq!((bg_end, chrome_start, flat.len()), (6, 12, 18));
-    let inputs = compositor.collect_encode_inputs(&layered, 1280, 720);
+    let sources = compositor.collect_encode_sources(&layered, 1280, 720, true);
+    let inputs = compositor.prepare_encode_inputs(sources.as_refs(), (1280, 720));
     assert!(inputs.rr_background.is_empty());
     assert_eq!(inputs.rr_content.len(), 1, "actual card border");
     assert_eq!(inputs.rr_post.len(), 1, "actual Chrome SDF control");
@@ -577,13 +578,13 @@ async fn test_three_pass_ordering_independent_of_registration_order() {
         matches!(&passes[2], GeometryPass::Flat { vertices, clear: false } if vertices == &(6..12))
     );
     assert!(
-        matches!(&passes[3], GeometryPass::RoundedRects { cmds, .. } if std::ptr::eq(*cmds, inputs.rr_content.as_slice()))
+        matches!(&passes[3], GeometryPass::RoundedRects { cmds, .. } if std::ptr::eq(*cmds, inputs.rr_content))
     );
     assert!(
         matches!(&passes[4], GeometryPass::Flat { vertices, clear: false } if vertices == &(12..18))
     );
     assert!(
-        matches!(&passes[5], GeometryPass::RoundedRects { cmds, .. } if std::ptr::eq(*cmds, inputs.rr_post.as_slice()))
+        matches!(&passes[5], GeometryPass::RoundedRects { cmds, .. } if std::ptr::eq(*cmds, inputs.rr_post))
     );
 
     compositor.render_frame_headless(&mut layered, &surface);
