@@ -7,12 +7,27 @@
   width="{{token.status.width}}"
   height="{{token.status.height}}">
   <defs>
+    <clipPath id="status-name-clip"><rect
+      x="{{token.status.name.x}}"
+      y="{{token.status.text.clip.y}}"
+      width="55"
+      height="{{token.status.text.clip.height}}"/></clipPath>
     <clipPath
       id="reason-clip"><rect
       x="{{token.status.reason.x}}"
       y="{{token.status.text.clip.y}}"
       width="{{token.status.reason.width}}"
       height="{{token.status.text.clip.height}}"/></clipPath>
+    <clipPath id="tooltip-label-clip"><rect
+      x="{{token.status.tooltip.label.x}}"
+      y="56"
+      width="276"
+      height="28"/></clipPath>
+    <clipPath id="tooltip-reason-clip"><rect
+      x="{{token.status.tooltip.reason.x}}"
+      y="84"
+      width="288"
+      height="39"/></clipPath>
   </defs>
   <rect
     id="badge"
@@ -70,16 +85,20 @@
       font-size="{{token.status.marker.glyph.size}}"
       fill="{{token.color.on_surface.variant}}">☾</text>
   </g>
-  <text
-    id="status-name"
-    data-role="text"
-    x="{{token.status.name.x}}"
-    y="{{token.status.text.y}}"
-    font-family="{{token.type.body.m.family}}, sans-serif"
-    font-size="{{token.type.body.m.size}}"
-    font-weight="{{token.type.label.m.weight}}"
-    fill="{{token.color.on_surface}}">Offline</text>
+  <g clip-path="url(#status-name-clip)">
+    <text
+      id="status-name"
+      data-role="text"
+      x="{{token.status.name.x}}"
+      y="{{token.status.text.y}}"
+      font-family="{{token.type.body.m.family}}, sans-serif"
+      font-size="{{token.type.body.m.size}}"
+      font-weight="{{token.type.label.m.weight}}"
+      fill="{{token.color.on_surface}}">Offline</text>
+  </g>
   <rect
+    id="reason-separator"
+    data-hide-when-empty="reason"
     x="{{token.status.separator.x}}"
     y="{{token.status.separator.y}}"
     width="{{token.stroke.border.width}}"
@@ -112,22 +131,30 @@
       cy="{{token.status.tooltip.dot.y}}"
       r="{{token.status.tooltip.dot.radius}}"
       fill="{{token.color.on_surface.variant}}"/>
-    <text
-      id="tooltip-label"
-      data-role="text"
-      x="{{token.status.tooltip.label.x}}"
-      y="{{token.status.tooltip.label.y}}"
-      font-family="{{token.type.title.m.family}}, sans-serif"
-      font-size="{{token.type.title.m.size}}"
-      font-weight="{{token.type.title.m.weight}}"
-      fill="{{token.color.on_surface}}"></text>
-    <text
-      id="tooltip-reason"
-      data-role="text"
-      x="{{token.status.tooltip.reason.x}}"
-      y="{{token.status.tooltip.reason.y}}"
-      font-family="{{token.type.body.m.family}}, sans-serif"
-      font-size="{{token.type.body.m.size}}"
-      fill="{{token.color.on_surface.variant}}"></text>
+    <g clip-path="url(#tooltip-label-clip)">
+      <text
+        id="tooltip-label"
+        data-role="text"
+        x="{{token.status.tooltip.label.x}}"
+        y="{{token.status.tooltip.label.y}}"
+        font-family="{{token.type.title.m.family}}, sans-serif"
+        font-size="{{token.type.title.m.size}}"
+        font-weight="{{token.type.title.m.weight}}"
+        fill="{{token.color.on_surface}}"></text>
+    </g>
+    <g clip-path="url(#tooltip-reason-clip)">
+      <text
+        id="tooltip-reason"
+        data-role="text"
+        x="{{token.status.tooltip.reason.x}}"
+        y="96"
+        data-wrap-width="288"
+        data-wrap-lines="3"
+        data-wrap-line-height="12"
+        font-family="{{token.type.label.s.family}}, sans-serif"
+        font-size="{{token.type.label.s.size}}"
+        font-weight="{{token.type.label.s.weight}}"
+        fill="{{token.color.on_surface.variant}}"></text>
+    </g>
   </g>
 </svg>

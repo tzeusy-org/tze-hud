@@ -268,11 +268,16 @@ impl DockLayout {
         CLOSE_BUTTON_DP * pixels_per_dp * self.scale
     }
 
+    pub fn reply_button_width(&self, pixels_per_dp: f32) -> f32 {
+        68.0 * pixels_per_dp * self.scale
+    }
+
     pub fn roster_passive_column(&self, pixels_per_dp: f32) -> Rect {
         let close = self.close_button_size(pixels_per_dp);
+        let reply = self.reply_button_width(pixels_per_dp);
         let min_w = ROSTER_SUMMARY_MIN_WIDTH_DP * pixels_per_dp * self.scale;
         let max_w = (self.display.x + self.display.width - self.column.x).max(0.0);
-        let width = (self.column.width + self.metrics.gap + close)
+        let width = (self.column.width + self.metrics.gap * 1.5 + reply + close)
             .max(min_w)
             .min(max_w);
         Rect::new(self.column.x, self.column.y, width, self.column.height)
@@ -500,12 +505,10 @@ impl SceneGraph {
             .live_scopes
             .iter_mut()
             .find(|s| s.namespace == ns && s.parent_namespace.is_none())
+            .filter(|s| s.instruction.as_ref().map(|i| (i.turn, i.waiting)) != turn)
         else {
             return false;
         };
-        if scope.instruction.as_ref().map(|i| (i.turn, i.waiting)) == turn {
-            return false;
-        }
         let previous = scope.instruction.take();
         scope.instruction = turn.map(|(turn, waiting)| Instruction {
             turn,
@@ -513,7 +516,7 @@ impl SceneGraph {
             local: SceneId::new(),
             pending: previous
                 .filter(|old| old.turn == turn)
-                .and_then(|old| old.pending),
+                .and_then(|o| o.pending),
         });
         self.version += 1;
         true
@@ -537,11 +540,14 @@ impl SceneGraph {
             Some(DockReportedState::Blocked(_)) => return Err("Waiting"),
             _ => return Err("Idle"),
         }
-        let slot = scope.instruction.as_ref().ok_or("No hook")?;
-        if slot.pending.is_some() {
-            return Err("Queued");
-        }
-        Ok(slot.local)
+        let slot = scope.instruction.as_ref().ok_or("Reply unavailable")?;
+        slot.pending.is_none().then_some(slot.local).ok_or("Queued")
+    }
+
+    pub fn dock_reply_turn_live(&self, local: SceneId) -> bool {
+        self.live_scopes
+            .iter()
+            .any(|s| self.dock_reply_target(&s.namespace) == Ok(local))
     }
 
     /// Keep this line out of ordinary model and background-waiter input.
@@ -647,6 +653,7 @@ pub struct DockRosterRowView {
     pub drawn: bool,
     pub caption_rect: Option<Rect>,
     pub row_rect: Option<Rect>,
+    pub reply_rect: Option<Rect>,
     pub close_rect: Option<Rect>,
     pub hue_index: Option<u8>,
     pub last_call_ms: Option<Arc<AtomicU64>>,
@@ -1144,28 +1151,25 @@ impl SceneGraph {
 
     /// Set the dock roster mode (`Off`, `Collapsed`, `Expanded`).
     pub fn set_dock_roster_mode(&mut self, mode: DockRosterMode) -> bool {
-        let Some(dock) = &mut self.dock else {
+        let Some(dock) = self.dock.as_mut().filter(|d| d.roster_mode != mode) else {
             return false;
         };
-        if dock.roster_mode == mode {
-            return false;
-        }
         let was_enabled = dock.roster_enabled();
         dock.roster_mode = mode;
         dock.roster_collapse_due_us = None;
         dock.roster_expanded = mode == DockRosterMode::Expanded;
-        if mode == DockRosterMode::Off {
-            dock.pointer = None;
-            self.overlay.dock_hovered_row = None;
-        } else if !was_enabled {
+        if mode == DockRosterMode::Off || !was_enabled {
             dock.pointer = None;
         }
+        if mode == DockRosterMode::Off {
+            self.overlay.dock_hovered_row = None;
+        }
         self.sync_dock_roster();
-        if mode == DockRosterMode::Collapsed {
-            let any_amber = self.any_folded_roster_row_amber();
-            if let Some(dock) = &mut self.dock {
-                dock.roster_expanded = any_amber;
-            }
+        if mode == DockRosterMode::Collapsed
+            && self.any_folded_roster_row_amber()
+            && let Some(dock) = &mut self.dock
+        {
+            dock.roster_expanded = true;
         }
         self.version += 1;
         true
@@ -1190,12 +1194,9 @@ impl SceneGraph {
 
     /// Enable or disable per-session hue swatches (`color.session.1..8`).
     pub fn set_dock_session_hue(&mut self, enabled: bool) -> bool {
-        let Some(dock) = &mut self.dock else {
+        let Some(dock) = self.dock.as_mut().filter(|d| d.session_hue != enabled) else {
             return false;
         };
-        if dock.session_hue == enabled {
-            return false;
-        }
         dock.session_hue = enabled;
         self.version += 1;
         true
@@ -1208,15 +1209,13 @@ impl SceneGraph {
     /// Owner pressed the collapsed roster summary line (R10.10 S4).
     /// Expands the roster section; it will collapse again by the settle rule.
     pub fn expand_dock_roster(&mut self) -> bool {
-        let Some(dock) = &mut self.dock else {
+        let Some(dock) = self.dock.as_mut().filter(|d| {
+            d.roster_mode == DockRosterMode::Collapsed
+                && !d.roster_rows.is_empty()
+                && !d.roster_expanded
+        }) else {
             return false;
         };
-        if dock.roster_mode != DockRosterMode::Collapsed
-            || dock.roster_rows.is_empty()
-            || dock.roster_expanded
-        {
-            return false;
-        }
         dock.roster_expanded = true;
         dock.roster_collapse_due_us = None;
         self.version += 1;
@@ -1254,12 +1253,10 @@ impl SceneGraph {
             .live_scopes
             .iter_mut()
             .find(|s| s.namespace == namespace && s.parent_namespace.is_none())
+            .filter(|s| s.progress != progress)
         else {
             return false;
         };
-        if scope.progress == progress {
-            return false;
-        }
         scope.progress = progress;
         if !self.dock_roster_enabled() {
             return false;
@@ -1512,28 +1509,31 @@ impl SceneGraph {
             .sum()
     }
 
-    fn row_close_and_band(
-        projection: &DockProjection,
-        caption_rect: Rect,
-        content_right: f32,
-    ) -> (Rect, Rect) {
-        let layout = &projection.layout;
-        let close_size = layout
-            .close_button_size(projection.pixels_per_dp)
-            .min(caption_rect.height);
-        let display_right = layout.display.x + layout.display.width;
-        let close_x = (content_right + layout.gap())
-            .min(display_right - close_size)
-            .max(caption_rect.x + caption_rect.width);
-        let close_y = caption_rect.y + (caption_rect.height - close_size) * 0.5;
-        let close_rect = Rect::new(close_x, close_y, close_size, close_size);
-        let row_rect = Rect::new(
-            caption_rect.x,
-            caption_rect.y,
-            (close_rect.x + close_rect.width - caption_rect.x).max(caption_rect.width),
-            caption_rect.height,
+    fn row_controls(
+        p: &DockProjection,
+        cap: Rect,
+        right_edge: f32,
+        can_reply: bool,
+    ) -> (Rect, Option<Rect>, Rect) {
+        let (l, gap) = (&p.layout, p.layout.gap());
+        let size = l.close_button_size(p.pixels_per_dp).min(cap.height);
+        let (right, cy, cap_r) = (
+            l.display.x + l.display.width,
+            cap.y + (cap.height - size) * 0.5,
+            cap.x + cap.width,
         );
-        (row_rect, close_rect)
+        let reply = can_reply.then(|| {
+            let w = l.reply_button_width(p.pixels_per_dp);
+            let x = (right_edge + gap).min((right - size - gap * 0.5 - w).max(cap_r));
+            Rect::new(x, cy, w.min((right - x).max(0.0)), size)
+        });
+        let cx = reply
+            .map_or(right_edge + gap, |r| r.x + r.width + gap * 0.5)
+            .min(right - size)
+            .max(cap_r);
+        let close = Rect::new(cx, cy, size, size);
+        let band = Rect::new(cap.x, cap.y, (cx + size - cap.x).max(cap.width), cap.height);
+        (band, reply, close)
     }
 
     /// Build the current two-section roster view over live scopes, widget rows,
@@ -1592,27 +1592,29 @@ impl SceneGraph {
                 .and_then(|s| s.presence)
                 .filter(|p| !Self::presence_expired(*p, now_mono))
         };
-        let make_row = |ns: &str, section, waiting, rects: Option<(Rect, Rect, Rect)>| {
-            let live = live_by_ns.get(ns).copied();
-            let reported = active_presence(ns);
-            DockRosterRowView {
-                agent: crate::scope::owner_agent(ns).to_owned(),
-                session: self.dock_caption(ns).map(str::to_owned),
-                section,
-                waiting,
-                mark: Self::resolve_row_mark(waiting, reported),
-                reported,
-                progress: live.and_then(|s| s.progress),
-                unread: unread_by_ns.get(ns).copied().unwrap_or(0),
-                drawn: rects.is_some(),
-                caption_rect: rects.map(|r| r.0),
-                row_rect: rects.map(|r| r.1),
-                close_rect: rects.map(|r| r.2),
-                hue_index: live.filter(|_| dock.session_hue).and_then(|s| s.hue_index),
-                last_call_ms: live.map(|s| Arc::clone(&s.last_call_ms)),
-                namespace: ns.to_owned(),
-            }
-        };
+        let make_row =
+            |ns: &str, section, waiting, rects: Option<(Rect, Rect, Option<Rect>, Rect)>| {
+                let live = live_by_ns.get(ns).copied();
+                let reported = active_presence(ns);
+                DockRosterRowView {
+                    agent: crate::scope::owner_agent(ns).to_owned(),
+                    session: self.dock_caption(ns).map(str::to_owned),
+                    section,
+                    waiting,
+                    mark: Self::resolve_row_mark(waiting, reported),
+                    reported,
+                    progress: live.and_then(|s| s.progress),
+                    unread: unread_by_ns.get(ns).copied().unwrap_or(0),
+                    drawn: rects.is_some(),
+                    caption_rect: rects.map(|r| r.0),
+                    row_rect: rects.map(|r| r.1),
+                    reply_rect: rects.and_then(|r| r.2),
+                    close_rect: rects.map(|r| r.3),
+                    hue_index: live.filter(|_| dock.session_hue).and_then(|s| s.hue_index),
+                    last_call_ms: live.map(|s| Arc::clone(&s.last_call_ms)),
+                    namespace: ns.to_owned(),
+                }
+            };
         let mut rows = Vec::with_capacity(dock.rows.len() + dock.roster_rows.len());
         for (index, row) in dock.rows.iter().enumerate() {
             if !row.namespace.contains(crate::scope::SCOPE_SEPARATOR) {
@@ -1628,8 +1630,9 @@ impl SceneGraph {
                             Some(w.x? as f32 + proj.widget_width(&w.widget_type)? as f32)
                         })
                         .fold(caption.x + caption.width, f32::max);
-                    let (band, close) = Self::row_close_and_band(proj, caption, right);
-                    (caption, band, close)
+                    let ok = self.dock_reply_target(&row.namespace).is_ok();
+                    let (band, reply, close) = Self::row_controls(proj, caption, right, ok);
+                    (caption, band, reply, close)
                 });
             let w = waiting_set.contains(row.namespace.as_str());
             rows.push(make_row(&row.namespace, DockRowSection::Widget, w, rects));
@@ -1691,10 +1694,10 @@ impl SceneGraph {
             let rects = projection
                 .filter(|p| index < drawn_limit && (p.target.is_none() || slot.slot < drawn_limit))
                 .map(|p| {
-                    let caption = p.layout.roster_caption_at(roster_top, slot.position);
-                    let (band, close) =
-                        Self::row_close_and_band(p, caption, caption.x + caption.width);
-                    (caption, band, close)
+                    let cap = p.layout.roster_caption_at(roster_top, slot.position);
+                    let ok = self.dock_reply_target(&slot.namespace).is_ok();
+                    let (band, reply, close) = Self::row_controls(p, cap, cap.x + cap.width, ok);
+                    (cap, band, reply, close)
                 });
             if rects.is_none() {
                 undrawn_count += 1;
@@ -1707,17 +1710,18 @@ impl SceneGraph {
                 rects,
             ));
         }
-        let summary = if overflowing && undrawn_count > 0 {
-            projection.map(|p| DockRosterSummary {
-                text: format!("+{undrawn_count} sessions · {undrawn_waiting} waiting"),
-                rect: p
-                    .layout
-                    .roster_summary_at_scaled(roster_top, drawn_limit, p.pixels_per_dp),
-                expandable: false,
-            })
-        } else {
-            None
-        };
+        let summary = projection
+            .filter(|_| overflowing && undrawn_count > 0)
+            .map(|p| {
+                let rect =
+                    p.layout
+                        .roster_summary_at_scaled(roster_top, drawn_limit, p.pixels_per_dp);
+                DockRosterSummary {
+                    text: format!("+{undrawn_count} sessions · {undrawn_waiting} waiting"),
+                    rect,
+                    expandable: false,
+                }
+            });
         Some(DockRosterView {
             expanded: true,
             rows,

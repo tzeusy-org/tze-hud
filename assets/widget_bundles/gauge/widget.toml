@@ -114,6 +114,13 @@ svg_file = "fill.svg"
 
 [[layers.bindings]]
 param            = "level"
+target_element   = "arc-nonzero"
+target_attribute = "opacity"
+mapping          = "threshold"
+threshold        = 0.001
+
+[[layers.bindings]]
+param            = "level"
 target_element   = "arc"
 target_attribute = "stroke-dashoffset"
 mapping          = "linear"
@@ -178,6 +185,12 @@ attr_max         = 100.0
 [[layers.bindings]]
 param            = "label"
 target_element   = "label-text"
+target_attribute = "text-content"
+mapping          = "direct"
+
+[[layers.bindings]]
+param            = "label"
+target_element   = "tooltip-label"
 target_attribute = "text-content"
 mapping          = "direct"
 

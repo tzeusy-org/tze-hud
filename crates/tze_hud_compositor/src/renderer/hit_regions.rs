@@ -309,15 +309,9 @@ pub fn populate_dock_hit_regions(scene: &mut SceneGraph) {
     let Some(roster) = scene.dock_roster_view() else {
         return;
     };
-    if let Some(hovered_ns) = scene.overlay.dock_hovered_row.as_deref()
-        && let Some(row) = roster
-            .rows
-            .iter()
-            .find(|r| r.drawn && r.namespace == hovered_ns)
-        && let Some(bounds) = row.close_rect
-    {
+    let push_reply = |scene: &mut SceneGraph, row: &tze_hud_scene::dock::DockRosterRowView| {
         if let Ok(turn) = scene.dock_reply_target(&row.namespace)
-            && let Some(caption) = row.caption_rect
+            && let Some(bounds) = row.reply_rect
         {
             let send = scene
                 .overlay
@@ -329,12 +323,22 @@ pub fn populate_dock_hit_regions(scene: &mut SceneGraph) {
                 zone_name: "__chrome_dock_reply__".into(),
                 published_at_wall_us: 0,
                 publisher_namespace: row.namespace.clone(),
-                bounds: caption,
+                bounds,
                 kind: ZoneInteractionKind::DockReply { send },
                 interaction_id: format!("dock-reply:{turn}:{send}"),
                 tab_order: u32::MAX,
             });
         }
+    };
+    let hovered_ns = scene.overlay.dock_hovered_row.clone();
+    if let Some(hovered_ns) = hovered_ns.as_deref()
+        && let Some(row) = roster
+            .rows
+            .iter()
+            .find(|r| r.drawn && r.namespace == hovered_ns)
+        && let Some(bounds) = row.close_rect
+    {
+        push_reply(scene, row);
         scene.overlay.zone_hit_regions.push(ZoneHitRegion {
             publication_id: tze_hud_scene::SceneId::null(),
             zone_name: "__chrome_dock_close__".to_string(),
@@ -347,6 +351,15 @@ pub fn populate_dock_hit_regions(scene: &mut SceneGraph) {
             interaction_id: format!("dock-close:{}", row.namespace),
             tab_order: u32::MAX,
         });
+    }
+    if let Some(active_id) = scene.overlay.dock_reply.as_ref().map(|v| v.publication_id)
+        && let Some(row) = roster.rows.iter().find(|r| {
+            r.drawn
+                && hovered_ns.as_deref() != Some(r.namespace.as_str())
+                && scene.dock_reply_target(&r.namespace) == Ok(active_id)
+        })
+    {
+        push_reply(scene, row);
     }
     if let Some(summary) = &roster.summary
         && summary.expandable

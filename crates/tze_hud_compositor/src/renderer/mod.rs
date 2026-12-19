@@ -3468,8 +3468,12 @@ impl Compositor {
         tiles_vertex_end: usize,
         chrome_vertex_start: usize,
         dock_captions: &[TextItem],
+        dock_marks: &[RoundedRectDrawCmd],
     ) -> (wgpu::CommandEncoder, u64, bool, bool) {
         let mut sources = self.collect_encode_sources(scene, surf_w, surf_h, true);
+        if !dock_marks.is_empty() {
+            sources.rr_post.extend_from_slice(dock_marks);
+        }
         if !dock_captions.is_empty() {
             sources.text_chrome.extend_from_slice(dock_captions);
         }

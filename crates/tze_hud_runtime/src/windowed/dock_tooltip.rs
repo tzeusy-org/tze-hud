@@ -36,6 +36,7 @@ pub(crate) fn format_caption_tooltip(
     waiting: bool,
     reported: Option<tze_hud_scene::dock::DockScopePresence>,
     unread: usize,
+    reply_status: Option<&str>,
     now_wall_ms: u64,
     age_ms: Option<u64>,
 ) -> String {
@@ -65,6 +66,9 @@ pub(crate) fn format_caption_tooltip(
     }
     if unread > 0 {
         status.push(format!("{unread} unread"));
+    }
+    if let Some(note) = reply_status {
+        status.push(note.to_owned());
     }
     if !status.is_empty() {
         lines.push(status.join(" · "));
@@ -269,6 +273,7 @@ impl DockTooltipVisit {
                     caption.waiting,
                     caption.reported,
                     caption.unread,
+                    caption.reply_status,
                     now_wall_ms,
                     age_ms,
                 );
@@ -674,6 +679,7 @@ mod tests {
             waiting: true,
             reported: Some(blocked_four_min_ago),
             unread: 3,
+            reply_status: None,
             last_call_ms: Some(Arc::clone(&last_call)),
             delay: dwell,
         });
@@ -704,32 +710,26 @@ mod tests {
             "very-long-session-label\nwaiting · blocked: permission 4 min · 3 unread\nlast call 2 h ago"
         );
         // Working and active done include age; done >= 10 min is omitted.
-        let working = tze_hud_scene::dock::DockScopePresence {
-            state: tze_hud_scene::dock::DockReportedState::Working,
-            since_wall_ms: two_hours_later - 2 * 60 * 1_000,
-            since_mono_us: 0,
-        };
-        assert_eq!(
-            format_caption_tooltip("repo", false, Some(working), 0, two_hours_later, None),
-            "repo\nworking 2 min"
-        );
-        let active_done = tze_hud_scene::dock::DockScopePresence {
-            state: tze_hud_scene::dock::DockReportedState::Done,
-            since_wall_ms: two_hours_later - 5 * 60 * 1_000,
-            since_mono_us: 0,
-        };
-        assert_eq!(
-            format_caption_tooltip("repo", false, Some(active_done), 0, two_hours_later, None),
-            "repo\ndone 5 min"
-        );
-        let expired_done = tze_hud_scene::dock::DockScopePresence {
-            state: tze_hud_scene::dock::DockReportedState::Done,
-            since_wall_ms: two_hours_later - 10 * 60 * 1_000,
-            since_mono_us: 0,
-        };
-        assert_eq!(
-            format_caption_tooltip("repo", false, Some(expired_done), 0, two_hours_later, None),
-            "repo"
-        );
+        use tze_hud_scene::dock::{DockReportedState as S, DockScopePresence};
+        for (state, age_min, reply, expected) in [
+            (
+                S::Working,
+                2,
+                Some("reply unavailable"),
+                "repo\nworking 2 min · reply unavailable",
+            ),
+            (S::Done, 5, None, "repo\ndone 5 min"),
+            (S::Done, 10, None, "repo"),
+        ] {
+            let p = DockScopePresence {
+                state,
+                since_wall_ms: two_hours_later - age_min * 60_000,
+                since_mono_us: 0,
+            };
+            assert_eq!(
+                format_caption_tooltip("repo", false, Some(p), 0, reply, two_hours_later, None),
+                expected
+            );
+        }
     }
 }

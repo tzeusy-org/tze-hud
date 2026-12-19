@@ -36,10 +36,15 @@ pub use compact_countdown::compact_countdown_fits;
 use ab_glyph::{Font, ScaleFont};
 use tze_hud_scene::dock::DockPresentation;
 use tze_hud_scene::types::{
-    Rgba, WidgetBinding, WidgetBindingMapping, WidgetDefinition, WidgetParameterValue,
-    WidgetRegistry, WidgetSvgLayer,
+    Rgba, WidgetBinding, WidgetDefinition, WidgetParameterValue, WidgetRegistry, WidgetSvgLayer,
 };
 use tze_hud_scene::{DegradationLevel, Rect};
+pub use tze_hud_widget::svg_bind::{apply_svg_attribute, resolve_binding_value};
+use tze_hud_widget::svg_bind::{
+    apply_svg_text_content, bound_widget_svg, escape_attr, escape_text, find_start_tag,
+    find_tag_end, hide_empty_svg_elements, html_unescape_text, non_tag_markup_len, parse_f32_attr,
+    parse_svg_color, parse_svg_number, parse_tag_attrs, tag_name,
+};
 
 // ─── SVG render plans ────────────────────────────────────────────────────────
 
@@ -109,16 +114,10 @@ enum PrimitiveItem {
 
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
-struct PrimitiveRect {
+struct PrimitivePaint {
     id: Option<String>,
     ancestor_ids: Vec<String>,
     ancestors: Vec<PrimitiveGroup>,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    rx: Option<f32>,
-    ry: Option<f32>,
     fill: Option<String>,
     fill_opacity: f32,
     stroke: Option<String>,
@@ -130,20 +129,23 @@ struct PrimitiveRect {
 
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
+struct PrimitiveRect {
+    paint: PrimitivePaint,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    rx: Option<f32>,
+    ry: Option<f32>,
+}
+
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct PrimitiveCircle {
-    id: Option<String>,
-    ancestor_ids: Vec<String>,
-    ancestors: Vec<PrimitiveGroup>,
+    paint: PrimitivePaint,
     cx: f32,
     cy: f32,
     r: f32,
-    fill: Option<String>,
-    fill_opacity: f32,
-    stroke: Option<String>,
-    stroke_opacity: f32,
-    stroke_width: f32,
-    opacity: f32,
-    local_opacity: f32,
 }
 
 #[derive(Clone)]
@@ -565,25 +567,109 @@ fn layer_scale(view_box: SvgViewBox, pixel_width: u32, pixel_height: u32) -> f32
     sx.min(sy)
 }
 
-impl PrimitiveRect {
-    fn from_attrs(attrs: &BTreeMap<String, String>, groups: &[PrimitiveGroup]) -> Option<Self> {
-        Some(Self {
+impl PrimitivePaint {
+    fn from_attrs(attrs: &BTreeMap<String, String>, groups: &[PrimitiveGroup]) -> Self {
+        let local_opacity = parse_f32_attr(attrs, "opacity").unwrap_or(1.0);
+        Self {
             id: attrs.get("id").cloned(),
             ancestor_ids: group_ids(groups),
             ancestors: groups.to_vec(),
+            fill: attrs.get("fill").cloned(),
+            fill_opacity: parse_f32_attr(attrs, "fill-opacity").unwrap_or(1.0),
+            stroke: attrs.get("stroke").cloned(),
+            stroke_opacity: parse_f32_attr(attrs, "stroke-opacity").unwrap_or(1.0),
+            stroke_width: parse_f32_attr(attrs, "stroke-width").unwrap_or(1.0),
+            opacity: local_opacity * group_opacity(groups),
+            local_opacity,
+        }
+    }
+
+    fn bound_attr<'a>(
+        &'a self,
+        bindings: &'a ResolvedLayerBindings,
+        attr: &str,
+    ) -> Option<&'a str> {
+        let id = self.id.as_ref()?;
+        bindings
+            .by_target_attr
+            .get(id)?
+            .get(attr)
+            .map(String::as_str)
+    }
+
+    fn bound_f32(&self, bindings: &ResolvedLayerBindings, attr: &str, default: f32) -> f32 {
+        self.bound_attr(bindings, attr)
+            .and_then(parse_svg_number)
+            .unwrap_or(default)
+    }
+
+    fn effective_opacity(&self, bindings: &ResolvedLayerBindings) -> f32 {
+        bound_ancestor_opacity(&self.ancestor_ids, &self.ancestors, bindings)
+            .map_or(self.opacity, |opacity| self.local_opacity * opacity)
+    }
+
+    fn has_active_binding(&self, bindings: &ResolvedLayerBindings) -> bool {
+        target_or_ancestor_has_binding(self.id.as_deref(), &self.ancestor_ids, bindings)
+    }
+
+    fn draw_path(
+        &self,
+        pixmap: &mut tiny_skia::Pixmap,
+        path: &tiny_skia::Path,
+        bindings: &ResolvedLayerBindings,
+        transform: tiny_skia::Transform,
+    ) {
+        let eff = self.effective_opacity(bindings);
+        if let Some(c) = self
+            .bound_attr(bindings, "fill")
+            .or(self.fill.as_deref())
+            .and_then(parse_svg_color)
+        {
+            let alpha = (c.3 * self.fill_opacity * eff).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                pixmap.fill_path(
+                    path,
+                    &paint_rgba(c.0, c.1, c.2, alpha),
+                    tiny_skia::FillRule::Winding,
+                    transform,
+                    None,
+                );
+            }
+        }
+        if self.stroke_width > 0.0
+            && let Some(c) = self
+                .bound_attr(bindings, "stroke")
+                .or(self.stroke.as_deref())
+                .and_then(parse_svg_color)
+        {
+            let alpha = (c.3 * self.stroke_opacity * eff).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                let stroke = tiny_skia::Stroke {
+                    width: self.stroke_width,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(
+                    path,
+                    &paint_rgba(c.0, c.1, c.2, alpha),
+                    &stroke,
+                    transform,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+impl PrimitiveRect {
+    fn from_attrs(attrs: &BTreeMap<String, String>, groups: &[PrimitiveGroup]) -> Option<Self> {
+        Some(Self {
+            paint: PrimitivePaint::from_attrs(attrs, groups),
             x: parse_f32_attr(attrs, "x").unwrap_or(0.0),
             y: parse_f32_attr(attrs, "y").unwrap_or(0.0),
             width: parse_f32_attr(attrs, "width")?,
             height: parse_f32_attr(attrs, "height")?,
             rx: parse_f32_attr(attrs, "rx"),
             ry: parse_f32_attr(attrs, "ry"),
-            fill: attrs.get("fill").cloned(),
-            fill_opacity: parse_f32_attr(attrs, "fill-opacity").unwrap_or(1.0),
-            stroke: attrs.get("stroke").cloned(),
-            stroke_opacity: parse_f32_attr(attrs, "stroke-opacity").unwrap_or(1.0),
-            stroke_width: parse_f32_attr(attrs, "stroke-width").unwrap_or(1.0),
-            opacity: parse_f32_attr(attrs, "opacity").unwrap_or(1.0) * group_opacity(groups),
-            local_opacity: parse_f32_attr(attrs, "opacity").unwrap_or(1.0),
         })
     }
 
@@ -593,10 +679,10 @@ impl PrimitiveRect {
         bindings: &ResolvedLayerBindings,
         transform: tiny_skia::Transform,
     ) {
-        let x = self.bound_f32(bindings, "x", self.x);
-        let y = self.bound_f32(bindings, "y", self.y);
-        let width = self.bound_f32(bindings, "width", self.width);
-        let height = self.bound_f32(bindings, "height", self.height);
+        let x = self.paint.bound_f32(bindings, "x", self.x);
+        let y = self.paint.bound_f32(bindings, "y", self.y);
+        let width = self.paint.bound_f32(bindings, "width", self.width);
+        let height = self.paint.bound_f32(bindings, "height", self.height);
         if width <= 0.0 || height <= 0.0 {
             return;
         }
@@ -604,12 +690,7 @@ impl PrimitiveRect {
             return;
         };
         let path = self.path_for_rect(rect, bindings);
-        if let Some(paint) = self.fill_paint(bindings) {
-            pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, None);
-        }
-        if let Some((paint, stroke)) = self.stroke_paint(bindings) {
-            pixmap.stroke_path(&path, &paint, &stroke, transform, None);
-        }
+        self.paint.draw_path(pixmap, &path, bindings, transform);
     }
 
     fn path_for_rect(
@@ -618,103 +699,43 @@ impl PrimitiveRect {
         bindings: &ResolvedLayerBindings,
     ) -> tiny_skia::Path {
         let bound_rx = self
+            .paint
             .bound_attr(bindings, "rx")
             .and_then(parse_svg_number)
             .or(self.rx);
         let bound_ry = self
+            .paint
             .bound_attr(bindings, "ry")
             .and_then(parse_svg_number)
             .or(self.ry);
-        let mut rx = bound_rx.or(bound_ry).unwrap_or(0.0).max(0.0);
-        let mut ry = bound_ry.or(bound_rx).unwrap_or(0.0).max(0.0);
-        rx = rx.min(rect.width() * 0.5);
-        ry = ry.min(rect.height() * 0.5);
-
+        let rx = bound_rx
+            .or(bound_ry)
+            .unwrap_or(0.0)
+            .max(0.0)
+            .min(rect.width() * 0.5);
+        let ry = bound_ry
+            .or(bound_rx)
+            .unwrap_or(0.0)
+            .max(0.0)
+            .min(rect.height() * 0.5);
         if rx <= 0.0 || ry <= 0.0 {
             return tiny_skia::PathBuilder::from_rect(rect);
         }
-
         rounded_rect_path(rect, rx, ry).unwrap_or_else(|| tiny_skia::PathBuilder::from_rect(rect))
     }
 
-    fn bound_attr<'a>(
-        &'a self,
-        bindings: &'a ResolvedLayerBindings,
-        attr: &str,
-    ) -> Option<&'a str> {
-        let id = self.id.as_ref()?;
-        bindings
-            .by_target_attr
-            .get(id)
-            .and_then(|attrs| attrs.get(attr))
-            .map(String::as_str)
-    }
-
-    fn bound_f32(&self, bindings: &ResolvedLayerBindings, attr: &str, default: f32) -> f32 {
-        self.bound_attr(bindings, attr)
-            .and_then(parse_svg_number)
-            .unwrap_or(default)
-    }
-
-    fn effective_opacity(&self, bindings: &ResolvedLayerBindings) -> f32 {
-        bound_ancestor_opacity(&self.ancestor_ids, &self.ancestors, bindings)
-            .map_or(self.opacity, |opacity| self.local_opacity * opacity)
-    }
-
     fn has_active_binding(&self, bindings: &ResolvedLayerBindings) -> bool {
-        target_or_ancestor_has_binding(self.id.as_deref(), &self.ancestor_ids, bindings)
-    }
-
-    fn fill_paint(&self, bindings: &ResolvedLayerBindings) -> Option<tiny_skia::Paint<'static>> {
-        let color = self
-            .bound_attr(bindings, "fill")
-            .or(self.fill.as_deref())
-            .and_then(parse_svg_color)?;
-        let alpha =
-            (color.3 * self.fill_opacity * self.effective_opacity(bindings)).clamp(0.0, 1.0);
-        if alpha <= 0.0 {
-            return None;
-        }
-        Some(paint_rgba(color.0, color.1, color.2, alpha))
-    }
-
-    fn stroke_paint(
-        &self,
-        bindings: &ResolvedLayerBindings,
-    ) -> Option<(tiny_skia::Paint<'static>, tiny_skia::Stroke)> {
-        let color = self
-            .bound_attr(bindings, "stroke")
-            .or(self.stroke.as_deref())
-            .and_then(parse_svg_color)?;
-        let alpha =
-            (color.3 * self.stroke_opacity * self.effective_opacity(bindings)).clamp(0.0, 1.0);
-        if alpha <= 0.0 || self.stroke_width <= 0.0 {
-            return None;
-        }
-        let stroke = tiny_skia::Stroke {
-            width: self.stroke_width,
-            ..Default::default()
-        };
-        Some((paint_rgba(color.0, color.1, color.2, alpha), stroke))
+        self.paint.has_active_binding(bindings)
     }
 }
 
 impl PrimitiveCircle {
     fn from_attrs(attrs: &BTreeMap<String, String>, groups: &[PrimitiveGroup]) -> Option<Self> {
         Some(Self {
-            id: attrs.get("id").cloned(),
-            ancestor_ids: group_ids(groups),
-            ancestors: groups.to_vec(),
+            paint: PrimitivePaint::from_attrs(attrs, groups),
             cx: parse_f32_attr(attrs, "cx")?,
             cy: parse_f32_attr(attrs, "cy")?,
             r: parse_f32_attr(attrs, "r")?,
-            fill: attrs.get("fill").cloned(),
-            fill_opacity: parse_f32_attr(attrs, "fill-opacity").unwrap_or(1.0),
-            stroke: attrs.get("stroke").cloned(),
-            stroke_opacity: parse_f32_attr(attrs, "stroke-opacity").unwrap_or(1.0),
-            stroke_width: parse_f32_attr(attrs, "stroke-width").unwrap_or(1.0),
-            opacity: parse_f32_attr(attrs, "opacity").unwrap_or(1.0) * group_opacity(groups),
-            local_opacity: parse_f32_attr(attrs, "opacity").unwrap_or(1.0),
         })
     }
 
@@ -724,84 +745,22 @@ impl PrimitiveCircle {
         bindings: &ResolvedLayerBindings,
         transform: tiny_skia::Transform,
     ) {
-        let r = self.bound_f32(bindings, "r", self.r);
+        let r = self.paint.bound_f32(bindings, "r", self.r);
         if r <= 0.0 {
             return;
         }
         let Some(path) = tiny_skia::PathBuilder::from_circle(
-            self.bound_f32(bindings, "cx", self.cx),
-            self.bound_f32(bindings, "cy", self.cy),
+            self.paint.bound_f32(bindings, "cx", self.cx),
+            self.paint.bound_f32(bindings, "cy", self.cy),
             r,
         ) else {
             return;
         };
-        if let Some(paint) = self.fill_paint(bindings) {
-            pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, None);
-        }
-        if let Some((paint, stroke)) = self.stroke_paint(bindings) {
-            pixmap.stroke_path(&path, &paint, &stroke, transform, None);
-        }
-    }
-
-    fn bound_attr<'a>(
-        &'a self,
-        bindings: &'a ResolvedLayerBindings,
-        attr: &str,
-    ) -> Option<&'a str> {
-        let id = self.id.as_ref()?;
-        bindings
-            .by_target_attr
-            .get(id)
-            .and_then(|attrs| attrs.get(attr))
-            .map(String::as_str)
-    }
-
-    fn bound_f32(&self, bindings: &ResolvedLayerBindings, attr: &str, default: f32) -> f32 {
-        self.bound_attr(bindings, attr)
-            .and_then(parse_svg_number)
-            .unwrap_or(default)
-    }
-
-    fn effective_opacity(&self, bindings: &ResolvedLayerBindings) -> f32 {
-        bound_ancestor_opacity(&self.ancestor_ids, &self.ancestors, bindings)
-            .map_or(self.opacity, |opacity| self.local_opacity * opacity)
+        self.paint.draw_path(pixmap, &path, bindings, transform);
     }
 
     fn has_active_binding(&self, bindings: &ResolvedLayerBindings) -> bool {
-        target_or_ancestor_has_binding(self.id.as_deref(), &self.ancestor_ids, bindings)
-    }
-
-    fn fill_paint(&self, bindings: &ResolvedLayerBindings) -> Option<tiny_skia::Paint<'static>> {
-        let color = self
-            .bound_attr(bindings, "fill")
-            .or(self.fill.as_deref())
-            .and_then(parse_svg_color)?;
-        let alpha =
-            (color.3 * self.fill_opacity * self.effective_opacity(bindings)).clamp(0.0, 1.0);
-        if alpha <= 0.0 {
-            return None;
-        }
-        Some(paint_rgba(color.0, color.1, color.2, alpha))
-    }
-
-    fn stroke_paint(
-        &self,
-        bindings: &ResolvedLayerBindings,
-    ) -> Option<(tiny_skia::Paint<'static>, tiny_skia::Stroke)> {
-        let color = self
-            .bound_attr(bindings, "stroke")
-            .or(self.stroke.as_deref())
-            .and_then(parse_svg_color)?;
-        let alpha =
-            (color.3 * self.stroke_opacity * self.effective_opacity(bindings)).clamp(0.0, 1.0);
-        if alpha <= 0.0 || self.stroke_width <= 0.0 {
-            return None;
-        }
-        let stroke = tiny_skia::Stroke {
-            width: self.stroke_width,
-            ..Default::default()
-        };
-        Some((paint_rgba(color.0, color.1, color.2, alpha), stroke))
+        self.paint.has_active_binding(bindings)
     }
 }
 
@@ -1206,110 +1165,11 @@ fn contains_unsupported_primitive_svg(svg_text: &str) -> bool {
         "clip-path",
         // Nested text runs need resvg's shaping and anchor positioning.
         "<tspan",
+        "data-hide-when-empty=",
+        "data-wrap-width=",
     ]
     .iter()
     .any(|needle| svg_text.contains(needle))
-}
-
-fn find_start_tag<'a>(svg_text: &'a str, name: &str) -> Option<&'a str> {
-    let mut pos = 0usize;
-    while let Some(rel) = svg_text[pos..].find('<') {
-        let start = pos + rel;
-        let rest = &svg_text[start..];
-        if let Some(len) = non_tag_markup_len(rest)? {
-            pos = start + len;
-            continue;
-        }
-        if !rest.starts_with("</") && tag_name(rest) == Some(name) {
-            let end = start + find_tag_end(rest)?;
-            return Some(&svg_text[start..=end]);
-        }
-        pos = start + 1;
-    }
-    None
-}
-
-/// Length of a comment or `<?...?>` declaration at the start of `rest`.
-///
-/// `Some(Some(len))` skips that markup, `Some(None)` means `rest`
-/// does not start with one, and `None` means it is unterminated. Quote
-/// characters inside comments are prose, so callers skip these before
-/// attribute-aware tag scanning.
-fn non_tag_markup_len(rest: &str) -> Option<Option<usize>> {
-    if let Some(body) = rest.strip_prefix("<!--") {
-        return Some(Some(4 + body.find("-->")? + 3));
-    }
-    if let Some(body) = rest.strip_prefix("<?") {
-        return Some(Some(2 + body.find("?>")? + 2));
-    }
-    Some(None)
-}
-
-fn tag_name(raw_tag: &str) -> Option<&str> {
-    let trimmed = raw_tag.trim_start_matches('<').trim_start_matches('/');
-    let end = trimmed
-        .char_indices()
-        .find_map(|(idx, ch)| (ch.is_whitespace() || ch == '>' || ch == '/').then_some(idx))
-        .unwrap_or(trimmed.len());
-    let name = &trimmed[..end];
-    (!name.is_empty()).then_some(name)
-}
-
-fn parse_tag_attrs(raw_tag: &str) -> BTreeMap<String, String> {
-    let mut attrs = BTreeMap::new();
-    let mut i = match raw_tag.find(char::is_whitespace) {
-        Some(pos) => pos + 1,
-        None => return attrs,
-    };
-    let bytes = raw_tag.as_bytes();
-
-    while i < raw_tag.len() {
-        while i < raw_tag.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= raw_tag.len() || bytes[i] == b'>' || bytes[i] == b'/' {
-            break;
-        }
-
-        let key_start = i;
-        while i < raw_tag.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let key = raw_tag[key_start..i].to_string();
-        while i < raw_tag.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= raw_tag.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < raw_tag.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= raw_tag.len() {
-            break;
-        }
-        let quote = bytes[i];
-        if quote != b'"' && quote != b'\'' {
-            continue;
-        }
-        i += 1;
-        let value_start = i;
-        while i < raw_tag.len() && bytes[i] != quote {
-            i += 1;
-        }
-        if i <= raw_tag.len() {
-            attrs.insert(key, raw_tag[value_start..i].to_string());
-        }
-        i += 1;
-    }
-
-    attrs
 }
 
 fn parse_view_box(attrs: &BTreeMap<String, String>) -> Option<SvgViewBox> {
@@ -1325,56 +1185,6 @@ fn parse_view_box(attrs: &BTreeMap<String, String>) -> Option<SvgViewBox> {
         width: nums[2],
         height: nums[3],
     })
-}
-
-fn parse_f32_attr(attrs: &BTreeMap<String, String>, key: &str) -> Option<f32> {
-    attrs.get(key).and_then(|value| parse_svg_number(value))
-}
-
-fn parse_svg_number(value: &str) -> Option<f32> {
-    let trimmed = value.trim();
-    let end = trimmed
-        .char_indices()
-        .find_map(|(idx, ch)| {
-            (!(ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'))).then_some(idx)
-        })
-        .unwrap_or(trimmed.len());
-    trimmed[..end].parse::<f32>().ok()
-}
-
-fn parse_svg_color(value: &str) -> Option<(u8, u8, u8, f32)> {
-    let v = value.trim();
-    if v == "none" {
-        return None;
-    }
-    if let Some(hex) = v.strip_prefix('#') {
-        return match hex.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
-                let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
-                let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
-                Some((r, g, b, 1.0))
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some((r, g, b, 1.0))
-            }
-            _ => None,
-        };
-    }
-    if let Some(raw) = v.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) {
-        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-        if parts.len() == 4 {
-            let r = parts[0].parse::<u8>().ok()?;
-            let g = parts[1].parse::<u8>().ok()?;
-            let b = parts[2].parse::<u8>().ok()?;
-            let a = parts[3].parse::<f32>().ok()?;
-            return Some((r, g, b, a));
-        }
-    }
-    None
 }
 
 fn paint_rgba(r: u8, g: u8, b: u8, a: f32) -> tiny_skia::Paint<'static> {
@@ -1512,254 +1322,6 @@ fn text_mask_alpha_bounds(mask: tiny_skia::PixmapRef<'_>) -> Option<(usize, usiz
         }
     }
     (right > left && bottom > top).then_some((left, top, right, bottom))
-}
-
-fn escape_attr(value: &str) -> String {
-    escape_text(value)
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-fn escape_text(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn html_unescape_text(value: &str) -> String {
-    value
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-// ─── SVG attribute manipulation ───────────────────────────────────────────────
-
-/// Apply a single attribute change to an SVG element identified by `element_id`.
-///
-/// Finds the XML tag containing `id="element_id"` and sets the named attribute.
-/// If the attribute already exists in the tag, its value is replaced. Otherwise
-/// the attribute is inserted before the closing `>` or `/>`.
-///
-/// For the synthetic `text-content` target attribute, the text node content of
-/// the element is replaced.
-///
-/// # Limitations
-///
-/// This operates on the raw SVG string with simple pattern matching. It handles
-/// the common SVG element authoring patterns (single-line elements, attributes
-/// on the same line as the id). Elements with multi-line attributes or id
-/// attributes appearing after the target attribute may not be updated correctly.
-/// Widget bundle authors should ensure elements are on single lines with `id`
-/// as the first attribute for best results.
-pub fn apply_svg_attribute(svg: &str, element_id: &str, attr: &str, value: &str) -> String {
-    let id_patterns = [format!("id=\"{element_id}\""), format!("id='{element_id}'")];
-
-    for id_pattern in &id_patterns {
-        if let Some(elem_pos) = svg.find(id_pattern.as_str()) {
-            let before_id = &svg[..elem_pos];
-            let tag_start = match before_id.rfind('<') {
-                Some(p) => p,
-                None => continue,
-            };
-
-            // Find end of this tag (either > or />)
-            let from_tag = &svg[tag_start..];
-
-            // Check for text-content synthetic target
-            if attr == "text-content" {
-                return apply_svg_text_content(svg, element_id, value);
-            }
-
-            // Find the position of closing > or />
-            let tag_end_rel = match find_tag_end(from_tag) {
-                Some(p) => p,
-                None => continue,
-            };
-            let tag_end = tag_start + tag_end_rel;
-            let tag_content = &svg[tag_start..tag_end];
-
-            // Check if this attr already exists in the tag
-            let attr_eq = format!("{attr}=\"");
-            let attr_eq_single = format!("{attr}='");
-
-            if let Some(attr_pos) = tag_content.find(attr_eq.as_str()) {
-                // Replace double-quoted existing value
-                let abs_start = tag_start + attr_pos + attr_eq.len();
-                let val_end = svg[abs_start..].find('"').unwrap_or(0);
-                let abs_end = abs_start + val_end;
-                return format!("{}{}{}", &svg[..abs_start], value, &svg[abs_end..]);
-            } else if let Some(attr_pos) = tag_content.find(attr_eq_single.as_str()) {
-                // Replace single-quoted existing value
-                let abs_start = tag_start + attr_pos + attr_eq_single.len();
-                let val_end = svg[abs_start..].find('\'').unwrap_or(0);
-                let abs_end = abs_start + val_end;
-                return format!("{}{}{}", &svg[..abs_start], value, &svg[abs_end..]);
-            } else {
-                // Insert new attribute before tag end (> or />)
-                let insert_pos = tag_end;
-                return format!(
-                    "{} {}=\"{}\"{}",
-                    &svg[..insert_pos],
-                    attr,
-                    value,
-                    &svg[insert_pos..]
-                );
-            }
-        }
-    }
-
-    // Element not found; return unmodified
-    svg.to_string()
-}
-
-/// Find the end of an XML start tag in `s` (the position of '>' or '/', where
-/// the next char is '>', not being inside a quoted attribute value).
-///
-/// Returns the index of the closing character ('>' or the '/' in '/>').
-fn find_tag_end(s: &str) -> Option<usize> {
-    let mut in_double_quote = false;
-    let mut in_single_quote = false;
-    for (i, c) in s.char_indices() {
-        match c {
-            '"' if !in_single_quote => in_double_quote = !in_double_quote,
-            '\'' if !in_double_quote => in_single_quote = !in_single_quote,
-            '>' if !in_double_quote && !in_single_quote => {
-                // Check if it's '/>'
-                if i > 0 && s.as_bytes().get(i - 1) == Some(&b'/') {
-                    return Some(i - 1);
-                }
-                return Some(i);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Replace the text content of an SVG element (for the synthetic `text-content`
-/// binding target).
-///
-/// Finds `<tag id="element_id"...>` and replaces the character data between the
-/// opening and closing tag.
-fn apply_svg_text_content(svg: &str, element_id: &str, value: &str) -> String {
-    let id_patterns = [format!("id=\"{element_id}\""), format!("id='{element_id}'")];
-
-    for id_pattern in &id_patterns {
-        if let Some(elem_pos) = svg.find(id_pattern.as_str()) {
-            let before_id = &svg[..elem_pos];
-            let tag_start = match before_id.rfind('<') {
-                Some(p) => p,
-                None => continue,
-            };
-
-            // Find the '>' closing the start tag
-            let from_tag = &svg[tag_start..];
-            let open_end = match from_tag.find('>') {
-                Some(p) => tag_start + p + 1,
-                None => continue,
-            };
-
-            // Find the closing tag by looking for '</'
-            let after_open = &svg[open_end..];
-            let close_start = match after_open.find("</") {
-                Some(p) => open_end + p,
-                None => continue,
-            };
-
-            // Replace the text content
-            return format!("{}{}{}", &svg[..open_end], value, &svg[close_start..]);
-        }
-    }
-
-    svg.to_string()
-}
-
-// ─── Binding value resolution ─────────────────────────────────────────────────
-
-/// Compute the SVG attribute string value for a single binding.
-///
-/// Returns `None` if the binding cannot be resolved (e.g. parameter not found
-/// in `params`).
-pub fn resolve_binding_value(
-    binding: &WidgetBinding,
-    params: &HashMap<String, WidgetParameterValue>,
-    param_constraints: &HashMap<String, (f32, f32)>, // (min, max) for f32 params
-) -> Option<String> {
-    let param_val = params.get(&binding.param)?;
-
-    match &binding.mapping {
-        WidgetBindingMapping::Threshold {
-            threshold,
-            below,
-            at_or_above,
-        } => match param_val {
-            WidgetParameterValue::F32(value) => Some(
-                if value >= threshold {
-                    *at_or_above
-                } else {
-                    *below
-                }
-                .to_string(),
-            ),
-            _ => None,
-        },
-        WidgetBindingMapping::Linear { attr_min, attr_max } => {
-            let f = match param_val {
-                WidgetParameterValue::F32(v) => *v,
-                _ => return None,
-            };
-            // Get param constraints for normalization
-            let (p_min, p_max) = param_constraints
-                .get(&binding.param)
-                .copied()
-                .unwrap_or((0.0, 1.0));
-            let normalized = if (p_max - p_min).abs() < f32::EPSILON {
-                0.0f32
-            } else {
-                ((f - p_min) / (p_max - p_min)).clamp(0.0, 1.0)
-            };
-            let attr_val = attr_min + normalized * (attr_max - attr_min);
-            // Text is a readout (e.g. a percent): show whole numbers.
-            // Format attributes with enough precision but no spurious decimals.
-            if binding.target_attribute == "text-content"
-                || (attr_val - attr_val.round()).abs() < 0.001
-            {
-                let rounded = attr_val.round() as i64;
-                Some(format!("{rounded}"))
-            } else {
-                Some(format!("{attr_val:.3}"))
-            }
-        }
-
-        WidgetBindingMapping::Direct => match param_val {
-            WidgetParameterValue::String(s) => Some(s.clone()),
-            WidgetParameterValue::Color(rgba) => Some(rgba_to_svg_color(rgba)),
-            _ => None,
-        },
-
-        WidgetBindingMapping::Discrete { value_map } => {
-            let key = match param_val {
-                WidgetParameterValue::Enum(s) => s.as_str(),
-                _ => return None,
-            };
-            value_map.get(key).cloned()
-        }
-    }
-}
-
-/// Convert an `Rgba` (f32 components 0.0..=1.0) to an SVG color string `rgba(r,g,b,a)`.
-fn rgba_to_svg_color(rgba: &Rgba) -> String {
-    let r = (rgba.r * 255.0).round() as u8;
-    let g = (rgba.g * 255.0).round() as u8;
-    let b = (rgba.b * 255.0).round() as u8;
-    let a = rgba.a; // SVG opacity as 0.0..=1.0
-    if (a - 1.0).abs() < 0.004 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("rgba({r},{g},{b},{a:.3})")
-    }
 }
 
 // ─── Parameter interpolation ──────────────────────────────────────────────────
@@ -2243,9 +1805,25 @@ impl RasterizedSvgLayer {
     }
 }
 
+#[derive(Default)]
+struct WidgetRasterCaches {
+    static_svg: Mutex<StaticSvgLayerCache>,
+    bound: Mutex<StaticSvgLayerCache>,
+    text: Mutex<StaticSvgLayerCache>,
+    primitive_non_text: Mutex<StaticSvgLayerCache>,
+    composed: Mutex<StaticSvgLayerCache>,
+    bound_admission: Mutex<RasterCacheAdmission>,
+    text_admission: Mutex<RasterCacheAdmission>,
+    composed_admission: Mutex<RasterCacheAdmission>,
+}
+
+fn widget_caches() -> &'static WidgetRasterCaches {
+    static CACHES: OnceLock<WidgetRasterCaches> = OnceLock::new();
+    CACHES.get_or_init(WidgetRasterCaches::default)
+}
+
 fn static_svg_layer_cache() -> &'static Mutex<StaticSvgLayerCache> {
-    static CACHE: OnceLock<Mutex<StaticSvgLayerCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(StaticSvgLayerCache::default()))
+    &widget_caches().static_svg
 }
 
 fn static_svg_layer_cache_key(
@@ -2279,41 +1857,32 @@ const COMPOSED_WIDGET_CACHE_MAX_ENTRIES: usize = 64;
 const COMPOSED_WIDGET_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 const RASTER_CACHE_ADMISSION_MAX_KEYS: usize = 256;
 
-type RasterizedLayerCache = StaticSvgLayerCache;
-
-fn bound_svg_layer_cache() -> &'static Mutex<RasterizedLayerCache> {
-    static CACHE: OnceLock<Mutex<RasterizedLayerCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(RasterizedLayerCache::default()))
+fn bound_svg_layer_cache() -> &'static Mutex<StaticSvgLayerCache> {
+    &widget_caches().bound
 }
 
-fn text_svg_layer_cache() -> &'static Mutex<RasterizedLayerCache> {
-    static CACHE: OnceLock<Mutex<RasterizedLayerCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(RasterizedLayerCache::default()))
+fn text_svg_layer_cache() -> &'static Mutex<StaticSvgLayerCache> {
+    &widget_caches().text
 }
 
-fn primitive_non_text_layer_cache() -> &'static Mutex<RasterizedLayerCache> {
-    static CACHE: OnceLock<Mutex<RasterizedLayerCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(RasterizedLayerCache::default()))
+fn primitive_non_text_layer_cache() -> &'static Mutex<StaticSvgLayerCache> {
+    &widget_caches().primitive_non_text
 }
 
-fn composed_widget_cache() -> &'static Mutex<RasterizedLayerCache> {
-    static CACHE: OnceLock<Mutex<RasterizedLayerCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(RasterizedLayerCache::default()))
+fn composed_widget_cache() -> &'static Mutex<StaticSvgLayerCache> {
+    &widget_caches().composed
 }
 
 fn bound_svg_layer_cache_admission() -> &'static Mutex<RasterCacheAdmission> {
-    static ADMISSION: OnceLock<Mutex<RasterCacheAdmission>> = OnceLock::new();
-    ADMISSION.get_or_init(|| Mutex::new(RasterCacheAdmission::default()))
+    &widget_caches().bound_admission
 }
 
 fn text_svg_layer_cache_admission() -> &'static Mutex<RasterCacheAdmission> {
-    static ADMISSION: OnceLock<Mutex<RasterCacheAdmission>> = OnceLock::new();
-    ADMISSION.get_or_init(|| Mutex::new(RasterCacheAdmission::default()))
+    &widget_caches().text_admission
 }
 
 fn composed_widget_cache_admission() -> &'static Mutex<RasterCacheAdmission> {
-    static ADMISSION: OnceLock<Mutex<RasterCacheAdmission>> = OnceLock::new();
-    ADMISSION.get_or_init(|| Mutex::new(RasterCacheAdmission::default()))
+    &widget_caches().composed_admission
 }
 
 fn cache_key_from_raster_key(key: &RasterizedLayerCacheKey) -> StaticSvgLayerCacheKey {
@@ -2580,31 +2149,6 @@ fn bound_widget_tree(
     .ok()
 }
 
-fn bound_widget_svg(
-    svg: &str,
-    bindings: &[WidgetBinding],
-    param_constraints: &HashMap<String, (f32, f32)>,
-    params: &HashMap<String, WidgetParameterValue>,
-) -> String {
-    let mut bound = svg.to_owned();
-    for binding in bindings {
-        if let Some(value) = resolve_binding_value(binding, params, param_constraints) {
-            let value = if binding.target_attribute == "text-content" {
-                escape_text(&value)
-            } else {
-                value
-            };
-            bound = apply_svg_attribute(
-                &bound,
-                &binding.target_element,
-                &binding.target_attribute,
-                &value,
-            );
-        }
-    }
-    bound
-}
-
 struct SvgTextExtents {
     clip: Option<(f32, f32)>,
     left: f32,
@@ -2673,25 +2217,135 @@ fn text_past_canvas(tree: &resvg::usvg::Tree, element: &str) -> bool {
     ext.left < min_x - EDGE_SLACK || ext.right > max_x + EDGE_SLACK
 }
 
-/// Truncate any bound `text-content` element that overflows its SVG `clip-path`
-/// at a grapheme-cluster boundary with an ellipsis (`…`), reusing the shared
-/// `overflow::longest_fitting_prefix` binary search. Unclipped elements (such as
-/// hover tooltips) keep their full text.
+fn wrap_svg_text_if_configured(out: &str, element_id: &str, raw: &str) -> Option<String> {
+    let needle = format!("id=\"{element_id}\"");
+    let pos = out.find(&needle)?;
+    let tag_start = out[..pos].rfind('<')?;
+    let tag_end = tag_start + find_tag_end(&out[tag_start..])?;
+    let attrs = parse_tag_attrs(&out[tag_start..=tag_end]);
+    let max_w = parse_f32_attr(&attrs, "data-wrap-width")?;
+    let max_lines = parse_f32_attr(&attrs, "data-wrap-lines")
+        .unwrap_or(2.0)
+        .max(1.0) as usize;
+    let line_h = parse_f32_attr(&attrs, "data-wrap-line-height").unwrap_or(14.0);
+    let x = attrs.get("x").map(String::as_str).unwrap_or("0");
+    let fits = |candidate: &str| -> bool {
+        if candidate.trim().is_empty() {
+            return true;
+        }
+        let probe = apply_svg_attribute(out, element_id, "text-content", &escape_text(candidate));
+        resvg::usvg::Tree::from_str(&probe, &widget_usvg_options())
+            .ok()
+            .and_then(|t| svg_text_clip_and_extents(&t, element_id))
+            .is_some_and(|e| e.right - e.left <= max_w)
+    };
+    if fits(raw) {
+        return Some(out.to_owned());
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+    let mut rem = raw.trim();
+    for line_idx in 0..max_lines {
+        if rem.is_empty() {
+            break;
+        }
+        if fits(rem) {
+            lines.push(rem.to_owned());
+            break;
+        }
+        let bounds: Vec<usize> =
+            unicode_segmentation::UnicodeSegmentation::grapheme_indices(rem, true)
+                .map(|(i, _)| i)
+                .chain(std::iter::once(rem.len()))
+                .collect();
+        let is_last = line_idx + 1 == max_lines;
+        if is_last {
+            let max_p = bounds.len().saturating_sub(2);
+            let best = crate::overflow::longest_fitting_prefix(max_p, |n| {
+                fits(&format!(
+                    "{}{}",
+                    rem[..bounds[n]].trim_end(),
+                    crate::overflow::ELLIPSIS
+                ))
+            });
+            lines.push(format!(
+                "{}{}",
+                rem[..bounds[best]].trim_end(),
+                crate::overflow::ELLIPSIS
+            ));
+            break;
+        }
+        let max_p = bounds.len().saturating_sub(1);
+        let best =
+            crate::overflow::longest_fitting_prefix(max_p, |n| fits(&rem[..bounds[n]])).max(1);
+        let mut cut = bounds[best];
+        if cut < rem.len()
+            && !rem[cut..].starts_with(char::is_whitespace)
+            && let Some(ws) = rem[..cut].rfind(char::is_whitespace)
+            && ws > 0
+        {
+            cut = ws;
+        }
+        lines.push(rem[..cut].trim_end().to_owned());
+        rem = rem[cut..].trim_start();
+    }
+    let mut tspans = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let esc = escape_text(line);
+        if i == 0 {
+            tspans.push_str(&format!("<tspan x=\"{x}\">{esc}</tspan>"));
+        } else {
+            tspans.push_str(&format!("<tspan x=\"{x}\" dy=\"{line_h}\">{esc}</tspan>"));
+        }
+    }
+    Some(apply_svg_text_content(out, element_id, &tspans))
+}
+
+/// Apply `data-hide-when-empty`, wrap `data-wrap-width` text elements into
+/// bounded `<tspan>` lines, and truncate any single-line bound `text-content`
+/// element that overflows its SVG `clip-path` at a grapheme boundary with `…`.
 fn ellipsize_clipped_svg_text(
     svg: &str,
     bindings: &[WidgetBinding],
     param_constraints: &HashMap<String, (f32, f32)>,
     params: &HashMap<String, WidgetParameterValue>,
 ) -> String {
-    if !svg.contains("clip-path") {
-        return svg.to_owned();
-    }
-    let Some(tree) = resvg::usvg::Tree::from_str(svg, &widget_usvg_options()).ok() else {
-        return svg.to_owned();
+    let mut out = if svg.contains("data-hide-when-empty=") {
+        hide_empty_svg_elements(svg, params)
+    } else {
+        svg.to_owned()
     };
-    let mut out = svg.to_owned();
+    let has_wrap = out.contains("data-wrap-width=");
+    let has_clip = out.contains("clip-path");
+    if !has_wrap && !has_clip {
+        return out;
+    }
+    let mut wrapped_ids = BTreeSet::new();
+    if has_wrap {
+        for binding in bindings {
+            if binding.target_attribute != "text-content" {
+                continue;
+            }
+            let Some(raw) = resolve_binding_value(binding, params, param_constraints) else {
+                continue;
+            };
+            if !raw.is_empty()
+                && let Some(next) = wrap_svg_text_if_configured(&out, &binding.target_element, &raw)
+            {
+                out = next;
+                wrapped_ids.insert(binding.target_element.as_str());
+            }
+        }
+    }
+    if !has_clip {
+        return out;
+    }
+    let Some(tree) = resvg::usvg::Tree::from_str(&out, &widget_usvg_options()).ok() else {
+        return out;
+    };
     for binding in bindings {
-        if binding.target_attribute != "text-content" {
+        if binding.target_attribute != "text-content"
+            || wrapped_ids.contains(binding.target_element.as_str())
+        {
             continue;
         }
         let Some(raw) = resolve_binding_value(binding, params, param_constraints) else {
@@ -2824,51 +2478,24 @@ fn rasterize_static_svg_layer(
     Some(RasterizedSvgLayer::Shared(cache.insert(key, pixmap)))
 }
 
-/// Clear the process-local static SVG layer raster cache.
-///
-/// This is primarily used by benchmarks to distinguish first-render cost from
-/// hot-path cost after static widget chrome has been cached.
-pub(crate) fn clear_static_svg_layer_cache() {
-    static_svg_layer_cache()
-        .lock()
-        .expect("static SVG layer cache poisoned")
-        .clear();
-}
-
 /// Clear all process-local widget raster caches.
 ///
 /// Benchmarks use this to separate cold parse/raster cost from retained-plan
 /// and warm parameter cache behavior.
 pub fn clear_widget_raster_caches() {
-    clear_static_svg_layer_cache();
-    bound_svg_layer_cache()
-        .lock()
-        .expect("bound SVG layer cache poisoned")
-        .clear();
-    text_svg_layer_cache()
-        .lock()
-        .expect("text SVG layer cache poisoned")
-        .clear();
-    primitive_non_text_layer_cache()
-        .lock()
-        .expect("primitive non-text SVG layer cache poisoned")
-        .clear();
-    composed_widget_cache()
-        .lock()
-        .expect("composed widget cache poisoned")
-        .clear();
-    bound_svg_layer_cache_admission()
-        .lock()
-        .expect("bound SVG layer cache admission poisoned")
-        .clear();
-    text_svg_layer_cache_admission()
-        .lock()
-        .expect("text SVG layer cache admission poisoned")
-        .clear();
-    composed_widget_cache_admission()
-        .lock()
-        .expect("composed widget cache admission poisoned")
-        .clear();
+    let c = widget_caches();
+    for cache in [
+        &c.static_svg,
+        &c.bound,
+        &c.text,
+        &c.primitive_non_text,
+        &c.composed,
+    ] {
+        cache.lock().expect("widget cache poisoned").clear();
+    }
+    for adm in [&c.bound_admission, &c.text_admission, &c.composed_admission] {
+        adm.lock().expect("widget cache admission poisoned").clear();
+    }
 }
 
 fn composite_layer(base: &mut Option<tiny_skia::Pixmap>, layer: RasterizedSvgLayer) {
@@ -4074,6 +3701,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 mod tests {
     use super::*;
     use std::sync::MutexGuard;
+    use tze_hud_scene::types::WidgetBindingMapping;
 
     #[test]
     fn renderer_retained_svg_uses_widget_source_class_atomically() {
@@ -4218,7 +3846,6 @@ mod tests {
     #[test]
     fn retained_plan_returns_oversize_composed_output_without_caching() {
         let _cache_guard = widget_cache_test_guard();
-        clear_static_svg_layer_cache();
         clear_widget_raster_caches();
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2049" height="1025">
             <rect x="0" y="0" width="2049" height="1025" fill="#00ff00"/>
@@ -4271,8 +3898,8 @@ mod tests {
         let [PrimitiveItem::Rect(rect), PrimitiveItem::Text(_)] = plan.items.as_slice() else {
             panic!("only the visible rect and text should parse");
         };
-        assert_eq!(rect.ancestor_ids, ["outer"]);
-        assert_eq!(rect.opacity, 0.5);
+        assert_eq!(rect.paint.ancestor_ids, ["outer"]);
+        assert_eq!(rect.paint.opacity, 0.5);
         // Scaled centering in a taller box (200x200 for 100x40 => scale 2, y in 60..140).
         let box_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40" width="100" height="40"><rect width="100" height="40" fill="#00ff00"/></svg>"##;
         let p_box = PrimitiveSvgLayerPlan::parse(box_svg).unwrap();
@@ -4348,14 +3975,6 @@ mod tests {
             tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
 
         assert_eq!(text_mask_alpha_bounds(mask.as_ref()), Some((2, 1, 6, 5)));
-    }
-
-    #[test]
-    fn escape_attr_escapes_quotes_for_generated_text_svg() {
-        assert_eq!(
-            escape_attr("Font \"Display\" & 'Mono'"),
-            "Font &quot;Display&quot; &amp; &apos;Mono&apos;"
-        );
     }
 
     #[test]
@@ -4529,30 +4148,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_svg_attribute_changes_only_the_target_value() {
-        let svg =
-            r#"<svg><rect id="bar" width="50" fill="blue"/><text id="label">Old</text></svg>"#;
-        for (id, attribute, value, original, replacement) in [
-            ("bar", "width", "80", r#"width="50""#, r#"width="80""#),
-            (
-                "bar",
-                "height",
-                "100",
-                r#"fill="blue"/>"#,
-                r#"fill="blue" height="100"/>"#,
-            ),
-            ("label", "text-content", "New", ">Old<", ">New<"),
-            ("label", "text-content", "", ">Old<", "><"),
-        ] {
-            assert_eq!(
-                apply_svg_attribute(svg, id, attribute, value),
-                svg.replace(original, replacement)
-            );
-        }
-        assert_eq!(apply_svg_attribute(svg, "nonexistent", "width", "80"), svg);
-    }
-
-    #[test]
     fn test_primitive_text_honors_font_weight() {
         let svg = |attrs: &str| {
             format!(
@@ -4601,16 +4196,6 @@ mod tests {
         assert!(
             bold > regular,
             "semibold label must cover more pixels than regular"
-        );
-    }
-
-    #[test]
-    fn rgba_to_svg_color_formats_by_alpha() {
-        assert_eq!(rgba_to_svg_color(&Rgba::new(1.0, 0.0, 0.0, 1.0)), "#ff0000");
-        let s = rgba_to_svg_color(&Rgba::new(1.0, 0.0, 0.0, 0.5));
-        assert!(
-            s.starts_with("rgba(255,0,0,"),
-            "should use rgba format: {s}"
         );
     }
 
@@ -4735,59 +4320,6 @@ mod tests {
     }
 
     #[test]
-    fn svg_bindings_preserve_fractional_attributes_and_resolve_typed_values() {
-        let constraints = [("value".into(), (0.0, 1.0))].into();
-        let resolve = |attribute: &str, mapping, value| {
-            let binding = WidgetBinding {
-                param: "value".into(),
-                target_element: "target".into(),
-                target_attribute: attribute.into(),
-                mapping,
-            };
-            resolve_binding_value(&binding, &[("value".into(), value)].into(), &constraints)
-                .unwrap()
-        };
-        let linear = |attr_max| WidgetBindingMapping::Linear {
-            attr_min: 0.0,
-            attr_max,
-        };
-        use WidgetParameterValue::{Color, F32, String};
-        for (value, text, attr) in [
-            (0.5, "50", "50"),
-            (0.583, "58", "58.300"),
-            (0.586, "59", "58.600"),
-            (1.0, "100", "100"),
-        ] {
-            assert_eq!(resolve("text-content", linear(100.0), F32(value)), text);
-            assert_eq!(resolve("width", linear(100.0), F32(value)), attr);
-        }
-        assert_eq!(resolve("height", linear(200.0), F32(0.5)), "100");
-        for (attribute, value, expected) in [
-            ("fill", Color(Rgba::new(1.0, 0.0, 0.0, 1.0)), "#ff0000"),
-            ("text-content", String("CPU".into()), "CPU"),
-        ] {
-            assert_eq!(
-                resolve(attribute, WidgetBindingMapping::Direct, value),
-                expected
-            );
-        }
-        assert_eq!(
-            resolve(
-                "fill",
-                WidgetBindingMapping::Discrete {
-                    value_map: [
-                        ("info".into(), "#00ff00".into()),
-                        ("warning".into(), "#ffff00".into())
-                    ]
-                    .into()
-                },
-                WidgetParameterValue::Enum("warning".into()),
-            ),
-            "#ffff00"
-        );
-    }
-
-    #[test]
     fn widget_transitions_interpolate_continuous_values_and_snap_under_degradation() {
         use WidgetParameterValue::{Color, Enum, F32, String};
         let blue = Color(Rgba::new(0.0, 0.0, 1.0, 1.0));
@@ -4874,99 +4406,114 @@ mod text_fit_tests {
     #[test]
     fn status_indicator_ellipsizes_overflowing_reason_and_keeps_full_tooltip() {
         let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::new());
-        let bundle_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/widget_bundles/status-indicator");
-        let tze_hud_widget::loader::BundleScanResult::Ok(loaded) =
-            tze_hud_widget::loader::load_bundle_dir_with_tokens(&bundle_dir, &tokens)
-        else {
-            panic!("status-indicator bundle must load");
+        let load = |name: &str, idx: usize| {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/widget_bundles")
+                .join(name);
+            let tze_hud_widget::loader::BundleScanResult::Ok(b) =
+                tze_hud_widget::loader::load_bundle_dir_with_tokens(&dir, &tokens)
+            else {
+                panic!("{name} bundle must load");
+            };
+            let layer = b.definition.layers[idx].clone();
+            let svg = String::from_utf8(b.svg_contents[&layer.svg_file].clone()).unwrap();
+            (svg, layer.bindings)
         };
-        let layer = &loaded.definition.layers[0];
-        let svg_text = std::str::from_utf8(&loaded.svg_contents[&layer.svg_file]).unwrap();
-        let extract_text = |svg: &str, id: &str| -> String {
-            let needle = format!("id=\"{id}\"");
-            let pos = svg.find(&needle).unwrap();
-            let open_end = svg[pos..].find('>').unwrap() + pos + 1;
-            let close = svg[open_end..].find("</").unwrap() + open_end;
-            svg[open_end..close].to_owned()
+        let prepare =
+            |svg: &str, bindings: &[WidgetBinding], entries: &[(&str, WidgetParameterValue)]| {
+                let params: HashMap<_, _> = entries
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), v.clone()))
+                    .collect();
+                let bound = bound_widget_svg(svg, bindings, &HashMap::new(), &params);
+                ellipsize_clipped_svg_text(&bound, bindings, &HashMap::new(), &params)
+            };
+        let extract = |svg: &str, id: &str| {
+            let pos = svg.find(&format!("id=\"{id}\"")).unwrap();
+            let open = svg[pos..].find('>').unwrap() + pos + 1;
+            let close = svg[open..].find("</").unwrap() + open;
+            svg[open..close].to_owned()
         };
+        let (svg_text, bindings) = load("status-indicator", 0);
+        let s = |v: &str| WidgetParameterValue::String(v.into());
+        let e = |v: &str| WidgetParameterValue::Enum(v.into());
+        let f = WidgetParameterValue::F32;
 
         for reason in [
             "Restyle capture: status indicator",
             "café 🚀 status indicator overflow test",
         ] {
-            let params = HashMap::from([
-                (
-                    "status".to_owned(),
-                    WidgetParameterValue::Enum("busy".into()),
-                ),
-                (
-                    "label".to_owned(),
-                    WidgetParameterValue::String("Capture".into()),
-                ),
-                (
-                    "reason".to_owned(),
-                    WidgetParameterValue::String(reason.into()),
-                ),
-                ("tooltip_visible".to_owned(), WidgetParameterValue::F32(1.0)),
-            ]);
-            let bound = bound_widget_svg(svg_text, &layer.bindings, &HashMap::new(), &params);
-            let prepared =
-                ellipsize_clipped_svg_text(&bound, &layer.bindings, &HashMap::new(), &params);
-
-            let inline = extract_text(&prepared, "inline-reason");
-            let tooltip = extract_text(&prepared, "tooltip-reason");
-            assert!(
-                inline.ends_with(crate::overflow::ELLIPSIS),
-                "overflowing inline-reason must end with ellipsis, got {inline:?}"
+            let prep = prepare(
+                &svg_text,
+                &bindings,
+                &[
+                    ("status", e("busy")),
+                    ("label", s("Capture")),
+                    ("reason", s(reason)),
+                    ("tooltip_visible", f(1.0)),
+                ],
             );
+            let inline = extract(&prep, "inline-reason");
             let prefix = inline.strip_suffix(crate::overflow::ELLIPSIS).unwrap();
             assert!(
-                reason.starts_with(prefix) && !prefix.is_empty(),
-                "truncated prefix {prefix:?} must be a non-empty prefix of {reason:?}"
+                reason.starts_with(prefix)
+                    && !prefix.is_empty()
+                    && reason.is_char_boundary(prefix.len())
             );
-            assert!(
-                reason.is_char_boundary(prefix.len()),
-                "truncation must land on a valid glyph/grapheme boundary"
-            );
-            assert_eq!(
-                tooltip, reason,
-                "hover tooltip must retain the full untruncated reason"
-            );
-            let tree = resvg::usvg::Tree::from_str(&prepared, &widget_usvg_options()).unwrap();
-            let Some(SvgTextExtents {
-                clip: Some((clip_left, clip_right)),
+            assert_eq!(extract(&prep, "tooltip-reason"), reason);
+            let tree = resvg::usvg::Tree::from_str(&prep, &widget_usvg_options()).unwrap();
+            let SvgTextExtents {
+                clip: Some((cl, cr)),
                 left,
                 right,
-            }) = svg_text_clip_and_extents(&tree, "inline-reason")
+            } = svg_text_clip_and_extents(&tree, "inline-reason").unwrap()
             else {
                 panic!("inline-reason must carry reason-clip bounds");
             };
-            assert!(
-                left >= clip_left - 0.5 && right <= clip_right,
-                "ellipsized inline-reason [{left}, {right}] must fit inside reason-clip [{clip_left}, {clip_right}]"
-            );
+            assert!(left >= cl - 0.5 && right <= cr);
         }
 
-        // Short reason fits without adding an ellipsis.
-        let short_params = HashMap::from([
-            (
-                "status".to_owned(),
-                WidgetParameterValue::Enum("online".into()),
-            ),
-            (
-                "reason".to_owned(),
-                WidgetParameterValue::String("Ready".into()),
-            ),
-        ]);
-        let short_bound =
-            bound_widget_svg(svg_text, &layer.bindings, &HashMap::new(), &short_params);
-        let short_prepared = ellipsize_clipped_svg_text(
-            &short_bound,
-            &layer.bindings,
-            &HashMap::new(),
-            &short_params,
+        let short_prep = prepare(
+            &svg_text,
+            &bindings,
+            &[("status", e("online")), ("reason", s("Ready"))],
         );
-        assert_eq!(extract_text(&short_prepared, "inline-reason"), "Ready");
+        assert_eq!(extract(&short_prep, "inline-reason"), "Ready");
+        let empty_prep = prepare(
+            &svg_text,
+            &bindings,
+            &[("status", e("online")), ("reason", s(""))],
+        );
+        assert!(
+            empty_prep.contains("id=\"reason-separator\"")
+                && empty_prep.contains("display=\"none\"")
+        );
+        let long_reason = "Deploying build artifacts to staging cluster across three availability zones with automated canary verification and health check rollback enabled now";
+        let long_prep = prepare(
+            &svg_text,
+            &bindings,
+            &[
+                ("status", e("busy")),
+                ("reason", s(long_reason)),
+                ("tooltip_visible", f(1.0)),
+            ],
+        );
+        assert!(long_prep.contains("<tspan "));
+        let long_tree = resvg::usvg::Tree::from_str(&long_prep, &widget_usvg_options()).unwrap();
+        let ext = svg_text_clip_and_extents(&long_tree, "tooltip-reason").unwrap();
+        assert!(ext.left >= 15.5 && ext.right <= 304.5);
+
+        let (pb_svg, pb_bindings) = load("progress-bar", 1);
+        let pb_prep = prepare(
+            &pb_svg,
+            &pb_bindings,
+            &[
+                ("progress", f(0.65)),
+                ("label", s("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW")),
+                ("tooltip_visible", f(1.0)),
+            ],
+        );
+        assert!(extract(&pb_prep, "label-text").ends_with(crate::overflow::ELLIPSIS));
+        assert!(pb_prep.contains("tooltip-label") && pb_prep.contains("WWWWWWWWWW"));
     }
 }

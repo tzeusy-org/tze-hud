@@ -381,6 +381,7 @@ async fn resident_raster_stale_draw_denies_revoked_source_with_live_same_hash_pe
         0,
         0,
         &[],
+        &[],
     );
     assert!(
         !signature_current,

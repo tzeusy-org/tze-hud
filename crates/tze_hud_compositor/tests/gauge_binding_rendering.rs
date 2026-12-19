@@ -247,9 +247,9 @@ fn shipped_gauge_ring_percent_label_and_hover_readout(bundle: &LoadedBundle) {
     assert!(region_differs(&a, &render(&[]), 8, 104, 112, 16));
     assert!(a.data() == b.data(), "readout is hover-only");
 
-    // Hover: the readout replaces the label and the card lifts.
+    // Hover: the metric label stays readable above the readout and the card lifts.
     let hovered = render(&[label("Build"), readout, hover(1.0)]);
-    assert!(region_differs(&b, &hovered, 8, 104, 112, 16));
+    assert!(region_differs(&b, &hovered, 8, 96, 112, 30));
     assert!(
         region_differs(&b, &hovered, 4, 4, 8, 8),
         "state layer covers the card"
@@ -257,7 +257,25 @@ fn shipped_gauge_ring_percent_label_and_hover_readout(bundle: &LoadedBundle) {
     let hover_label_only = render(&[label("Build"), hover(1.0)]);
     let hover_nothing = render(&[hover(1.0)]);
     assert!(
-        !region_differs(&hover_label_only, &hover_nothing, 0, 104, 128, 16),
-        "hover hides the label"
+        region_differs(&hover_label_only, &hover_nothing, 8, 96, 112, 16),
+        "hover preserves the metric label"
+    );
+    // Level 0.0 renders genuinely empty (no 12-o'clock round-cap dot).
+    let zero = render(&[("level", WidgetParameterValue::F32(0.0))]);
+    assert_ne!(
+        pixel_rgb(&zero, 64, 22),
+        rgb(&tokens()["color.primary"]),
+        "0% gauge must not draw a 12-o'clock colored dot"
+    );
+    // Unbounded label and 48-byte readout clip cleanly inside the 128dp card margins.
+    let overflow = render(&[
+        label(&"W".repeat(32)),
+        ("readout", WidgetParameterValue::String("W".repeat(48))),
+        hover(1.0),
+    ]);
+    assert!(
+        !region_differs(&overflow, &hover_nothing, 0, 96, 7, 32)
+            && !region_differs(&overflow, &hover_nothing, 121, 96, 7, 32),
+        "gauge label and readout must not overflow card insets"
     );
 }

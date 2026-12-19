@@ -89,6 +89,12 @@ target_attribute = "text-content"
 mapping          = "direct"
 
 [[layers.bindings]]
+param            = "label"
+target_element   = "tooltip-label"
+target_attribute = "text-content"
+mapping          = "direct"
+
+[[layers.bindings]]
 param            = "tooltip_visible"
 target_element   = "tooltip-group"
 target_attribute = "opacity"
@@ -145,3 +151,25 @@ mapping = "discrete"
 info = "{{token.state.visible.opacity}}"
 warning = "{{token.state.hidden.opacity}}"
 error = "{{token.state.hidden.opacity}}"
+
+[[layers.bindings]]
+param = "severity"
+target_element = "severity-warning"
+target_attribute = "opacity"
+mapping = "discrete"
+
+[layers.bindings.value_map]
+info = "{{token.state.hidden.opacity}}"
+warning = "{{token.state.visible.opacity}}"
+error = "{{token.state.hidden.opacity}}"
+
+[[layers.bindings]]
+param = "severity"
+target_element = "severity-error"
+target_attribute = "opacity"
+mapping = "discrete"
+
+[layers.bindings.value_map]
+info = "{{token.state.hidden.opacity}}"
+warning = "{{token.state.hidden.opacity}}"
+error = "{{token.state.visible.opacity}}"
