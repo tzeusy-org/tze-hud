@@ -11,21 +11,8 @@ use crate::shell::control_panel::TrayFocusOrigin;
 
 #[cfg(target_os = "windows")]
 pub(super) mod native;
-
 #[cfg(target_os = "windows")]
-pub(crate) fn tray_status() -> serde_json::Value {
-    native::status()
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn session_locked() -> bool {
-    native::session_locked()
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn owner_away_status() -> serde_json::Value {
-    native::owner_away_status()
-}
+pub(crate) use native::{owner_away_status, session_locked, status as tray_status};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,9 +96,23 @@ impl From<&Inputs> for Presentation {
                 1 => "1 question waiting".to_owned(),
                 n => format!("{n} questions waiting"),
             };
-            match click {
-                TrayClick::Answer => format!("{count} · click to answer"),
-                TrayClick::Panel => count,
+            let q = if click == TrayClick::Answer {
+                format!("{count} · click to answer")
+            } else {
+                count
+            };
+            if !any_hidden {
+                q
+            } else {
+                let h = format!(
+                    "{} hidden",
+                    crate::shell::control_panel::hidden_names(input.hidden)
+                );
+                if waiting == 0 {
+                    h
+                } else {
+                    format!("{h} · {q}")
+                }
             }
         };
         let mut agents = if input.agents.is_empty() {
@@ -156,56 +157,74 @@ fn ellipsize(text: String, units: usize) -> String {
 #[cfg(any(target_os = "windows", test))]
 use crate::shell::control_panel::TrayCommand;
 
-/// The tray menu in order, each label followed by a tab and its chord when
-/// that chord is registered, so Windows shows it in the shortcut column
-/// Read at each menu open; nothing runs while it is closed.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MenuEntry {
+    Item(TrayCommand, String),
+    Separator,
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn menu_items(
     view: &Presentation,
+    panel_open: bool,
     hotkey: impl Fn(tze_hud_scene::config::ChordRole) -> crate::operator::status::HotkeyStatus,
-) -> Vec<(TrayCommand, String)> {
+) -> Vec<MenuEntry> {
     use tze_hud_scene::config::ChordRole;
-    let paused = view.glyph == GlyphState::Paused;
-    let items = [
-        (view.click == TrayClick::Answer).then_some((
+    let item = |cmd, text: &str, role: Option<ChordRole>| {
+        let label = match role.map(&hotkey) {
+            Some(crate::operator::status::HotkeyStatus::Registered { chord }) => {
+                format!("{text}\t{chord}")
+            }
+            _ => text.to_owned(),
+        };
+        MenuEntry::Item(cmd, label)
+    };
+    let mut out = Vec::with_capacity(6);
+    if view.click == TrayClick::Answer {
+        out.push(item(
             TrayCommand::AnswerNext,
             "&Answer next question",
             Some(ChordRole::Answer),
-        )),
-        Some((
-            TrayCommand::OpenPanel,
-            "&Open panel",
-            Some(ChordRole::Panel),
-        )),
-        Some(if paused {
-            (
-                TrayCommand::Resume,
-                "&Resume agents",
-                Some(ChordRole::Pause),
-            )
-        } else {
-            (TrayCommand::Pause, "&Pause agents", Some(ChordRole::Pause))
-        }),
-        Some(if view.all_hidden {
-            (TrayCommand::ShowAll, "&Show all", Some(ChordRole::Hide))
-        } else {
-            (TrayCommand::HideAll, "&Hide all", Some(ChordRole::Hide))
-        }),
-        Some((TrayCommand::Quit, "&Quit", None)),
-    ];
-    items
-        .into_iter()
-        .flatten()
-        .map(|(command, text, role)| {
-            let label = match role.map(&hotkey) {
-                Some(crate::operator::status::HotkeyStatus::Registered { chord }) => {
-                    format!("{text}\t{chord}")
-                }
-                _ => text.to_owned(),
-            };
-            (command, label)
-        })
-        .collect()
+        ));
+    }
+    let panel = if panel_open {
+        (TrayCommand::ClosePanel, "&Close panel")
+    } else {
+        (TrayCommand::OpenPanel, "&Open panel")
+    };
+    let agents = if view.glyph == GlyphState::Paused {
+        (TrayCommand::Resume, "&Resume agents")
+    } else {
+        (TrayCommand::Pause, "&Pause agents")
+    };
+    let vis = if view.all_hidden {
+        (TrayCommand::ShowAll, "&Show all")
+    } else {
+        (TrayCommand::HideAll, "&Hide all")
+    };
+    out.extend([
+        item(panel.0, panel.1, Some(ChordRole::Panel)),
+        item(agents.0, agents.1, Some(ChordRole::Pause)),
+        item(vis.0, vis.1, Some(ChordRole::Hide)),
+        MenuEntry::Separator,
+        item(TrayCommand::Quit, "&Quit", None),
+    ]);
+    out
+}
+
+/// Anchor the popup menu at the cursor when it sits inside the tray icon rect;
+/// otherwise center on the icon rect (keyboard Win+B -> Shift+F10).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn menu_anchor(cursor: (i32, i32), icon: Option<(i32, i32, i32, i32)>) -> (i32, i32) {
+    match icon {
+        Some((l, t, r, b))
+            if r > l && b > t && !((l..=r).contains(&cursor.0) && (t..=b).contains(&cursor.1)) =>
+        {
+            (l + (r - l) / 2, t + (b - t) / 2)
+        }
+        _ => cursor,
+    }
 }
 
 /// One top-level window as the tray click saw it.
@@ -238,18 +257,17 @@ fn is_tray_shell_window(class: &str) -> bool {
 
 #[cfg(any(target_os = "windows", test))]
 fn tray_focus_origin(
-    foreground: Option<WindowFacts>,
+    fg: Option<WindowFacts>,
     fallback: impl FnOnce() -> Option<isize>,
 ) -> TrayFocusOrigin {
-    match foreground {
-        Some(window) if window.hud => TrayFocusOrigin::Preserve,
-        Some(window) if is_tray_shell_window(&window.class) => TrayFocusOrigin::Replace(fallback()),
-        Some(window) => TrayFocusOrigin::Replace(Some(window.hwnd)),
+    match fg {
+        Some(w) if w.hud => TrayFocusOrigin::Preserve,
+        Some(w) if is_tray_shell_window(&w.class) => TrayFocusOrigin::Replace(fallback()),
+        Some(w) => TrayFocusOrigin::Replace(Some(w.hwnd)),
         None => TrayFocusOrigin::Replace(None),
     }
 }
 
-/// When the shell has already taken focus, look behind it once in z-order.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn return_window(windows: impl IntoIterator<Item = WindowFacts>) -> Option<isize> {
     windows
@@ -381,15 +399,10 @@ impl AwayInputs {
     }
 
     pub(crate) fn to_u8(self) -> u8 {
-        let display = match self.display {
-            DisplayState::Off => 0,
-            DisplayState::On => 1,
-            DisplayState::Dimmed => 2,
-        };
         u8::from(self.locked)
             | (u8::from(self.connected) << 1)
             | (u8::from(self.remote) << 2)
-            | (display << 3)
+            | ((self.display as u8) << 3)
             | (u8::from(self.suspended) << 5)
     }
 
@@ -411,15 +424,9 @@ impl AwayInputs {
     pub(crate) fn wts_event(&mut self, code: u32) -> bool {
         let before = self.away();
         match code {
-            1 => {
-                self.connected = true;
-                self.remote = false;
-            }
+            1 => (self.connected, self.remote) = (true, false),
             2 | 4 => self.connected = false,
-            3 => {
-                self.connected = true;
-                self.remote = true;
-            }
+            3 => (self.connected, self.remote) = (true, true),
             7 => self.locked = true,
             8 => self.locked = false,
             _ => {}
@@ -464,20 +471,27 @@ impl AtomicAwayInputs {
 
     /// Atomically transform the stored inputs and report whether `away()` flipped.
     pub(crate) fn update(&self, mut f: impl FnMut(&mut AwayInputs)) -> bool {
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let mut flipped = false;
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
-                let before = AwayInputs::from_u8(bits);
-                let mut after = before;
-                f(&mut after);
-                flipped = before.away() != after.away();
-                Some(after.to_u8())
-            });
+        let _ = self.0.fetch_update(AcqRel, Acquire, |bits| {
+            let before = AwayInputs::from_u8(bits);
+            let mut after = before;
+            f(&mut after);
+            flipped = before.away() != after.away();
+            Some(after.to_u8())
+        });
         flipped
     }
 }
+
+/// Taskbar-aware state colors (>= 4.5:1 on both #EEEEEE light and #202020 dark
+/// Windows taskbars, independent of the HUD theme).
+const WAITING_ON_LIGHT: &str = "#005FB8";
+const WAITING_ON_DARK: &str = "#7AB8FF";
+const PAUSED_ON_LIGHT: &str = "#8F5300";
+const PAUSED_ON_DARK: &str = "#F2C14E";
+const HIDDEN_ON_LIGHT: &str = "#5C6470";
+const HIDDEN_ON_DARK: &str = "#9AA4B4";
 
 /// Only these resolved canonical tokens affect the tray. HUD scale, opacity,
 /// font or unrelated token changes do not trigger another rasterization.
@@ -485,9 +499,6 @@ impl AtomicAwayInputs {
 pub(crate) struct GlyphColors {
     on_light: String,
     on_dark: String,
-    caution: String,
-    outline: String,
-    primary: String,
 }
 
 impl GlyphColors {
@@ -496,38 +507,48 @@ impl GlyphColors {
         Self {
             on_light: color("tray.glyph.on_light"),
             on_dark: color("tray.glyph.on_dark"),
-            caution: color("color.caution"),
-            outline: color("color.outline"),
-            primary: color("color.primary"),
         }
     }
 
     pub(crate) fn svg(&self, state: GlyphState, light_taskbar: bool) -> String {
-        let base = if light_taskbar {
-            &self.on_light
+        let (base, waiting, paused, hidden) = if light_taskbar {
+            (
+                &self.on_light,
+                WAITING_ON_LIGHT,
+                PAUSED_ON_LIGHT,
+                HIDDEN_ON_LIGHT,
+            )
         } else {
-            &self.on_dark
+            (
+                &self.on_dark,
+                WAITING_ON_DARK,
+                PAUSED_ON_DARK,
+                HIDDEN_ON_DARK,
+            )
         };
-        let (glyph, mark) = match state {
-            GlyphState::Normal => (base, String::new()),
-            GlyphState::Hidden => (&self.outline, String::new()),
-            GlyphState::Waiting => (
-                base,
+        let (glyph, cutout, mark) = match state {
+            GlyphState::Normal => (base.as_str(), "", String::new()),
+            GlyphState::Hidden => (
+                hidden,
+                r##"<path d="M4 20L20 4" stroke="#000" stroke-width="5.5" stroke-linecap="round"/>"##,
                 format!(
-                    "<circle cx=\"19\" cy=\"18\" r=\"4\" fill=\"{}\"/>",
-                    self.primary
+                    r##"<path d="M4 20L20 4" stroke="{hidden}" stroke-width="2.5" stroke-linecap="round"/>"##
                 ),
             ),
+            GlyphState::Waiting => (
+                base.as_str(),
+                r##"<circle cx="19" cy="18" r="6" fill="#000"/>"##,
+                format!(r##"<circle cx="19" cy="18" r="4" fill="{waiting}"/>"##),
+            ),
             GlyphState::Paused => (
-                base,
-                format!(
-                    "<path d=\"M14 13h3v9h-3zm5 0h3v9h-3z\" fill=\"{}\"/>",
-                    self.caution
-                ),
+                base.as_str(),
+                r##"<rect x="12" y="11" width="12" height="13" rx="2" fill="#000"/>"##,
+                format!(r##"<path d="M14 13h3v9h-3zm5 0h3v9h-3z" fill="{paused}"/>"##),
             ),
         };
         include_str!("../../../../assets/tray.svg")
             .replace("{{glyph}}", glyph)
+            .replace("{{cutout}}", cutout)
             .replace("{{mark}}", &mark)
     }
 }
@@ -563,33 +584,29 @@ mod tests {
         let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, clock.clone());
         scene.register_zone(crate::windowed::test_support::make_test_zone("questions"));
         let callback = NotificationAction {
-            copy: None,
-            reply: None,
             label: "Answer".into(),
             callback_id: Some("answer".into()),
-            url: None,
-            role: None,
+            ..Default::default()
+        };
+        let link = NotificationAction {
+            label: "Open link".into(),
+            url: Some("https://example.com".into()),
+            ..Default::default()
         };
         for actions in [
             vec![callback.clone(), callback.clone()],
             vec![callback],
-            vec![NotificationAction {
-                copy: None,
-                reply: None,
-                label: "Open link".into(),
-                callback_id: None,
-                url: Some("https://example.com".into()),
-                role: None,
-            }],
+            vec![link],
         ] {
+            let n = NotificationPayload {
+                text: "A question".into(),
+                actions,
+                ..Default::default()
+            };
             scene
                 .publish_to_zone(
                     "questions",
-                    ZoneContent::Notification(NotificationPayload {
-                        text: "A question".into(),
-                        actions,
-                        ..Default::default()
-                    }),
+                    ZoneContent::Notification(n),
                     "agent",
                     None,
                     Some(200_000),
@@ -617,37 +634,48 @@ mod tests {
 
         let mut input = Inputs::default();
         let idle = Presentation::from(&input);
-        assert_eq!(idle.glyph, GlyphState::Normal);
-        assert_eq!(idle.tooltip, "No questions\nNo agents");
+        assert_eq!(
+            (idle.glyph, idle.tooltip.as_str()),
+            (GlyphState::Normal, "No questions\nNo agents")
+        );
         input.visible_questions = 1;
         input.held_questions = 1;
         input.agents = vec!["connected".into(), "showing".into()];
         let view = Presentation::from(&input);
-        assert_eq!(view.glyph, GlyphState::Waiting);
         assert_eq!(
-            view.tooltip,
-            "2 questions waiting · click to answer\nconnected, showing"
+            (view.glyph, view.tooltip.as_str()),
+            (
+                GlyphState::Waiting,
+                "2 questions waiting · click to answer\nconnected, showing"
+            )
         );
         input.hidden = SurfaceClasses::ALL;
-        assert_eq!(Presentation::from(&input).glyph, GlyphState::Hidden);
-        assert!(Presentation::from(&input).all_hidden);
+        assert_eq!(
+            (
+                Presentation::from(&input).glyph,
+                Presentation::from(&input).all_hidden
+            ),
+            (GlyphState::Hidden, true)
+        );
         input.paused = true;
         input.agents = vec!["🦀".repeat(100)];
         let view = Presentation::from(&input);
-        assert_eq!(view.glyph, GlyphState::Paused);
-        assert!(view.tooltip.starts_with("Paused\n"));
-        assert!(view.tooltip.ends_with('…'));
         let units: Vec<_> = view.tooltip.encode_utf16().collect();
-        assert!(units.len() <= 127);
-        assert!(String::from_utf16(&units).is_ok());
+        assert!(
+            view.glyph == GlyphState::Paused
+                && view.tooltip.starts_with("Paused\n")
+                && view.tooltip.ends_with('…')
+                && units.len() <= 127
+                && String::from_utf16(&units).is_ok()
+        );
 
         struct Shell {
             calls: Vec<ShellOperation>,
             succeeds: bool,
         }
         impl ShellIcon for Shell {
-            fn call(&mut self, operation: ShellOperation) -> bool {
-                self.calls.push(operation);
+            fn call(&mut self, op: ShellOperation) -> bool {
+                self.calls.push(op);
                 self.succeeds
             }
         }
@@ -656,37 +684,28 @@ mod tests {
             calls: Vec::new(),
             succeeds: true,
         };
-        let mut registration = Registration::default();
-        assert!(registration.apply(false, false, &mut shell));
-        assert!(registration.apply(false, false, &mut shell));
+        let mut reg = Registration::default();
+        assert!(reg.apply(false, false, &mut shell) && reg.apply(false, false, &mut shell));
         assert_eq!(
             shell.calls,
             [Add, Version4],
             "one icon, VERSION_4, no idle shell work"
         );
-        assert!(registration.apply(false, true, &mut shell));
-        assert_eq!(shell.calls.last(), Some(&Modify));
+        assert!(reg.apply(false, true, &mut shell) && shell.calls.last() == Some(&Modify));
         shell.succeeds = false;
-        assert!(!registration.apply(true, false, &mut shell));
-        let failed_calls = shell.calls.len();
+        assert!(!reg.apply(true, false, &mut shell));
+        let failed = shell.calls.len();
         shell.succeeds = true;
-        assert!(!registration.apply(false, true, &mut shell));
-        assert_eq!(
-            shell.calls.len(),
-            failed_calls,
-            "failed add waits for TaskbarCreated"
-        );
-        assert!(registration.apply(true, false, &mut shell));
+        assert!(!reg.apply(false, true, &mut shell) && shell.calls.len() == failed);
+        assert!(reg.apply(true, false, &mut shell));
         assert_eq!(&shell.calls[shell.calls.len() - 2..], &[Add, Version4]);
-        registration.stop(&mut shell);
-        let stopped_calls = shell.calls.len();
-        registration.stop(&mut shell);
-        assert!(!registration.apply(true, true, &mut shell));
-        assert_eq!(shell.calls.last(), Some(&Delete));
-        assert_eq!(
-            shell.calls.len(),
-            stopped_calls,
-            "idempotent clean teardown"
+        reg.stop(&mut shell);
+        let stopped = shell.calls.len();
+        reg.stop(&mut shell);
+        assert!(
+            !reg.apply(true, true, &mut shell)
+                && shell.calls.last() == Some(&Delete)
+                && shell.calls.len() == stopped
         );
 
         let mut session = AwayInputs::default();
@@ -702,15 +721,20 @@ mod tests {
             assert_eq!(session.session_locked(), held, "WTS code {code}");
         }
         assert!(!session.wts_event(99));
-        // Ids name commands, so the answer item cannot shift the others.
-        for (command, _) in menu_items(&view, |_| HotkeyStatus::NotApplicable) {
-            let id = u32::try_from(command.menu_id()).unwrap();
-            assert_ne!(id, 0, "0 is a dismissed menu");
-            assert_eq!(TrayCommand::from_menu_id(id), Some(command));
+        for entry in menu_items(&view, false, |_| HotkeyStatus::NotApplicable) {
+            if let MenuEntry::Item(command, _) = entry {
+                let id = u32::try_from(command.menu_id()).unwrap();
+                assert!(id != 0 && TrayCommand::from_menu_id(id) == Some(command));
+            }
         }
-        assert_eq!(TrayCommand::from_menu_id(0), None);
-        assert_eq!(TrayCommand::from_menu_id(8), None);
-        assert_eq!(TrayCommand::TogglePanel.menu_id(), 0, "never a menu item");
+        assert_eq!(
+            (
+                TrayCommand::from_menu_id(0),
+                TrayCommand::from_menu_id(9),
+                TrayCommand::TogglePanel.menu_id()
+            ),
+            (None, None, 0)
+        );
     }
 
     /// A click answers only a shown question with agents
@@ -766,16 +790,38 @@ mod tests {
                 serde_json::json!("panel")
             );
         }
-        // Portals or widgets hidden alone leave the cards drawn.
-        let portals_hidden = Inputs {
-            hidden: SurfaceClasses {
-                portals: true,
-                widgets: true,
-                ..Default::default()
-            },
-            ..question.clone()
+        let sc = |portals, zones, widgets| SurfaceClasses {
+            portals,
+            zones,
+            widgets,
+            ..Default::default()
         };
-        assert_eq!(Presentation::from(&portals_hidden).click, TrayClick::Answer);
+        for (hidden, base, click, want) in [
+            (
+                sc(true, false, true),
+                question.clone(),
+                TrayClick::Answer,
+                "Portals and widgets hidden · 2 questions waiting · click to answer\nops",
+            ),
+            (
+                sc(false, false, true),
+                Inputs::default(),
+                TrayClick::Panel,
+                "Widgets hidden\nNo agents",
+            ),
+            (
+                sc(false, true, false),
+                question.clone(),
+                TrayClick::Panel,
+                "Zones hidden · 2 questions waiting\nops",
+            ),
+        ] {
+            let v = Presentation::from(&Inputs { hidden, ..base });
+            assert_eq!(
+                (v.glyph, v.click, v.tooltip.as_str()),
+                (GlyphState::Hidden, click, want)
+            );
+        }
 
         // The suffix counts toward the 127-unit limit; names give way.
         let long = Inputs {
@@ -813,92 +859,127 @@ mod tests {
             }
             .into(),
         };
-        let labels = |input: &Inputs, hotkey: &dyn Fn(ChordRole) -> HotkeyStatus| {
-            menu_items(&Presentation::from(input), hotkey)
+        use MenuEntry::{Item as E, Separator as Sep};
+        let labels = |input: &Inputs, open: bool, hk: &dyn Fn(ChordRole) -> HotkeyStatus| {
+            menu_items(&Presentation::from(input), open, hk)
         };
+        let item = |cmd, s: &str| E(cmd, s.into());
         let idle = Inputs::default();
         assert_eq!(
-            labels(&idle, &defaults),
+            labels(&idle, false, &defaults),
             [
-                (TrayCommand::OpenPanel, "&Open panel\tCtrl+Shift+F11".into()),
-                (TrayCommand::Pause, "&Pause agents\tCtrl+Shift+F12".into()),
-                (TrayCommand::HideAll, "&Hide all\tCtrl+Shift+F8".into()),
-                (TrayCommand::Quit, "&Quit".to_owned()),
+                item(TrayCommand::OpenPanel, "&Open panel\tCtrl+Shift+F11"),
+                item(TrayCommand::Pause, "&Pause agents\tCtrl+Shift+F12"),
+                item(TrayCommand::HideAll, "&Hide all\tCtrl+Shift+F8"),
+                Sep,
+                item(TrayCommand::Quit, "&Quit"),
             ]
+        );
+        assert_eq!(
+            labels(&idle, true, &defaults)[0],
+            item(TrayCommand::ClosePanel, "&Close panel\tCtrl+Shift+F11")
+        );
+        let icon = Some((1800, 1040, 1824, 1080));
+        assert_eq!(
+            (
+                menu_anchor((1810, 1060), icon),
+                menu_anchor((400, 300), icon),
+                menu_anchor((400, 300), None)
+            ),
+            ((1810, 1060), (1812, 1060), (400, 300))
         );
         let question = Inputs {
             visible_questions: 1,
             ..Default::default()
         };
-        let items = labels(&question, &defaults);
+        let items = labels(&question, false, &defaults);
         assert_eq!(
             items[0],
-            (
+            item(
                 TrayCommand::AnswerNext,
-                "&Answer next question\tCtrl+Shift+F9".into()
-            ),
-            "first, and so the default item"
+                "&Answer next question\tCtrl+Shift+F9"
+            )
         );
-        assert_eq!(items.len(), 5);
-        // Flipped labels keep the same chords.
+        assert_eq!(items.len(), 6);
         let flipped = Inputs {
             paused: true,
             hidden: SurfaceClasses::ALL,
             ..Default::default()
         };
         assert_eq!(
-            labels(&flipped, &defaults)[1..3],
+            labels(&flipped, false, &defaults)[1..3],
             [
-                (TrayCommand::Resume, "&Resume agents\tCtrl+Shift+F12".into()),
-                (TrayCommand::ShowAll, "&Show all\tCtrl+Shift+F8".into()),
+                item(TrayCommand::Resume, "&Resume agents\tCtrl+Shift+F12"),
+                item(TrayCommand::ShowAll, "&Show all\tCtrl+Shift+F8")
             ]
         );
-        // A rebound chord shows its new keys at the next open.
         let rebound = |role| match role {
             ChordRole::Answer => HotkeyStatus::Registered {
                 chord: "Ctrl+Alt+F7".into(),
             },
             role => defaults(role),
         };
-        assert_eq!(items[0].1, "&Answer next question\tCtrl+Shift+F9");
         assert_eq!(
-            labels(&question, &rebound)[0].1,
-            "&Answer next question\tCtrl+Alt+F7"
+            labels(&question, false, &rebound)[0],
+            item(
+                TrayCommand::AnswerNext,
+                "&Answer next question\tCtrl+Alt+F7"
+            )
         );
-        // Pending, refused and unbound chords show nothing; items remain.
         let unregistered = |role| match role {
             ChordRole::Answer => HotkeyStatus::Pending {
                 chord: "Ctrl+Shift+F9".into(),
             },
             ChordRole::Pause => HotkeyStatus::Failed {
                 chord: "Ctrl+Shift+F12".into(),
-                reason: "held by another program".into(),
+                reason: "in use".into(),
             },
             ChordRole::Hide => HotkeyStatus::NotApplicable,
             role => defaults(role),
         };
-        let bare = labels(&question, &unregistered);
+        let bare: Vec<_> = labels(&question, false, &unregistered)
+            .into_iter()
+            .map(|e| match e {
+                Sep => "---".into(),
+                E(_, l) => l,
+            })
+            .collect();
         assert_eq!(
-            bare.iter()
-                .map(|(_, label)| label.as_str())
-                .collect::<Vec<_>>(),
+            bare,
             [
                 "&Answer next question",
                 "&Open panel\tCtrl+Shift+F11",
                 "&Pause agents",
                 "&Hide all",
-                "&Quit",
+                "---",
+                "&Quit"
             ]
         );
-        // Mnemonics stay distinct and before the tab.
-        let mnemonics: std::collections::BTreeSet<_> = items
-            .iter()
-            .map(|(_, label)| {
-                let (text, _) = label.split_once('\t').unwrap_or((label, ""));
-                text.split_once('&').unwrap().1.chars().next().unwrap()
-            })
-            .collect();
-        assert_eq!(mnemonics.len(), items.len());
+        for open in [false, true] {
+            let list = labels(&question, open, &defaults);
+            let cmds: Vec<_> = list
+                .iter()
+                .filter_map(|e| match e {
+                    E(_, l) => Some(l.as_str()),
+                    Sep => None,
+                })
+                .collect();
+            let mnemonics: std::collections::BTreeSet<_> = cmds
+                .iter()
+                .map(|l| {
+                    l.split_once('\t')
+                        .unwrap_or((l, ""))
+                        .0
+                        .split_once('&')
+                        .unwrap()
+                        .1
+                        .chars()
+                        .next()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(mnemonics.len(), cmds.len());
+        }
     }
 
     /// The window-order pick, one exclusion each.
@@ -911,8 +992,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(return_window([app(1), app(2)]), Some(1), "top of z-order");
-        type Exclude = fn(&mut WindowFacts);
-        let exclusions: [(&str, Exclude); 13] = [
+        type Exclude = (&'static str, fn(&mut WindowFacts));
+        let exclusions: [Exclude; 7] = [
             ("hidden", |w| w.visible = false),
             ("minimised", |w| w.minimized = true),
             ("cloaked", |w| w.cloaked = true),
@@ -920,18 +1001,6 @@ mod tests {
             ("tool window", |w| w.tool = true),
             ("owned", |w| w.owned = true),
             ("HUD process", |w| w.hud = true),
-            ("taskbar", |w| w.class = "Shell_TrayWnd".into()),
-            ("second taskbar", |w| {
-                w.class = "Shell_SecondaryTrayWnd".into()
-            }),
-            ("classic tray overflow", |w| {
-                w.class = "NotifyIconOverflowWindow".into()
-            }),
-            ("XAML tray overflow", |w| {
-                w.class = "TopLevelWindowForOverflowXamlIsland".into()
-            }),
-            ("desktop", |w| w.class = "Progman".into()),
-            ("wallpaper", |w| w.class = "WorkerW".into()),
         ];
         for (case, exclude) in exclusions {
             let mut first = app(1);
@@ -939,12 +1008,29 @@ mod tests {
             assert_eq!(return_window([first.clone(), app(2)]), Some(2), "{case}");
             assert_eq!(return_window([first]), None, "{case}: nothing raised");
         }
+        for class in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+            "Progman",
+            "WorkerW",
+        ] {
+            let first = WindowFacts {
+                class: class.into(),
+                ..app(1)
+            };
+            assert_eq!(return_window([first.clone(), app(2)]), Some(2), "{class}");
+            assert_eq!(return_window([first]), None, "{class}: nothing raised");
+        }
         assert_eq!(return_window([]), None);
 
-        let mut modal = app(1);
-        modal.topmost = true;
-        modal.tool = true;
-        modal.owned = true;
+        let modal = WindowFacts {
+            topmost: true,
+            tool: true,
+            owned: true,
+            ..app(1)
+        };
         assert_eq!(
             tray_focus_origin(Some(modal), || panic!("foreground was available")),
             TrayFocusOrigin::Replace(Some(1))
@@ -954,16 +1040,20 @@ mod tests {
             "NotifyIconOverflowWindow",
             "TopLevelWindowForOverflowXamlIsland",
         ] {
-            let mut shell = app(1);
-            shell.class = class.into();
+            let shell = WindowFacts {
+                class: class.into(),
+                ..app(1)
+            };
             assert_eq!(
                 tray_focus_origin(Some(shell), || return_window([app(2)])),
                 TrayFocusOrigin::Replace(Some(2)),
                 "{class}"
             );
         }
-        let mut hud = app(3);
-        hud.hud = true;
+        let hud = WindowFacts {
+            hud: true,
+            ..app(3)
+        };
         assert_eq!(
             tray_focus_origin(Some(hud), || panic!("preserve the existing HUD origin")),
             TrayFocusOrigin::Preserve
@@ -979,23 +1069,72 @@ mod tests {
         let tokens =
             tze_hud_config::tokens::resolve_tokens(&DesignTokenMap::new(), &DesignTokenMap::new());
         let colors = GlyphColors::from_tokens(&tokens);
-        let light = colors.svg(GlyphState::Normal, true);
-        let dark = colors.svg(GlyphState::Normal, false);
-        assert!(light.contains(&tokens["tray.glyph.on_light"]));
-        assert!(dark.contains(&tokens["tray.glyph.on_dark"]));
-        let light_pixels = rasterize(&light, 32).unwrap();
-        let dark_pixels = rasterize(&dark, 32).unwrap();
-        assert_ne!(light_pixels.data(), dark_pixels.data());
-        assert!(light_pixels.pixels().iter().any(|pixel| pixel.alpha() > 0));
-        for (state, key) in [
-            (GlyphState::Paused, "color.caution"),
-            (GlyphState::Hidden, "color.outline"),
-            (GlyphState::Waiting, "color.primary"),
-        ] {
-            let svg = colors.svg(state, false);
-            assert!(svg.contains(&tokens[key]));
-            assert!(!svg.contains("{{"));
-            assert_ne!(rasterize(&svg, 32).unwrap().data(), dark_pixels.data());
+        let ch = |hex: &str, i| {
+            let s = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let contrast = |fg: &str, bg: &str| {
+            let lum = |h: &str| {
+                0.2126 * ch(&h[1..], 0) + 0.7152 * ch(&h[1..], 2) + 0.0722 * ch(&h[1..], 4)
+            };
+            let (a, b) = (lum(fg), lum(bg));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for (light, bg) in [(true, "#EEEEEE"), (false, "#202020")] {
+            let expected = if light {
+                [
+                    (
+                        GlyphState::Normal,
+                        tokens["tray.glyph.on_light"].as_str(),
+                        3.0,
+                    ),
+                    (GlyphState::Hidden, HIDDEN_ON_LIGHT, 3.0),
+                    (GlyphState::Waiting, WAITING_ON_LIGHT, 4.5),
+                    (GlyphState::Paused, PAUSED_ON_LIGHT, 4.5),
+                ]
+            } else {
+                [
+                    (
+                        GlyphState::Normal,
+                        tokens["tray.glyph.on_dark"].as_str(),
+                        3.0,
+                    ),
+                    (GlyphState::Hidden, HIDDEN_ON_DARK, 3.0),
+                    (GlyphState::Waiting, WAITING_ON_DARK, 4.5),
+                    (GlyphState::Paused, PAUSED_ON_DARK, 4.5),
+                ]
+            };
+            let normal16 = rasterize(&colors.svg(GlyphState::Normal, light), 16).unwrap();
+            let normal_alpha: Vec<u8> = normal16.pixels().iter().map(|p| p.alpha()).collect();
+            for (state, hex, min_cr) in expected {
+                let svg = colors.svg(state, light);
+                assert!(
+                    svg.contains(hex) && !svg.contains("{{") && contrast(hex, bg) >= min_cr,
+                    "{state:?} {hex} on {bg}"
+                );
+                let px16 = rasterize(&svg, 16).unwrap();
+                let alpha: Vec<u8> = px16.pixels().iter().map(|p| p.alpha()).collect();
+                assert!(alpha.iter().any(|&a| a > 0));
+                if state != GlyphState::Normal {
+                    assert!(
+                        px16.data() != normal16.data() && alpha != normal_alpha,
+                        "{state:?}"
+                    );
+                    if state != GlyphState::Hidden {
+                        assert!(
+                            normal_alpha
+                                .iter()
+                                .zip(&alpha)
+                                .any(|(&b, &a)| b > 200 && a < 64),
+                            "{state:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1030,90 +1169,66 @@ mod tests {
             }
         }
 
+        let state_check = |s: &AwayInputs, away, locked, disp| {
+            assert_eq!(
+                (
+                    s.away(),
+                    s.session_locked(),
+                    s.status_json()["display"].clone()
+                ),
+                (away, locked, serde_json::json!(disp))
+            );
+        };
         let default = AwayInputs::default();
-        assert!(!default.away());
         assert_eq!(
             default.status_json(),
             serde_json::json!({"away": false, "locked": false, "remote": false, "display": "on"})
         );
-        // S12: console dimmed counts as on.
         let mut s = default;
         assert!(!s.power_event(PowerEvent::ConsoleDisplay(DisplayState::Dimmed)));
-        assert!(!s.away());
-        assert_eq!(
-            s.status_json(),
-            serde_json::json!({"away": false, "locked": false, "remote": false, "display": "dimmed"})
-        );
-        // Console display off without lock: away=true, session_locked=false.
+        state_check(&s, false, false, "dimmed");
         assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
-        assert!(s.away());
-        assert!(!s.session_locked());
-        assert_eq!(
-            s.status_json(),
-            serde_json::json!({"away": true, "locked": false, "remote": false, "display": "off"})
-        );
-        // S13: Remote Desktop ignores console display off.
-        assert!(s.wts_event(3)); // WTS_REMOTE_CONNECT
-        assert!(!s.away());
+        state_check(&s, true, false, "off");
+        assert!(s.wts_event(3)); // WTS_REMOTE_CONNECT ignores console display off
         assert_eq!(
             s.status_json(),
             serde_json::json!({"away": false, "locked": false, "remote": true, "display": "off"})
         );
-        // S14: REMOTE_DISCONNECT holds/freezes as a lock.
-        assert!(s.wts_event(4));
-        assert!(s.away());
-        assert!(s.session_locked());
-        // Returning to console while display is still off stays away until display on.
-        assert!(!s.wts_event(1)); // WTS_CONSOLE_CONNECT
-        assert!(s.away());
-        assert!(!s.session_locked());
-        assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
-        assert!(!s.away());
-        // S15: suspend -> away, resume unlocked -> back; with lock -> stays away until unlock.
-        assert!(s.power_event(PowerEvent::Suspend));
-        assert!(s.away());
-        assert!(s.power_event(PowerEvent::Resume));
-        assert!(!s.away());
-        assert!(s.power_event(PowerEvent::Suspend));
-        assert!(!s.wts_event(7)); // sign-in on wake lock
-        assert!(!s.power_event(PowerEvent::Resume));
-        assert!(s.away());
-        assert!(s.wts_event(8)); // unlock
-        assert!(!s.away());
-        // S16: overlapping display-off + lock clears only when both clear.
-        assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
-        assert!(!s.wts_event(7));
-        assert!(!s.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
-        assert!(s.away());
-        assert!(s.wts_event(8));
-        assert!(!s.away());
+        assert!(s.wts_event(4)); // REMOTE_DISCONNECT
+        state_check(&s, true, true, "off");
+        assert!(!s.wts_event(1)); // CONSOLE_CONNECT while display off
+        state_check(&s, true, false, "off");
+        assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)) && !s.away());
+        assert!(s.power_event(PowerEvent::Suspend) && s.away());
+        assert!(s.power_event(PowerEvent::Resume) && !s.away());
+        assert!(
+            s.power_event(PowerEvent::Suspend)
+                && !s.wts_event(7)
+                && !s.power_event(PowerEvent::Resume)
+                && s.away()
+        );
+        assert!(s.wts_event(8) && !s.away());
+        assert!(s.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)) && !s.wts_event(7));
+        assert!(!s.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)) && s.away());
+        assert!(s.wts_event(8) && !s.away());
 
-        // Atomic single source of truth: a main-thread blur latch (`locked=true`)
-        // survives interleaved watcher-thread power/WTS events without a spurious wake.
         let atomic = AtomicAwayInputs::default();
-        assert!(atomic.update(|i| {
-            i.locked |= true;
-            i.connected &= true;
-        }));
-        assert!(atomic.load().away());
-        for ev in [
-            PowerEvent::ConsoleDisplay(DisplayState::Dimmed),
-            PowerEvent::ConsoleDisplay(DisplayState::Off),
-            PowerEvent::ConsoleDisplay(DisplayState::On),
-        ] {
-            assert!(!atomic.update(|i| {
-                i.power_event(ev);
-            }));
-            assert!(atomic.load().locked);
-            assert!(atomic.load().away());
+        assert!(atomic.update(|i| (i.locked, i.connected) = (true, true)) && atomic.load().away());
+        for d in [DisplayState::Dimmed, DisplayState::Off, DisplayState::On] {
+            assert!(
+                !atomic.update(|i| {
+                    i.power_event(PowerEvent::ConsoleDisplay(d));
+                }) && atomic.load().locked
+                    && atomic.load().away()
+            );
         }
-        assert!(!atomic.update(|i| {
-            i.wts_event(7);
-        }));
-        assert!(atomic.update(|i| {
-            i.wts_event(8);
-        }));
-        assert!(!atomic.load().away());
+        assert!(
+            !atomic.update(|i| {
+                i.wts_event(7);
+            }) && atomic.update(|i| {
+                i.wts_event(8);
+            }) && !atomic.load().away()
+        );
         atomic.store(AwayInputs::default());
         assert_eq!(atomic.load(), AwayInputs::default());
     }
@@ -1122,43 +1237,27 @@ mod tests {
     /// scene's away-aware answer windows (parameterised over cause) via TestClock.
     #[test]
     fn wts_six_codes_drive_session_lock_and_scene_answer_window() {
-        use super::super::displays::PowerEvent;
+        use super::super::displays::PowerEvent::{ConsoleDisplay, Resume, Suspend};
         use std::sync::Arc;
-        use tze_hud_scene::Clock;
-        use tze_hud_scene::clock::TestClock;
-        use tze_hud_scene::{NotificationAction, NotificationPayload};
-
-        const WTS_CONSOLE_CONNECT: u32 = 1;
-        const WTS_CONSOLE_DISCONNECT: u32 = 2;
-        const WTS_REMOTE_CONNECT: u32 = 3;
-        const WTS_REMOTE_DISCONNECT: u32 = 4;
-        const WTS_SESSION_LOCK: u32 = 7;
-        const WTS_SESSION_UNLOCK: u32 = 8;
+        use tze_hud_scene::{Clock, NotificationAction, NotificationPayload, clock::TestClock};
 
         let mut session = AwayInputs::default();
-        assert!(!session.away());
-        // Lock + disconnect: unlock alone stays held until connect.
-        assert!(session.wts_event(WTS_SESSION_LOCK));
-        assert!(session.away());
-        assert!(!session.wts_event(WTS_CONSOLE_DISCONNECT));
-        assert!(session.away());
-        assert!(!session.wts_event(WTS_SESSION_UNLOCK));
-        assert!(session.away());
-        assert!(session.wts_event(WTS_CONSOLE_CONNECT));
-        assert!(!session.away());
-        // Disconnect + lock: connect alone stays held until unlock.
-        assert!(session.wts_event(WTS_CONSOLE_DISCONNECT));
-        assert!(!session.wts_event(WTS_SESSION_LOCK));
-        assert!(!session.wts_event(WTS_CONSOLE_CONNECT));
-        assert!(session.away());
-        assert!(session.wts_event(WTS_SESSION_UNLOCK));
-        assert!(!session.away());
-        // Remote disconnect / connect pair.
-        assert!(session.wts_event(WTS_REMOTE_DISCONNECT));
-        assert!(session.away());
-        assert!(session.wts_event(WTS_REMOTE_CONNECT));
-        assert!(!session.away());
+        for (code, flip, away) in [
+            (7, true, true),
+            (2, false, true),
+            (8, false, true),
+            (1, true, false),
+            (2, true, true),
+            (7, false, true),
+            (1, false, true),
+            (8, true, false),
+            (4, true, true),
+            (3, true, false),
+        ] {
+            assert_eq!((session.wts_event(code), session.away()), (flip, away));
+        }
 
+        #[derive(Clone, Copy)]
         enum Cause {
             ConsoleDisconnect,
             DisplayOff,
@@ -1166,8 +1265,8 @@ mod tests {
             SuspendSignInOnWake,
             OverlapDisplayOffAndLock,
         }
-        let q = |text: &str| {
-            ZoneContent::Notification(NotificationPayload {
+        let publish_q = |scene: &mut SceneGraph, lease, text: &str, exp_us, aw| {
+            let n = NotificationPayload {
                 text: text.into(),
                 actions: vec![NotificationAction {
                     label: "OK".into(),
@@ -1175,7 +1274,19 @@ mod tests {
                     ..Default::default()
                 }],
                 ..Default::default()
-            })
+            };
+            scene
+                .publish_notification_until_with_id(
+                    "notification-area",
+                    ZoneContent::Notification(n),
+                    "agent",
+                    lease,
+                    None,
+                    Some(exp_us),
+                    tze_hud_scene::SceneId::new(),
+                    aw,
+                )
+                .unwrap();
         };
         for (cause, label, away_ms) in [
             (
@@ -1211,64 +1322,44 @@ mod tests {
                 "notification-area",
             ));
             let lease = scene.grant_lease("agent", 86_400_000);
-            // Visible answer-window card (60 s), advance 40 s -> 20 s remaining.
-            scene
-                .publish_notification_until_with_id(
-                    "notification-area",
-                    q("visible"),
-                    "agent",
-                    lease,
-                    None,
-                    Some(clock.now_us() + 60_000_000),
-                    tze_hud_scene::SceneId::new(),
-                    true,
-                )
-                .unwrap();
-            // S18: explicit ttl_ms 8000 shown before going away expires on schedule.
-            scene
-                .publish_notification_until_with_id(
-                    "notification-area",
-                    q("explicit-8s"),
-                    "agent",
-                    lease,
-                    None,
-                    Some(clock.now_us() + 48_000_000),
-                    tze_hud_scene::SceneId::new(),
-                    false,
-                )
-                .unwrap();
-            clock.advance(40_000); // visible has 20 s left; explicit-8s has 8 s left.
+            publish_q(
+                &mut scene,
+                lease,
+                "visible",
+                clock.now_us() + 60_000_000,
+                true,
+            );
+            publish_q(
+                &mut scene,
+                lease,
+                "explicit-8s",
+                clock.now_us() + 48_000_000,
+                false,
+            );
+            clock.advance(40_000);
 
             match cause {
-                Cause::ConsoleDisconnect => assert!(away.wts_event(WTS_CONSOLE_DISCONNECT)),
-                Cause::DisplayOff => {
-                    assert!(away.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
-                }
-                Cause::SuspendUnlocked => assert!(away.power_event(PowerEvent::Suspend)),
+                Cause::ConsoleDisconnect => assert!(away.wts_event(2)),
+                Cause::DisplayOff => assert!(away.power_event(ConsoleDisplay(DisplayState::Off))),
+                Cause::SuspendUnlocked => assert!(away.power_event(Suspend)),
                 Cause::SuspendSignInOnWake => {
-                    assert!(away.power_event(PowerEvent::Suspend));
-                    assert!(!away.wts_event(WTS_SESSION_LOCK));
+                    assert!(away.power_event(Suspend) && !away.wts_event(7))
                 }
                 Cause::OverlapDisplayOffAndLock => {
-                    assert!(away.power_event(PowerEvent::ConsoleDisplay(DisplayState::Off)));
-                    assert!(!away.wts_event(WTS_SESSION_LOCK));
+                    assert!(
+                        away.power_event(ConsoleDisplay(DisplayState::Off)) && !away.wts_event(7)
+                    );
                 }
             }
             assert!(scene.set_owner_away(away.away()), "{label}");
 
-            // S11: answer-window card published while away is held unpresented.
-            scene
-                .publish_notification_until_with_id(
-                    "notification-area",
-                    q("during-away"),
-                    "agent",
-                    lease,
-                    None,
-                    Some(clock.now_us() + 60_000_000),
-                    tze_hud_scene::SceneId::new(),
-                    true,
-                )
-                .unwrap();
+            publish_q(
+                &mut scene,
+                lease,
+                "during-away",
+                clock.now_us() + 60_000_000,
+                true,
+            );
             assert_eq!(
                 scene
                     .zone_registry
@@ -1280,50 +1371,41 @@ mod tests {
             assert_eq!(scene.away_held_question_count(), 1, "{label}");
 
             clock.advance(away_ms);
-            // Explicit-8s expires while away; visible stays frozen; held stays held.
             assert_eq!(scene.drain_expired_zone_publications(), 1, "{label}");
             assert!(scene.apply_due_publications().is_empty(), "{label}");
 
-            // Partial clears for overlapping causes stay away.
             match cause {
-                Cause::SuspendSignInOnWake => {
-                    assert!(!away.power_event(PowerEvent::Resume));
-                    assert!(!scene.set_owner_away(away.away()));
-                    assert!(scene.apply_due_publications().is_empty());
-                    assert_eq!(scene.drain_expired_zone_publications(), 0);
-                    assert!(away.wts_event(WTS_SESSION_UNLOCK));
+                Cause::SuspendSignInOnWake | Cause::OverlapDisplayOffAndLock => {
+                    let ev = if matches!(cause, Cause::SuspendSignInOnWake) {
+                        Resume
+                    } else {
+                        ConsoleDisplay(DisplayState::On)
+                    };
+                    assert!(
+                        !away.power_event(ev)
+                            && !scene.set_owner_away(away.away())
+                            && scene.apply_due_publications().is_empty()
+                            && scene.drain_expired_zone_publications() == 0
+                            && away.wts_event(8)
+                    );
                 }
-                Cause::OverlapDisplayOffAndLock => {
-                    assert!(!away.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
-                    assert!(!scene.set_owner_away(away.away()));
-                    assert!(scene.apply_due_publications().is_empty());
-                    assert_eq!(scene.drain_expired_zone_publications(), 0);
-                    assert!(away.wts_event(WTS_SESSION_UNLOCK));
-                }
-                Cause::ConsoleDisconnect => assert!(away.wts_event(WTS_CONSOLE_CONNECT)),
-                Cause::DisplayOff => {
-                    assert!(away.power_event(PowerEvent::ConsoleDisplay(DisplayState::On)));
-                }
-                Cause::SuspendUnlocked => assert!(away.power_event(PowerEvent::Resume)),
+                Cause::ConsoleDisconnect => assert!(away.wts_event(1)),
+                Cause::DisplayOff => assert!(away.power_event(ConsoleDisplay(DisplayState::On))),
+                Cause::SuspendUnlocked => assert!(away.power_event(Resume)),
             }
 
             assert!(scene.set_owner_away(away.away()), "{label}");
             let return_us = clock.now_us();
             let due = scene.apply_due_publications();
-            assert_eq!(due.len(), 1, "{label}");
-            assert!(due[0].result.is_ok(), "{label}");
-            assert_eq!(scene.away_held_question_count(), 0, "{label}");
             let active = scene.zone_registry.active_for_zone("notification-area");
-            assert_eq!(active.len(), 2, "{label}");
-            assert_eq!(
-                active[0].expires_at_wall_us,
-                Some(return_us + 20_000_000),
-                "{label}: visible card keeps 20 s"
-            );
-            assert_eq!(
-                active[1].expires_at_wall_us,
-                Some(return_us + 60_000_000),
-                "{label}: held card gets full 60 s"
+            assert!(
+                due.len() == 1
+                    && due[0].result.is_ok()
+                    && scene.away_held_question_count() == 0
+                    && active.len() == 2
+                    && active[0].expires_at_wall_us == Some(return_us + 20_000_000)
+                    && active[1].expires_at_wall_us == Some(return_us + 60_000_000),
+                "{label}"
             );
         }
     }

@@ -369,7 +369,7 @@ async fn hidden_content_is_not_drawn_and_the_closed_notice_is() {
     let center = |px: &[u8]| crate::test_pixels::pixel_at(px, w, w / 2, h / 2);
     // The card sits at the bottom right, lifted 5% clear of the taskbar:
     // sample its lower padding.
-    let notice_at = |px: &[u8]| crate::test_pixels::pixel_at(px, w, w - 40, h * 95 / 100 - 34);
+    let notice_at = |px: &[u8]| crate::test_pixels::pixel_at(px, w, w - 40, h - 70);
     assert!(zone_vertices(&compositor, &scene) > 0);
 
     scene.set_owner_hidden(SurfaceClasses::ALL);
@@ -430,7 +430,7 @@ async fn capture_leaves_the_closed_notice_out() {
             .expect("capture")
             .rgba
     };
-    let notice_at = |px: &[u8]| crate::test_pixels::pixel_at(px, w, w - 40, h * 95 / 100 - 34);
+    let notice_at = |px: &[u8]| crate::test_pixels::pixel_at(px, w, w - 40, h - 70);
 
     compositor.render_frame_headless(&mut scene, &surface);
     let bare_screen = surface.read_pixels(&compositor.device);

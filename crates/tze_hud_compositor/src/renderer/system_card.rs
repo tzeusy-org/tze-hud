@@ -147,25 +147,34 @@ impl TypeRole {
         item.line_height_multiplier = self.line / self.size;
         item
     }
-    fn height(self, fonts: &mut FontSystem, text: &str, width: f32) -> f32 {
+    fn shape_buffer(
+        self,
+        fonts: &mut FontSystem,
+        text: &str,
+        width: f32,
+        height: Option<f32>,
+    ) -> Buffer {
         let mut buffer = Buffer::new(fonts, Metrics::new(self.size, self.line));
-        buffer.set_size(fonts, Some(width.max(f32::EPSILON)), None);
+        buffer.set_size(fonts, Some(width.max(f32::EPSILON)), height);
         buffer.set_wrap(fonts, crate::text::WRAPPED_TEXT_WRAP);
-        let family = match self.family {
+        let fam = match self.family {
             FontFamily::SystemMonospace => Family::Monospace,
             FontFamily::SystemSerif => Family::Serif,
             FontFamily::SystemSansSerif => Family::SansSerif,
         };
-        buffer.set_text(
-            fonts,
-            text,
-            Attrs::new()
-                .family(family)
-                .weight(Weight(self.weight.clamp(100, 900))),
-            Shaping::Advanced,
-        );
+        let attrs = Attrs::new()
+            .family(fam)
+            .weight(Weight(self.weight.clamp(100, 900)));
+        buffer.set_text(fonts, text, attrs, Shaping::Advanced);
         buffer.shape_until_scroll(fonts, false);
-        buffer.layout_runs().count().max(1) as f32 * self.line
+        buffer
+    }
+    fn height(self, fonts: &mut FontSystem, text: &str, width: f32) -> f32 {
+        self.shape_buffer(fonts, text, width, None)
+            .layout_runs()
+            .count()
+            .max(1) as f32
+            * self.line
     }
     fn width(self, fonts: &mut FontSystem, text: &str) -> f32 {
         crate::text::single_line_width(fonts, text, self.size, self.family, self.weight)
@@ -264,14 +273,10 @@ pub(super) fn system_card_layout(
     let mut code = TypeRole::resolve(tokens, "code.display", true);
     let primary = color(tokens, "color.on_surface");
     let muted = color(tokens, "color.on_surface.variant");
-    // Controls take the notification action button's height, padding, shape
-    // and state layers; × is at least the tile close button.
     let label = TypeRole::resolve(tokens, "label.m", false);
     let button_h = dp("space.xxl");
     let button_w = COPY_LABELS
-        .map(|text| {
-            crate::text::single_line_width(fonts, text, label.size, label.family, label.weight)
-        })
+        .map(|text| label.width(fonts, text))
         .into_iter()
         .fold(0.0, f32::max)
         + dp("space.m") * 2.0;
@@ -297,22 +302,11 @@ pub(super) fn system_card_layout(
     let mut texts = Vec::new();
     let mut shapes = Vec::new();
     let mut y = padding;
-    let mut push =
-        |text: &str, role: TypeRole, tint: Rgba, x: f32, at: f32, available: f32, align| {
-            let height = role.height(fonts, text, available);
-            texts.push(role.item(
-                text,
-                PanelRect {
-                    x,
-                    y: at,
-                    w: available,
-                    h: height,
-                },
-                tint,
-                align,
-            ));
-            height
-        };
+    let mut push = |text: &str, role: TypeRole, tint: Rgba, x: f32, at: f32, w: f32, align| {
+        let h = role.height(fonts, text, w);
+        texts.push(role.item(text, PanelRect { x, y: at, w, h }, tint, align));
+        h
+    };
     y += push(
         &card.title,
         title,
@@ -341,38 +335,18 @@ pub(super) fn system_card_layout(
                 let advances: Vec<_> = if grouped {
                     digits
                         .chars()
-                        .map(|digit| {
-                            crate::text::single_line_width(
-                                fonts,
-                                &digit.to_string(),
-                                code.size,
-                                code.family,
-                                code.weight,
-                            )
-                        })
+                        .map(|d| code.width(fonts, &d.to_string()))
                         .collect()
                 } else {
                     Vec::new()
                 };
-                let group_space = if grouped {
-                    crate::text::single_line_width(fonts, " ", code.size, code.family, code.weight)
-                } else {
-                    0.0
-                };
+                let group_space = if grouped { code.width(fonts, " ") } else { 0.0 };
                 let natural = if grouped {
                     advances.iter().sum::<f32>() + tracking * 6.0 + group_space
                 } else {
-                    crate::text::single_line_width(
-                        fonts,
-                        digits,
-                        code.size,
-                        code.family,
-                        code.weight,
-                    )
+                    code.width(fonts, digits)
                 };
-                // Copy sits at the well's trailing edge while the code still
-                // fits at full size beside it; otherwise it moves below the
-                // code, so Copy never shrinks the code.
+                // Copy sits at the well's trailing edge while the code still fits at full size.
                 let copy = has(SystemCardControl::Code);
                 let beside_w = inner - inset * 2.0 - button_w - dp("space.s");
                 let beside = copy && natural <= beside_w;
@@ -380,8 +354,8 @@ pub(super) fn system_card_layout(
                     beside_w
                 } else {
                     inner - inset * 2.0
-                };
-                let measure = measure.max(f32::EPSILON);
+                }
+                .max(f32::EPSILON);
                 let fit = (measure / natural.max(f32::EPSILON)).min(1.0);
                 code.size *= fit;
                 code.line *= fit;
@@ -391,39 +365,39 @@ pub(super) fn system_card_layout(
                     0.0
                 };
                 let well_height = code.line + inset * 2.0 + below;
+                let well = PanelRect {
+                    x: padding,
+                    y,
+                    w: inner,
+                    h: well_height,
+                };
                 shapes.push(PanelShape {
-                    rect: PanelRect {
-                        x: padding,
-                        y,
-                        w: inner,
-                        h: well_height,
-                    },
+                    rect: well,
                     radius: dp("shape.l"),
                     fill: color(tokens, "color.surface.container"),
                     border: None,
                     clip: None,
                 });
                 if grouped {
-                    // Six bounded numeric cells provide the approved tracking
-                    // and 3+3 grouping without changing the runtime code or the
-                    // shared text pipeline. Unchanged frames reuse their buffers.
                     let mut x = padding + inset + (measure - natural * fit) / 2.0;
                     for (i, (digit, advance)) in digits.chars().zip(advances).enumerate() {
+                        let w = (advance + tracking) * fit;
                         texts.push(code.item(
                             &digit.to_string(),
                             PanelRect {
                                 x,
                                 y: y + inset,
-                                w: (advance + tracking) * fit,
+                                w,
                                 h: code.line,
                             },
                             primary,
                             TextAlign::Start,
                         ));
-                        x += (advance + tracking) * fit;
-                        if i == 2 {
-                            x += (group_space + tracking) * fit;
-                        }
+                        x += w + if i == 2 {
+                            (group_space + tracking) * fit
+                        } else {
+                            0.0
+                        };
                     }
                 } else {
                     texts.push(code.item(
@@ -439,16 +413,20 @@ pub(super) fn system_card_layout(
                     ));
                 }
                 if copy {
-                    let at = PanelRect {
-                        x: copy_x,
-                        y: match beside {
-                            true => y + (well_height - button_h) / 2.0,
-                            false => y + inset + code.line + dp("space.s"),
-                        },
-                        w: button_w,
-                        h: button_h,
+                    let at_y = if beside {
+                        y + (well_height - button_h) / 2.0
+                    } else {
+                        y + inset + code.line + dp("space.s")
                     };
-                    controls.push((SystemCardControl::Code, at));
+                    controls.push((
+                        SystemCardControl::Code,
+                        PanelRect {
+                            x: copy_x,
+                            y: at_y,
+                            w: button_w,
+                            h: button_h,
+                        },
+                    ));
                 }
                 y += well_height + gap;
             }
@@ -458,48 +436,54 @@ pub(super) fn system_card_layout(
                 ("MCP", card.lines.get(1), Some(SystemCardControl::Mcp)),
                 ("Host", card.host.as_ref(), None),
             ] {
-                if let Some(text) = text.filter(|t| !t.is_empty()) {
-                    if !first_row {
-                        y += dp("space.system_card.row_gap");
-                    }
-                    first_row = false;
-                    let copy = control.filter(|c| has(*c));
-                    let trailing = copy.map_or(0.0, |_| button_w + dp("space.s") * 2.0);
-                    let value_width = (inner - key_width - trailing).max(f32::EPSILON);
-                    let (value, text) =
-                        break_lines(fonts, value, text, value_width, &address_breaks(text));
-                    let text_h = meta.line.max(value.height(fonts, &text, value_width));
-                    let row_h = text_h.max(copy.map_or(0.0, |_| button_h));
-                    let text_y = y + (row_h - text_h) / 2.0;
-                    for (role, text, x, w, tint) in [
-                        (meta, label, padding, key_width, muted),
-                        (
-                            value,
-                            text.as_str(),
-                            padding + key_width,
-                            value_width,
-                            primary,
-                        ),
-                    ] {
-                        let rect = PanelRect {
-                            x,
-                            y: text_y,
-                            w,
-                            h: text_h,
-                        };
-                        texts.push(role.item(text, rect, tint, TextAlign::Start));
-                    }
-                    if let Some(control) = copy {
-                        let at = PanelRect {
+                let Some(text) = text.filter(|t| !t.is_empty()) else {
+                    continue;
+                };
+                if !first_row {
+                    y += dp("space.system_card.row_gap");
+                }
+                first_row = false;
+                let copy = control.filter(|c| has(*c));
+                let trailing = copy.map_or(0.0, |_| button_w + dp("space.s") * 2.0);
+                let vw = (inner - key_width - trailing).max(f32::EPSILON);
+                let (value, text) = break_lines(fonts, value, text, vw, &address_breaks(text));
+                let text_h = meta.line.max(value.height(fonts, &text, vw));
+                let row_h = text_h.max(copy.map_or(0.0, |_| button_h));
+                let text_y = y + (row_h - text_h) / 2.0;
+                texts.push(meta.item(
+                    label,
+                    PanelRect {
+                        x: padding,
+                        y: text_y,
+                        w: key_width,
+                        h: text_h,
+                    },
+                    muted,
+                    TextAlign::Start,
+                ));
+                texts.push(value.item(
+                    &text,
+                    PanelRect {
+                        x: padding + key_width,
+                        y: text_y,
+                        w: vw,
+                        h: text_h,
+                    },
+                    primary,
+                    TextAlign::Start,
+                ));
+                if let Some(control) = copy {
+                    controls.push((
+                        control,
+                        PanelRect {
                             x: copy_x,
                             y: y + (row_h - button_h) / 2.0,
                             w: button_w,
                             h: button_h,
-                        };
-                        controls.push((control, at));
-                    }
-                    y += row_h;
+                        },
+                    ));
                 }
+                y += row_h;
             }
             // Caution warnings, then the muted chord hint at the foot.
             let caution = color(tokens, "color.caution");
@@ -529,33 +513,54 @@ pub(super) fn system_card_layout(
             }
         }
     }
-    // Each control draws inside its hit rect: a state layer while hovered or
-    // pressed, and a label whose feedback never moves the geometry.
+    let pair = |fg: &str, bg: &str| {
+        let (f, b) = (color(tokens, fg), color(tokens, bg));
+        if super::control_panel::contrast(f, b) >= 4.5 {
+            (f, b)
+        } else {
+            (
+                canonical_color(fg).unwrap_or(f),
+                canonical_color(bg).unwrap_or(b),
+            )
+        }
+    };
+    let mut pill = |rect, radius, fill, border| {
+        shapes.push(PanelShape {
+            rect,
+            radius,
+            fill,
+            border,
+            clip: None,
+        });
+    };
     for (control, rect) in &controls {
         let Some(state) = card.controls.iter().find(|c| c.control == *control) else {
             continue;
+        };
+        let (text, role, tint) = match (control, state.copied) {
+            (SystemCardControl::Close, _) => (super::token_colors::TILE_CLOSE_GLYPH, title, muted),
+            (_, Some(false)) => {
+                let (fg, bg) = pair("color.on_error.container", "color.error.container");
+                pill(
+                    *rect,
+                    dp("shape.s"),
+                    bg,
+                    Some((dp("stroke.border.width"), color(tokens, "color.error"))),
+                );
+                ("Copy failed", label, fg)
+            }
+            (_, copied) => {
+                let (fg, bg) = pair("color.on_primary.container", "color.primary.container");
+                pill(*rect, dp("shape.s"), bg, None);
+                (COPY_LABELS[copied.is_some() as usize], label, fg)
+            }
         };
         if state.hovered || state.pressed {
             let layer = ["state.hover.opacity", "state.pressed.opacity"][state.pressed as usize];
             let mut fill = primary;
             fill.a *= number(tokens, layer).clamp(0.0, 1.0);
-            shapes.push(PanelShape {
-                rect: *rect,
-                radius: dp("shape.s"),
-                fill,
-                border: None,
-                clip: None,
-            });
+            pill(*rect, dp("shape.s"), fill, None);
         }
-        let (text, role, tint) = match (control, state.copied) {
-            (SystemCardControl::Close, _) => (super::token_colors::TILE_CLOSE_GLYPH, title, muted),
-            (_, Some(false)) => ("Copy failed", label, color(tokens, "color.error")),
-            (_, copied) => (
-                COPY_LABELS[copied.is_some() as usize],
-                label,
-                color(tokens, "color.primary"),
-            ),
-        };
         let at = PanelRect {
             y: rect.y + (rect.h - role.line) / 2.0,
             h: role.line,
@@ -564,10 +569,7 @@ pub(super) fn system_card_layout(
         texts.push(role.item(text, at, tint, TextAlign::Center));
     }
     let height = y + padding;
-    let available_height = (h - margin * 2.0).max(f32::EPSILON);
-    // Fit the complete owner-only message, including warnings, to a constrained
-    // viewport. Scale all geometry and type together; never clip the code/fix.
-    let fit = (available_height / height.max(f32::EPSILON)).min(1.0);
+    let fit = ((h - margin * 2.0).max(f32::EPSILON) / height.max(f32::EPSILON)).min(1.0);
     let x = (w - width * fit) / 2.0;
     let top = match card.kind {
         SystemCardKind::Pairing => (h - height * fit) / 2.0,
@@ -699,12 +701,14 @@ mod tests {
     fn pairing() -> SystemCardModel {
         SystemCardModel {
             kind: SystemCardKind::Pairing,
-            title: "Pair an agent".into(),
-            lines: vec![
-                "482913".into(),
-                "http://192.0.2.10:9090/mcp".into(),
-                "valid for 5 minutes".into(),
-            ],
+            title: "Connect an agent".into(),
+            lines: [
+                "482913",
+                "http://192.0.2.10:9090/mcp",
+                "valid for 5 minutes",
+            ]
+            .map(Into::into)
+            .into(),
             host: Some("hud-example".into()),
             hint: Some("Ctrl+Shift+F10: Connect an agent from the keyboard".into()),
             controls: [Control::Code, Control::Mcp, Control::Close]
@@ -738,61 +742,57 @@ mod tests {
     fn system_card_pairing_layout_is_centred_with_code_line() {
         let layout = layout(&HashMap::new(), &pairing(), 1920.0, 1080.0);
         let bg = layout.shapes[0].rect;
-        assert_eq!(bg.w, 440.0);
-        assert_eq!(bg.x + bg.w / 2.0, 960.0);
-        assert!((bg.y + bg.h / 2.0 - 540.0).abs() < 0.01);
-        assert_eq!(
-            layout.shapes.len(),
-            2,
-            "rounded outer card and code well, no accent bar"
+        assert!(
+            bg.w == 440.0
+                && bg.x + bg.w / 2.0 == 960.0
+                && (bg.y + bg.h / 2.0 - 540.0).abs() < 0.01
+                && layout.shapes.len() == 4
+                && layout.shapes[0].radius == 28.0
+                && layout.shapes[0].border.unwrap().0 == 1.0
         );
-        assert_eq!(layout.shapes[0].radius, 28.0);
-        assert_eq!(layout.shapes[0].border.unwrap().0, 1.0);
-        let code = layout.texts.iter().find(|t| &*t.text == "4").unwrap();
         let digits: Vec<_> = layout
             .texts
             .iter()
             .filter(|t| t.text.len() == 1 && t.text.bytes().all(|c| c.is_ascii_digit()))
             .collect();
-        assert_eq!(
-            digits.iter().map(|t| &*t.text).collect::<String>(),
-            "482913"
+        let code = digits[0];
+        assert!(
+            digits.iter().map(|t| &*t.text).collect::<String>() == "482913"
+                && digits[3].pixel_x - digits[2].pixel_x > digits[1].pixel_x - digits[0].pixel_x
+                && code.font_size_px == 40.0
+                && code.font_family == FontFamily::SystemMonospace
+                && code.line_height_multiplier == 48.0 / 40.0
+                && code.font_weight == 500
+                && layout.texts.iter().all(|t| {
+                    t.pixel_x >= bg.x
+                        && t.pixel_x + t.bounds_width <= bg.x + bg.w + 0.01
+                        && t.pixel_y >= bg.y
+                        && t.pixel_y + t.bounds_height <= bg.y + bg.h + 0.01
+                })
         );
-        let ordinary_gap = digits[1].pixel_x - digits[0].pixel_x;
-        assert!(digits[3].pixel_x - digits[2].pixel_x > ordinary_gap);
-        assert_eq!(code.font_size_px, 40.0);
-        assert_eq!(code.font_family, FontFamily::SystemMonospace);
-        assert_eq!(code.line_height_multiplier, 48.0 / 40.0);
-        assert_eq!(code.font_weight, 500);
-        for t in &layout.texts {
-            assert!(t.pixel_x >= bg.x && t.pixel_x + t.bounds_width <= bg.x + bg.w + 0.01);
-            assert!(t.pixel_y >= bg.y && t.pixel_y + t.bounds_height <= bg.y + bg.h + 0.01);
-        }
     }
-    /// Visual rows exactly as the render path shapes this item
-    /// (`build_and_shape_buffer`: bounds width, shared wrap policy).
     fn painted_rows(fonts: &mut FontSystem, item: &TextItem) -> Vec<String> {
-        let line = item.font_size_px * item.line_height_multiplier;
-        let mut buffer = Buffer::new(fonts, Metrics::new(item.font_size_px, line));
-        buffer.set_size(fonts, Some(item.bounds_width), Some(item.bounds_height));
-        buffer.set_wrap(fonts, crate::text::WRAPPED_TEXT_WRAP);
-        let family = match item.font_family {
-            FontFamily::SystemMonospace => Family::Monospace,
-            FontFamily::SystemSerif => Family::Serif,
-            FontFamily::SystemSansSerif => Family::SansSerif,
+        let role = TypeRole {
+            size: item.font_size_px,
+            line: item.font_size_px * item.line_height_multiplier,
+            weight: item.font_weight,
+            family: item.font_family,
         };
-        let attrs = Attrs::new()
-            .family(family)
-            .weight(Weight(item.font_weight.clamp(100, 900)));
-        buffer.set_text(fonts, &item.text, attrs, Shaping::Advanced);
-        buffer.shape_until_scroll(fonts, false);
-        buffer
-            .layout_runs()
-            .filter_map(|run| {
-                let (first, last) = (run.glyphs.first()?, run.glyphs.last()?);
-                Some(run.text[first.start..last.end].trim_end().to_owned())
-            })
-            .collect()
+        role.shape_buffer(
+            fonts,
+            &item.text,
+            item.bounds_width,
+            Some(item.bounds_height),
+        )
+        .layout_runs()
+        .filter_map(|r| {
+            Some(
+                r.text[r.glyphs.first()?.start..r.glyphs.last()?.end]
+                    .trim_end()
+                    .to_owned(),
+            )
+        })
+        .collect()
     }
     #[test]
     fn system_card_breaks_addresses_and_flags_only_between_tokens() {
@@ -801,34 +801,30 @@ mod tests {
                        --allow-remote with the same --mcp-port/--grpc-port overrides as the HUD";
         let mut fonts = crate::fonts::bundled_font_system();
         for theme in ["tonal-glass", "classic", "blueprint"] {
-            let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::from([(
-                "theme".into(),
-                theme.into(),
-            )]));
+            let tokens = themed(theme);
             let mut card = pairing();
             card.lines[1] = URL.into();
             card.lines.push(warning.into());
-            // Full HD, and a viewport small enough to scale the whole card.
             for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0), (360.0, 300.0)] {
                 let result = system_card_layout(&tokens, &card, w, h, &mut fonts);
-                let mut rows_of = |prefix: &str| {
-                    let item = result.texts.iter().find(|t| t.text.starts_with(prefix));
-                    painted_rows(&mut fonts, item.expect(prefix))
+                let mut rows_of = |p: &str| {
+                    let t = result.texts.iter().find(|t| t.text.starts_with(p)).unwrap();
+                    painted_rows(&mut fonts, t)
                 };
                 let url_rows = rows_of("http://");
                 assert_eq!(url_rows.concat(), URL, "{theme} {w}x{h}: {url_rows:?}");
-                let host = "[fd7a:115c:a1e0:ab12:4843:cd96:6258:b57d]";
                 assert!(
-                    url_rows.iter().any(|r| r.contains(host))
-                        && url_rows.iter().any(|r| r.contains(":9090")),
-                    "{theme} {w}x{h}: host or port split across rows: {url_rows:?}"
+                    url_rows
+                        .iter()
+                        .any(|r| r.contains("[fd7a:115c:a1e0:ab12:4843:cd96:6258:b57d]"))
+                        && url_rows.iter().any(|r| r.contains(":9090"))
                 );
                 let warning_rows = rows_of("Windows Firewall");
                 assert_eq!(warning_rows.join(" "), warning, "{theme} {w}x{h}");
                 for flag in ["--allow-remote", "--mcp-port/--grpc-port", "tze_hud.exe"] {
                     assert!(
                         warning_rows.iter().any(|r| r.contains(flag)),
-                        "{theme} {w}x{h}: {flag} split: {warning_rows:?}"
+                        "{theme}: {flag}"
                     );
                 }
             }
@@ -836,29 +832,22 @@ mod tests {
     }
     #[test]
     fn address_breaks_keep_host_and_port_whole() {
-        let segments = |text: &str| {
-            let mut bounds = vec![0];
-            bounds.extend(address_breaks(text));
-            bounds.push(text.len());
-            bounds
-                .windows(2)
-                .map(|w| text[w[0]..w[1]].to_owned())
-                .collect::<Vec<_>>()
-        };
+        fn segs(text: &str) -> Vec<&str> {
+            let mut b = vec![0];
+            b.extend(address_breaks(text));
+            b.push(text.len());
+            b.windows(2).map(|w| &text[w[0]..w[1]]).collect()
+        }
         assert_eq!(
-            segments("http://[fd7a:115c::b57d]:9090/mcp"),
+            segs("http://[fd7a:115c::b57d]:9090/mcp"),
             ["http://", "[fd7a:115c::b57d]", ":9090/", "mcp"]
         );
         assert_eq!(
-            segments("http://hud.example.test:9090/mcp"),
+            segs("http://hud.example.test:9090/mcp"),
             ["http://", "hud.example.test", ":9090/", "mcp"]
         );
-        assert_eq!(segments("hud-example"), ["hud-example"]);
-        assert_eq!(
-            space_breaks("run  --allow-remote now"),
-            [5, 20],
-            "breaks start words; hyphens are not breaks"
-        );
+        assert_eq!(segs("hud-example"), ["hud-example"]);
+        assert_eq!(space_breaks("run  --allow-remote now"), [5, 20]);
     }
     #[test]
     fn system_card_toast_anchors_bottom_centre() {
@@ -868,14 +857,16 @@ mod tests {
             lines: vec!["Restart complete".into()],
             ..Default::default()
         };
-        let layout = layout(&HashMap::new(), &toast, 1920.0, 1080.0);
-        let bg = layout.shapes[0].rect;
-        assert_eq!(bg.x + bg.w / 2.0, 960.0);
-        assert_eq!(bg.y + bg.h, 1080.0 - 32.0);
-        assert_eq!(layout.shapes.len(), 1);
-        assert_eq!(layout.texts.len(), 2);
-        assert!(layout.shapes[0].border.is_some());
-        assert!(layout.geometry.is_none(), "a toast stays click-through");
+        let l = layout(&HashMap::new(), &toast, 1920.0, 1080.0);
+        let bg = l.shapes[0].rect;
+        assert!(
+            bg.x + bg.w / 2.0 == 960.0
+                && bg.y + bg.h == 1080.0 - 32.0
+                && l.shapes.len() == 1
+                && l.texts.len() == 2
+                && l.shapes[0].border.is_some()
+                && l.geometry.is_none()
+        );
     }
     #[test]
     fn system_card_text_items_follow_tokens() {
@@ -887,12 +878,13 @@ mod tests {
                 let card = pairing();
                 let result = layout(&tokens, &card, 3840.0, 2160.0);
                 let bg = &result.shapes[0];
-                assert!((bg.rect.w - 440.0 * scale).abs() < 0.01, "{theme}/{scale}");
-                assert_eq!(bg.fill.a, number(&tokens, "opacity.system_card"));
                 let code = result.texts.iter().find(|t| &*t.text == "4").unwrap();
                 assert!(
-                    (code.font_size_px - number(&tokens, "type.code.display.size") * scale).abs()
-                        < 0.01
+                    (bg.rect.w - 440.0 * scale).abs() < 0.01
+                        && bg.fill.a == number(&tokens, "opacity.system_card")
+                        && (code.font_size_px - number(&tokens, "type.code.display.size") * scale)
+                            .abs()
+                            < 0.01
                 );
                 let mut warned = card.clone();
                 warned.lines[1] = "http://example.test/".repeat(30);
@@ -901,36 +893,29 @@ mod tests {
                         .repeat(8),
                 );
                 let small = layout(&tokens, &warned, 320.0, 240.0);
-                let bounds = small.shapes[0].rect;
-                assert!(
-                    bounds.x >= 0.0
-                        && bounds.y >= 0.0
-                        && bounds.x + bounds.w <= 320.01
-                        && bounds.y + bounds.h <= 240.01
-                );
-                // The whole card, controls included, fits; the code stays
-                // on one row beside its Copy.
+                let b = small.shapes[0].rect;
+                assert!(b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= 320.01 && b.y + b.h <= 240.01);
                 let controls = small.geometry.unwrap().controls;
-                let rects = small.texts.iter().map(|t| PanelRect {
-                    x: t.pixel_x,
-                    y: t.pixel_y,
-                    w: t.bounds_width,
-                    h: t.bounds_height,
-                });
-                for r in rects.chain(controls.iter().map(|(_, r)| *r)) {
-                    assert!(r.x >= bounds.x && r.y >= bounds.y);
-                    assert!(r.x + r.w <= bounds.x + bounds.w + 0.01);
-                    assert!(r.y + r.h <= bounds.y + bounds.h + 0.01);
-                }
+                let rects = small
+                    .texts
+                    .iter()
+                    .map(|t| PanelRect::new(t.pixel_x, t.pixel_y, t.bounds_width, t.bounds_height));
+                assert!(rects.chain(controls.iter().map(|(_, r)| *r)).all(|r| {
+                    r.x >= b.x
+                        && r.y >= b.y
+                        && r.x + r.w <= b.x + b.w + 0.01
+                        && r.y + r.h <= b.y + b.h + 0.01
+                }));
                 let digits: Vec<_> = small.texts.iter().filter(|t| t.text.len() == 1).collect();
-                assert!(digits.iter().all(|d| d.pixel_y == digits[0].pixel_y));
                 let copy = controls[1].1;
-                let clear = |d: &&TextItem| {
-                    d.pixel_x + d.bounds_width <= copy.x || d.pixel_y + d.bounds_height <= copy.y
-                };
-                assert!(digits.iter().all(clear), "Copy never covers the code");
-                let warning = small.texts.iter().find(|t| t.text.starts_with("Windows"));
-                let warning = warning.unwrap();
+                assert!(digits.iter().all(|d| d.pixel_y == digits[0].pixel_y
+                    && (d.pixel_x + d.bounds_width <= copy.x
+                        || d.pixel_y + d.bounds_height <= copy.y)));
+                let warning = small
+                    .texts
+                    .iter()
+                    .find(|t| t.text.starts_with("Windows"))
+                    .unwrap();
                 assert_eq!(
                     warning.color,
                     crate::text::rgba_to_srgb_u8(color(&tokens, "color.caution"))
@@ -943,14 +928,13 @@ mod tests {
             ("color.surface.container.highest".into(), "#FF0000".into()),
             ("color.on_surface".into(), "#00FF00".into()),
         ]);
-        let result = layout(&tokens, &pairing(), 1920.0, 1080.0);
-        assert_eq!(result.shapes[0].rect.w, 600.0);
-        assert_eq!(result.shapes[0].fill.r, 1.0);
+        let r = layout(&tokens, &pairing(), 1920.0, 1080.0);
         assert!(
-            result
-                .texts
-                .iter()
-                .any(|t| &*t.text == "4" && t.font_size_px == 64.0 && t.color[..3] == [0, 255, 0])
+            r.shapes[0].rect.w == 600.0
+                && r.shapes[0].fill.r == 1.0
+                && r.texts.iter().any(|t| &*t.text == "4"
+                    && t.font_size_px == 64.0
+                    && t.color[..3] == [0, 255, 0])
         );
     }
     /// PC-1/2/6/13: under every theme each control's hit rect is the rect it
@@ -965,23 +949,21 @@ mod tests {
                 && t.pixel_y >= r.y - 0.01
                 && t.pixel_y + t.bounds_height <= r.y + r.h + 0.01
         };
+        let order = |g: &SystemCardGeometry| g.controls.iter().map(|(c, _)| *c).collect::<Vec<_>>();
         for theme in ["tonal-glass", "classic", "blueprint"] {
             let tokens = themed(theme);
             let idle_layout = layout(&tokens, &pairing(), 1920.0, 1080.0);
             let geometry = idle_layout.geometry.clone().unwrap();
-            let order: Vec<_> = geometry.controls.iter().map(|(c, _)| *c).collect();
             assert_eq!(
-                order,
-                [Control::Close, Control::Code, Control::Mcp],
-                "{theme}"
+                order(&geometry),
+                [Control::Close, Control::Code, Control::Mcp]
             );
             let title = idle_layout
                 .texts
                 .iter()
-                .find(|t| &*t.text == "Pair an agent");
-            assert!(
-                title.unwrap().pixel_x + title.unwrap().bounds_width <= geometry.controls[0].1.x
-            );
+                .find(|t| &*t.text == "Connect an agent")
+                .unwrap();
+            assert!(title.pixel_x + title.bounds_width <= geometry.controls[0].1.x);
             for (control, rect) in &geometry.controls {
                 assert!(
                     rect.h >= number(&tokens, "space.xxl"),
@@ -992,48 +974,82 @@ mod tests {
                     .iter()
                     .filter(|t| inside(t, rect))
                     .collect();
-                let expected = if *control == Control::Close {
+                let want = if *control == Control::Close {
                     "\u{d7}"
                 } else {
                     "Copy"
                 };
-                assert_eq!(
-                    labels.iter().map(|t| &*t.text).collect::<Vec<_>>(),
-                    [expected]
-                );
+                assert_eq!(labels.iter().map(|t| &*t.text).collect::<Vec<_>>(), [want]);
+                if *control != Control::Close {
+                    let pill = idle_layout
+                        .shapes
+                        .iter()
+                        .find(|s| s.rect == *rect)
+                        .expect("pill");
+                    let fg = color(&tokens, "color.on_primary.container");
+                    assert!(
+                        super::control_panel::contrast(fg, pill.fill) >= 4.5,
+                        "{theme}"
+                    );
+                    assert_eq!(labels[0].color, crate::text::rgba_to_srgb_u8(fg));
+                }
                 for (hovered, pressed, layer) in [
                     (true, false, "state.hover.opacity"),
                     (true, true, "state.pressed.opacity"),
                 ] {
                     let mut card = pairing();
-                    let state = card.controls.iter_mut().find(|c| c.control == *control);
-                    *state.unwrap() = SystemCardControlState {
+                    let st = card
+                        .controls
+                        .iter_mut()
+                        .find(|c| c.control == *control)
+                        .unwrap();
+                    *st = SystemCardControlState {
                         hovered,
                         pressed,
                         ..idle(*control)
                     };
                     let lit = layout(&tokens, &card, 1920.0, 1080.0);
+                    let fill = lit.shapes.iter().rev().find(|s| s.rect == *rect).unwrap();
                     assert_eq!(lit.geometry.as_ref(), Some(&geometry));
-                    let fill = lit.shapes.last().unwrap();
-                    assert_eq!((fill.rect, lit.shapes.len()), (*rect, 3));
-                    let on_surface = color(&tokens, "color.on_surface").a;
-                    assert_eq!(fill.fill.a, number(&tokens, layer) * on_surface);
+                    assert_eq!(
+                        (fill.rect, lit.shapes.len()),
+                        (*rect, idle_layout.shapes.len() + 1)
+                    );
+                    assert_eq!(
+                        fill.fill.a,
+                        number(&tokens, layer) * color(&tokens, "color.on_surface").a
+                    );
                 }
             }
-            for (copied, label, role) in [
-                (true, "Copied", "color.primary"),
-                (false, "Copy failed", "color.error"),
+            for (copied, label, f_k, b_k) in [
+                (
+                    true,
+                    "Copied",
+                    "color.on_primary.container",
+                    "color.primary.container",
+                ),
+                (
+                    false,
+                    "Copy failed",
+                    "color.on_error.container",
+                    "color.error.container",
+                ),
             ] {
                 let mut card = pairing();
                 card.controls[0].copied = Some(copied);
                 let shown = layout(&tokens, &card, 1920.0, 1080.0);
-                assert_eq!(shown.geometry.as_ref(), Some(&geometry), "geometry holds");
-                let code_copy = geometry.controls[1].1;
-                let text = shown.texts.iter().find(|t| inside(t, &code_copy)).unwrap();
-                assert_eq!(&*text.text, label);
+                let copy = geometry.controls[1].1;
+                let text = shown.texts.iter().find(|t| inside(t, &copy)).unwrap();
+                let pill = shown.shapes.iter().find(|s| s.rect == copy).unwrap();
+                let (fg, bg) = (color(&tokens, f_k), color(&tokens, b_k));
+                assert_eq!(shown.geometry.as_ref(), Some(&geometry));
                 assert_eq!(
-                    text.color,
-                    crate::text::rgba_to_srgb_u8(color(&tokens, role))
+                    (&*text.text, text.color, pill.fill),
+                    (label, crate::text::rgba_to_srgb_u8(fg), bg)
+                );
+                assert!(
+                    super::control_panel::contrast(fg, bg) >= 4.5,
+                    "{theme} {label}"
                 );
             }
             let mut unbound = pairing();
@@ -1041,26 +1057,13 @@ mod tests {
             unbound.controls.retain(|c| c.control != Control::Mcp);
             unbound.hint = None;
             let bare = layout(&tokens, &unbound, 1920.0, 1080.0);
-            let order: Vec<_> = bare
-                .geometry
-                .unwrap()
-                .controls
-                .iter()
-                .map(|(c, _)| *c)
-                .collect();
-            assert_eq!(order, [Control::Close, Control::Code]);
-            assert!(
-                idle_layout
-                    .texts
-                    .iter()
-                    .any(|t| t.text.starts_with("Ctrl+Shift+F10"))
+            let has_hint =
+                |l: &SystemCardLayout| l.texts.iter().any(|t| t.text.starts_with("Ctrl+Shift+F10"));
+            assert_eq!(
+                order(&bare.geometry.clone().unwrap()),
+                [Control::Close, Control::Code]
             );
-            assert!(
-                !bare
-                    .texts
-                    .iter()
-                    .any(|t| t.text.starts_with("Ctrl+Shift+F10"))
-            );
+            assert!(has_hint(&idle_layout) && !has_hint(&bare));
         }
     }
 }

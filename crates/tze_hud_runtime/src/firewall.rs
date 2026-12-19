@@ -19,9 +19,12 @@ use serde_json::{Value, json};
 /// How long an answer is reused by `/admin/status` and the pairing card.
 pub(crate) const CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Where the owner is pointed for the fix.
+/// Where the owner is pointed for the fix (CLI / `/admin/status`).
 pub(crate) const FIX_HINT: &str =
     "run tze_hud.exe --allow-remote with the same --mcp-port/--grpc-port overrides as the HUD";
+
+/// Human-facing pairing-card guidance pointing to the in-app Network setting.
+pub(crate) const PANEL_FIX_HINT: &str = "open Control Panel → Network to allow remote agents";
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const PROFILE_DOMAIN: u32 = 1;
@@ -611,61 +614,29 @@ mod win {
         }
     }
 
+    macro_rules! com_get {
+        ($fn_name:ident -> $ty:ty, $method:ident, $label:literal, |$v:ident| $map:expr) => {
+            fn $fn_name(&self) -> Result<$ty, String> {
+                unsafe { self.$method() }
+                    .map(|$v| $map)
+                    .map_err(|e| failure($label, e))
+            }
+        };
+    }
+
     // SAFETY: each getter reads a live, owned COM rule on the reader thread.
     impl diagnostic::RuleReader for INetFwRule3 {
-        fn name(&self) -> Result<String, String> {
-            unsafe { self.Name() }
-                .map(|s| s.to_string())
-                .map_err(|e| failure("Name", e))
-        }
-        fn enabled(&self) -> Result<bool, String> {
-            unsafe { self.Enabled() }
-                .map(|v| v.as_bool())
-                .map_err(|e| failure("Enabled", e))
-        }
-        fn inbound(&self) -> Result<bool, String> {
-            unsafe { self.Direction() }
-                .map(|v| v == NET_FW_RULE_DIR_IN)
-                .map_err(|e| failure("Direction", e))
-        }
-        fn allow(&self) -> Result<bool, String> {
-            unsafe { self.Action() }
-                .map(|v| v == NET_FW_ACTION_ALLOW)
-                .map_err(|e| failure("Action", e))
-        }
-        fn profiles(&self) -> Result<u32, String> {
-            unsafe { self.Profiles() }
-                .map(|v| v as u32)
-                .map_err(|e| failure("Profiles", e))
-        }
-        fn application(&self) -> Result<String, String> {
-            unsafe { self.ApplicationName() }
-                .map(|s| s.to_string())
-                .map_err(|e| failure("ApplicationName", e))
-        }
-        fn protocol(&self) -> Result<i32, String> {
-            unsafe { self.Protocol() }.map_err(|e| failure("Protocol", e))
-        }
-        fn local_ports(&self) -> Result<String, String> {
-            unsafe { self.LocalPorts() }
-                .map(|s| s.to_string())
-                .map_err(|e| failure("LocalPorts", e))
-        }
-        fn remote_addresses(&self) -> Result<String, String> {
-            unsafe { self.RemoteAddresses() }
-                .map(|s| s.to_string())
-                .map_err(|e| failure("RemoteAddresses", e))
-        }
-        fn service_name(&self) -> Result<String, String> {
-            unsafe { self.ServiceName() }
-                .map(|s| s.to_string())
-                .map_err(|e| failure("ServiceName", e))
-        }
-        fn package_id(&self) -> Result<String, String> {
-            unsafe { self.LocalAppPackageId() }
-                .map(|s| s.to_string())
-                .map_err(|e| failure("LocalAppPackageId", e))
-        }
+        com_get!(name -> String, Name, "Name", |s| s.to_string());
+        com_get!(application -> String, ApplicationName, "ApplicationName", |s| s.to_string());
+        com_get!(local_ports -> String, LocalPorts, "LocalPorts", |s| s.to_string());
+        com_get!(remote_addresses -> String, RemoteAddresses, "RemoteAddresses", |s| s.to_string());
+        com_get!(service_name -> String, ServiceName, "ServiceName", |s| s.to_string());
+        com_get!(package_id -> String, LocalAppPackageId, "LocalAppPackageId", |s| s.to_string());
+        com_get!(enabled -> bool, Enabled, "Enabled", |v| v.as_bool());
+        com_get!(inbound -> bool, Direction, "Direction", |v| v == NET_FW_RULE_DIR_IN);
+        com_get!(allow -> bool, Action, "Action", |v| v == NET_FW_ACTION_ALLOW);
+        com_get!(profiles -> u32, Profiles, "Profiles", |v| v as u32);
+        com_get!(protocol -> i32, Protocol, "Protocol", |v| v);
     }
 }
 
@@ -896,50 +867,26 @@ mod tests {
                 }
             }
         }
+        macro_rules! read_prop {
+            ($fn_name:ident -> $ty:ty, $prop:literal, |$r:ident| $expr:expr) => {
+                fn $fn_name(&self) -> Result<$ty, String> {
+                    let $r = &self.rule;
+                    self.get($prop, $expr)
+                }
+            };
+        }
         impl diagnostic::RuleReader for Reading {
-            fn name(&self) -> Result<String, String> {
-                self.get("Name", self.rule.name.clone())
-            }
-            fn enabled(&self) -> Result<bool, String> {
-                self.get("Enabled", self.rule.enabled)
-            }
-            fn inbound(&self) -> Result<bool, String> {
-                self.get("Direction", self.rule.inbound)
-            }
-            fn allow(&self) -> Result<bool, String> {
-                self.get("Action", self.rule.allow)
-            }
-            fn profiles(&self) -> Result<u32, String> {
-                self.get("Profiles", self.rule.profiles)
-            }
-            fn application(&self) -> Result<String, String> {
-                self.get(
-                    "ApplicationName",
-                    self.rule.application.clone().unwrap_or_default(),
-                )
-            }
-            fn protocol(&self) -> Result<i32, String> {
-                self.get("Protocol", self.rule.protocol)
-            }
-            fn local_ports(&self) -> Result<String, String> {
-                self.get(
-                    "LocalPorts",
-                    self.rule.local_ports.clone().unwrap_or_default(),
-                )
-            }
-            fn remote_addresses(&self) -> Result<String, String> {
-                self.get("RemoteAddresses", self.rule.remote_addresses.clone())
-            }
-            fn service_name(&self) -> Result<String, String> {
-                let service = self.rule.name.strip_prefix("svc:").unwrap_or_default();
-                self.get("ServiceName", service.into())
-            }
-            fn package_id(&self) -> Result<String, String> {
-                self.get(
-                    "LocalAppPackageId",
-                    if self.rule.scoped { "pkg" } else { "" }.into(),
-                )
-            }
+            read_prop!(name -> String, "Name", |r| r.name.clone());
+            read_prop!(enabled -> bool, "Enabled", |r| r.enabled);
+            read_prop!(inbound -> bool, "Direction", |r| r.inbound);
+            read_prop!(allow -> bool, "Action", |r| r.allow);
+            read_prop!(profiles -> u32, "Profiles", |r| r.profiles);
+            read_prop!(application -> String, "ApplicationName", |r| r.application.clone().unwrap_or_default());
+            read_prop!(protocol -> i32, "Protocol", |r| r.protocol);
+            read_prop!(local_ports -> String, "LocalPorts", |r| r.local_ports.clone().unwrap_or_default());
+            read_prop!(remote_addresses -> String, "RemoteAddresses", |r| r.remote_addresses.clone());
+            read_prop!(service_name -> String, "ServiceName", |r| r.name.strip_prefix("svc:").unwrap_or_default().into());
+            read_prop!(package_id -> String, "LocalAppPackageId", |r| if r.scoped { "pkg" } else { "" }.into());
         }
         let reading = |rule, failure| Reading { rule, failure };
         let assemble =
@@ -969,17 +916,13 @@ mod tests {
             assert_eq!(verdict.to_json()["state"], "unknown");
         };
 
-        // Exhaustion succeeds both before any rules and after an accepted
-        // allow/block rule. Failures must discard that partial snapshot.
         for prefix in [
             vec![],
             vec![rule("allow", true)],
             vec![rule("block", false)],
         ] {
             let complete = assemble(prefix.clone(), &mut || {
-                diagnostic::next(1, 0, || -> Result<Reading, String> {
-                    panic!("EOF has no rule")
-                })
+                diagnostic::next(1, 0, || -> Result<Reading, String> { panic!("EOF") })
             });
             assert_eq!(complete, Ok(snap(prefix.clone())));
             assert_eq!(verdict(complete), run(snap(prefix.clone())));
@@ -994,7 +937,7 @@ mod tests {
             ] {
                 unknown(assemble(prefix.clone(), &mut || {
                     diagnostic::next(status, fetched, || -> Result<Reading, String> {
-                        panic!("invalid enumeration must not read a rule")
+                        panic!("bad")
                     })
                 }));
             }
@@ -1005,34 +948,34 @@ mod tests {
                 (true, true, false),
                 (true, true, true),
             ] {
-                let result = assemble(prefix.clone(), &mut || {
+                let res = assemble(prefix.clone(), &mut || {
                     diagnostic::next(0, 1, || {
                         diagnostic::interface(
                             dispatch,
                             || {
-                                assert!(dispatch, "unexpected variant must not read the union");
+                                assert!(dispatch);
                                 present.then(|| reading(rule("candidate", true), None))
                             },
                             |r| {
                                 if cast_ok {
                                     Ok(r)
                                 } else {
-                                    Err("firewall rule interface: HRESULT 0x80004002".into())
+                                    Err("HRESULT 0x80004002".into())
                                 }
                             },
                         )
                     })
                 });
                 if dispatch && present && cast_ok {
-                    let mut expected = prefix.clone();
-                    expected.push(rule("candidate", true));
-                    assert_eq!(result, Ok(snap(expected)));
+                    let mut exp = prefix.clone();
+                    exp.push(rule("candidate", true));
+                    assert_eq!(res, Ok(snap(exp)));
                 } else {
-                    unknown(result);
+                    unknown(res);
                 }
             }
 
-            for property in [
+            for prop in [
                 "Name",
                 "Enabled",
                 "Direction",
@@ -1049,7 +992,7 @@ mod tests {
                     diagnostic::next(0, 1, || {
                         Ok(reading(
                             ports(rule("candidate", true), "9090,50051"),
-                            Some(property),
+                            Some(prop),
                         ))
                     })
                 }));

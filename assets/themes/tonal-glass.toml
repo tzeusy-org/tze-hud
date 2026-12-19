@@ -159,8 +159,7 @@
 "tile.disconnect_badge.label_size_px"    = "20"      # type.headline.s
 "tile.disconnect_badge.label_weight"     = "600"
 "tile.disconnect_badge.label_padding_px" = "8"
-# The close button, 1.5x the canonical default: the
-# compositor lays out in physical px, and the owner's panel is 4K at 150%.
+# Hover close button (logical dp, matches space.xxl >= 24 dp).
 "tile.close_button.size_px"  = "32"
 "tile.close_button.margin_px" = "8"
 

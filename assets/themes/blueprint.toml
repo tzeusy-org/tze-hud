@@ -152,8 +152,19 @@
 "type.alert.body.line_height"    = "18"
 "type.alert.body.weight"         = "400"
 
-# ── Portal divider ───────────────────────────────────────────────────────────
-"portal.divider.color"                = "#404854"   # outline.variant
+# ── Tile & portal divider keys ──────────────────────────────────────────────
+"portal.divider.color"                   = "#404854"   # outline.variant
+"color.tile.background.text_markdown"    = "#2F343C"   # surface.container.high
+"color.tile.background.default"          = "#2F343C"   # surface.container.high
+"color.tile.background.static_image"     = "#252A31"   # surface.container
+"tile.disconnect_badge.color"            = "#FBB360"   # caution
+"tile.disconnect_badge.label_background" = "#77450D"   # caution.container
+"tile.disconnect_badge.label_color"      = "#F6F7F9"   # on_caution.container
+"tile.disconnect_badge.label_size_px"    = "18"        # type.headline.s
+"tile.disconnect_badge.label_weight"     = "600"
+"tile.disconnect_badge.label_padding_px" = "8"         # space.s
+"tile.close_button.size_px"              = "28"        # space.xxl (>= 24 dp)
+"tile.close_button.margin_px"            = "8"         # space.s
 
 # Portal color overrides: the existing accepted portal-key exception.
 # Same-theme roles retain neutral structure and existing status meanings.

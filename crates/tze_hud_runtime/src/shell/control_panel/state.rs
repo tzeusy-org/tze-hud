@@ -596,7 +596,7 @@ pub(crate) fn build(
         && open.connect.is_some()
         && let Some(view) = &ctx.connect
     {
-        return build_connect(open, view);
+        return build_connect(open, view, ctx);
     }
 
     let mut tiles = Vec::new();
@@ -733,12 +733,12 @@ pub(crate) fn build(
     .into_iter()
     .map(str::to_owned)
     .collect();
-    if query.is_empty() {
-        match chips.len() {
-            0 => {}
-            1 => hints.push("Alt+1 jump".into()),
-            n => hints.push(format!("Alt+1–{n} jump")),
-        }
+    if query.is_empty() && !chips.is_empty() {
+        hints.push(if chips.len() == 1 {
+            "Alt+1 jump".into()
+        } else {
+            format!("Alt+1–{} jump", chips.len())
+        });
     }
     if !search_typing(open)
         && open.editing.is_none()
@@ -765,7 +765,7 @@ pub(crate) fn build(
         notice: notice(open),
         tiles,
         chips,
-        state_line: ctx.state_line.clone(),
+        state_line: header_state_line(ctx),
         body,
         hints,
         hint_end: hint_end.into(),
@@ -776,8 +776,20 @@ pub(crate) fn build(
     (model, nav)
 }
 
+fn header_state_line(ctx: &ViewContext) -> String {
+    match (ctx.paused, ctx.state_line.is_empty()) {
+        (true, true) => "Paused".into(),
+        (true, false) => format!("Paused · {}", ctx.state_line),
+        (false, _) => ctx.state_line.clone(),
+    }
+}
+
 /// Connect an agent in place of the sections: the prompt beside its rows.
-fn build_connect(open: &mut Open, view: &ConnectView) -> (ControlPanelModel, Nav) {
+fn build_connect(
+    open: &mut Open,
+    view: &ConnectView,
+    ctx: &ViewContext,
+) -> (ControlPanelModel, Nav) {
     let nav = Nav {
         rows: view
             .rows
@@ -808,9 +820,8 @@ fn build_connect(open: &mut Open, view: &ConnectView) -> (ControlPanelModel, Nav
         }
         _ => None,
     };
-    if let Some(enter) = enter {
-        hints.push(enter.to_owned());
-    }
+    hints.extend(enter.map(str::to_owned));
+    let sub = "Paste this into any agent session. It pairs once, then uses the HUD.";
     let model = ControlPanelModel {
         query: open.query().to_owned(),
         search_caret: open.search_caret(),
@@ -818,10 +829,18 @@ fn build_connect(open: &mut Open, view: &ConnectView) -> (ControlPanelModel, Nav
         notice: notice(open),
         tiles: Vec::new(),
         chips: Vec::new(),
-        state_line: String::new(),
+        state_line: if ctx.paused {
+            header_state_line(ctx)
+        } else {
+            String::new()
+        },
         body: PanelBody::Connect(PanelConnect {
             title: "Connect an agent".into(),
-            subtitle: "Paste this into any agent session. It pairs once, then uses the HUD.".into(),
+            subtitle: if ctx.paused {
+                format!("Paused · {sub}")
+            } else {
+                sub.into()
+            },
             block: view.prompt.clone(),
             items: view.rows.iter().map(|r| item_for(r, open, None)).collect(),
             status: view.status.clone(),
@@ -1121,12 +1140,9 @@ pub(crate) fn on_key(
         SelectAll | Copy | Cut | Paste => return Vec::new(),
         key => key,
     };
-    if key == Escape && typing_name(open) {
-        // Connect has always used Esc to leave its local setup form.
-        open.editing = None;
-        open.selected_field = None;
-    }
-    if !matches!(key, Enter | Space | Backspace | Delete | Escape) {
+    if (key == Escape && typing_name(open))
+        || !matches!(key, Enter | Space | Backspace | Delete | Escape)
+    {
         open.editing = None;
         open.selected_field = None;
     }
@@ -2569,6 +2585,24 @@ mod tests {
         assert_eq!(
             after_card.items[0].detail.as_deref(),
             Some("Lower case, digits and dashes.")
+        );
+        let mut paused_ctx = ctx(Some(view.clone()));
+        paused_ctx.paused = true;
+        paused_ctx.state_line = "1 agent".into();
+        let (pc_model, _) = build(&mut open, &sections(), &paused_ctx);
+        let PanelBody::Connect(pc) = &pc_model.body else {
+            panic!("connect")
+        };
+        assert!(pc_model.state_line == "Paused · 1 agent" && pc.subtitle.starts_with("Paused · "));
+        let mut main = Open::new(PAIR);
+        assert_eq!(
+            build(&mut main, &sections(), &paused_ctx).0.state_line,
+            "Paused · 1 agent"
+        );
+        paused_ctx.state_line.clear();
+        assert_eq!(
+            build(&mut main, &sections(), &paused_ctx).0.state_line,
+            "Paused"
         );
         // Non-overridden raw tokens down-rank behind ordinary matching rows, and Disclosures draw ▸/▾.
         let mut ranked = sections();

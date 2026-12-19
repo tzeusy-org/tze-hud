@@ -382,6 +382,7 @@ impl HeadlessEventLoopHarness {
             Arc::new(crate::pairing::Pairing::system(
                 Arc::clone(&store),
                 state.system_card.clone(),
+                cfg.mcp_port,
                 grpc_addr.port(),
                 Default::default(),
             ))
@@ -10524,12 +10525,12 @@ mod tests {
         panel.send(PanelEvent::Chord(ChordRole::Panel));
         wait("panel closes", &|| !panel.is_open());
 
-        // S4: with a question waiting, the panel stays reachable.
+        // S4: with a question waiting, the panel stays reachable and Close panel closes it.
         tray(&mut harness, TrayCommand::OpenPanel);
         wait("Open panel opens it", &|| panel.is_open());
         assert!(harness.app.state.answer_keyboard.focus.is_none());
-        panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("the panel chord closes it", &|| !panel.is_open());
+        tray(&mut harness, TrayCommand::ClosePanel);
+        wait("Close panel closes it", &|| !panel.is_open());
         panel.send(PanelEvent::Chord(ChordRole::Panel));
         wait("and opens it", &|| panel.is_open());
         panel.send(PanelEvent::Chord(ChordRole::Panel));

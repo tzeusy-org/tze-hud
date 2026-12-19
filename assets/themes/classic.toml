@@ -134,6 +134,19 @@
 "type.alert.body.line_height" = "30.24"
 "type.alert.body.weight" = "400"
 
+# Tile background, disconnect badge and hover close button (logical dp).
+"color.tile.background.text_markdown" = "#141D30"
+"color.tile.background.default" = "#141D30"
+"color.tile.background.static_image" = "#0C1426"
+"tile.disconnect_badge.color" = "#FFCA66"
+"tile.disconnect_badge.label_background" = "#2A1E08"
+"tile.disconnect_badge.label_color" = "#FFF0CA"
+"tile.disconnect_badge.label_size_px" = "20"
+"tile.disconnect_badge.label_weight" = "600"
+"tile.disconnect_badge.label_padding_px" = "8"
+"tile.close_button.size_px" = "28"
+"tile.close_button.margin_px" = "8"
+
 # Portal color overrides: the existing accepted portal-key exception.
 # Same-theme roles retain neutral structure and existing status meanings.
 "portal.frame.background"                  = "#0C1426"    # color.surface.container

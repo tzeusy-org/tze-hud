@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject,
@@ -20,14 +20,15 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, DestroyWindow,
-    GetCursorPos, HICON, HMENU, ICONINFO, MF_STRING, PostMessageW, RegisterWindowMessageW,
-    SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_DPICHANGED, WM_NULL, WM_SETTINGCHANGE,
-    WM_WTSSESSION_CHANGE,
+    GetCursorPos, HICON, HMENU, ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW,
+    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_DPICHANGED, WM_NULL,
+    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -119,30 +120,31 @@ pub(in crate::windowed) fn owner_away_if_installed() -> Option<bool> {
 /// `Focused(false)` before the watcher thread processed `WTS_SESSION_LOCK`.
 /// Gated on `wts_registered` so an unlock event always clears any latched state.
 pub(in crate::windowed) fn refresh_owner_away_on_blur() -> bool {
-    let Some(bridge) = BRIDGE.get() else {
+    let Some(bridge) = BRIDGE
+        .get()
+        .filter(|b| b.wts_registered.load(Ordering::Acquire))
+    else {
         return false;
     };
-    if !bridge.wts_registered.load(Ordering::Acquire) {
-        return false;
-    }
     if bridge.away_inputs.load().away() {
         return true;
     }
-    if let Some((locked, connected)) = initial_session()
-        && (locked || !connected)
-    {
-        if bridge.away_inputs.update(|inputs| {
-            inputs.locked |= locked;
-            inputs.connected &= connected;
-        }) {
-            bridge.session_wake.notify();
-        }
-        return true;
-    }
-    false
+    let Some((locked, connected)) = initial_session().filter(|&(l, c)| l || !c) else {
+        return false;
+    };
+    bridge.update_away(|inputs| {
+        inputs.locked |= locked;
+        inputs.connected &= connected;
+    });
+    true
 }
 
 impl Bridge {
+    fn update_away(&self, f: impl FnMut(&mut AwayInputs)) {
+        if self.away_inputs.update(f) {
+            self.session_wake.notify();
+        }
+    }
     fn latest(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
         self.latest.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -337,7 +339,6 @@ pub(in crate::windowed) struct Host {
 
 impl Host {
     pub(in crate::windowed) fn new(hwnd: HWND, bridge: Arc<Bridge>) -> Self {
-        // SAFETY: registration and query belong to this live owner-thread HWND.
         let wts_registered =
             unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
                 .inspect_err(|e| tracing::warn!(%e, "Windows session notifications unavailable"))
@@ -347,15 +348,11 @@ impl Host {
             ..Default::default()
         };
         if let Some((locked, connected)) = initial_session() {
-            away.locked = locked;
-            away.connected = connected;
+            (away.locked, away.connected) = (locked, connected);
         }
         if let Some(capture) = crate::capture_exclusion::global() {
-            // Seeded at start; catch a connect before notifications began.
             capture.set_remote(away.remote);
         }
-        // Seed initial state before publishing `wts_registered` so a main-thread
-        // blur latch cannot race with startup initialization.
         bridge.away_inputs.store(away);
         bridge
             .wts_registered
@@ -482,20 +479,16 @@ impl Host {
             }
             WM_WTSSESSION_CHANGE => {
                 if let Some(capture) = crate::capture_exclusion::global() {
-                    // A remote viewer always sees the HUD (spec R5.2 S7).
                     let remote = crate::capture_exclusion::remote_after(
                         wparam.0 as u32,
                         capture.is_remote(),
                     );
                     capture.set_remote(remote);
                 }
-                if self.bridge.away_inputs.update(|inputs| {
-                    inputs.wts_event(wparam.0 as u32);
-                }) {
-                    self.bridge.session_wake.notify();
-                }
-                // Let the display watcher also observe WTS_SESSION_UNLOCK and
-                // call DefWindowProcW.
+                self.bridge.update_away(|i| {
+                    i.wts_event(wparam.0 as u32);
+                });
+                // Let the display watcher also observe WTS_SESSION_UNLOCK and call DefWindowProcW.
                 return None;
             }
             WM_SETTINGCHANGE | WM_DPICHANGED => self.update(false),
@@ -551,54 +544,54 @@ impl Host {
     fn menu(&self) {
         let origin = sample_tray_origin();
         let view = self.view();
-        // VERSION_4 does not specify a WM_CONTEXTMENU anchor in wParam.
-        // Capture the pointer at invocation, before the native menu takes
-        // focus or the pointer moves to one of its items.
-        let mut point = POINT::default();
+        let open = self
+            .bridge
+            .panel
+            .as_ref()
+            .is_some_and(ControlPanelHandle::is_open);
+        let mut cursor = POINT::default();
+        let has_cursor = unsafe { GetCursorPos(&mut cursor) }.is_ok();
+        let icon_rect = self.icon_rect();
+        let (x, y) = super::menu_anchor((cursor.x, cursor.y), icon_rect);
+        let point = POINT { x, y };
         let visit = TrayVisit {
-            // SAFETY: point is a valid out-parameter.
-            display: unsafe { GetCursorPos(&mut point) }
-                .ok()
-                .and_then(|()| Win32Probe::display_at(point)),
+            display: (has_cursor || icon_rect.is_some())
+                .then(|| Win32Probe::display_at(point))
+                .flatten(),
             origin,
         };
-        let menu = match unsafe { CreatePopupMenu() } {
-            Ok(menu) => Menu(menu),
-            Err(error) => {
-                tracing::warn!(%error, "tray menu unavailable");
-                return;
-            }
+        let Ok(raw) = (unsafe { CreatePopupMenu() })
+            .inspect_err(|e| tracing::warn!(%e, "tray menu unavailable"))
+        else {
+            return;
         };
-        let items = super::menu_items(&view, crate::operator::status::hotkey);
-        for (command, label) in &items {
-            let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
-            if let Err(error) =
-                unsafe { AppendMenuW(menu.0, MF_STRING, command.menu_id(), PCWSTR(wide.as_ptr())) }
-            {
-                tracing::warn!(%error, "tray menu item unavailable");
+        let menu = Menu(raw);
+        let entries = super::menu_items(&view, open, crate::operator::status::hotkey);
+        for entry in &entries {
+            let res = match entry {
+                super::MenuEntry::Separator => unsafe {
+                    AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())
+                },
+                super::MenuEntry::Item(cmd, label) => {
+                    let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                    unsafe { AppendMenuW(menu.0, MF_STRING, cmd.menu_id(), PCWSTR(wide.as_ptr())) }
+                }
+            };
+            if let Err(e) = res {
+                tracing::warn!(%e, "tray menu item unavailable");
                 return;
             }
         }
-        let default = items
-            .first()
-            .map_or(0, |(command, _)| command.menu_id() as u32);
-        // Notification menus require foreground ownership and the trailing
-        // WM_NULL for reliable dismiss/reopen. TrackPopupMenu dispatches this
-        // same thread's display/session messages while it is open.
+        let default = entries.iter().find_map(|e| match e {
+            super::MenuEntry::Item(c, _) => Some(c.menu_id() as u32),
+            super::MenuEntry::Separator => None,
+        });
         self.bridge.menu_open.store(true, Ordering::Release);
         let id = unsafe {
-            let _ = SetMenuDefaultItem(menu.0, default, 0);
+            let _ = SetMenuDefaultItem(menu.0, default.unwrap_or(0), 0);
             let _ = SetForegroundWindow(self.hwnd);
-            let id = TrackPopupMenu(
-                menu.0,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                0,
-                self.hwnd,
-                None,
-            )
-            .0 as u32;
+            let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+            let id = TrackPopupMenu(menu.0, flags, point.x, point.y, 0, self.hwnd, None).0 as u32;
             let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             id
         };
@@ -608,12 +601,22 @@ impl Host {
         }
     }
 
+    fn icon_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.hwnd,
+            uID: ICON_ID,
+            ..Default::default()
+        };
+        // SAFETY: `id` names this thread's live HWND and icon id.
+        let r: RECT = unsafe { Shell_NotifyIconGetRect(&id) }.ok()?;
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+
     pub(in crate::windowed) fn on_power_event(&self, event: super::super::displays::PowerEvent) {
-        if self.bridge.away_inputs.update(|inputs| {
-            inputs.power_event(event);
-        }) {
-            self.bridge.session_wake.notify();
-        }
+        self.bridge.update_away(|i| {
+            i.power_event(event);
+        });
     }
 
     pub(in crate::windowed) fn stop(&self) {
@@ -662,8 +665,7 @@ fn light_taskbar() -> bool {
 }
 
 fn initial_session() -> Option<(bool, bool)> {
-    let mut data = PWSTR::null();
-    let mut bytes = 0;
+    let (mut data, mut bytes) = (PWSTR::null(), 0);
     // SAFETY: WTS allocates this query result; it is always freed below.
     if let Err(error) = unsafe {
         WTSQuerySessionInformationW(
@@ -677,20 +679,18 @@ fn initial_session() -> Option<(bool, bool)> {
         tracing::warn!(%error, "initial Windows session state unavailable");
         return None;
     }
-    let state = if !data.is_null() && bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
-        let info = unsafe { &*data.0.cast::<WTSINFOEXW>() };
-        if info.Level == 1 {
-            let level = unsafe { info.Data.WTSInfoExLevel1 };
-            Some((
-                level.SessionFlags == 0,
-                level.SessionState != WTSDisconnected,
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let state = (!data.is_null() && bytes as usize >= std::mem::size_of::<WTSINFOEXW>())
+        .then(|| {
+            let info = unsafe { &*data.0.cast::<WTSINFOEXW>() };
+            (info.Level == 1).then(|| {
+                let level = unsafe { info.Data.WTSInfoExLevel1 };
+                (
+                    level.SessionFlags == 0,
+                    level.SessionState != WTSDisconnected,
+                )
+            })
+        })
+        .flatten();
     unsafe { WTSFreeMemory(data.0.cast()) };
     state
 }
@@ -747,24 +747,30 @@ fn icon(svg: &str, size: i32) -> Result<Icon, String> {
     }
 }
 
+unsafe fn window_identity(hwnd: HWND) -> (bool, String) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    let mut class = [0u16; 64];
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    (
+        pid == std::process::id(),
+        String::from_utf16_lossy(&class[..len]),
+    )
+}
+
 /// Capture real focus before a menu or an overlay gets a chance to take it.
 fn sample_tray_origin() -> TrayFocusOrigin {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
-    };
-
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: the HWND is only queried, and the out-parameters are local.
     let foreground = unsafe {
-        let window = GetForegroundWindow();
-        (!window.is_invalid()).then(|| {
-            let mut pid = 0;
-            GetWindowThreadProcessId(window, Some(&mut pid));
-            let mut class = [0u16; 64];
-            let len = GetClassNameW(window, &mut class).max(0) as usize;
+        let hwnd = GetForegroundWindow();
+        (!hwnd.is_invalid()).then(|| {
+            let (hud, class) = window_identity(hwnd);
             WindowFacts {
-                hwnd: window.0 as isize,
-                hud: pid == std::process::id(),
-                class: String::from_utf16_lossy(&class[..len]),
+                hwnd: hwnd.0 as isize,
+                hud,
+                class,
                 ..Default::default()
             }
         })
@@ -777,50 +783,37 @@ fn app_window_in_front() -> Option<isize> {
     use windows::Win32::Foundation::BOOL;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, IsIconic, IsWindowVisible,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
-        // SAFETY: `list` is the Vec below, alive for the synchronous enumeration.
         unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
         BOOL(1)
     }
     let mut list: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only appends to `list` during this call.
     if unsafe { EnumWindows(Some(collect), LPARAM(&mut list as *mut Vec<HWND> as isize)) }.is_err()
     {
         return None;
     }
-    let hud = std::process::id();
-    let facts = list.into_iter().map(|hwnd| {
-        // SAFETY: read-only queries; a window closed meanwhile reads as absent.
-        unsafe {
-            let mut cloaked = 0u32;
-            let cloaked = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&mut cloaked as *mut u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-            .is_ok()
+    let facts = list.into_iter().map(|hwnd| unsafe {
+        let mut cloaked = 0u32;
+        let cloaked =
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
+                .is_ok()
                 && cloaked != 0;
-            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let mut class = [0u16; 64];
-            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
-            WindowFacts {
-                hwnd: hwnd.0 as isize,
-                visible: IsWindowVisible(hwnd).as_bool(),
-                minimized: IsIconic(hwnd).as_bool(),
-                cloaked,
-                topmost: style & WS_EX_TOPMOST.0 != 0,
-                tool: style & WS_EX_TOOLWINDOW.0 != 0,
-                owned: GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()),
-                hud: pid == hud,
-                class: String::from_utf16_lossy(&class[..len]),
-            }
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let (hud, class) = window_identity(hwnd);
+        WindowFacts {
+            hwnd: hwnd.0 as isize,
+            visible: IsWindowVisible(hwnd).as_bool(),
+            minimized: IsIconic(hwnd).as_bool(),
+            cloaked,
+            topmost: style & WS_EX_TOPMOST.0 != 0,
+            tool: style & WS_EX_TOOLWINDOW.0 != 0,
+            owned: GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()),
+            hud,
+            class,
         }
     });
     super::return_window(facts)

@@ -1622,7 +1622,7 @@ pub(super) mod panel_task_tests {
             f.panel.current_closed_notice(),
             Some(tze_hud_compositor::PanelNotice {
                 text: "Zones and widgets hidden".into(),
-                key: "Ctrl+Shift+F11".into(),
+                key: "Open panel: Ctrl+Shift+F11".into(),
             })
         );
 
