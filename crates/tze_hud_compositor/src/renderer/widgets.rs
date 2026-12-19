@@ -66,6 +66,7 @@ pub struct DockCaptionHover {
     pub namespace: Arc<str>,
     pub label: Arc<str>,
     pub bounds: Rect,
+    pub row_bounds: Rect,
     pub waiting: bool,
     pub reported: Option<tze_hud_scene::dock::DockScopePresence>,
     pub unread: usize,
@@ -77,6 +78,7 @@ impl DockCaptionHover {
     pub fn same_visit(&self, other: &Self) -> bool {
         self.namespace == other.namespace
             && self.bounds == other.bounds
+            && self.row_bounds == other.row_bounds
             && self.label == other.label
             && self.waiting == other.waiting
             && self.reported == other.reported
@@ -151,6 +153,13 @@ impl DockTooltipTarget {
         match self {
             Self::Card(card) => &card.label,
             Self::Caption { text, .. } => text,
+        }
+    }
+
+    pub fn band(&self, column: Rect) -> Rect {
+        match self {
+            Self::Card(_) => column,
+            Self::Caption { caption, .. } => caption.row_bounds,
         }
     }
 }
@@ -423,6 +432,7 @@ impl WidgetDraws {
                     namespace: Arc::from(row.namespace),
                     label: Arc::from(label),
                     bounds,
+                    row_bounds: row.row_rect.unwrap_or(bounds),
                     waiting: row.waiting,
                     reported: row.reported,
                     unread: row.unread,
@@ -554,7 +564,7 @@ impl super::Compositor {
             request,
             projection.pixels_per_dp,
             &self.token_map,
-            rasterizer,
+            rasterizer.font_system_mut(),
         ) else {
             return;
         };
@@ -1330,7 +1340,7 @@ fn layout_dock_tooltip(
     request: &DockTooltipRequest,
     scale: f32,
     tokens: &std::collections::HashMap<String, String>,
-    rasterizer: &mut crate::text::TextRasterizer,
+    fonts: &mut glyphon::FontSystem,
 ) -> Option<(
     RoundedRectDrawCmd,
     TextItem,
@@ -1338,9 +1348,7 @@ fn layout_dock_tooltip(
     Option<tze_hud_scene::Rgba>,
 )> {
     use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
-
-    let area = request.work_area;
-    let display = request.column.display;
+    let (area, display) = (request.work_area, request.column.display);
     if !area.is_within(&display) || area.width <= 0.0 || area.height <= 0.0 {
         return None;
     }
@@ -1367,46 +1375,38 @@ fn layout_dock_tooltip(
     let label = request.target.text();
     let natural = label
         .lines()
-        .map(|part| rasterizer.measure_single_line(part, size, font, weight))
+        .map(|part| crate::text::single_line_width(fonts, part, size, font, weight))
         .fold(0.0f32, f32::max)
         .ceil()
         + 2.0 * padding
         + 2.0;
-    let column = request.column.column;
-    let outer_edge = column.x - padding;
-    let inside_edge = column.x + column.width + padding;
+    let band = request.target.band(request.column.column);
+    let (outer_edge, inside_edge) = (band.x - padding, band.x + band.width + padding);
     let left_room = (outer_edge - area.x).min(area.width);
     let right_room = (area.x + area.width - inside_edge).min(area.width);
     let outward = left_room >= natural || (natural > right_room && left_room > right_room);
-    let room = if outward { left_room } else { right_room };
-    let width = natural.min(room);
+    let width = natural.min(if outward { left_room } else { right_room });
     let inner_width = width - 2.0 * padding;
     if inner_width < size {
         return None;
     }
 
-    let fonts = rasterizer.font_system_mut();
     let mut wrapped = Buffer::new(fonts, Metrics::new(size, line));
     wrapped.set_size(fonts, Some(inner_width), None);
     wrapped.set_wrap(fonts, crate::text::WRAPPED_TEXT_WRAP);
-    wrapped.set_text(
-        fonts,
-        label,
-        Attrs::new().family(family).weight(Weight(weight)),
-        Shaping::Advanced,
-    );
+    let attrs = Attrs::new().family(family).weight(Weight(weight));
+    wrapped.set_text(fonts, label, attrs, Shaping::Advanced);
     wrapped.shape_until_scroll(fonts, false);
     let height = wrapped.layout_runs().count().max(1) as f32 * line + 2.0 * padding;
     if height > area.height {
         return None;
     }
-    let x = (if outward {
+    let raw_x = if outward {
         outer_edge - width
     } else {
         inside_edge
-    })
-    .clamp(area.x, area.x + area.width - width)
-        - display.x;
+    };
+    let x = raw_x.clamp(area.x, area.x + area.width - width) - display.x;
     let anchor = request.target.bounds();
     let y = (anchor.y + (anchor.height - height) * 0.5)
         .clamp(area.y, area.y + area.height - height)
@@ -1446,4 +1446,70 @@ fn layout_dock_tooltip(
     );
     text.line_height_multiplier = line / size;
     Some((backdrop, text, fill, border))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tze_hud_scene::{dock::*, scope::scoped_namespace};
+    #[test]
+    fn dock_tooltip_anchors_captions_to_visible_row_band_and_clamps_edges() {
+        let d = Rect::new(-3840.0, 0.0, 3840.0, 2160.0);
+        let pad = canonical_number("space.s") * 2.0;
+        let mut s = SceneGraph::new(3840.0, 2160.0);
+        let m = DockMetrics {
+            row_height: 104.0,
+            caption_width: 192.0,
+            gap: 16.0,
+        };
+        let layout = DockLayout::new(d, 8, m, [240.0 / 52.0, 160.0 / 52.0]);
+        let proj = DockProjection {
+            target: Some("L".into()),
+            layout,
+            pixels_per_dp: 2.0,
+            aspect_ratios: vec![],
+        };
+        s.set_dock_projection(&[], Some(proj), std::num::NonZeroU64::new(60_000).unwrap());
+        s.set_dock_roster_enabled(true);
+        s.register_scope(&scoped_namespace("c", "r"), None, None, None);
+        s.certify_dock_passive_column("L", d);
+        let c = s.dock_passive_column().unwrap().clone();
+        let row = &s.dock_roster_view().unwrap().rows[0];
+        let (cr, band) = (row.caption_rect.unwrap(), row.row_rect.unwrap());
+        let (right, close) = (band.x + band.width, row.close_rect.unwrap());
+        assert!(c.column.width - band.width > 700.0 && right >= close.x + close.width - 0.5);
+        let (mut f, _) = crate::fonts::build_font_system(&Default::default());
+        let e = Arc::new(AtomicBool::new(true));
+        let cap = |y, w| {
+            Arc::new(DockCaptionHover {
+                namespace: Arc::from(row.namespace.as_str()),
+                label: Arc::from("tze-hud (2)"),
+                bounds: Rect::new(cr.x, y, cr.width, cr.height),
+                row_bounds: Rect::new(band.x, y, w, band.height),
+                waiting: false,
+                reported: None,
+                unread: 0,
+                last_call_ms: None,
+                delay: Duration::from_millis(180),
+            })
+        };
+        let mut tip = |y, w, t: &str, (ax, aw): (f32, f32)| {
+            let a = Rect::new(ax, 40.0, aw, 2060.0);
+            let r = DockTooltipRequest::new_caption(c.clone(), cap(y, w), t.into(), e.clone(), a);
+            let (b, ..) = layout_dock_tooltip(&r, 2.0, &Default::default(), &mut f).unwrap();
+            let rect = Rect::new(b.x + d.x, b.y + d.y, b.width, b.height);
+            assert!(rect.is_within(&a));
+            (rect.x, rect.x + rect.width, rect.y, rect.y + rect.height)
+        };
+        let long = "tze-hud (2)\nworking 2 min · 1 unread\nlast call 5 s ago";
+        let (y0, w0, full) = (cr.y, band.width, (d.x, d.width));
+        assert!((tip(y0, w0, long, full).0 - (right + pad)).abs() < 1.0);
+        assert!((tip(y0, w0, "hud", full).1 - (cr.x - pad)).abs() < 1.0);
+        assert!((tip(y0, 760.0, long, full).0 - (band.x + 760.0 + pad)).abs() < 1.0);
+        assert!(!cap(y0, w0).same_visit(&cap(y0, 760.0)));
+        assert!(tip(y0, w0, "hud", (cr.x - 4.0, 3500.0)).0 >= right + pad - 0.5);
+        assert!(tip(y0, w0, long, (d.x, right + 20.0 - d.x)).1 <= cr.x - pad + 0.5);
+        assert!((tip(40.0, w0, long, full).2 - 40.0).abs() < 0.5);
+        assert!((tip(2100.0 - cr.height, w0, long, full).3 - 2100.0).abs() < 0.5);
+    }
 }
