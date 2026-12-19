@@ -497,7 +497,7 @@ impl PanelStyle {
             error: color("color.error"),
             error_container,
             on_error_container,
-            hover_alpha: num("state.hover.opacity", 0.04, 0.3),
+            hover_alpha: num("state.hover.opacity", 0.0, 0.3),
             border_width: px("stroke.border.width", 4.0).max(1.0),
             ring: px("focus.ring.width", 4.0).max(1.0),
             scale,
@@ -830,7 +830,7 @@ impl Painter<'_, '_> {
         let h = (ty.line + s.space_xs).max(min_hit);
         let rect = PanelRect::new(right - w, cy - h / 2.0, w, h);
         if hovered {
-            let tint = with_alpha(s.on_surface, (s.hover_alpha * 1.5).min(0.25));
+            let tint = with_alpha(s.on_surface, s.hover_alpha);
             self.shape(rect, s.shape_row, tint, None, clip);
         }
         self.draw("Reset", (rect.x, cy, w), ty, s.primary, Align::Center, clip);
@@ -852,11 +852,7 @@ impl Painter<'_, '_> {
     ) {
         let s = self.style.clone();
         let rect = PanelRect::new(cx - d / 2.0, cy - d / 2.0, d, d);
-        let a = if hovered {
-            (s.hover_alpha * 1.5).min(0.25)
-        } else {
-            0.0
-        };
+        let a = if hovered { s.hover_alpha } else { 0.0 };
         self.shape(
             rect,
             d / 2.0,
@@ -994,7 +990,7 @@ impl Painter<'_, '_> {
                     (self.width(text, s.body, false) + 2.0).min((max_width - arrow * 2.0).max(1.0));
                 let left = right - arrow * 2.0 - w;
                 let half = |x: f32| PanelRect::new(x, cy - arrow / 2.0, arrow, arrow);
-                let hf = with_alpha(s.on_surface, (s.hover_alpha * 1.5).min(0.25));
+                let hf = with_alpha(s.on_surface, s.hover_alpha);
                 if hovered_part == Some(PanelPart::Decrement) {
                     self.shape(half(left), s.shape_row, hf, None, clip);
                 }
@@ -1067,14 +1063,13 @@ impl Painter<'_, '_> {
     ) {
         let s = self.style.clone();
         if focused || hovered_part.is_some() {
+            // One hover layer per pixel: a hovered part (Reset, a Choice
+            // arrow, a +/- button) draws its own, so the row keeps only its
+            // focus ring then. Stacked layers would push text under 4.5:1.
+            let part = hovered_part.is_some_and(|p| p != PanelPart::Body);
             let b = focused.then_some((s.ring, s.primary));
-            self.shape(
-                rect,
-                s.shape_row,
-                with_alpha(s.on_surface, s.hover_alpha),
-                b,
-                clip,
-            );
+            let tint = if part { 0.0 } else { s.hover_alpha };
+            self.shape(rect, s.shape_row, with_alpha(s.on_surface, tint), b, clip);
         }
         let (cy, pad) = (rect.y + rect.h / 2.0, s.space_m);
         let id = item.id.clone();
@@ -1225,7 +1220,8 @@ impl Painter<'_, '_> {
             (s.border_width, border)
         };
         self.shape(rect, s.shape_card, fill, Some(border), None);
-        if hovered_part.is_some() {
+        // One hover layer per pixel: a hovered stepper button tints itself.
+        if hovered_part == Some(PanelPart::Body) {
             self.shape(
                 rect,
                 s.shape_card,
@@ -2389,6 +2385,63 @@ mod tests {
             items,
         };
         model(PanelBody::Sections(vec![s]))
+    }
+
+    /// hud-nyotu.19: the panel draws `state.hover.opacity` as is (no floor,
+    /// no small-target boost) and exactly one hover layer under any hovered
+    /// pixel, so a theme's hover contrast contract holds on the panel.
+    #[test]
+    fn panel_draws_one_unboosted_hover_layer_per_pixel() {
+        let choice = PanelItem {
+            reset: true,
+            ..item("a.choice", "Theme", PanelControl::Choice("Classic".into()))
+        };
+        let zoom = item("a.zoom", "Zoom", PanelControl::Stepper("100%".into()));
+        for hover in ["0.01", "0.034"] {
+            let t = HashMap::from([("state.hover.opacity".to_owned(), hover.to_owned())]);
+            let style = PanelStyle::resolve(&t, 1.0);
+            let want: f32 = hover.parse().unwrap();
+            assert_eq!(style.hover_alpha, want, "no floor");
+            let tints_at = |l: &ControlPanelLayout, r: PanelRect| {
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                l.shapes
+                    .iter()
+                    .filter(|s| s.rect.contains(x, y) && s.fill.a > 0.0)
+                    .filter(|s| {
+                        (s.fill.r, s.fill.g, s.fill.b)
+                            == (style.on_surface.r, style.on_surface.g, style.on_surface.b)
+                    })
+                    .map(|s| s.fill.a)
+                    .collect::<Vec<_>>()
+            };
+            let base = one_sec("a", vec![choice.clone(), zoom.clone()]);
+            let geometry = layout_with(&t, &base, 1600.0, 900.0).geometry;
+            let mut targets: Vec<PanelHitTarget> = [
+                ("a.choice", PanelPart::Body),
+                ("a.choice", PanelPart::Decrement),
+                ("a.choice", PanelPart::Increment),
+                ("a.choice", PanelPart::Reset),
+                ("a.zoom", PanelPart::Increment),
+            ]
+            .into_iter()
+            .map(|(id, part)| PanelHitTarget::Row(id.into(), part))
+            .collect();
+            targets.push(PanelHitTarget::Tile(1, PanelPart::Increment));
+            targets.push(PanelHitTarget::Tile(1, PanelPart::Body));
+            targets.push(PanelHitTarget::Chip(0));
+            for target in targets {
+                for focused in [false, true] {
+                    let mut m = base.clone();
+                    m.hover = Some(target.clone());
+                    if focused && let PanelHitTarget::Row(id, _) = &target {
+                        m.focus = PanelFocus::Row(id.clone());
+                    }
+                    let l = layout_with(&t, &m, 1600.0, 900.0);
+                    let r = hit_rect(&geometry, target.clone());
+                    assert_eq!(tints_at(&l, r), [want], "{target:?} focused={focused}");
+                }
+            }
+        }
     }
 
     #[test]

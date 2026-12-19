@@ -30,10 +30,10 @@
 "color.error" = "#FF8392"
 "color.error.container" = "#450612"
 "color.on_error.container" = "#FFE3E8"
-# Visible hover that keeps variant text >= 4.5:1 in linear-light blending on
-# every opaque hovered surface, including the control panel's x1.5 small
-# targets (4.71:1 on container.high); 0.06 drops those to 4.26:1.
-"state.hover.opacity" = "0.05"
+# Highest hover that keeps every text role >= 4.5:1 in linear light on every
+# opaque hovered surface (limit: color.primary on the control panel card,
+# 0.029). Still a visible lift in linear-light blending.
+"state.hover.opacity" = "0.025"
 "state.pressed.opacity" = "0.10"
 "focus.ring.width" = "2"
 "focus.ring.offset" = "2"
