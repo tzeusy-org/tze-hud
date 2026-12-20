@@ -294,6 +294,76 @@ class DepCacheAndStagedBuilderTests(unittest.TestCase):
                     if not i:
                         self.assertTrue(try_publish_dep_cache(cache, key, target, export_dir=src, env=env))
 
+    def test_warm_workspace_uses_its_own_binaries_and_no_dev_features_leak(self) -> None:
+        import runpy
+        from _common import read_toolchain_spec
+
+        gate = runpy.run_path(str(REPO_ROOT / "tools/gate"))
+        run = runpy.run_path(str(REPO_ROOT / "tools/run-tests"))["_run_nextest_suite"]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, cache, target = base / "src", base / "cache", base / "target"
+            root.mkdir()
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nresolver="2"\nmembers=["runtime","tests/integration","examples/benchmark"]\n'
+            )
+
+            def crate(path, name, features, file, code):
+                dest = root / path
+                (dest / file).parent.mkdir(parents=True)
+                (dest / "Cargo.toml").write_text(
+                    f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2024"\n{features}\n'
+                )
+                (dest / file).write_text(code)
+
+            dependency = '[dependencies]\ntze_hud_runtime={path="../../runtime"}'
+            crate("runtime", "tze_hud_runtime", "[features]\ndev-mode=[]", "src/lib.rs",
+                  'pub const DEV: bool = cfg!(feature="dev-mode");\n#[test] fn workspace() { assert!(DEV); }')
+            crate("tests/integration", "integration", dependency, "tests/it.rs",
+                  "#[test] fn separate() { assert!(!tze_hud_runtime::DEV); }")
+            crate("examples/benchmark", "benchmark", "[features]\nheadless=[]\n" + dependency,
+                  "src/bin/token_footprint_calibration.rs",
+                  'fn main() { assert!(cfg!(feature="headless") && !tze_hud_runtime::DEV); }\n'
+                  '#[test] fn headless() { assert!(cfg!(feature="headless") && tze_hud_runtime::DEV); }')
+
+            env = {
+                "PATH": os.environ["PATH"], "HOME": tmp, "CARGO_HOME": str(base / "cargo"),
+                "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+                "RUSTUP_TOOLCHAIN": read_toolchain_spec(REPO_ROOT)[0], "CARGO_TARGET_DIR": str(target),
+            }
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, env=env, check=True)
+            entry = cache / "dep-cache" / "warm"
+            (entry / "target/debug").mkdir(parents=True)
+            (entry / ".manifest.json").write_text(json.dumps({
+                "schema": 2, "key": "warm", "payload_sha256": _payload_digest(entry / "target"),
+            }))
+            self.assertTrue(try_restore_dep_cache(cache, "warm", target))
+
+            def plan(jobs=9, key="warm", space=10 << 30):
+                return gate["_test_builds"](root, env, target, jobs, cache, key, space)
+
+            for options in (dict(jobs=1), dict(key=None), dict(key="missing"), dict(space=0)):
+                single = plan(**options)
+                self.assertEqual(len(single), 1)
+                self.assertEqual(single[0][3]["CARGO_BUILD_JOBS"], str(options.get("jobs", 9)))
+                self.assertFalse((target / "workspace").exists())
+            tasks = plan()
+            self.assertEqual(len(tasks), 2)
+            self.assertEqual([int(task[3]["CARGO_BUILD_JOBS"]) for task in tasks], [9, 3])
+            # The fixture owns one suite worker. Exercise both real command
+            # lines within that slot after checking their production budgets.
+            for task in tasks:
+                task[3]["CARGO_BUILD_JOBS"] = "1"
+            for name, rc, output, _ in gate["_run_parallel"](tasks, jobs=1):
+                self.assertEqual(rc, 0, f"{name}: {output}")
+            for name, count in [("rust-workspace", 2), ("rust-integration", 1)]:
+                metadata = json.loads((target / f"{name}.json").read_text())
+                self.assertEqual(Path(metadata["rust-build-meta"]["target-directory"]), target / "workspace")
+                result = run(name, root, [], [], env=env, threads=1, manifests=target, build=False,
+                             timeout_secs=30, offline=True, pass_fds=())
+                self.assertEqual((result.passed, result.failed), (count, 0), result.error_detail)
+            subprocess.run([target / "debug/token_footprint_calibration"], env=env, check=True)
+
     def test_only_one_build_owns_the_home_alias_and_leaves_no_writable_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

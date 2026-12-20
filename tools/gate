@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 import json
 import os
@@ -191,6 +191,7 @@ def _run_step(
     env: dict[str, str],
     stdin_bytes: bytes | None = None,
     pass_fds: tuple[int, ...] = (),
+    discard: Path | None = None,
 ) -> tuple[str, int, str, float]:
     t0 = time.monotonic()
     proc = subprocess.run(
@@ -203,6 +204,8 @@ def _run_step(
         stderr=subprocess.PIPE,
         close_fds=True,
     )
+    if proc.returncode == 0 and discard is not None and discard.is_dir():
+        shutil.rmtree(discard)
     dt = time.monotonic() - t0
     out = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
     return name, proc.returncode, out, dt
@@ -214,25 +217,93 @@ def _run_parallel(
     cargo_home: CargoHomeSlot | None = None,
     jobs: int = 6,
     pass_fds: tuple[int, ...] = (),
+    disposable: dict[str, Path] | None = None,
 ) -> list[tuple[str, int, str, float]]:
     if not tasks:
         return []
     results: list[tuple[str, int, str, float]] = []
     with ThreadPoolExecutor(max_workers=min(len(tasks), 6, jobs)) as pool:
-        futs = [
-            pool.submit(
+        # Commands that use a Cargo jobserver reserve their full grant
+        # until exit. Queue another build when a previous one returns slots.
+        futs = []
+        builds = {}
+        for name, cmd, cwd, env, stdin_bytes in tasks:
+            requested = int(env.get("CARGO_BUILD_JOBS", 0))
+            if requested > jobs:
+                raise GateError(f"{name} requests {requested} workers, only {jobs} available")
+            if sum(builds.values()) + requested > jobs:
+                print(f"gate: {name} waiting for {requested} build slots", file=sys.stderr, flush=True)
+            while sum(builds.values()) + requested > jobs:
+                ready, _ = wait(builds, return_when=FIRST_COMPLETED)
+                for completed in ready:
+                    del builds[completed]
+            future = pool.submit(
                 _run_step, name, cmd, cwd=cwd, env=env, stdin_bytes=stdin_bytes,
+                discard=disposable.get(name) if disposable else None,
                 # Keep a dead gate's surviving compilers bound to their private
                 # home. Nothing from this lease reaches static checks or tests.
                 pass_fds=pass_fds + (
                     (cargo_home.fd,) if cargo_home and env.get("CARGO_HOME") == str(cargo_home.path) else ()
                 ),
             )
-            for (name, cmd, cwd, env, stdin_bytes) in tasks
-        ]
+            if requested:
+                builds[future] = requested
+            futs.append(future)
         for fut in futs:
             results.append(fut.result())
     return results
+
+
+def _test_builds(
+    root: Path, env: dict[str, str], target: Path, jobs: int,
+    cache_dir: Path, warm_key: str | None, free_bytes: int,
+) -> list[tuple[str, list[str], Path, dict[str, str], None]]:
+    """Keep three feature graphs independent and one Cargo writer per target."""
+    integration = (root / "tests/integration/Cargo.toml").is_file()
+    benchmark = (root / "examples/benchmark/Cargo.toml").is_file()
+    workspace = "--workspace --all-targets"
+    if integration:
+        workspace += " --exclude integration --features tze_hud_runtime/dev-mode"
+    if benchmark:
+        workspace += " --features benchmark/headless"
+
+    def step(name: str, commands: list[str], slots: int):
+        build_env = dict(env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS=str(slots))
+        return name, ["bash", "-c", "set -euo pipefail; " + "; ".join(commands)], root, build_env, None
+
+    def binaries(name: str, flags: str) -> str:
+        return (f'cargo nextest list --locked --offline --list-type binaries-only --message-format json '
+                f'{flags} > "$CARGO_TARGET_DIR/rust-{name}.json"')
+
+    # Cold builds share expensive external crates and publish one complete
+    # tests cache. A warm build can overlap calibration with the other two
+    # graphs using a second private copy.
+    split = False
+    if integration and benchmark and warm_key is not None and jobs >= 8 and free_bytes >= 8 * 1024**3:
+        started = time.monotonic()
+        split = try_restore_dep_cache(cache_dir, warm_key, target / "workspace")
+        state = "verified" if split else "unavailable"
+        print(f"gate: workspace copy {state} in {time.monotonic() - started:.1f}s")
+
+    # nextest records each absolute binary path in its own manifest. The
+    # workspace and integration writer can share the scene, widget and input
+    # builds. Only standalone calibration writes the binary used in phase 3.
+    flags = ' --target-dir "$CARGO_TARGET_DIR/workspace"' if split else ''
+    commands = [
+        'mkdir -p "$CARGO_TARGET_DIR"',
+        'cargo metadata --locked --offline --all-features --format-version 1 > "$CARGO_TARGET_DIR/cargo.json"',
+        binaries("workspace", workspace + flags),
+    ]
+    if integration:
+        commands.append(binaries("integration", "-p integration --tests" + flags))
+    calibration = (
+        "cargo build --locked --offline -p benchmark --features headless --bin token_footprint_calibration"
+    )
+    if split:
+        return [step("build-tests", commands, jobs), step("build-calibration", [calibration], 3)]
+    if benchmark:
+        commands.append(calibration)
+    return [step("build-tests", commands, jobs)]
 
 
 def _check_narrowed_python_tests(
@@ -571,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
             # incremental state. Keep line tables and the pinned profiles.
             compile_env = dict(clean_env, CARGO_INCREMENTAL="0")
             cache_misses = {}
+            tests_cache_key = None
             slot = None
             if has_cargo and not args.no_dep_cache and not args.no_reuse:
                 slot = build_slots.enter_context(cargo_home_slot(c_dir, ephemeral_cargo_home))
@@ -589,6 +661,8 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"gate: dep-cache {state} {profile} ({key[:12]}) in {time.monotonic() - started:.1f}s")
                         if not hit:
                             cache_misses[profile] = key
+                        elif profile == "tests" and lint_jobs >= 3:
+                            tests_cache_key = key
 
             # ── Phase 1 (parallel) ───────────────────────────────────────────
             p1_tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]] = []
@@ -669,39 +743,27 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     )
 
-                build_env = dict(compile_env)
-                build_env["CARGO_TARGET_DIR"] = str(target_tests)
-                build_env["CARGO_BUILD_JOBS"] = str(test_jobs)
-                has_integration = (export_dir / "tests/integration/Cargo.toml").is_file()
-                has_benchmark = (export_dir / "examples/benchmark/Cargo.toml").is_file()
-                # A single writer, with independent feature graphs. Workspace
-                # dev features (e.g. Tokio test-util) must not mask missing
-                # dependencies in integration or a production calibration build.
-                targets = {"rust-workspace": "--workspace --all-targets"}
-                if has_integration:
-                    targets["rust-workspace"] += " --exclude integration --features tze_hud_runtime/dev-mode"
-                    targets["rust-integration"] = "-p integration --tests"
-                if has_benchmark:
-                    targets["rust-workspace"] += " --features benchmark/headless"
-                commands = [
-                    "set -euo pipefail",
-                    'mkdir -p "$CARGO_TARGET_DIR"',
-                    'cargo metadata --locked --offline --all-features --format-version 1 > "$CARGO_TARGET_DIR/cargo.json"',
-                ]
-                for name, flags in targets.items():
-                    commands.append(
-                        f'cargo nextest list --locked --offline --list-type binaries-only --message-format json '
-                        f'{flags} > "$CARGO_TARGET_DIR/{name}.json"'
-                    )
-                if has_benchmark:
-                    commands.append(
-                        "cargo build --locked --offline -p benchmark --features headless --bin token_footprint_calibration"
-                    )
-                p1_tasks.append(("build-tests", ["bash", "-c", "; ".join(commands)], export_dir, build_env, None))
+                # Only an optional second build needs a space estimate.
+                free_bytes = 0
+                if tests_cache_key and test_jobs >= 8:
+                    try:
+                        free_bytes = shutil.disk_usage(scratch).free
+                    except OSError:
+                        pass
+                p1_tasks.extend(_test_builds(
+                    export_dir, compile_env, target_tests, test_jobs, c_dir, tests_cache_key, free_bytes,
+                ))
 
-            print(f"gate: phase 1 ({len(p1_tasks)} parallel checks, commit={commit_oid[:12]})")
+            # Drop each private lint target as its build finishes, except
+            # when a cache miss still needs to publish the external crates.
+            disposable = {
+                f"cargo-{profile}": target for profile, target in targets_by_profile.items()
+                if profile.startswith("clippy") and profile not in cache_misses
+            }
+            print(f"gate: phase 1 ({len(p1_tasks)} checks, commit={commit_oid[:12]})")
             p1_results = _run_parallel(
-                p1_tasks, cargo_home=slot, jobs=cpus, pass_fds=gate_fds + build_fds
+                p1_tasks, cargo_home=slot, jobs=cpus, pass_fds=gate_fds + build_fds,
+                disposable=disposable,
             )
             build_slots.close()  # No clone-local alias visible to guards or tests.
             p1_failed = [r for r in p1_results if r[1] != 0]

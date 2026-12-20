@@ -23,6 +23,45 @@ import _common  # noqa: E402
 
 
 class AdmissionTests(unittest.TestCase):
+    def test_phase_one_reuses_finished_build_slots_and_discards_only_finished_lint_output(self) -> None:
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        # The first build can finish only when the scheduler has queued
+        # calibration. The second can finish only after calibration starts.
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            lint, tests = root / "lint", root / "tests"
+            lint.mkdir()
+            tests.mkdir()
+            unblock, first = socket.socketpair()
+            finish, second = socket.socketpair()
+            for sock in (unblock, first, finish, second):
+                stack.enter_context(sock)
+
+            def observed_wait(active, *, return_when):
+                self.assertEqual(len(active), 2)
+                self.assertEqual(return_when, FIRST_COMPLETED)
+                unblock.sendall(b"1")
+                return wait(active, return_when=return_when)
+
+            def step(name, slots, sock, action):
+                code = (f"import socket, os; s=socket.socket(fileno={sock.fileno()}); "
+                        f"s.settimeout(5); {action}")
+                return name, [sys.executable, "-c", code], root, {"CARGO_BUILD_JOBS": str(slots)}, None
+
+            with patch("concurrent.futures.wait", observed_wait):
+                run = runpy.run_path(str(TOOLS / "gate"))["_run_parallel"]
+            tasks = [
+                step("lint", 2, first, "assert s.recv(1) == b'1'"),
+                step("tests", 1, second, "assert s.recv(1) == b'2'"),
+                step("calibration", 2, finish,
+                     "s.sendall(b'2'); assert not os.path.exists('lint') and os.path.isdir('tests')"),
+            ]
+            results = run(tasks, jobs=3, disposable={"lint": lint},
+                          pass_fds=(first.fileno(), second.fileno(), finish.fileno()))
+            self.assertEqual([(r[0], r[1]) for r in results], [("lint", 0), ("tests", 0), ("calibration", 0)],
+                             results)
+
     def test_gpu_queue_is_free_but_suite_commands_share_a_deadline(self) -> None:
         suite = runpy.run_path(str(TOOLS / "run-tests"))["_SuiteCommands"]
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):

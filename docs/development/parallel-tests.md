@@ -174,6 +174,47 @@ A cold audit with `just gate --no-reuse` passed the same test count in
 test execution. The two gate runs averaged 2.1 and 3.3 other busy cores
 respectively. Neither reused a prior test result.
 
+### Warm builds after a real edit
+
+The gate builds workspace, integration and standalone calibration separately.
+Workspace enables development features. The standalone command verifies that
+calibration builds with its own features. Keeping workspace and integration
+in one target also lets them share crates such as `tze_hud_scene`.
+
+On a large enough worker the gate can start calibration when a lint build
+releases three jobs. Look for `workspace copy verified` and `build-calibration`
+in phase 1. The extra private copy contains verified external dependencies
+only. Overlap needs a warm tests cache, at least three jobs per lint build,
+at least eight test build jobs and 8 GiB of free scratch space after the
+initial restores. If any are missing, the three builds run sequentially.
+See the [gate rules](../engineering/tooling-spec.md) for details.
+
+The table pairs measured runs on identical committed trees with the three
+dependency profiles warm. Each row gives the sequential run first and the
+overlapping run second. Build time includes the workspace and integration
+commands and any sequential calibration. Overlapping calibration took
+30–31 seconds inside that interval. Total time includes restores, checks
+and all eight suites. Disk and RSS are sampled peaks in MiB.
+
+| Tree | Cases | Build seconds | Total seconds | Scratch MiB | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `f7038a92b8d4` | 3,752 | 83.8 / 68.7 | 158.1 / 139.5 | 7,482 / 9,151 | 8,066 / 8,064 |
+| `6b8f77db3275` | 3,758 | 78.8 / 70.8 | 146.8 / 139.5 | 7,459 / 9,157 | 8,471 / 8,950 |
+| `64240be6e601` | 3,759 | 85.6 / 69.0 | 150.6 / 136.9 | 7,454 / 7,819 | 7,835 / 8,146 |
+
+All runs used the same 20-CPU host with 1.5–1.8 other busy cores. Each pair
+executed every case with zero skips and ignores. The last pair includes
+early removal of completed lint targets. Restoring the extra copy took
+2.9–4.5 seconds. On the middle tree, splitting workspace from integration
+took 148.3 seconds overall and starting calibration immediately with fewer
+workspace jobs took 147.4. Neither recovered the cost of starting early.
+
+On the last overlapping run, sampled `tze_hud_runtime` compiler times were
+33.0 seconds for workspace tests, 14.9 for the workspace library, 9.1 for
+integration and 11.2 for calibration. The longest sampled individual link
+was 1.5 seconds. These single runs show where to investigate further.
+The complete warm gate still exceeds the 60-second advisory target.
+
 Run `just test-affected --print-only` to check the plan after moving fixtures.
 The planner includes explicit non-Cargo inputs. Keep its mappings and tests
 together. The [full gate](../engineering/tooling-spec.md) remains the
