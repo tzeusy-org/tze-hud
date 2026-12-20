@@ -44,7 +44,7 @@ pub use focus::{
 };
 pub use focus_tree::FocusOwner;
 pub use jump_to_latest::{
-    JumpToLatestGeometry, JumpToLatestTokens, compute_jump_to_latest_pill,
+    JUMP_TO_LATEST_LABEL, JumpToLatestGeometry, JumpToLatestTokens, compute_jump_to_latest_pill,
     jump_to_latest_badge_label, srgb_to_linear,
 };
 pub use keyboard::{KeyboardModifiers, RawCharacterEvent, RawKeyDownEvent, RawKeyUpEvent};

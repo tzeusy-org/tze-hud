@@ -52,6 +52,9 @@ impl Default for JumpToLatestTokens {
     }
 }
 
+/// Label of a portal's jump pill when nothing is unread.
+pub const JUMP_TO_LATEST_LABEL: &str = "↓ Latest";
+
 /// Format the ambient unread-count badge label for the jump-to-latest pill (`None` when 0 or redacted).
 pub fn jump_to_latest_badge_label(unread_count: Option<usize>) -> Option<String> {
     match unread_count {

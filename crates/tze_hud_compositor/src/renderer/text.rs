@@ -70,6 +70,7 @@ impl super::Compositor {
             styled_runs: Box::default(),
             line_height_multiplier: DEFAULT_LINE_HEIGHT_MULTIPLIER,
             viewport: crate::overflow::TruncationViewport::HeadAnchored,
+            prose_measure: None,
         }
     }
 
@@ -1248,6 +1249,7 @@ impl super::Compositor {
                     line_height_multiplier: crate::markdown::MarkdownTokens::default()
                         .line_height_multiplier,
                     viewport: crate::overflow::TruncationViewport::HeadAnchored,
+                    prose_measure: None,
                 });
             }
 
@@ -1282,6 +1284,7 @@ impl super::Compositor {
                     styled_runs: Box::new([]),
                     line_height_multiplier: 1.0,
                     viewport: crate::overflow::TruncationViewport::HeadAnchored,
+                    prose_measure: None,
                 });
             }
 
@@ -1657,19 +1660,30 @@ impl super::Compositor {
             if node_is_transcript && let Some(lh) = scene.overlay.portal_compact_line_height {
                 item.line_height_multiplier = lh;
             }
-            let node_measure_px = if node_is_transcript {
-                transcript_measure_px
-            } else {
-                0.0
-            };
-            // Optimal-measure clamp: cap the transcript's effective
-            // wrap width to `portal.transcript.max_measure_px` (0 = unbounded).
-            // Applied BEFORE the clip computation below so `clip_bounds_width`
-            // (derived from `item.bounds_width`) tracks the clamped measure, and
-            // BEFORE the item is shaped so the wrap width and truncation key both
-            // reflect the cap — matching the prime path in
-            // `collect_ellipsis_text_items_from_node`.
-            item.bounds_width = clamp_transcript_measure(item.bounds_width, node_measure_px);
+            // Reading measure (`portal.transcript.max_measure_px`, 0 = none):
+            // prose lines wrap at the cap while code blocks keep the full
+            // node width, so `bounds_width`, the clip and the truncation key
+            // all stay full-width. The parse supplied the code lines; a raw
+            // color-run node has none and stays uncapped. Only the transcript
+            // is capped: on a geometry-only surface that is the retained
+            // Transcript document (the expanded transcript is Clip), never the
+            // composer, header title or labels; with node-bearing parts it is
+            // the Transcript part unless Ellipsis (the preview label and the
+            // collapsed root), whose row budget is fitted at full width.
+            let capped = node_is_transcript
+                && transcript_measure_px > 0.0
+                && match scene.portal_document_kind(tile.id, node_id) {
+                    Some(kind) => kind == PortalPartKind::Transcript,
+                    None => part_index.is_some() && tm.overflow != TextOverflow::Ellipsis,
+                };
+            item.prose_measure =
+                item.prose_measure
+                    .take()
+                    .filter(|_| capped)
+                    .map(|m| crate::text::ProseMeasure {
+                        width_px: transcript_measure_px,
+                        ..m
+                    });
             // Override viewport for at-tail Ellipsis tiles.
             // The prime path (collect_ellipsis_text_items_from_node) already
             // primes TailAnchored keys for these tiles; the per-frame key must
@@ -1779,31 +1793,6 @@ pub(super) fn scale_portal_font_px(base_font_px: f32, scale: f32, min: f32, max:
     }
     let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
     (base_font_px * scale).clamp(lo, hi)
-}
-
-/// Clamp a transcript node's wrapping measure to the optimal-measure cap
-/// (`portal.transcript.max_measure_px`).
-///
-/// A portal transcript wraps its body text to `bounds_width` (the node width).
-/// On a wide surface that yields overlong, hard-to-read lines; this cap holds a
-/// comfortable line length by shrinking the effective wrap measure.
-///
-/// `max_measure_px == 0.0` means **unbounded** — returns `bounds_width`
-/// unchanged, preserving today's behavior (no regression on the default
-/// profile). A positive `max_measure_px` returns `min(bounds_width,
-/// max_measure_px)`: the cap only ever *narrows* the measure, never widens a
-/// node that is already narrower than the cap.
-///
-/// The same clamp is applied on BOTH the frame render path
-/// (`collect_text_items_from_node`) and the truncation-prime path
-/// (`collect_ellipsis_text_items_from_node`) so the primed truncation key
-/// (which includes `bounds_width`) matches what the render path shapes.
-pub(super) fn clamp_transcript_measure(bounds_width: f32, max_measure_px: f32) -> f32 {
-    if max_measure_px > 0.0 {
-        bounds_width.min(max_measure_px)
-    } else {
-        bounds_width
-    }
 }
 
 /// Borrow a tile's declared [`PortalSurface`](tze_hud_scene::types::PortalSurface)
@@ -2138,7 +2127,6 @@ pub(super) fn collect_ellipsis_text_items_from_node(
     node_key_cache: &HashMap<SceneId, [u8; 32]>,
     markdown_tokens: &crate::markdown::MarkdownTokens,
     font_clamp: (f32, f32),
-    transcript_measure_px: f32,
     part_index: Option<&[PortalPart]>,
     active_part: Option<&PortalPart>,
     items: &mut Vec<TextItem>,
@@ -2215,16 +2203,6 @@ pub(super) fn collect_ellipsis_text_items_from_node(
             if node_is_transcript && let Some(lh) = scene.overlay.portal_compact_line_height {
                 item.line_height_multiplier = lh;
             }
-            let node_measure_px = if node_is_transcript {
-                transcript_measure_px
-            } else {
-                0.0
-            };
-            // Optimal-measure clamp: apply the SAME transcript wrap
-            // cap as the render path so this primed truncation key (which
-            // includes `bounds_width`) matches what `collect_text_items_from_node`
-            // shapes.
-            item.bounds_width = clamp_transcript_measure(item.bounds_width, node_measure_px);
             // Override viewport based on the tile's follow-tail state (transcript
             // part only, matching the render path).
             if node_is_transcript && at_tail {
@@ -2246,7 +2224,6 @@ pub(super) fn collect_ellipsis_text_items_from_node(
             node_key_cache,
             markdown_tokens,
             font_clamp,
-            transcript_measure_px,
             part_index,
             effective_part,
             items,
@@ -2295,6 +2272,7 @@ mod portal_reveal_render_tests {
             links: vec![],
             code_blocks: vec![],
             code_block_langs: vec![],
+            code_lines: Arc::from([]),
             line_height_multiplier: 1.4,
         };
         TextItem::from_text_markdown_cached(&markdown_node(plain), 0.0, 0.0, &parsed)
@@ -2502,18 +2480,9 @@ mod portal_reveal_render_tests {
     }
 
     #[test]
-    fn transcript_measure_clamp_defaults_and_wraps_tighter() {
-        use super::clamp_transcript_measure;
+    fn transcript_measure_token_defaults_to_unbounded() {
         use crate::renderer::token_colors::resolve_transcript_max_measure_px;
         use std::collections::HashMap;
-        for (w, cap, want) in [
-            (400.0, 0.0, 400.0),
-            (400.0, 120.0, 120.0),
-            (200.0, 640.0, 200.0),
-            (300.0, 300.0, 300.0),
-        ] {
-            assert!((clamp_transcript_measure(w, cap) - want).abs() < 1e-4);
-        }
         assert_eq!(resolve_transcript_max_measure_px(&HashMap::new()), 0.0);
         for (v, want) in [
             ("640", 640.0),
@@ -2526,12 +2495,5 @@ mod portal_reveal_render_tests {
             let map = HashMap::from([("portal.transcript.max_measure_px".into(), v.into())]);
             assert_eq!(resolve_transcript_max_measure_px(&map), want, "{v:?}");
         }
-        let mut fs = crate::fonts::bundled_font_system();
-        let line = "The quick brown fox jumps over the lazy dog near the riverbank at dawn every single morning without fail.";
-        let mut lines_at =
-            |m: f32| crate::text::composer_wrap_line_widths(&mut fs, line, m, 16.0, 1.4).len();
-        let full = lines_at(400.0);
-        assert!(lines_at(clamp_transcript_measure(400.0, 120.0)) > full);
-        assert_eq!(lines_at(clamp_transcript_measure(400.0, 0.0)), full);
     }
 }

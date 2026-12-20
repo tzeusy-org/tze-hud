@@ -345,7 +345,13 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
             "badge-test",
         )
         .unwrap();
-    assert_regions(&mut compositor, &mut scene, false, f32::INFINITY);
+    // A portal scrolled back with nothing unread shows a countless pill.
+    assert_regions(&mut compositor, &mut scene, true, f32::INFINITY);
+    let (_, labels) = compositor.collect_scroll_affordances(&scene);
+    assert_eq!(
+        labels.iter().map(|l| l.text.as_ref()).collect::<Vec<_>>(),
+        ["↓ Latest"]
+    );
 
     for unread in [1, 2] {
         scene.set_tile_unread_count(tile_id, unread);
@@ -377,7 +383,10 @@ async fn jump_to_latest_badge_gates_on_scroll_and_unread_count() {
 
     scene.set_tile_unread_count(tile_id, 0);
     let (backscroll, at_tail) = capture_with_and_without_badge(&mut compositor, &mut scene);
-    assert_eq!(backscroll, at_tail, "no empty badge paints on backscroll");
+    assert_ne!(backscroll, at_tail, "the Latest pill paints on backscroll");
+    scene.set_tile_follow_tail_at_tail(tile_id, true);
+    assert_regions(&mut compositor, &mut scene, false, f32::INFINITY);
+    scene.set_tile_follow_tail_at_tail(tile_id, false);
 
     scene.set_tile_unread_count(tile_id, 5);
     scene.set_tile_follow_tail_at_tail(tile_id, true);

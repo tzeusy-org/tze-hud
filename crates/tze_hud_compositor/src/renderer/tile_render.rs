@@ -1783,6 +1783,7 @@ impl Compositor {
             line_height_multiplier: crate::markdown::MarkdownTokens::default()
                 .line_height_multiplier,
             viewport: crate::overflow::TruncationViewport::HeadAnchored,
+            prose_measure: None,
         })
     }
 
@@ -1922,9 +1923,6 @@ impl Compositor {
         tokens: &tze_hud_input::JumpToLatestTokens,
         indicator: &tze_hud_input::ScrollIndicatorTokens,
     ) -> Option<Rect> {
-        if scene.portal_surface(tile.id).is_some() && scene.tile_unread_count(tile.id) == 0 {
-            return None;
-        }
         let (viewport, height) = scene.output_scroll_geometry(tile.id)?;
         let offset = self.display_tile_scroll_offset(scene, tile.id).1;
         tze_hud_input::compute_scroll_indicator(viewport.height, height, offset, indicator)?;
@@ -1973,9 +1971,14 @@ impl Compositor {
             scroll_indicator_tokens,
         )?;
 
-        // Generic jump controls may omit a count label; portals are gated above.
+        // With nothing unread a portal's pill still says where it goes; a
+        // generic jump control omits the label.
         let count = scene.tile_unread_count(tile.id);
-        let label = tze_hud_input::jump_to_latest_badge_label(Some(count))?;
+        let label = tze_hud_input::jump_to_latest_badge_label(Some(count)).or_else(|| {
+            scene
+                .portal_surface(tile.id)
+                .map(|_| tze_hud_input::JUMP_TO_LATEST_LABEL.to_owned())
+        })?;
 
         // `text_*` are STRAIGHT sRGB floats → sRGB u8 by a plain scale (no curve;
         // the resolver already normalized any token-parsed linear value back to
@@ -2024,6 +2027,7 @@ impl Compositor {
             styled_runs: Box::new([]),
             line_height_multiplier,
             viewport: crate::overflow::TruncationViewport::HeadAnchored,
+            prose_measure: None,
         })
     }
 

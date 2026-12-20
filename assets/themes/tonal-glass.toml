@@ -181,6 +181,7 @@
 "portal.transcript.link_color"             = "#8AB4FF"    # color.primary
 "portal.transcript.dim_text_color"         = "#A9B1BE"    # color.on_surface.variant
 "portal.transcript.dim_background"         = "#161A20"    # color.surface.container.low
+"portal.transcript.max_measure_px"         = "720"        # prose measure (dp); code keeps the pane width
 "portal.stale_marker.color"                = "#F2C14E"    # color.caution
 "portal.disconnect_badge.color"            = "#F2C14E"    # color.caution
 "portal.unread_indicator.color"            = "#A9B1BE"    # color.on_surface.variant

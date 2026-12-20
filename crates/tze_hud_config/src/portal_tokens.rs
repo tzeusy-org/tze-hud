@@ -88,7 +88,7 @@
 //! | `portal.spacing.content_inset_px` | spacing | content inset/padding in px |
 //! | `portal.spacing.header_height_px` | spacing | header strip height in px |
 //! | `portal.spacing.section_gap_px` | spacing | inter-section vertical gap in px |
-//! | `portal.transcript.max_measure_px` | transcript | line measure cap in px (`0` = unbounded) |
+//! | `portal.transcript.max_measure_px` | transcript | prose measure cap in dp; code keeps the pane width (`0` = unbounded) |
 
 use crate::tokens::{DesignTokenMap, Rgba, parse_color_hex, parse_numeric};
 use tracing::warn;
@@ -444,9 +444,10 @@ const PORTAL_TOKEN_SPACING_CONTENT_INSET_PX: &str = "portal.spacing.content_inse
 const PORTAL_TOKEN_SPACING_HEADER_HEIGHT_PX: &str = "portal.spacing.header_height_px";
 /// Vertical gap (px) between stacked portal sections (header / transcript / composer).
 const PORTAL_TOKEN_SPACING_SECTION_GAP_PX: &str = "portal.spacing.section_gap_px";
-/// Maximum transcript line measure in px before wrapping (readability cap).
-/// `0` means unbounded — wrap to the full transcript width (current behavior).
-const PORTAL_TOKEN_TRANSCRIPT_MAX_MEASURE_PX: &str = "portal.transcript.max_measure_px";
+/// Maximum transcript prose measure in dp before wrapping (readability cap);
+/// code blocks keep the full pane width. `0` (the canonical default) means
+/// unbounded. Built-in themes set it.
+pub const PORTAL_TOKEN_TRANSCRIPT_MAX_MEASURE_PX: &str = "portal.transcript.max_measure_px";
 
 // ── Ambient per-turn timestamp granularity ───────────────────────────────────
 

@@ -163,9 +163,10 @@ HUD foreground window, a newer foreground app cancels handoff, successful activa
 return focus, replaced/expired cards cannot activate from a pending lookup, and neither queues input.
 
 The fourth owner chord (`answer_hotkey`, Ctrl+Shift+F9) pins the newest rendered unanswered
-question card, or else the newest waiting portal's composer (no target is a no-op; safe mode still
-captures input). Digits 1–4, arrows, Tab/Shift+Tab, and Enter/Space never retarget stale
-publications or leak text/repeats/releases to an editor; URL digits keep the 2 s limiter and card
+question card, or else the newest waiting portal's composer, reopening a drawer closed with × on
+that conversation (no target is a no-op; safe mode still captures input). Digits 1–4, arrows,
+Tab/Shift+Tab, and Enter/Space never retarget stale publications or leak text/repeats/releases to
+an editor; URL digits keep the 2 s limiter and card
 lifetime; chord hints reserve geometry in both states. Esc removes only the innermost selection or
 nested card/control state before outer exit and never drops draft text; owned HWND handoff retains
 card focus, external loss cancels it; a running panel yields to an explicit answer request only
@@ -238,10 +239,11 @@ installed ordinal for that attachment (racing publishes stay unread; backscroll 
 count; identical shaped content still reconciles newer ordinals). MCP reports the same native
 `unread` (omitted at 0) on `hud_surfaces` and publish replies — the one owner-approved exception to
 "agents never see the panel" and §10 (owner 2026-11-22); reading neither renews liveness nor
-schedules idle repaints. For first-class portals, zero unread hides the jump badge's fill, label,
-and hit target together (opaque default above OUTPUT glyphs on a separate bounded text layer,
-clipped by higher-z cards). Header drag yields to that tile's runtime close control while empty
-header space and legacy grips keep dragging.
+schedules idle repaints. For first-class portals scrolled above the tail, the jump pill shows
+"↓ N unread", or a countless "↓ Latest" at zero unread; at the tail its fill, label and hit target
+hide together, changing only when the viewer crosses the tail (opaque default above OUTPUT glyphs on
+a separate bounded text layer, clipped by higher-z cards). Header drag yields to that tile's runtime
+close control while empty header space and legacy grips keep dragging.
 
 Control panel Clear and Unpair apply the same override at agent scope: Clear revokes every live
 lease the agent holds (in any state) with its tiles, removes all its zone/widget publications

@@ -1777,6 +1777,9 @@ impl TextRasterizer {
         for line in buf.lines.iter_mut() {
             line.set_align(Some(ct_align));
         }
+        if truncated.is_none_or(|t| t == &*item.text) {
+            self.layout_prose_measure(&mut buf, item);
+        }
         // Tests and dev-mode work observation count every per-frame shape to prove a pure scroll (unchanged
         // shape inputs, cache hit) performs zero re-shapes.
         #[cfg(any(test, feature = "dev-mode"))]
@@ -1786,6 +1789,43 @@ impl TextRasterizer {
         buf.shape_until_scroll(&mut self.font_system, false);
         self.note_glyph_misses(&buf);
         buf
+    }
+
+    /// Pre-lay-out prose lines at the reading measure; code lines keep the
+    /// buffer width. `shape_until_scroll` reuses these cached layouts. Skipped
+    /// for ellipsis-truncated text, whose row budget was fitted at full width.
+    fn layout_prose_measure(&mut self, buf: &mut Buffer, item: &TextItem) {
+        let Some(measure) = &item.prose_measure else {
+            return;
+        };
+        let width = measure.width_px.min(item.bounds_width);
+        if !(width > 0.0 && width < item.bounds_width) {
+            return;
+        }
+        // Relies on cosmic-text 0.12 keeping a line's cached layout until a
+        // relayout (set_size/set_wrap/set_metrics), which nothing runs after this.
+        let (wrap, mono, tab) = (buf.wrap(), buf.monospace_width(), buf.tab_width());
+        let font_size = buf.metrics().font_size;
+        let mut start = 0;
+        for line in buf.lines.iter_mut() {
+            let len = line.text().len();
+            let is_code = measure
+                .code_lines
+                .iter()
+                .any(|&(a, b)| a <= start && (start < b || start == a));
+            if !is_code {
+                line.reset_layout();
+                line.layout(
+                    &mut self.font_system,
+                    font_size,
+                    Some(width),
+                    wrap,
+                    mono,
+                    tab,
+                );
+            }
+            start += len + 1;
+        }
     }
 
     /// Hand every glyph no loaded face covered (`.notdef`, glyph id 0) to the
@@ -2022,6 +2062,15 @@ fn shape_key_for_item(item: &TextItem, effective_text: &str) -> [u8; 32] {
             h.update(&x.to_bits().to_le_bytes());
         });
     }
+
+    hash_opt(&mut h, item.prose_measure.as_ref(), |h, m| {
+        h.update(&m.width_px.to_bits().to_le_bytes());
+        h.update(&(m.code_lines.len() as u64).to_le_bytes());
+        for &(start, end) in m.code_lines.iter() {
+            h.update(&(start as u64).to_le_bytes());
+            h.update(&(end as u64).to_le_bytes());
+        }
+    });
 
     // Color runs.
     h.update(&(item.color_runs.len() as u64).to_le_bytes());
@@ -2292,6 +2341,18 @@ pub struct TextItem {
     /// Resolved from the `typography.line_height.multiplier` design token via
     /// [`ParsedMarkdown::line_height_multiplier`].  Default `1.4`.
     pub line_height_multiplier: f32,
+    /// Reading measure for transcript prose; `None` wraps every line to
+    /// `bounds_width`.
+    pub prose_measure: Option<ProseMeasure>,
+}
+
+/// Prose lines wrap at `width_px` (`0` = inactive) while lines starting
+/// inside `code_lines` (byte ranges into `TextItem::text`) keep the full
+/// `bounds_width`, so code blocks and their backdrops still span the pane.
+#[derive(Debug, Clone)]
+pub struct ProseMeasure {
+    pub width_px: f32,
+    pub code_lines: Arc<[(usize, usize)]>,
 }
 
 /// A single styled run for Phase-1 markdown rendering, with byte offsets into
@@ -2568,6 +2629,7 @@ impl TextItem {
             // at-tail (follow-tail streaming tiles) override this after construction.
             viewport: TruncationViewport::HeadAnchored,
             line_height_multiplier: lh_multiplier,
+            prose_measure: None,
         }
     }
 
@@ -2669,6 +2731,11 @@ impl TextItem {
             // at-tail (follow-tail streaming tiles) override this after construction.
             viewport: TruncationViewport::HeadAnchored,
             line_height_multiplier: lh_multiplier,
+            // Inactive (width 0) until the transcript collector sets the cap.
+            prose_measure: Some(ProseMeasure {
+                width_px: 0.0,
+                code_lines: parsed.code_lines.clone(),
+            }),
         }
     }
 
@@ -2758,6 +2825,7 @@ impl TextItem {
             // Zone items do not carry MarkdownTokens; use the canonical default.
             line_height_multiplier: crate::markdown::MarkdownTokens::default()
                 .line_height_multiplier,
+            prose_measure: None,
         }
     }
 }
@@ -3507,6 +3575,7 @@ mod tests {
             color_runs: Box::new([]),
             styled_runs: Box::new([]),
             viewport: TruncationViewport::HeadAnchored,
+            prose_measure: None,
         }
     }
 

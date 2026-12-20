@@ -2480,12 +2480,6 @@ impl Compositor {
         // viewer-local font scaling as the render path so truncation keys match.
         let font_clamp = self.portal_font_clamp_range();
 
-        // Transcript optimal-measure cap: resolve once and apply the
-        // SAME clamp the render path (`collect_text_items_from_node`) applies, so
-        // the primed truncation key (which includes `bounds_width`) matches what
-        // gets shaped. Gated per-tile to portal surfaces below.
-        let transcript_max_measure_px = resolve_transcript_max_measure_px(&self.token_map);
-
         let policy_visible_tiles = self.policy_visible_tiles(scene);
 
         // Safe: checked is_none() above and returned; rasterizer stays Some
@@ -2517,14 +2511,6 @@ impl Compositor {
             } else {
                 &self.markdown_tokens_generic
             };
-            // Only portal surfaces are transcripts; pass 0.0 (no clamp) for
-            // other markdown tiles so the collector is a no-op there. Mirrors
-            // the render-path gate in `collect_text_items`.
-            let transcript_measure_px = if is_portal_surface {
-                transcript_max_measure_px
-            } else {
-                0.0
-            };
             if let Some(root_id) = tile.root_node {
                 // Per-part portal-surface consumption: mirror the
                 // render path so the primed truncation keys (measure + viewport)
@@ -2541,7 +2527,6 @@ impl Compositor {
                     &self.node_key_cache,
                     md_tokens,
                     font_clamp,
-                    transcript_measure_px,
                     part_index,
                     None,
                     &mut live_items,

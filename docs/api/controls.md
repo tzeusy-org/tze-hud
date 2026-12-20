@@ -108,12 +108,14 @@ in its composer.
 
 The answer chord targets the newest visible unanswered card with callback
 actions, on whichever display it was placed; that display's overlay window
-takes keyboard focus. With no such card it focuses the composer of the newest portal
-waiting for a reply (shown, not degraded, its latest output published with
-`expects_reply: true`; newest by that output's time), exactly as a click there
-would: the draft and caret are kept and the origin app is remembered. With
-neither it changes nothing. It transfers input from an open running settings
-panel to the card or composer; it does nothing in safe mode. Tab/Shift+Tab
+takes keyboard focus. With no such card it focuses the composer of the newest
+portal waiting for a reply (not hidden by the owner, not degraded, its latest
+output published with `expects_reply: true`; newest by that output's time),
+exactly as a click there would: the draft and caret are kept and the origin
+app is remembered. If the drawer was closed with ×, it reopens on that
+conversation first. With neither it changes nothing, and a closed drawer stays
+closed. It transfers input from an open running settings panel to the card or
+composer; it does nothing in safe mode. Tab/Shift+Tab
 and arrows move among that card's actions, starting on the primary action (the
 first that is not destructive, else the first); Enter/Space activates the
 focused action, so chord then Enter takes the primary (a `url` primary opens

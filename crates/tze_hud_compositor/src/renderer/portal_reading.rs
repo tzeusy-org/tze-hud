@@ -301,6 +301,7 @@ impl Compositor {
             styled_runs: Box::new([]),
             line_height_multiplier,
             viewport: crate::overflow::TruncationViewport::HeadAnchored,
+            prose_measure: None,
         };
         let mut push_pill = |bounds: Rect, label: &str, color: [u8; 4], focused: bool| {
             let border = if focused {

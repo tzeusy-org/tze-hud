@@ -344,6 +344,7 @@ impl ReplyLayoutGeometry {
             styled_runs,
             line_height_multiplier: role.multiplier(),
             viewport: crate::overflow::TruncationViewport::HeadAnchored,
+            prose_measure: None,
         }
     }
 

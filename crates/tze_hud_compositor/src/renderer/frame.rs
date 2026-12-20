@@ -107,6 +107,7 @@ fn hash_text_item(h: &mut impl std::hash::Hasher, item: &TextItem) {
         styled_runs,
         viewport,
         line_height_multiplier,
+        prose_measure,
     } = item;
     text.hash(h);
     hash_f32s(
@@ -136,6 +137,10 @@ fn hash_text_item(h: &mut impl std::hash::Hasher, item: &TextItem) {
         outline_width.map(f32::to_bits),
     )
         .hash(h);
+    if let Some(m) = prose_measure {
+        m.width_px.to_bits().hash(h);
+        m.code_lines.hash(h);
+    }
     color_runs.len().hash(h);
     for crate::text::ColorRunItem {
         start_byte,

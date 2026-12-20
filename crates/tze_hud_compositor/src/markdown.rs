@@ -531,6 +531,10 @@ pub struct ParsedMarkdown {
     /// the final newline; the copy button copies exactly this text.
     pub code_blocks: Vec<(usize, usize)>,
     pub code_block_langs: Vec<Option<Arc<str>>>,
+    /// Every code block body (fenced and indented) as `[start, end)` in
+    /// `plain_text` byte space, sorted. Lines starting inside one keep the
+    /// full pane width when transcript prose is capped to a reading measure.
+    pub code_lines: Arc<[(usize, usize)]>,
     /// Line-height multiplier resolved at parse time.
     pub line_height_multiplier: f32,
 }
@@ -1102,6 +1106,7 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
     let mut thematic_breaks = Vec::new();
     let mut code_blocks = Vec::new();
     let mut code_block_langs = Vec::new();
+    let mut code_lines = Vec::new();
     let mut chars_buf: Vec<char> = Vec::new();
     let mut prev_was_empty = true;
     let mut lines = content.lines().peekable();
@@ -1138,6 +1143,7 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
                 // Exclude the final layout newline from both Copy and styling.
                 let end = plain.len() - 1;
                 code_blocks.push((start, end));
+                code_lines.push((start, plain.len()));
                 let lang = info
                     .split_whitespace()
                     .next()
@@ -1161,6 +1167,9 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
         if let Some(body) = raw.strip_prefix("    ").or_else(|| raw.strip_prefix('\t')) {
             let start = plain.len();
             plain.push_str(body);
+            if !body.is_empty() {
+                code_lines.push((start, plain.len()));
+            }
             syntax::code(&mut spans, body, start, "", tokens);
             if tokens.code_background.is_some() && !body.is_empty() {
                 code_panels.push(CodePanelSpan {
@@ -1307,6 +1316,7 @@ pub(crate) fn parse_markdown_subset(content: &str, tokens: &MarkdownTokens) -> P
         links,
         code_blocks,
         code_block_langs,
+        code_lines: code_lines.into(),
         line_height_multiplier: tokens.line_height_multiplier,
     }
 }
