@@ -33,27 +33,15 @@ fn assert_primer_settled(
     scene: &mut SceneGraph,
     surface: &HeadlessSurface,
     root: SceneId,
-    attempts: usize,
 ) {
-    // The real frame path consumes the worker snapshot. A first hit-only
-    // frame must be followed by five more with the same miss count.
-    for _ in 0..attempts {
-        let misses = compositor.markdown_cache_miss_count();
-        let settled = (0..6).all(|_| {
-            compositor.render_frame_headless(scene, surface);
-            compositor.markdown_cache_miss_count() == misses
-        });
-        if settled {
-            let key = &compositor.node_key_cache[&root];
-            assert!(compositor.markdown_cache().get_by_key(key).is_some());
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let key = compositor.node_key_cache[&root];
+    assert!(compositor.markdown_cache().get_by_key(&key).is_some());
+    let misses = compositor.markdown_cache_miss_count();
+    for _ in 0..6 {
+        compositor.render_frame_headless(scene, surface);
+        assert_eq!(compositor.markdown_cache_miss_count(), misses);
     }
-    panic!(
-        "Markdown primer never reached six hit-only frames after {attempts} attempts ({} total misses)",
-        compositor.markdown_cache_miss_count()
-    );
+    assert!(compositor.markdown_cache().get_by_key(&key).is_some());
 }
 
 #[tokio::test]
@@ -64,7 +52,8 @@ async fn markdown_primer_landing_converges_on_render_path() {
     let root_id = root.id;
     let (mut scene, _) = transcript_scene(root);
     prime_text(&mut compositor, &scene);
-    assert_primer_settled(&mut compositor, &mut scene, &surface, root_id, 200);
+    compositor.markdown_primer.wait_for_worker();
+    assert_primer_settled(&mut compositor, &mut scene, &surface, root_id);
 }
 
 #[tokio::test]
@@ -82,7 +71,10 @@ async fn reused_compositor_across_scenes_lands_markdown_primer() {
         append_transcript(&mut scene, tile, &content, lines);
         prime_text(&mut compositor, &scene);
         let root = scene.tiles[&tile].root_node.unwrap();
-        assert_primer_settled(&mut compositor, &mut scene, &surface, root, 60);
+        if lines == 1440 {
+            compositor.markdown_primer.wait_for_worker();
+        }
+        assert_primer_settled(&mut compositor, &mut scene, &surface, root);
         previous_version = Some(scene.version);
     }
 }

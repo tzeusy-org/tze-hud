@@ -222,7 +222,8 @@ impl HudSession for HudSessionImpl {
     ) -> Result<Response<Self::SessionStream>, Status> {
         let mut inbound = request.into_inner();
         let state = self.state.clone();
-        let agents = self.agents.clone();
+        #[cfg(feature = "test-harness")]
+        let reply_full = self.reply_full.clone();
         let resource_budget = self.resource_budget.clone();
         let budget_enforcer = self.budget_enforcer.clone();
         let render_wake = self.render_wake.clone();
@@ -275,7 +276,7 @@ impl HudSession for HudSessionImpl {
             };
 
             // Process handshake against the agents paired as of now.
-            let agents = agents.load_full();
+            let agents = live_agents.load_full();
             let handshake_ctx = HandshakeCtx {
                 state: &state,
                 agents: &agents,
@@ -362,51 +363,26 @@ impl HudSession for HudSessionImpl {
                     .expect("session cleanup is armed")
                     .upload_worker = Some(upload_worker);
 
-                // Main message loop
-                //
-                // EOF, transport errors, explicit close and the existing receive
-                // timeout all end this physical session and release its content.
-                //
-                // The loop also listens on `degradation_rx` for transactional DegradationNotice
-                // broadcasts. These are delivered unconditionally to all active
-                // sessions and are never dropped.
+                // Each arm owns its delivery, including transactional degradation
+                // notices. Only the inbound receive has a heartbeat deadline.
+                let heartbeat = tokio::time::Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS);
                 loop {
-                    // Use heartbeat timeout for receive
-                    let timeout_duration =
-                        tokio::time::Duration::from_millis(DEFAULT_HEARTBEAT_TIMEOUT_MS);
-
-                    tokio::select! {
-                        // ── Inbound client message ────────────────────────────────
-                        msg_result = tokio::time::timeout(timeout_duration, inbound.message()) => {
-                            match session.on_client_message(
-                                msg_result,
-                                &state,
-                                &tx,
-                                &upload_command_tx,
-                                &render_wake,
-                            ).await {
-                                LoopAction::Continue => continue,
-                                LoopAction::Break => break,
-                            }
-                        }
-
-                        upload_event = upload_event_rx.recv() => {
-                            if let LoopAction::Break = session.on_upload_event(upload_event, &tx).await {
-                                break;
-                            }
-                        }
-
-                        // ── DegradationNotice broadcast ────
-                        //
-                        // Transactional — delivered unconditionally to all active sessions
-                        // Never dropped.
-                        degradation_notice = degradation_rx.recv() => {
-                            if let LoopAction::Break = session.on_degradation(degradation_notice, &tx).await {
-                                break;
-                            }
-                        }
-
-
+                    let action = tokio::select! {
+                        message = tokio::time::timeout(heartbeat, inbound.message()) =>
+                            session.on_client_message(
+                                message, &state, &tx, &upload_command_tx, &render_wake,
+                            ).await,
+                        event = upload_event_rx.recv() => session.on_upload_event(event, &tx).await,
+                        notice = degradation_rx.recv() => session.on_degradation(notice, &tx).await,
+                    };
+                    if let LoopAction::Break = action {
+                        break;
+                    }
+                    #[cfg(feature = "test-harness")]
+                    if let Some(ready) = &reply_full
+                        && tx.capacity() == 0
+                    {
+                        ready.notify_one();
                     }
                 }
             }

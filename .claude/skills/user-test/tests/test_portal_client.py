@@ -1,8 +1,10 @@
 """Unit tests for the hud-projection portal client (no network)."""
 
+from contextlib import ExitStack, contextmanager, suppress
 import importlib.util
 import errno
 import http.server
+import inspect
 import json
 import os
 import select
@@ -17,8 +19,6 @@ import threading
 import time
 import uuid
 from unittest import mock
-
-import inspect
 
 import pytest
 
@@ -174,6 +174,79 @@ def test_hold_calls_hud_hold_with_portal_surface():
 
 
 USAGE = ROOT / ".claude/skills/hud-projection/scripts/hud_usage.py"
+HANG_GUARD = 5
+
+
+def usage_probe():
+    """Child-only standard-library instrumentation. Run the real helper entry point."""
+    import fcntl
+    import http.client
+    import runpy
+    import signal
+    import socket
+    import sys
+    import time
+    import urllib.request
+    from types import SimpleNamespace
+
+    script, descriptor, mode = sys.argv[1:]
+    sys.argv = [script]
+    main = runpy.run_path(script)["main"]
+    with socket.socket(fileno=int(descriptor)) as channel:
+        if mode in ("budget", "persistence"):
+            now = 40.0
+
+            def locking(event, args):
+                nonlocal now
+                if event == "fcntl.flock":
+                    now = max(now, 40.125)
+                    if args[1] == fcntl.LOCK_EX:
+                        channel.send(b"persist")
+
+            sys.addaudithook(locking)
+
+        if mode == "trickle":
+            # The server sends each next byte only after the real client has
+            # consumed the last one. The process alarm remains unmodified.
+            reading_body = False
+
+            def progress(frame, event, value):
+                nonlocal reading_body
+                if event == "call" and frame.f_code is http.client.HTTPResponse.read.__code__:
+                    reading_body = True
+                    channel.send(b"read")
+                if (reading_body and event == "return" and value == 1
+                        and frame.f_code is socket.SocketIO.readinto.__code__):
+                    channel.send(b"byte")
+
+            sys.setprofile(progress)
+        elif mode == "budget":
+            # Waiting for peer processes and a writer must not spend the
+            # held owner's delivery budget in either scheduling scenario.
+            clock = SimpleNamespace(**vars(time))
+            clock.monotonic = lambda: now
+            alarms = SimpleNamespace(**vars(signal))
+
+            def arm(which, seconds, interval=0):
+                assert which == signal.ITIMER_REAL and interval == 0
+                assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+                channel.send(f"alarm {float(seconds)}".encode())
+
+            open_request = urllib.request.urlopen
+
+            def observed_request(request, *, timeout):
+                nonlocal now
+                channel.send(f"send {timeout}".encode())
+                # The timeout above is in virtual seconds. Use only a hang
+                # guard for the real socket while the test controls the ACK.
+                response = open_request(request, timeout=15)
+                now = 40.75
+                return response
+
+            alarms.setitimer = arm
+            main.__globals__.update(time=clock, signal=alarms)
+            urllib.request.urlopen = observed_request
+        main()
 
 
 class LoopbackToolHarness:
@@ -187,7 +260,6 @@ class LoopbackToolHarness:
         self.records = []
         self.committed = []
         self.hold_before_commit = False
-        self.hold_timeout = 2
         self.drop_ack = False
         self.tool_reply = None
         self.ack_sent = threading.Event()
@@ -198,6 +270,7 @@ class LoopbackToolHarness:
         self.fail_text = None
         self.fail_remaining = 0
         self.trickle = False
+        self.next_byte = threading.Event()
         self.guard = threading.Condition()
         harness = self
 
@@ -217,7 +290,7 @@ class LoopbackToolHarness:
                     harness.commit(request)
                 if held:
                     harness.received.set()
-                    harness.release.wait(harness.hold_timeout)
+                    harness.release.wait()
                 if harness.hold_before_commit and held:
                     harness.commit(request)
                 if harness.drop_ack:
@@ -236,11 +309,14 @@ class LoopbackToolHarness:
                 try:
                     if harness.trickle:
                         harness.received.set()
-                        for byte in response:
+                        for byte in response[:2]:
+                            harness.next_byte.wait()
+                            harness.next_byte.clear()
+                            if harness.release.is_set():
+                                break
                             self.wfile.write(bytes([byte]))
                             self.wfile.flush()
-                            if harness.release.wait(0.1):
-                                break
+                        harness.release.wait()
                     else:
                         self.wfile.write(response)
                         self.wfile.flush()
@@ -266,6 +342,7 @@ class LoopbackToolHarness:
 
     def __exit__(self, *_):
         self.release.set()
+        self.next_byte.set()
         self.wait_idle()
         self.server.shutdown()
         self.server.server_close()
@@ -281,14 +358,13 @@ class LoopbackToolHarness:
             return False
 
     def wait_idle(self):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + HANG_GUARD
         # A supervisor can spawn one last worker before exiting. Rescan only
         # after an observed exit and use the same cleanup budget throughout.
         while True:
             owned = next((p for p in Path("/proc").iterdir() if p.name.isdigit() and self.owns(p)), None)
             if owned is None:
                 return
-            assert time.monotonic() < deadline, "owned hook workers did not terminate"
             try:
                 fd = os.pidfd_open(int(owned.name))
             except ProcessLookupError:
@@ -307,7 +383,7 @@ class LoopbackToolHarness:
 
     def wait_for_commits(self, count):
         with self.guard:
-            assert self.guard.wait_for(lambda: len(self.committed) == count, timeout=1)
+            assert self.guard.wait_for(lambda: len(self.committed) == count, timeout=HANG_GUARD)
 
     def publications(self):
         return [r["params"]["arguments"] for r in self.records if r["params"]["name"] == "hud_publish"]
@@ -333,80 +409,98 @@ class UsageHarness(LoopbackToolHarness):
         self.reset = int(time.time()) + 3600
         self.process_results = []
         self.owned_children = []
-        self.registration_errors = []
-        self.registration_stop = threading.Event()
-        self.sleep_registered = threading.Event()
-        self.helper_registered = threading.Event()
-        self.registration_thread = None
+        self.registration_listener = None
         self.worker_script = USAGE
-        self.hold_timeout = 5
-        self.prewarmed = []
+        self.workers = set()
 
     def track_wrapper_children(self):
-        # Pin each detached helper and foreground sleep before real exec. The
-        # private handshake closes before exec, so it cannot keep wrapper IO
-        # open or become part of the helper's HTTP/cancellation lifetime.
+        # Each shim connects before exec. Only the parent can release the
+        # helper, and it does so *after* observing the existing stdout.
         address = "\0hud-usage-test-" + uuid.uuid4().hex
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener = self.registration_listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         listener.bind(address)
         listener.listen()
-        listener.settimeout(0.1)
-        self.registration_listener = listener
-
-        def register():
-            while not self.registration_stop.is_set():
-                try:
-                    connection, _ = listener.accept()
-                except socket.timeout:
-                    continue
-                try:
-                    with connection:
-                        connection.settimeout(1)
-                        pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                        assert uid == os.getuid() and os.readlink(f"/proc/{pid}/cwd") == self.private_cwd
-                        role = connection.recv(1)
-                        assert role in (b"h", b"s")
-                        # setsid must exec in place, rather than leave a new
-                        # unregistered child behind an intermediary process.
-                        assert role != b"h" or os.getpgid(pid) != pid
-                        with self.guard:
-                            self.owned_children.append((pid, os.pidfd_open(pid), role))
-                        connection.sendall(b"+")
-                        registered = self.sleep_registered if role == b"s" else self.helper_registered
-                        registered.set()
-                except Exception as error:
-                    self.registration_errors.append(repr(error))
-
-        self.registration_thread = threading.Thread(target=register, daemon=True)
-        self.registration_thread.start()
+        listener.settimeout(HANG_GUARD)
         commands = self.home / "bin"
         commands.mkdir()
-        for name, role in (("setsid", b"h"), ("sleep", b"s")):
-            executable = shutil.which(name, path=self.env["PATH"])
-            assert executable
+        setsid = shutil.which("setsid", path=self.env["PATH"])
+        assert setsid
+        for name, role, action in (
+            ("setsid", b"h", f"os.execv({setsid!r}, [{setsid!r}, *sys.argv[1:]])"),
+            ("await-cancel", b"s", "signal.pause()"),
+        ):
             shim = commands / name
-            shim.write_text(f"#!{sys.executable}\nimport os, socket, sys\n"
-                            f"with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:\n"
+            shim.write_text(f"#!{sys.executable}\nimport os, signal, socket, sys\n"
+                            f"with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:\n"
                             f"    channel.connect({address!r})\n"
                             f"    channel.sendall({role!r})\n"
                             "    assert channel.recv(1) == b'+'\n"
-                            f"os.execv({executable!r}, [{executable!r}, *sys.argv[1:]])\n")
+                            f"{action}\n")
             shim.chmod(0o755)
         self.env["PATH"] = str(commands) + os.pathsep + self.env["PATH"]
 
-    def __exit__(self, *args):
-        # An unused prepared child has not entered main or touched usage state.
-        # Closing its private gate releases it; kill only this owned child if
-        # startup itself stalls, so a failed assertion cannot leave it behind.
-        for process, channel in self.prewarmed:
-            channel.close()
+    def wrapper(self, script, payload, *, cancel=False, acknowledge=False):
+        expected = "\033[32mexisting Ω\033[0m\n".encode()
+        roles = {b"h", b"s"} if cancel else {b"h"}
+        with ExitStack() as stack:
+            parent = stack.enter_context(subprocess.Popen(
+                ["bash", str(script)], cwd=self.home, env=self.env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+            ))
             try:
-                process.communicate(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate(timeout=2)
-        self.prewarmed.clear()
+                parent.stdin.write(json.dumps(payload).encode())
+                parent.stdin.close()
+                parent.stdin = None
+                peers = {}
+                while roles:
+                    peer = stack.enter_context(self.registration_listener.accept()[0])
+                    peer.settimeout(HANG_GUARD)
+                    pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                    assert uid == os.getuid() and os.readlink(f"/proc/{pid}/cwd") == self.private_cwd
+                    role = peer.recv(1)
+                    assert role in roles and os.getpgid(pid) == parent.pid and pid != parent.pid
+                    roles.remove(role)
+                    descriptor = os.pidfd_open(pid)
+                    self.owned_children.append((pid, descriptor, role))
+                    peers[role] = (pid, descriptor, peer)
+
+                helper, descriptor, channel = peers[b"h"]
+                for stream in (1, 2):
+                    assert os.path.samefile(f"/proc/{helper}/fd/{stream}", os.devnull)
+                if cancel:
+                    peers[b"s"][2].sendall(b"+")
+                    assert select.select([parent.stdout], [], [], HANG_GUARD)[0]
+                    assert os.read(parent.stdout.fileno(), 4096) == expected
+                    assert parent.poll() is None
+                else:
+                    # Both pipes must close while the helper is still at its
+                    # barrier, even if this input will trigger a helper fault.
+                    assert parent.communicate(timeout=HANG_GUARD) == (expected, b"")
+                    assert parent.returncode == 0
+                assert not select.select([descriptor], [], [], 0)[0]
+                channel.sendall(b"+")
+                if cancel:
+                    assert self.received.wait(HANG_GUARD)
+                    assert os.getsid(helper) == helper
+                    os.killpg(parent.pid, signal.SIGTERM)
+                    assert parent.communicate(timeout=HANG_GUARD) == (b"", b"")
+                    assert parent.returncode == -signal.SIGTERM
+                    if acknowledge:
+                        self.release.set()
+                self.reap_detached()
+                return next(r["returncode"] for r in reversed(self.process_results)
+                            if r.get("detached_pid") == helper)
+            finally:
+                if parent.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(parent.pid, signal.SIGKILL)
+
+    def __exit__(self, *args):
         try:
+            for process in self.workers:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=HANG_GUARD)
             super().__exit__(*args)
         finally:
             try:
@@ -416,14 +510,12 @@ class UsageHarness(LoopbackToolHarness):
                     # Also close HTTP when its completion assertion failed;
                     # subreaper restoration must not depend on a PASS.
                     self.release.set()
+                    self.next_byte.set()
                     self.server.shutdown()
                     self.server.server_close()
                     self.thread.join(2)
-                    if self.registration_thread is not None:
-                        self.registration_stop.set()
-                        self.registration_thread.join(2)
+                    if self.registration_listener is not None:
                         self.registration_listener.close()
-                        assert not self.registration_thread.is_alive()
                     # Failure cleanup touches only the pinned fixture children.
                     cleanup_errors = []
                     for pid, descriptor, _ in self.owned_children:
@@ -457,22 +549,17 @@ class UsageHarness(LoopbackToolHarness):
                                                        "processes": self.process_results}, indent=2))
 
     def wait_idle(self):
-        deadline = time.monotonic() + 3
+        self.reap_detached()
         super().wait_idle()
-        self.reap_detached(deadline)
 
-    def reap_detached(self, deadline=None):
-        deadline = time.monotonic() + 3 if deadline is None else deadline
-        assert not self.registration_errors, self.registration_errors
-        with self.guard:
-            children = list(self.owned_children)
-        for pid, descriptor, role in children:
-            assert select.select([descriptor], [], [], max(0, deadline - time.monotonic()))[0], (
+    def reap_detached(self):
+        for pid, descriptor, role in list(self.owned_children):
+            assert select.select([descriptor], [], [], HANG_GUARD)[0], (
                 f"owned fixture child {pid} remained live after fixture wait")
             try:
                 status = os.waitid(os.P_PIDFD, descriptor, os.WEXITED)
             except ChildProcessError:
-                # Bash can reap its foreground sleep before it is cancelled.
+                # Bash can reap its foreground child during cancellation.
                 assert role == b"s", f"detached helper {pid} lost its owned exit status"
                 self.process_results.append({"owned_pid": pid, "reaped_by_wrapper": True})
             else:
@@ -480,68 +567,40 @@ class UsageHarness(LoopbackToolHarness):
                 returncode = status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
                 self.process_results.append({"detached_pid": pid, "role": role.decode(),
                                              "returncode": returncode})
-            with self.guard:
-                self.owned_children.remove((pid, descriptor, role))
+            self.owned_children.remove((pid, descriptor, role))
             os.close(descriptor)
 
     def payload(self, pct=41.2, reset=None):
         return {"rate_limits": {"five_hour": {"used_percentage": pct, "resets_at": reset or self.reset}},
                 "context_window": {"used_percentage": 99}, "private_unknown": "discard-this-synthetic-text"}
 
-    def _spawn(self, argv, **kwargs):
-        return subprocess.Popen(argv, cwd=self.home, env=self.env, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    @contextmanager
+    def observed(self, payload, mode):
+        reader, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with reader, child:
+            reader.settimeout(HANG_GUARD)
+            fd = child.fileno()
+            probe = inspect.getsource(usage_probe) + "\nusage_probe()"
+            process = self.launch(payload, command=[sys.executable, "-c", probe, str(USAGE), str(fd), mode],
+                                  pass_fds=(fd,))
+            child.close()
+            yield process, reader
 
-    def prewarm(self, count):
-        # Prepare imports before the held-owner interleaving, rather than
-        # spending its lease on seven more interpreters. Each release enters
-        # the unchanged main with cached imports and the real one-second timer;
-        # stdin, state locks, HTTP and ACK persistence remain inside that budget.
-        # Cold-start and cancellation parents continue to use normal launches.
-        # The gate is closed before main and cannot extend the delivery lease.
-        prepare = ("import runpy,socket,sys\nfrom pathlib import Path\n"
-                   "sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2] / 'user-test' / 'scripts'))\n"
-                   "import hud_env,hud_mcp\n"
-                   "entry = runpy.run_path(sys.argv[1])['main']\n"
-                   "with socket.socket(fileno=int(sys.argv[2])) as gate:\n"
-                   "    gate.sendall(b'+')\n"
-                   "    start = gate.recv(1) == b'+'\n"
-                   "sys.argv = [sys.argv[1]]\n"
-                   "if start: entry()\n")
-        for _ in range(count):
-            channel, child_channel = socket.socketpair()
-            try:
-                process = self._spawn([sys.executable, "-c", prepare, str(USAGE),
-                                       str(child_channel.fileno())],
-                                      pass_fds=(child_channel.fileno(),))
-            except BaseException:
-                channel.close()
-                raise
-            finally:
-                child_channel.close()
-            self.prewarmed.append((process, channel))
-            channel.settimeout(2)
-            assert channel.recv(1) == b"+", "owned usage child did not prepare"
-
-    def launch(self, payload):
+    def launch(self, payload, *, command=None, pass_fds=()):
         raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-        if self.prewarmed:
-            p, channel = self.prewarmed[0]
-        else:
-            p, channel = self._spawn([sys.executable, str(USAGE)]), None
-        p.started = time.monotonic()
+        p = subprocess.Popen(command or [sys.executable, str(USAGE)], cwd=self.home, env=self.env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             pass_fds=pass_fds)
+        self.workers.add(p)
         p.stdin.write(raw)
         p.stdin.close()
         p.stdin = None
-        if channel is not None:
-            with channel:
-                channel.sendall(b"+")
-            self.prewarmed.pop(0)
         return p
 
     def finish(self, process, expected=0):
-        out, err = process.communicate(timeout=2)
-        self.process_results.append({"returncode": process.returncode, "elapsed_s": time.monotonic() - process.started,
+        out, err = process.communicate(timeout=HANG_GUARD)
+        self.workers.remove(process)
+        self.process_results.append({"returncode": process.returncode,
                                      "stdout_bytes": len(out), "stderr_bytes": len(err)})
         assert out == err == b""
         assert process.returncode == expected
@@ -609,32 +668,33 @@ def test_usage_metric_steps_new_window_and_unavailable(tmp_path):
 def test_usage_concurrent_claim_and_obsolete_ack_preserve_desire(tmp_path):
     import fcntl
     with UsageHarness(tmp_path / "concurrent") as h:
-        # Scheduling seven more cold interpreters after the first send could
-        # exhaust its real deadline before this test reached ACK persistence.
-        # Keep that deadline real, but prepare this first burst before starting it.
-        h.prewarm(8)
         h.block_text = f'41% · resets {time.strftime("%H:%M", time.gmtime(h.reset))}'
-        first = h.launch(h.payload())
-        assert h.received.wait(1)
-        others = [h.launch(h.payload()) for _ in range(5)]
-        for process in others:
-            h.finish(process)
-        h.replay(h.payload(42))
-        h.replay(h.payload(43))
-        # The network is held; actual helper writers still acquired the short
-        # state lock and recorded the newest input without making another send.
-        assert len(h.records) == 1
-        assert h.state()["desired"]["pct"] == 43
-        # A real writer can still hold state.lock when the parsed ACK returns.
-        # Keep that overlap while the delivery owner waits to persist success.
-        with open(h.state_path().parent / "state.lock", "r+") as locked:
-            fcntl.flock(locked, fcntl.LOCK_EX)
-            h.release.set()
-            assert h.ack_sent.wait(0.2)
-            with pytest.raises(subprocess.TimeoutExpired):
-                first.wait(timeout=0.05)
+        with h.observed(h.payload(), "budget") as (first, events):
+            assert events.recv(64) == b"alarm 1.0"
+            assert events.recv(64) == b"send 0.875"
+            assert h.received.wait(HANG_GUARD)
+            others = [h.launch(h.payload()) for _ in range(5)]
+            for process in others:
+                h.finish(process)
+            h.replay(h.payload(42))
+            h.replay(h.payload(43))
+            # The held owner keeps the delivery lock, but real writers can
+            # still record a newer generation without sending anything.
             assert len(h.records) == 1
-        h.finish(first)
+            assert h.state()["desired"]["pct"] == 43
+            with open(h.state_path().parent / "state.lock", "r+") as locked:
+                fcntl.flock(locked, fcntl.LOCK_EX)
+                h.release.set()
+                assert h.ack_sent.wait(HANG_GUARD)
+                # The actual blocking flock after parsing this ACK, while
+                # this writer still holds state.lock. No timed liveness guess.
+                assert events.recv(64) == b"persist"
+                assert first.poll() is None and len(h.records) == 1
+            assert events.recv(64) == b"send 0.25"
+            assert events.recv(64) == b"persist"
+            assert events.recv(64) == b"alarm 0.0"
+            h.finish(first)
+            assert events.recv(64) == b""
         assert [r["params"]["arguments"]["params"]["readout"].split("%")[0] for r in h.records] == ["41", "43"]
         assert h.state()["desired"]["pct"] == 43 and h.state()["ack"] == {"generation": h.state()["generation"], "key": [h.reset, 43]}
         h.replay(h.payload(43.9))
@@ -648,14 +708,14 @@ def test_usage_concurrent_claim_and_obsolete_ack_preserve_desire(tmp_path):
         h.received.clear()
         h.release.clear()
         h.ack_sent.clear()
-        blocked = h.launch(h.payload(45))
-        assert h.received.wait(1)
-        with open(h.state_path().parent / "state.lock", "r+") as locked:
-            fcntl.flock(locked, fcntl.LOCK_EX)
-            h.release.set()
-            assert h.ack_sent.wait(0.2)
-            h.finish(blocked, -signal.SIGALRM)
-        assert time.monotonic() - blocked.started < 1.5
+        with h.observed(h.payload(45), "persistence") as (blocked, events):
+            assert h.received.wait(HANG_GUARD)
+            with open(h.state_path().parent / "state.lock", "r+") as locked:
+                fcntl.flock(locked, fcntl.LOCK_EX)
+                h.release.set()
+                assert h.ack_sent.wait(HANG_GUARD)
+                assert events.recv(64) == b"persist"
+                h.finish(blocked, -signal.SIGALRM)
         assert len(h.records) == 4
         assert h.state()["ack"]["key"] == [h.reset, 44]
         assert h.state()["attempted"] == {"generation": h.state()["generation"], "key": [h.reset, 45]}
@@ -665,12 +725,17 @@ def test_usage_concurrent_claim_and_obsolete_ack_preserve_desire(tmp_path):
         h.block_text = f'46% · resets {time.strftime("%H:%M", time.gmtime(h.reset))}'
         h.release.clear()
         h.received.clear()
-        pending = h.launch(h.payload(46))
-        assert h.received.wait(1)
-        h.replay(h.payload(47))
-        admitted = h.state()["generation"]
-        assert len(h.records) == 5 and h.state()["desired"]["pct"] == 47
-        h.finish(pending, -signal.SIGALRM)
+        with h.observed(h.payload(46), "budget") as (pending, events):
+            assert events.recv(64) == b"alarm 1.0"
+            assert events.recv(64) == b"send 0.875"
+            assert h.received.wait(HANG_GUARD)
+            h.replay(h.payload(47))
+            admitted = h.state()["generation"]
+            assert len(h.records) == 5 and h.state()["desired"]["pct"] == 47
+            # Deliver the recorded alarm only after the new generation exists.
+            # The blocked ACK above exercises actual kernel timer expiry.
+            pending.send_signal(signal.SIGALRM)
+            h.finish(pending, -signal.SIGALRM)
         h.replay(h.payload(47))  # Same observation claims the distinct pending generation.
         assert len(h.records) == 6
         assert h.state()["ack"] == {"generation": admitted, "key": [h.reset, 47]}
@@ -697,16 +762,27 @@ def test_usage_uncertain_generation_allows_distinct_transition(tmp_path, failure
         else:
             h.block_text = f'41% · resets {time.strftime("%H:%M", time.gmtime(h.reset))}'
             h.hold_before_commit = True
-        p = h.launch(h.payload())
-        if failure in ("late-commit", "crash", "trickle"):
-            assert h.received.wait(1)
-            assert bool(h.committed) == (failure == "trickle")
-        if failure == "crash":
-            p.kill()  # Our known fixture child; its descriptor dies with it.
-            h.finish(p, -signal.SIGKILL)
+        if failure == "trickle":
+            with h.observed(h.payload(), "trickle") as (p, events):
+                assert h.received.wait(HANG_GUARD) and h.committed == h.records
+                assert events.recv(64) == b"read"
+                for _ in range(2):
+                    h.next_byte.set()
+                    assert events.recv(64) == b"byte"
+                # The HTTP response has made progress twice but remains
+                # incomplete. The original alarm still terminates this process.
+                h.finish(p, -signal.SIGALRM)
+                h.release.set()
         else:
-            h.finish(p, -signal.SIGALRM if failure in ("late-commit", "trickle") else 0)
-        assert time.monotonic() - p.started < 1.5
+            p = h.launch(h.payload())
+            if failure in ("late-commit", "crash"):
+                assert h.received.wait(HANG_GUARD) and not h.committed
+                if failure == "crash":
+                    p.kill()
+                h.finish(p, -signal.SIGKILL if failure == "crash" else -signal.SIGALRM)
+                assert not h.committed
+            else:
+                h.finish(p)
         uncertain = h.state()
         h.drop_ack = h.trickle = False
         h.tool_reply = None
@@ -742,7 +818,7 @@ def test_usage_uncertain_generation_allows_distinct_transition(tmp_path, failure
             h.release.clear()
             h.received.clear()
             old_clear = h.launch({})
-            assert h.received.wait(1)
+            assert h.received.wait(HANG_GUARD)
             h.finish(old_clear, -signal.SIGALRM)
             h.block_clear = False
             h.replay(h.payload(1, h.reset + 7200))
@@ -767,25 +843,10 @@ def test_usage_wrapper_stdout_and_detached_cancellation(tmp_path):
         # This is the documented one-line addition. Existing stdout is emitted
         # before deliberately holding the statusline parent for cancellation.
         addition = f'(setsid "{sys.executable}" "{USAGE}" <<<"$input" >/dev/null 2>&1 & ) 2>/dev/null'
-        script.write_text('#!/bin/bash\ninput=$(cat)\n' + addition + '\nprintf "\\033[32mexisting Ω\\033[0m\\n"\nsleep 3\n')
-        p = subprocess.Popen(["bash", str(script)], cwd=h.home, env=h.env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        started = time.monotonic()
-        p.stdin.write(json.dumps(h.payload()).encode())
-        p.stdin.close()
-        p.stdin = None
-        assert p.stdout.readline() == "\033[32mexisting Ω\033[0m\n".encode()
-        assert time.monotonic() - started < 0.5
-        assert h.received.wait(1)
-        assert h.sleep_registered.wait(1)
-        os.killpg(p.pid, signal.SIGTERM)
-        out, err = p.communicate(timeout=1)
-        assert out == err == b""
-        h.release.set()
-        h.reap_detached(time.monotonic() + 0.8)
+        wrapper = '#!/bin/bash\ninput=$(cat)\n' + addition + '\nprintf "\\033[32mexisting Ω\\033[0m\\n"\n'
+        script.write_text(wrapper + "await-cancel\n")
+        assert h.wrapper(script, h.payload(), cancel=True, acknowledge=True) == 0
         assert h.state()["ack"]["key"] == [h.reset, 41]
-        assert time.monotonic() - started < 1
-        h.wait_idle()
         # Another caller's live child is not part of this fixture's completion.
         unrelated = subprocess.Popen(
             [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.buffer.read()"],
@@ -799,28 +860,15 @@ def test_usage_wrapper_stdout_and_detached_cancellation(tmp_path):
             assert unrelated.communicate(timeout=1) == (b"", b"")
             assert unrelated.returncode == 0
             h.process_results.append({"unrelated_probe_pid": unrelated.pid, "returncode": unrelated.returncode})
-        assert any(r.get("detached_pid") and r["returncode"] == 0 for r in h.process_results)
 
         h.hold_before_commit = True
         h.block_text = f'42% · resets {time.strftime("%H:%M", time.gmtime(h.reset))}'
         h.received.clear()
         h.release.clear()
-        h.sleep_registered.clear()
-        p = subprocess.Popen(["bash", str(script)], cwd=h.home, env=h.env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        started = time.monotonic()
-        p.stdin.write(json.dumps(h.payload(42)).encode())
-        p.stdin.close()
-        p.stdin = None
-        assert p.stdout.readline() == "\033[32mexisting Ω\033[0m\n".encode()
-        assert time.monotonic() - started < 0.5 and h.received.wait(1)
-        assert h.sleep_registered.wait(1)
-        os.killpg(p.pid, signal.SIGTERM)
-        assert p.communicate(timeout=1) == (b"", b"")
-        h.wait_idle()  # Helper survives parent cancellation, then hits its original timer.
-        h.reap_detached()
-        assert any(r.get("detached_pid") and r["returncode"] == -signal.SIGALRM for r in h.process_results)
-        assert time.monotonic() - started < 1.5
+        # Without a response the detached helper still survives cancellation
+        # and expires by its own alarm, leaving this generation uncertain.
+        assert h.wrapper(script, h.payload(42), cancel=True) == -signal.SIGALRM
+        assert len(h.records) == 2 and len(h.committed) == 1
         before = len(h.records)
         h.replay(h.payload(42))
         assert len(h.records) == before
@@ -829,7 +877,7 @@ def test_usage_wrapper_stdout_and_detached_cancellation(tmp_path):
         h.release.set()
         # Each actual wrapper must return its existing output immediately even
         # when the detached helper cannot publish. No shell wait is installed.
-        script.write_text(script.read_text().replace("sleep 3\n", ""))
+        script.write_text(wrapper)
         state_path = h.state_path()
         key = h.home / ".config/tze-hud/127.0.0.1.psk"
         for failure in ("invalid-widget", "missing-pair", "unsafe-state", "lock", "down"):
@@ -846,22 +894,10 @@ def test_usage_wrapper_stdout_and_detached_cancellation(tmp_path):
             with open(state_path.parent / "state.lock", "r+") as locked:
                 if failure == "lock":
                     fcntl.flock(locked, fcntl.LOCK_EX)
-                h.helper_registered.clear()
-                started = time.monotonic()
-                result = subprocess.run(["bash", str(script)], cwd=h.home, env=h.env,
-                                        input=json.dumps(h.payload(42)).encode(), capture_output=True, timeout=1)
-                assert result.returncode == 0 and result.stderr == b""
-                assert result.stdout == "\033[32mexisting Ω\033[0m\n".encode()
-                elapsed = time.monotonic() - started
-                assert elapsed < 0.5
-                h.process_results.append({"wrapper_failure": failure, "elapsed_s": elapsed,
-                                          "stdout_bytes": len(result.stdout), "stderr_bytes": len(result.stderr)})
-                # Keep the fault active until the real detached helper exits.
-                # The wrapper may finish before the setsid shim registers.
-                assert h.helper_registered.wait(1)
-                h.reap_detached()
-                assert h.process_results[-1]["role"] == "h"
-                assert h.process_results[-1]["returncode"] == 0
+                before = len(h.records)
+                assert h.wrapper(script, h.payload(42)) == 0
+                assert len(h.records) == before
+                h.process_results.append({"wrapper_failure": failure, "helper_after_stdout": True})
             h.env.pop("HUD_USAGE_WIDGET", None)
             if failure == "missing-pair":
                 key.with_suffix(".saved").rename(key)
@@ -991,9 +1027,12 @@ def test_usage_failures_are_silent_private_bounded_and_event_driven(tmp_path):
         for lock_name in ("state.lock", "delivery.lock"):
             with open(path.parent / lock_name, "r+") as locked:
                 fcntl.flock(locked, fcntl.LOCK_EX)
-                started = time.monotonic()
                 h.replay(h.payload(42))
-                assert time.monotonic() - started < 0.4
+                # The child exited normally before this lock was released.
+                # Delivery contention admits desire while state contention cannot.
+                state = h.state()
+                assert state["desired"]["pct"] == (41 if lock_name == "state.lock" else 42)
+                assert state["ack"] == state["attempted"] == {"generation": 1, "key": [h.reset, 41]}
         assert len(h.records) == 1
         # A crash may interrupt staging before rename. Its one bounded private
         # inode is reused; repeated input must not accumulate orphan files.

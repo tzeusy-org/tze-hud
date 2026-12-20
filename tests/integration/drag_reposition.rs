@@ -6,6 +6,7 @@
 //! All tests are headless Layer 0: no display server or GPU required.
 //!
 
+use std::time::{Duration, Instant};
 use tze_hud_input::{
     DragEventOutcome, DragHandleElementKind, DragPhase, InputProcessor, PointerEvent,
     PointerEventKind,
@@ -72,11 +73,37 @@ fn pointer_up(x: f32, y: f32) -> PointerEvent {
     }
 }
 
-/// Touch pointer (device_id != 0): a grip still needs a long press, while a
-/// mouse (device 0) drags a grip on its first move.
-fn touch(mut ev: PointerEvent) -> PointerEvent {
-    ev.device_id = 1;
-    ev
+/// A touch grip needs a hold. Feed event timestamps so that replay speed
+/// and the time the worker spends waiting for a CPU cannot change the result.
+fn touch_grip(
+    ip: &mut InputProcessor,
+    eid: SceneId,
+    mut event: PointerEvent,
+    at: Instant,
+) -> DragEventOutcome {
+    event.device_id = 1;
+    event.timestamp = Some(at);
+    ip.process_drag_handle_pointer(
+        &event,
+        "drag-handle:aabb",
+        eid,
+        DragHandleElementKind::Tile,
+        element_bounds(),
+        DISPLAY_W,
+        DISPLAY_H,
+        false,
+    )
+}
+
+fn press_grip(ip: &mut InputProcessor, eid: SceneId) -> Instant {
+    let (x, y) = handle_center();
+    let start = Instant::now();
+    assert_eq!(
+        touch_grip(ip, eid, pointer_down(x, y), start),
+        DragEventOutcome::Accumulating { progress: 0.0 },
+    );
+    assert_eq!(ip.drag_states[&1].press_start, start);
+    start
 }
 
 fn element_bounds() -> Rect {
@@ -103,7 +130,7 @@ fn long_press_starts_accumulating_on_pointer_down() {
         element_bounds(),
         DISPLAY_W,
         DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
+        false, // grip
     );
 
     assert_eq!(
@@ -124,29 +151,8 @@ fn long_press_cancelled_if_pointer_moves_beyond_tolerance() {
     let eid = element_id();
     let (cx, cy) = handle_center();
 
-    ip.process_drag_handle_pointer(
-        &touch(pointer_down(cx, cy)),
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
-
-    // Move 15dp beyond tolerance (threshold is 10dp)
-    let outcome = ip.process_drag_handle_pointer(
-        &touch(pointer_move(cx + 15.0, cy)),
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
-
+    let start = press_grip(&mut ip, eid);
+    let outcome = touch_grip(&mut ip, eid, pointer_move(cx + 15.0, cy), start);
     assert_eq!(outcome, DragEventOutcome::Cancelled);
     assert!(
         !ip.drag_states.contains_key(&1),
@@ -160,33 +166,9 @@ fn long_press_not_cancelled_within_movement_tolerance() {
     let eid = element_id();
     let (cx, cy) = handle_center();
 
-    ip.process_drag_handle_pointer(
-        &touch(pointer_down(cx, cy)),
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
-
-    // Move 5dp — below 10dp threshold
-    let outcome = ip.process_drag_handle_pointer(
-        &touch(pointer_move(cx + 5.0, cy)),
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
-
-    assert!(
-        matches!(outcome, DragEventOutcome::Accumulating { .. }),
-        "5dp move must still be Accumulating, got {outcome:?}"
-    );
+    let start = press_grip(&mut ip, eid);
+    let outcome = touch_grip(&mut ip, eid, pointer_move(cx + 5.0, cy), start);
+    assert_eq!(outcome, DragEventOutcome::Accumulating { progress: 0.0 });
 }
 
 #[test]
@@ -194,35 +176,14 @@ fn long_press_activates_after_threshold_met_on_move() {
     let mut ip = build_processor();
     let eid = element_id();
     let (cx, cy) = handle_center();
-
-    // Use a 1ms threshold so we can reliably trip it in tests
-    ip.drag_states.insert(
-        0,
-        tze_hud_input::DeviceDragState::new(
-            "drag-handle:aabb".to_string(),
-            eid,
-            DragHandleElementKind::Tile,
-            cx,
-            cy,
-            1,     // 1ms threshold
-            false, // immediate : legacy grip long-press path
-        ),
+    let start = press_grip(&mut ip, eid);
+    let before = start + Duration::from_millis(999);
+    assert_eq!(
+        touch_grip(&mut ip, eid, pointer_move(cx, cy), before),
+        DragEventOutcome::Accumulating { progress: 0.999 },
     );
-
-    // Wait for threshold to pass
-    std::thread::sleep(std::time::Duration::from_millis(5));
-
-    let outcome = ip.process_drag_handle_pointer(
-        &pointer_move(cx, cy), // no movement — threshold should fire
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
-
+    let deadline = start + Duration::from_secs(1);
+    let outcome = touch_grip(&mut ip, eid, pointer_move(cx, cy), deadline);
     assert_eq!(
         outcome,
         DragEventOutcome::Activated {
@@ -232,7 +193,7 @@ fn long_press_activates_after_threshold_met_on_move() {
         "after threshold, next move must produce Activated"
     );
     assert_eq!(
-        ip.drag_states.get(&0).map(|s| s.phase),
+        ip.drag_states.get(&1).map(|s| s.phase),
         Some(DragPhase::Activated),
         "phase must be Activated"
     );
@@ -262,7 +223,7 @@ fn two_devices_have_independent_drag_state() {
         element_bounds(),
         DISPLAY_W,
         DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
+        false, // grip
     );
 
     // Device 1 starts accumulating on a different element
@@ -280,7 +241,7 @@ fn two_devices_have_independent_drag_state() {
         Rect::new(ELEMENT_X + 100.0, ELEMENT_Y + 100.0, 200.0, 100.0),
         DISPLAY_W,
         DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
+        false, // grip
     );
 
     assert_eq!(outcome, DragEventOutcome::Accumulating { progress: 0.0 });
@@ -368,32 +329,8 @@ fn full_drag_flow_persists_geometry_on_release() {
     let eid = element_id();
     let (cx, cy) = handle_center();
 
-    // Seed drag state with 1ms threshold so we can reliably activate
-    ip.drag_states.insert(
-        0,
-        tze_hud_input::DeviceDragState::new(
-            "drag-handle:aabb".to_string(),
-            eid,
-            DragHandleElementKind::Tile,
-            cx,
-            cy,
-            1,
-            false, // immediate : legacy grip long-press path
-        ),
-    );
-    std::thread::sleep(std::time::Duration::from_millis(5));
-
-    // Simulate the activation via move
-    let act = ip.process_drag_handle_pointer(
-        &pointer_move(cx, cy),
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
+    let held = press_grip(&mut ip, eid) + Duration::from_secs(1);
+    let act = touch_grip(&mut ip, eid, pointer_move(cx, cy), held);
     assert_eq!(
         act,
         DragEventOutcome::Activated {
@@ -405,37 +342,13 @@ fn full_drag_flow_persists_geometry_on_release() {
     // Move element to new position (with snap + clamp)
     let move_x = 400.0_f32;
     let move_y = 300.0_f32;
-    let grab_off_x = ip.drag_states[&0].grab_offset_x;
-    let grab_off_y = ip.drag_states[&0].grab_offset_y;
-    let pointer_x = move_x + grab_off_x;
-    let pointer_y = move_y + grab_off_y;
-
-    let moved = ip.process_drag_handle_pointer(
-        &pointer_move(pointer_x, pointer_y),
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
-    assert!(
-        matches!(moved, DragEventOutcome::Moved { .. }),
-        "after activation, move must produce Moved, got {moved:?}"
-    );
-
-    // Release
-    let released = ip.process_drag_handle_pointer(
-        &pointer_up(pointer_x, pointer_y),
-        "drag-handle:aabb",
-        eid,
-        DragHandleElementKind::Tile,
-        element_bounds(),
-        DISPLAY_W,
-        DISPLAY_H,
-        false, // is_header_band : legacy grip path, long-press
-    );
+    let pointer_x = move_x + ip.drag_states[&1].grab_offset_x;
+    let pointer_y = move_y + ip.drag_states[&1].grab_offset_y;
+    let moved = touch_grip(&mut ip, eid, pointer_move(pointer_x, pointer_y), held);
+    let DragEventOutcome::Moved { new_x, new_y, .. } = moved else {
+        panic!("after activation, move must produce Moved, got {moved:?}");
+    };
+    let released = touch_grip(&mut ip, eid, pointer_up(pointer_x, pointer_y), held);
 
     let (final_x, final_y) = match released {
         DragEventOutcome::Released {
@@ -446,6 +359,7 @@ fn full_drag_flow_persists_geometry_on_release() {
         } => {
             assert_eq!(element_id, eid);
             assert_eq!(element_kind, DragHandleElementKind::Tile);
+            assert_eq!((final_x, final_y), (new_x, new_y));
             // Must be within display bounds
             assert!(final_x >= 0.0 && final_x + ELEMENT_W <= DISPLAY_W + 0.1);
             assert!(final_y >= 0.0 && final_y + ELEMENT_H <= DISPLAY_H + 0.1);
@@ -456,7 +370,7 @@ fn full_drag_flow_persists_geometry_on_release() {
 
     // Drag state must be cleared
     assert!(
-        !ip.drag_states.contains_key(&0),
+        !ip.drag_states.contains_key(&1),
         "drag state must be cleared after release"
     );
 

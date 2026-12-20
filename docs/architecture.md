@@ -312,6 +312,12 @@ geometry and runtime drag admission. Windowed `portal.rs` distinguishes Tile
 and Zone capture/release: only Tile completion reaches persistence. The human grip menu clears live Zone placement directly;
 the saved element-store contract remains unchanged.
 
+The compositor pins the Markdown cache snapshot used to select parse jobs.
+An entry carried forward by key comes from that same snapshot. The primer
+publishes its dispatch epoch and the complete cache in a single atomic swap.
+A late worker cannot overwrite a newer reset or inline publication. Readers
+hold an immutable snapshot without locking.
+
 Scene `graph/zone_ops.rs` owns notification-key validation, publisher-scoped
 replacement and selective clear. `graph/timed.rs` cancels matching delayed
 notifications. `SceneGraph::activate_notification` validates the exact publication and snapshots

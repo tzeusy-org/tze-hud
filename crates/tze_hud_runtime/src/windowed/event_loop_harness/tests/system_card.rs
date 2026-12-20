@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::pairing::PairClock;
-use crate::shell::control_panel::PanelEvent;
+use crate::shell::control_panel::{PanelEvent, test_progress};
 use crate::shell::system_card::SystemCard;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -191,11 +191,11 @@ fn pairing_card_absorbs_presses_over_the_panel_and_toasts_pass_through() {
     let panel = fixture.panel.clone();
     rig.harness.app.state.control_panel = Some(panel.clone());
     panel.send(PanelEvent::Chord(ChordRole::Panel));
-    runtime.block_on(async {
-        while !panel.is_open() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    });
+    runtime.block_on(test_progress::wait(
+        &panel,
+        "panel opens under card",
+        || panel.is_open(),
+    ));
     let card = rig.draw().unwrap().card;
     let body = (card.x + card.w / 2.0, card.y + card.h - 2.0);
     assert!(

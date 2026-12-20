@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     deliver_card_action,
     hud,
     hook_listener,
+    hook_process,
     pair_for_adapter,
     wait_call,
     wait_card,
@@ -84,6 +86,57 @@ def spawn_hook(payload, *, env, args=()):
 
 def assert_fallback(result):
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+
+
+def _observe_fallback(report, answer_at):
+    """Run in the hook subprocess. Observe actual socket waits and the terminal result."""
+    import socket
+
+    # Start, arm admission, receive it after 250 ms, then arm the answer wait.
+    ticks = iter((100.0, 100.0, 100.25))
+    answer_at = 100.0 + float(answer_at)
+    monotonic = time.monotonic
+
+    def clock():
+        if sys._getframe(1).f_code is portal_hook.request_card.__code__:
+            return next(ticks, answer_at)
+        return monotonic()
+
+    time.monotonic = clock
+    events = []
+
+    def observe(frame, event, value):
+        if event == "return" and frame.f_code is portal_hook.request_card.__code__:
+            events.append(value)
+        if event == "return" and frame.f_code is portal_hook.receive_card_reply.__code__:
+            if isinstance(value, dict) and "end" in value:
+                events.append(["packet", value["end"]])
+        if event == "c_call" and value is time.sleep:
+            events.append("sleep")
+        if event in ("c_return", "c_exception") and isinstance(value.__self__, socket.socket):
+            if value.__name__ in ("connect", "recv", "recvmsg"):
+                events.append([value.__name__, value.__self__.gettimeout(), event == "c_return"])
+
+    sys.setprofile(observe)
+    rc = permission_hook.main(["--max-wait-s", "5"])
+    sys.setprofile(None)
+    Path(report).write_text(json.dumps(events))
+    return rc
+
+
+@contextmanager
+def observed_fallback(payload, env, *, answer_at=0.25):
+    report = Path(env["XDG_RUNTIME_DIR"]) / "waits.json"
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+            "from test_permission_hook import _observe_fallback; "
+            "raise SystemExit(_observe_fallback(*sys.argv[2:]))")
+    command = [sys.executable, "-c", code, str(TESTS_DIR), str(report), str(answer_at)]
+    events = []
+    with hook_process(payload, env, hook=PERM_HOOK, command=command) as proc:
+        yield events
+        out, err = proc.communicate(timeout=8)
+        assert (proc.returncode, out, err) == (0, b"", b"")
+        events.extend(json.loads(report.read_text()))
 
 
 # --- REQ-perm-prompt-001 & REQ-perm-prompt-009: Per-tool summaries & Slice 1 fixtures ---
@@ -322,44 +375,45 @@ def test_e2e_allow_and_deny_without_mirror(hud, button_index, expected_decision)
 def test_e2e_dismiss_expiry_refusal_and_missing_socket_fallback(hud, mode):
     # REQ-perm-prompt-003
     host, home = hud
+    command = "git status canary-cmd-secret" if mode == "refused" else "git status"
+    payload = slice1_payload("Bash", {"command": command})
     if mode == "no-socket":
         with tempfile.TemporaryDirectory(prefix="hud-nosock-") as runtime:
+            (Path(runtime) / "tze-hud").mkdir(mode=0o700)
             env = {**os.environ, "XDG_RUNTIME_DIR": runtime}
-            started = time.monotonic()
-            result = run_hook(slice1_payload("Bash", {"command": "git status"}), env=env)
-            assert time.monotonic() - started < 1.0
-            assert_fallback(result)
+            with observed_fallback(payload, env) as events:
+                pass
+            assert events == [["connect", 0, False], {"end": "error"}]
         return
     pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
-            if mode == "refused":
-                FakeHud.card_refusal = True
-                started = time.monotonic()
-                result = run_hook(
-                    slice1_payload("Bash", {"command": "git status canary-cmd-secret"}),
-                    env=adapter.env,
-                )
-                assert time.monotonic() - started < 1.0
-                assert_fallback(result)
-            elif mode == "dismiss":
-                proc = spawn_hook(slice1_payload("Bash", {"command": "git status"}), env=adapter.env)
-                sibling, _ = wait_card("permission")
-                deliver_card_action(sibling, "permission", "d1", "dismiss", kind="dismiss")
-                out, err = proc.communicate(timeout=3)
-                assert (proc.returncode, out, err) == (0, b"", b"")
-            else:
+            FakeHud.card_refusal = mode == "refused"
+            if mode == "expired":
                 FakeHud.card_default_ttl_ms = 120
-                started = time.monotonic()
-                proc = spawn_hook(slice1_payload("Bash", {"command": "git status"}), env=adapter.env)
-                sibling, _ = wait_card("permission")
-                with FakeHud.condition:
-                    FakeHud.card_slots[sibling].pop("permission")
-                out, err = proc.communicate(timeout=3)
-                assert time.monotonic() - started < 3.0
-                assert (proc.returncode, out, err) == (0, b"", b"")
-                assert not card_calls("hud_clear")
+            with observed_fallback(payload, adapter.env) as events:
+                if mode != "refused":
+                    sibling, _ = wait_card("permission")
+                    if mode == "dismiss":
+                        deliver_card_action(sibling, "permission", "d1", "dismiss", kind="dismiss")
+                    else:
+                        with FakeHud.condition:
+                            FakeHud.card_slots[sibling].pop("permission")
+            # A refused admission has no answer wait. Expiry and dismissal
+            # must arrive as actual packets, before the hook's own timeout.
+            assert events[:2] == [["connect", 0, True], ["recv", 1, True]]
+            assert len(card_calls("hud_publish")) == 1 and not card_calls("hud_clear")
+            if mode == "refused":
+                assert events[2:] == [["packet", "error"], {"end": "error"}]
+                assert not card_calls("hud_input")
+            else:
+                end = "dismissed" if mode == "dismiss" else "expired"
+                assert events[2:] == [["recv", 4.75, True], ["packet", end], {"end": end}]
+                if mode == "expired":
+                    assert card_calls("hud_surfaces")[-1]["session"] == sibling
+                    assert any(call["body"]["params"]["arguments"] == {"wait_ms": 0, "ack": []}
+                               for call in card_calls("hud_input") if call["session"] == sibling)
         if mode == "refused":
             assert "canary-cmd-secret" not in adapter.stderr
             assert FakeHud.last_psk not in adapter.stderr
@@ -494,41 +548,15 @@ def test_e2e_wall_clock_ceiling_clears_card_before_hook_timeout(hud):
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
-            # Keep the full 1s admission_deadline = min(start + 1, deadline) while
-            # capping post-admission wall time at 1.25s against the HUD's 60s TTL.
-            code = (
-                "import io, sys\n"
-                "sys.path.insert(0, sys.argv[1])\n"
-                "import permission_hook, portal_hook\n"
-                "orig = portal_hook.request_card\n"
-                "seen = []\n"
-                "def wrapped(*a, **kw):\n"
-                "    res = orig(*a, **{**kw, 'timeout_ms': 1250})\n"
-                "    seen.append(res)\n"
-                "    return res\n"
-                "portal_hook.request_card = wrapped\n"
-                "sys.stdin = io.TextIOWrapper(io.BytesIO(sys.argv[2].encode()))\n"
-                "rc = permission_hook.main([])\n"
-                "assert seen == [{'end': 'expired'}], seen\n"
-                "raise SystemExit(rc)\n"
-            )
-            payload = json.dumps(slice1_payload("Bash", {"command": "git status"}))
-            started = time.monotonic()
-            proc = subprocess.Popen(
-                [sys.executable, "-c", code, str(HOOK_SCRIPTS), payload],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=adapter.env,
-            )
-            try:
-                sibling, card = wait_card("permission")
-                out, err = proc.communicate(timeout=5)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=2)
-            assert time.monotonic() - started < 4.0
-            assert (proc.returncode, out, err) == (0, b"", b"")
+            # A scheduling delay leaves 125 ms of the configured five seconds.
+            # The real receive must time out even though the HUD card is live.
+            payload = slice1_payload("Bash", {"command": "git status"})
+            with observed_fallback(payload, adapter.env, answer_at=4.875) as events:
+                # The card may have cleared before this process runs again.
+                publish = wait_call(lambda e: e["body"].get("params", {}).get("name") == "hud_publish")
+                sibling, card = publish["session"], publish["body"]["params"]["arguments"]
+            assert events == [["connect", 0, True], ["recv", 1, True],
+                              ["recv", 0.125, False], {"end": "expired"}]
             clear = wait_call(lambda e: e["body"].get("params", {}).get("name") == "hud_clear")
             assert clear["session"] == sibling
             assert clear["body"]["params"]["arguments"] == {

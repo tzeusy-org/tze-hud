@@ -729,88 +729,28 @@ pub(crate) struct PrimeJob {
 /// 64 KiB payload dominating; a few KiB is negligible).
 const INLINE_PARSE_BYTE_THRESHOLD: usize = 4096;
 
-/// Async, lock-free front end for the markdown parse cache.
+/// The epoch and its cache change atomically. A separate epoch claim
+/// would let a delayed store overwrite a newer inline prime or reset.
+#[derive(Default)]
+pub(crate) struct PrimeSnapshot {
+    epoch: u64,
+    pub(crate) cache: Arc<MarkdownCache>,
+}
+
+/// Lock-free snapshots for the render path. One dedicated thread parses
+/// large misses. Until its result arrives a frame can parse a miss inline.
 ///
-/// # What this adds over [`MarkdownCache`]
-///
-/// (Option A) moved parsing **off the per-frame render path** by
-/// priming at scene-commit time — but the parse still ran synchronously on the
-/// commit thread.  For very large payloads that parse cost lands on the commit
-/// thread and can eat into the Stage 4 budget.
-///
-/// `MarkdownPrimer` completes the move: it owns an [`Arc<ArcSwap<MarkdownCache>>`]
-/// that readers `load()` lock-free on the render path, and a dedicated
-/// background OS thread that parses large payloads and `store()`s the freshly
-/// built snapshot atomically.  Small payloads are parsed inline (see
-/// [`INLINE_PARSE_BYTE_THRESHOLD`]) to avoid the channel/wakeup overhead.
-///
-/// # Why a dedicated thread, not rayon/tokio
-///
-/// The compositor crate does not depend on rayon or a tokio runtime (only a
-/// dev-dependency), and the dependency policy prefers std
-/// over new crates.  A single owned `std::thread` mirrors how the runtime crate
-/// already structures off-thread work (`threads.rs`, `chrome.rs`) and adds no
-/// new dependency.  One worker thread suffices: prime jobs are serialized per
-/// scene commit, so there is no fan-out parallelism to exploit.
-///
-/// # Correctness
-///
-/// - **No torn reads.** [`MarkdownCache::rebuild_from`] always produces a
-///   *complete* snapshot; the reader `load()`s an [`Arc`] to one whole snapshot.
-///   It sees either the old or the new cache, never a half-populated map.
-/// - **No stale clobber.** Each store is guarded by a monotonically increasing
-///   internal epoch ([`Self::published_epoch`]).  A late background result for
-///   an older dispatch is dropped rather than overwriting a newer snapshot.
-/// - **Liveness fallback.** If the background parse has not completed when a
-///   frame renders, the render path's existing cache-miss branch parses that one
-///   node inline (non-lossy), so a racing frame is always correct — just not
-///   zero-cost for that single frame until the swap lands.
-///
-/// # Why the ordering token is independent of `SceneGraph::version`
-///
-/// Earlier versions of this type gated the stale-clobber guard on the
-/// caller-supplied `scene.version` directly. That is broken: `SceneGraph::version`
-/// is only guaranteed monotonically increasing across the lifetime of ONE
-/// `SceneGraph` instance — it restarts at 0 for every newly constructed
-/// `SceneGraph`. A `Compositor` (and therefore its one long-lived
-/// `MarkdownPrimer`) that gets reused across multiple, independently
-/// constructed `SceneGraph`s — e.g. a benchmark/test loop that builds a fresh
-/// scene per scenario iteration while reusing one `Compositor`, such as
-/// `scroll_reshape_reuse` — can dispatch a legitimate prime for a NEW
-/// scene whose `version` is *lower* than the value already recorded from a
-/// PRIOR scene. Gating on that raw number then makes `publish_if_newer` treat
-/// the new scene's correctly-parsed background result as "stale" and silently,
-/// PERMANENTLY drop it: the cache never gains an entry for that content's key,
-/// so every subsequent frame's `collect_text_items_from_node` lookup misses and
-/// pays a full synchronous re-parse forever (the documented-as-rare inline
-/// fallback in `renderer/text.rs`). For example, a new scene dispatching
-/// `version=4` while `published_version` holds `5` from the prior scene has its
-/// valid result discarded because `4 < 5`.
-///
-/// The fix: `MarkdownPrimer` now stamps every [`Self::prime`]/[`Self::reset`]
-/// dispatch with its OWN internally generated, ever-increasing epoch
-/// ([`Self::next_epoch`]) instead of trusting the caller's scene-relative
-/// number. An epoch depends only on call order on this primer, so it can never
-/// go backwards regardless of how many different `SceneGraph` instances share
-/// it over its lifetime.
+/// Dispatch order is local to the primer. A reused compositor can see
+/// `SceneGraph::version` drop when switching scenes, so using it for
+/// ordering could discard all worker results for the new scene.
 pub(crate) struct MarkdownPrimer {
-    /// The current cache snapshot, swapped atomically.  Readers `load()` it
-    /// lock-free; the commit thread and the background worker `store()` it.
-    cache: Arc<arc_swap::ArcSwap<MarkdownCache>>,
-    /// Highest internal epoch for which a snapshot has been published. Guards
-    /// against a late background result clobbering a newer snapshot. See the
-    /// note on [`MarkdownPrimer`] for why this is an
-    /// internally-generated epoch rather than the caller's scene version.
-    published_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// Source of the next epoch handed out by [`Self::prime`]/[`Self::reset`].
-    /// Bumped once per dispatch, before the work is queued/performed, so
-    /// ordering reflects dispatch order (not completion order) — the same
-    /// property the old scene-version-based scheme relied on, but without
-    /// depending on the caller's numbering being globally monotonic.
-    next_epoch: Arc<std::sync::atomic::AtomicU64>,
+    published: Arc<arc_swap::ArcSwap<PrimeSnapshot>>,
+    next_epoch: std::sync::atomic::AtomicU64,
     /// Channel to the background parse thread.  `None` only after [`Self::new`]
     /// fails to spawn the thread (then everything falls back to inline parsing).
     tx: Option<std::sync::mpsc::Sender<PrimeRequest>>,
+    #[cfg(test)]
+    completed: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     /// Join handle for graceful shutdown on drop.
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -818,7 +758,7 @@ pub(crate) struct MarkdownPrimer {
 /// A unit of background parse work shipped to the worker thread.
 struct PrimeRequest {
     /// Snapshot to rebuild from (carry-forward source for already-parsed entries).
-    base: Arc<MarkdownCache>,
+    base: Arc<PrimeSnapshot>,
     /// Complete live job set for this dispatch. Each job carries its own
     /// scoped token set, so the rebuild needs no ambient tokens.
     jobs: Vec<PrimeJob>,
@@ -835,13 +775,14 @@ impl Default for MarkdownPrimer {
 impl MarkdownPrimer {
     /// Create a primer with an empty cache and a running background parse thread.
     pub(crate) fn new() -> Self {
-        let cache = Arc::new(arc_swap::ArcSwap::from_pointee(MarkdownCache::new()));
-        let published_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let next_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let published = Arc::new(arc_swap::ArcSwap::from_pointee(PrimeSnapshot::default()));
         let (tx, rx) = std::sync::mpsc::channel::<PrimeRequest>();
 
-        let worker_cache = Arc::clone(&cache);
-        let worker_epoch = Arc::clone(&published_epoch);
+        #[cfg(test)]
+        let completed = Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        #[cfg(test)]
+        let progress = completed.clone();
+        let worker_cache = Arc::clone(&published);
         let worker = std::thread::Builder::new()
             .name("md-prime".to_string())
             .spawn(move || {
@@ -849,16 +790,22 @@ impl MarkdownPrimer {
                 // and swaps it in — unless a newer snapshot was published in the
                 // meantime (stale-clobber guard).
                 while let Ok(req) = rx.recv() {
-                    let next = MarkdownCache::rebuild_from(&req.base, &req.jobs);
-                    publish_if_newer(&worker_cache, &worker_epoch, Arc::new(next), req.epoch);
+                    let next = MarkdownCache::rebuild_from(&req.base.cache, &req.jobs);
+                    publish_if_newer(&worker_cache, req.base, Arc::new(next), req.epoch);
+                    #[cfg(test)]
+                    {
+                        *progress.0.lock().unwrap() = req.epoch;
+                        progress.1.notify_all();
+                    }
                 }
             })
             .ok();
 
         Self {
-            cache,
-            published_epoch,
-            next_epoch,
+            published,
+            next_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            completed,
             tx: tx_if_worker_spawned(tx, &worker),
             worker,
         }
@@ -872,54 +819,40 @@ impl MarkdownPrimer {
     /// mid-read.
     #[inline]
     pub(crate) fn load(&self) -> Arc<MarkdownCache> {
-        self.cache.load_full()
+        self.published.load().cache.clone()
     }
 
-    /// Prime the cache for `jobs` (the complete live `TextMarkdownNode` set for
-    /// the current scene state), parsing any missing content off the commit
-    /// thread when it is large.
-    ///
-    /// Behaviour:
-    /// - If nothing is missing and the live set already matches the current
-    ///   snapshot, this is a no-op.
-    /// - If the only change is removals (dead nodes), a pruned snapshot is built
-    ///   inline (eviction is cheap — no parsing) and stored.
-    /// - If missing content is small (≤ [`INLINE_PARSE_BYTE_THRESHOLD`] total),
-    ///   it is parsed inline and stored.
-    /// - Otherwise the rebuild is dispatched to the background parse thread; the
-    ///   render path's cache-miss fallback keeps frames correct until the swap
-    ///   lands.
-    ///
-    /// Every call claims a fresh internal epoch up front (see the note
-    /// on [`MarkdownPrimer`]) so the stale-clobber guard orders purely by this
-    /// primer's own call sequence, never by caller-supplied scene numbering.
-    pub(crate) fn prime(&self, jobs: Vec<PrimeJob>) {
-        let epoch = self
-            .next_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+    /// Pin the base used to choose which jobs can omit their source.
+    pub(crate) fn snapshot(&self) -> Arc<PrimeSnapshot> {
+        self.published.load_full()
+    }
 
-        let current = self.cache.load();
-
-        // Compute the byte volume of content not yet present in the snapshot,
-        // and whether the live set already matches the snapshot exactly.  A job
-        // carrying `content: Some(_)` is one the caller already determined is a
-        // cache miss; we sum those bytes to size the parse work.
-        let mut missing_bytes: usize = 0;
+    /// Rebuild from the caller's snapshot. An intervening publication may
+    /// no longer contain the entries whose source the caller omitted.
+    pub(crate) fn prime(&self, base: Arc<PrimeSnapshot>, jobs: Vec<PrimeJob>) {
+        use std::sync::atomic::Ordering;
+        let mut missing_bytes = 0;
+        let mut all_cached = true;
         for job in &jobs {
             if let Some(content) = &job.content {
-                if current.get_by_key(&job.key).is_none() {
+                if base.cache.get_by_key(&job.key).is_none() {
                     missing_bytes += content.len();
+                    all_cached = false;
                 }
             }
         }
-        let exact_match = missing_bytes == 0 && current.len() == distinct_key_count(&jobs);
-
+        let exact_match = all_cached && base.cache.len() == distinct_key_count(&jobs);
+        // Avoid allocating a new snapshot when the latest dispatch
+        // already matches the requested live set.
+        if exact_match && self.next_epoch.load(Ordering::SeqCst) == base.epoch {
+            return;
+        }
+        let epoch = self.next_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         if exact_match {
-            // Snapshot already correct for this live set — nothing to do.
-            // Still advance the published epoch so a later in-flight rebuild
-            // from an earlier dispatch cannot clobber the current good snapshot.
-            bump_version_to(&self.published_epoch, epoch);
+            // A pending or intervening worker result could replace the
+            // matched cache. Publish that cache under the latest epoch.
+            let matched = base.cache.clone();
+            publish_if_newer(&self.published, base, matched, epoch);
             return;
         }
 
@@ -927,30 +860,21 @@ impl MarkdownPrimer {
         // small snapshot is cheap and avoids a thread hop for the common case of
         // a node disappearing or a tiny content edit.
         if missing_bytes <= INLINE_PARSE_BYTE_THRESHOLD || self.tx.is_none() {
-            let next = MarkdownCache::rebuild_from(&current, &jobs);
-            publish_if_newer(&self.cache, &self.published_epoch, Arc::new(next), epoch);
+            let next = MarkdownCache::rebuild_from(&base.cache, &jobs);
+            publish_if_newer(&self.published, base, Arc::new(next), epoch);
             return;
         }
 
         // Large parse: dispatch off the commit thread.  `self.tx` is `Some`
         // here (the `is_none()` case took the inline branch above).
-        let req = PrimeRequest {
-            base: current.clone(),
-            jobs,
-            epoch,
-        };
+        let req = PrimeRequest { base, jobs, epoch };
         if let Some(tx) = &self.tx {
             if let Err(failed) = tx.send(req) {
                 // Worker is gone (shutdown / panic): fall back to an inline
                 // rebuild so correctness is preserved even without the thread.
                 let req = failed.0;
-                let next = MarkdownCache::rebuild_from(&req.base, &req.jobs);
-                publish_if_newer(
-                    &self.cache,
-                    &self.published_epoch,
-                    Arc::new(next),
-                    req.epoch,
-                );
+                let next = MarkdownCache::rebuild_from(&req.base.cache, &req.jobs);
+                publish_if_newer(&self.published, req.base, Arc::new(next), req.epoch);
             }
         }
         // We deliberately do not block on completion.  The worker advances the
@@ -972,18 +896,32 @@ impl MarkdownPrimer {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         publish_if_newer(
-            &self.cache,
-            &self.published_epoch,
+            &self.published,
+            self.snapshot(),
             Arc::new(MarkdownCache::new()),
             epoch,
         );
+    }
+
+    /// Wait for the worker to finish the last large miss, then verify its publication.
+    #[cfg(test)]
+    pub(crate) fn wait_for_worker(&self) {
+        use std::sync::atomic::Ordering;
+        let expected = self.next_epoch.load(Ordering::SeqCst);
+        let (done, ready) = &*self.completed;
+        let timeout = std::time::Duration::from_secs(5);
+        let (epoch, _) = ready
+            .wait_timeout_while(done.lock().unwrap(), timeout, |e| *e < expected)
+            .unwrap();
+        assert_eq!(*epoch, expected, "Markdown worker did not finish");
+        assert_eq!(self.published.load().epoch, expected);
     }
 
     /// Whether the current snapshot is empty (test/diagnostic use).
     #[inline]
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.cache.load().is_empty()
+        self.published.load().cache.is_empty()
     }
 }
 
@@ -1007,55 +945,21 @@ fn distinct_key_count(jobs: &[PrimeJob]) -> usize {
     keys.len()
 }
 
-/// Store `next` into `cache` iff `epoch` is newer than the last published
-/// epoch, then record `epoch` as published.
-///
-/// This is the stale-clobber guard: a background rebuild that finishes after a
-/// newer snapshot has already been published is dropped instead of overwriting
-/// the newer data.  Uses a CAS loop so the commit thread and worker thread
-/// never lose a newer store to a race.
-///
-/// `epoch` must come from [`MarkdownPrimer`]'s own internally-generated
-/// [`MarkdownPrimer::next_epoch`] counter (see the note on that
-/// type), never from caller-supplied scene numbering — the latter is only
-/// guaranteed monotonic within one `SceneGraph` instance's lifetime, and a
-/// `MarkdownPrimer` reused across instances would silently and permanently
-/// drop legitimate results once compared against a lower-numbered new scene.
+/// Publish only if no newer dispatch won. A failed comparison returns the
+/// intervening publication. Check its epoch before attempting another swap.
 fn publish_if_newer(
-    cache: &arc_swap::ArcSwap<MarkdownCache>,
-    published: &std::sync::atomic::AtomicU64,
-    next: Arc<MarkdownCache>,
+    published: &arc_swap::ArcSwap<PrimeSnapshot>,
+    mut observed: Arc<PrimeSnapshot>,
+    cache: Arc<MarkdownCache>,
     epoch: u64,
 ) {
-    use std::sync::atomic::Ordering;
-    loop {
-        let cur = published.load(Ordering::Acquire);
-        if epoch < cur {
-            // A newer snapshot already won — drop this stale rebuild.
+    let next = Arc::new(PrimeSnapshot { cache, epoch });
+    while observed.epoch < epoch {
+        let previous = published.compare_and_swap(&observed, next.clone());
+        if Arc::ptr_eq(&observed, &previous) {
             return;
         }
-        // Claim this epoch.  On success, publish.  `epoch == cur` is allowed
-        // (re-publish for the same epoch, e.g. removals-only after a parse) so
-        // the latest store for an epoch always wins.
-        match published.compare_exchange_weak(cur, epoch, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                cache.store(next);
-                return;
-            }
-            Err(_) => continue,
-        }
-    }
-}
-
-/// Advance `published` to at least `epoch` without storing a new snapshot.
-fn bump_version_to(published: &std::sync::atomic::AtomicU64, epoch: u64) {
-    use std::sync::atomic::Ordering;
-    let mut cur = published.load(Ordering::Acquire);
-    while epoch > cur {
-        match published.compare_exchange_weak(cur, epoch, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(observed) => cur = observed,
-        }
+        observed = arc_swap::Guard::into_inner(previous);
     }
 }
 
@@ -2861,121 +2765,116 @@ mod tests {
         }
     }
 
-    fn wait_for_key(primer: &MarkdownPrimer, key: &[u8; 32], tries: u32) -> Arc<MarkdownCache> {
-        for _ in 0..tries {
-            let snap = primer.load();
-            if snap.get_by_key(key).is_some() {
-                return snap;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        panic!("primer never published an entry for the expected key");
-    }
-
     #[test]
     fn primer_swaps_inline_carries_live_entries_and_resets() {
         let primer = MarkdownPrimer::new();
-        let alpha = miss_job("**alpha**");
-        let beta = miss_job("beta");
+        let [mut alpha, beta] = ["**alpha**", "beta"].map(miss_job);
         let [alpha_key, beta_key] = [alpha.key, beta.key];
-        primer.prime(vec![alpha.clone(), beta]);
+        primer.prime(primer.snapshot(), vec![alpha.clone(), beta]);
 
         let before = primer.load();
         assert_eq!(before.len(), 2);
-        let parsed = before
-            .get_by_key(&alpha_key)
-            .expect("inline result is visible");
+        let parsed = before.get_by_key(&alpha_key).expect("inline result");
         assert_eq!(parsed.plain_text.as_ref(), "alpha");
         assert!(before.get_by_key(&beta_key).is_some());
 
-        primer.prime(vec![PrimeJob {
-            content: None,
-            ..alpha
-        }]);
+        alpha.content = None;
+        primer.prime(primer.snapshot(), vec![alpha]);
         let after = primer.load();
         assert_eq!(after.len(), 1);
-        assert!(Arc::ptr_eq(
-            &parsed.plain_text,
-            &after.get_by_key(&alpha_key).unwrap().plain_text
-        ));
+        let carried = after.get_by_key(&alpha_key).unwrap();
+        assert!(Arc::ptr_eq(&parsed.plain_text, &carried.plain_text));
         assert!(after.get_by_key(&beta_key).is_none());
+        // An empty replacement is a miss even though it adds no parse bytes.
+        let empty = miss_job("");
+        primer.prime(primer.snapshot(), vec![empty.clone()]);
+        assert!(primer.load().get_by_key(&empty.key).is_some());
         primer.reset();
         assert!(primer.is_empty());
         assert_eq!(before.len(), 2, "held reader snapshot stays intact");
     }
 
     #[test]
+    fn primer_reclaims_exact_match_after_intervening_worker_publish() {
+        let primer = MarkdownPrimer::new();
+        let mut keep = miss_job("keep");
+        primer.prime(primer.snapshot(), vec![keep.clone()]);
+        let matched = primer.snapshot();
+        keep.content = None;
+        primer.prime(matched.clone(), vec![keep.clone()]);
+        assert!(Arc::ptr_eq(&matched, &primer.snapshot()));
+
+        // Hold the matching base while a real worker replaces it with a
+        // different one-entry cache. The exact hit must restore the original.
+        let large = miss_job(&"x".repeat(INLINE_PARSE_BYTE_THRESHOLD + 1));
+        primer.prime(matched.clone(), vec![large]);
+        primer.wait_for_worker();
+        assert!(primer.load().get_by_key(&keep.key).is_none());
+        primer.prime(matched.clone(), vec![keep]);
+        assert!(Arc::ptr_eq(&matched.cache, &primer.load()));
+    }
+
+    #[test]
     fn primer_stale_publish_does_not_clobber_newer() {
-        let cache = arc_swap::ArcSwap::from_pointee(MarkdownCache::new());
-        let published = std::sync::atomic::AtomicU64::new(0);
+        let primer = MarkdownPrimer::new();
+        // Both publishers saw the same base before either attempted a swap.
+        let base = primer.snapshot();
         let tokens = MarkdownTokens::default();
-
-        // Publish epoch 5 with entry "new".
-        let mut newer = MarkdownCache::new();
-        newer.prime("new", &tokens);
-        let new_key = MarkdownCache::compute_key("new", &tokens);
-        publish_if_newer(&cache, &published, Arc::new(newer), 5);
-        assert!(cache.load().get_by_key(&new_key).is_some());
-
-        // A late epoch-3 rebuild (containing "old") must be dropped.
-        let mut older = MarkdownCache::new();
-        older.prime("old", &tokens);
-        let old_key = MarkdownCache::compute_key("old", &tokens);
-        publish_if_newer(&cache, &published, Arc::new(older), 3);
-
-        let snap = cache.load();
-        assert!(
-            snap.get_by_key(&new_key).is_some(),
-            "newer snapshot must survive a stale store"
-        );
-        assert!(
-            snap.get_by_key(&old_key).is_none(),
-            "stale store must be dropped"
-        );
+        for (name, epoch) in [("new", 5), ("old", 3)] {
+            let mut cache = MarkdownCache::new();
+            cache.prime(name, &tokens);
+            publish_if_newer(&primer.published, base.clone(), Arc::new(cache), epoch);
+            let snap = primer.snapshot();
+            assert_eq!(snap.epoch, 5);
+            assert!(snap.cache.get("new", &tokens).is_some());
+            assert!(snap.cache.get("old", &tokens).is_none());
+        }
     }
 
     #[test]
     fn primer_reader_never_sees_torn_state() {
-        use std::sync::Barrier;
-
         let primer = MarkdownPrimer::new();
         let old = [miss_job("old heading"), miss_job("old body")];
-        let large = "# New Scene\n\n".to_owned() + &"word **emphasis** ".repeat(600);
+        let large = format!("# New Scene\n\n{}final", "word **emphasis** ".repeat(600));
         assert!(large.len() > INLINE_PARSE_BYTE_THRESHOLD);
         let new = [miss_job("new heading"), miss_job(&large)];
-        // Prior inline primes advance the epoch before the background parse.
-        for i in 0..50 {
-            primer.prime(vec![miss_job(&format!("prior scene {i}"))]);
-        }
-        primer.prime(old.to_vec());
-        let start = Barrier::new(2);
+        let has_pair = |snapshot: &MarkdownCache, jobs: &[PrimeJob; 2]| {
+            snapshot.len() == 2
+                && jobs
+                    .iter()
+                    .all(|job| snapshot.get_by_key(&job.key).is_some())
+        };
+        primer.prime(primer.snapshot(), old.to_vec());
         std::thread::scope(|threads| {
-            threads.spawn(|| {
-                start.wait();
-                for _ in 0..500 {
-                    let snapshot = primer.load();
-                    let has_pair = |jobs: &[PrimeJob; 2]| {
-                        jobs.iter()
-                            .all(|job| snapshot.get_by_key(&job.key).is_some())
-                    };
-                    assert_eq!(snapshot.len(), 2);
-                    assert_ne!(has_pair(&old), has_pair(&new));
-                    std::thread::yield_now();
+            let (pinned, ready) = std::sync::mpsc::channel();
+            let (sent, dispatched) = std::sync::mpsc::channel();
+            let timeout = std::time::Duration::from_secs(5);
+            let (reader, old, new) = (&primer, &old, &new);
+            threads.spawn(move || {
+                let held = reader.load();
+                assert!(has_pair(&held, old));
+                pinned.send(()).unwrap();
+                dispatched.recv_timeout(timeout).unwrap();
+                // Racing loads may see either complete pair. The held and
+                // post-publication loads must see their respective pairs.
+                for _ in 0..32 {
+                    let view = reader.load();
+                    assert_ne!(has_pair(&view, old), has_pair(&view, new));
                 }
+                reader.wait_for_worker();
+                assert!(has_pair(&held, old));
+                let after = reader.load();
+                assert!(has_pair(&after, new));
+                let text = &after.get_by_key(&new[1].key).unwrap().plain_text;
+                assert!(
+                    text.contains("New Scene")
+                        && text.contains("emphasis")
+                        && text.ends_with("final")
+                );
             });
-            start.wait();
-            for i in 0..200 {
-                primer.prime(if i % 2 == 0 {
-                    new.to_vec()
-                } else {
-                    old.to_vec()
-                });
-            }
-            primer.prime(new.to_vec());
-            let after = wait_for_key(&primer, &new[0].key, 200);
-            assert_eq!(after.len(), 2);
-            let text = &after.get_by_key(&new[1].key).unwrap().plain_text;
-            assert!(text.contains("New Scene") && text.contains("emphasis"));
+            ready.recv_timeout(timeout).unwrap();
+            primer.prime(primer.snapshot(), new.to_vec());
+            sent.send(()).unwrap();
         });
     }
 

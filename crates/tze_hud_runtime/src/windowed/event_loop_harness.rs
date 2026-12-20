@@ -448,6 +448,9 @@ impl HeadlessEventLoopHarness {
         // builds it. Its lease-expiry channel is the one `tick` publishes
         // sweep results on.
         let service = HudSessionImpl::from_deps(SessionDeps {
+            #[cfg(feature = "test-harness")]
+            reply_full: Some(Arc::clone(&state.wake.turn_ready)),
+            render_wake: render_wake.clone(),
             publication_defaults: state.live.publication_defaults.clone(),
             resource_budget: runtime_context.resource_budget(),
             budget_enforcer: Some(Arc::new(
@@ -1041,6 +1044,13 @@ impl HeadlessEventLoopHarness {
         self.next_frame_wall_us
     }
 
+    /// A single headless driver owns both loops. Keep one permit so a wake
+    /// between checking a condition and parking the driver cannot be lost.
+    #[cfg(feature = "test-harness")]
+    pub async fn wait_for_wake(&self) {
+        self.app.state.wake.turn_ready.notified().await;
+    }
+
     /// Run the real main-thread settle followed by the production frame turn.
     /// A missing renderer is explicit and never acknowledges a successful frame.
     /// Returns false on lock contention or deferred settle work, including
@@ -1155,7 +1165,13 @@ impl HeadlessEventLoopHarness {
         // The turn after a frame observes what it drew (the press guard); a
         // busy scene leaves that observation, and so the turn, unsettled.
         self.app.settle_press_guard();
-        settled && !self.app.state.press_guard.observation_due
+        let complete = settled && !self.app.state.press_guard.observation_due;
+        if !complete {
+            // The initial drain or the final guard can lose the lock even
+            // when the frame got it. Arm the same waiter as about_to_wait.
+            self.app.schedule_shared_scene_availability_wake();
+        }
+        complete
     }
 
     /// Move the primary pointer to display `(x, y)` through the winit pointer path.

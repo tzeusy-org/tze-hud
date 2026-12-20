@@ -2220,7 +2220,7 @@ impl Compositor {
         // its content still needs parsing.  Already-cached entries are carried
         // forward by the primer without re-cloning their source string
         //; only cache misses ship their `Arc<str>` content.
-        let current = self.markdown_primer.load();
+        let current = self.markdown_primer.snapshot();
 
         // Build the complete live job set and repopulate the per-node key cache
         // in the same pass — eliminating per-frame re-hashes in
@@ -2255,7 +2255,7 @@ impl Compositor {
                 self.node_key_cache.insert(*node_id, key);
                 // Attach content only for cache misses; hits carry forward by
                 // key with no source clone.
-                let content = if current.get_by_key(&key).is_none() {
+                let content = if current.cache.get_by_key(&key).is_none() {
                     Some(std::sync::Arc::<str>::from(tm.content.as_str()))
                 } else {
                     None
@@ -2277,7 +2277,7 @@ impl Compositor {
         // takes `scene.version`, which is only monotonic within one `SceneGraph`
         // instance's lifetime and previously caused legitimate results to be
         // silently dropped when a `Compositor` was reused across scenes.
-        self.markdown_primer.prime(jobs);
+        self.markdown_primer.prime(current, jobs);
     }
 
     /// Load the current markdown parse-cache snapshot lock-free.

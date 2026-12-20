@@ -440,6 +440,11 @@ only elapsed-time and OS-wait domains, handling divergence, wall rewind, and sat
 compositor converts scene deadlines to OS waits via one paired injected wall-time/`Instant`
 observation across scene unlock, never resampling host wall time.
 
+A touch grip measures the hold between the supplied monotonic pointer
+timestamps. Undated events use the local monotonic clock. A move at 999 ms
+still accumulates and the move at 1,000 ms activates the grip if it stayed
+within tolerance. A mouse grip and a header band activate on the first move.
+
 An admin screenshot builds and reads back without advancing the last-rendered scene/geometry ledger
 or primary presentation counters; ordinary scene changes still present, including after a capture
 alongside a failed acquire. A ready signal is a submission notification, not a present receipt: if

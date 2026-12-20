@@ -212,12 +212,6 @@ impl DeviceDragState {
         (elapsed_ms / threshold).clamp(0.0, 1.0)
     }
 
-    /// Whether the activation threshold has been met.
-    #[cfg(test)]
-    fn is_threshold_met(&self) -> bool {
-        self.is_threshold_met_at(Instant::now())
-    }
-
     /// Whether the hold has reached its deadline at the supplied timestamp.
     pub(crate) fn is_threshold_met_at(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.press_start) >= Duration::from_millis(self.threshold_ms)
@@ -469,8 +463,7 @@ mod tests {
             250,
             false,
         );
-        // Brand-new state — threshold not met
-        assert!(!state.is_threshold_met());
+        assert!(!state.is_threshold_met_at(state.press_start));
     }
 
     #[test]
@@ -480,7 +473,7 @@ mod tests {
             LONG_PRESS_POINTER_THRESHOLD_MS,
             LONG_PRESS_TOUCH_THRESHOLD_MS,
         ] {
-            let mut state = DeviceDragState::new_at(
+            let state = DeviceDragState::new_at(
                 "drag-handle:aabb".to_string(),
                 SceneId::new(),
                 DragHandleElementKind::Tile,
@@ -493,13 +486,11 @@ mod tests {
             assert_eq!(state.press_start, start);
             assert!(!state.is_threshold_met_at(start));
             assert_eq!(state.progress_at(start), 0.0);
-            assert_eq!(state.progress_at(start), 0.0);
 
             let before = start + Duration::from_millis(threshold_ms - 1);
             assert!(!state.is_threshold_met_at(before));
             let progress = state.progress_at(before);
             assert_eq!(progress, (threshold_ms - 1) as f32 / threshold_ms as f32);
-            assert_eq!(state.progress_at(before), progress);
 
             let deadline = start + Duration::from_millis(threshold_ms);
             assert!(state.is_threshold_met_at(deadline));
@@ -507,8 +498,6 @@ mod tests {
             let after = deadline + Duration::from_millis(1);
             assert!(state.is_threshold_met_at(after));
             assert_eq!(state.progress_at(after), 1.0);
-            state.phase = DragPhase::Activated;
-            assert_eq!(state.phase, DragPhase::Activated);
         }
     }
 

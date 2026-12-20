@@ -35,6 +35,8 @@ pub struct HudSessionImpl {
     /// Service-local observation of actual upload waits, before sleeping.
     #[cfg(test)]
     pub(super) upload_waits: Option<tokio::sync::mpsc::UnboundedSender<std::time::Duration>>,
+    #[cfg(feature = "test-harness")]
+    pub(super) reply_full: Option<Arc<tokio::sync::Notify>>,
     pub(super) publication_defaults: tze_hud_scene::PublicationDefaults,
     /// Runtime-owned callback that wakes the windowed event/compositor loops
     /// after render-relevant session work is accepted or enqueued.
@@ -55,6 +57,9 @@ pub struct HudSessionImpl {
 /// [`SessionDeps::new`] fills the optional parts with defaults; set the
 /// fields that differ before passing it to [`HudSessionImpl::from_deps`].
 pub struct SessionDeps {
+    /// Wake the headless driver when a session fills its real reply queue.
+    #[cfg(feature = "test-harness")]
+    pub reply_full: Option<Arc<tokio::sync::Notify>>,
     pub publication_defaults: tze_hud_scene::PublicationDefaults,
     pub state: Arc<Mutex<SharedState>>,
     /// Credential → agent identity and permissions, shared live with MCP.
@@ -74,6 +79,8 @@ impl SessionDeps {
         Self {
             state,
             agents,
+            #[cfg(feature = "test-harness")]
+            reply_full: None,
             resource_budget: ResourceBudget::default(),
             publication_defaults: Default::default(),
             budget_enforcer: None,
@@ -90,6 +97,8 @@ impl HudSessionImpl {
             state: deps.state,
             #[cfg(test)]
             upload_waits: None,
+            #[cfg(feature = "test-harness")]
+            reply_full: deps.reply_full,
             publication_defaults: deps.publication_defaults,
             render_wake: deps.render_wake,
             agents: deps.agents,

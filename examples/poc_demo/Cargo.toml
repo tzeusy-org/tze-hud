@@ -18,6 +18,7 @@ serde_json = { workspace = true }
 tiktoken-rs = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tze_hud_runtime = { path = "../../crates/tze_hud_runtime", version = "0.1.0", features = ["dev-mode", "test-harness"] }
 tze_hud_scene = { path = "../../crates/tze_hud_scene", version = "0.1.0" }
 tze_hud_config = { path = "../../crates/tze_hud_config", version = "0.1.0" }

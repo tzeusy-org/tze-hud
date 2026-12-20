@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 import shutil
 import signal
-import time
 import urllib.error
+from unittest.mock import patch
 
 import pytest
 
@@ -31,11 +31,23 @@ class Response:
 
 
 class DripResponse(Response):
-    """Injected blocking body: frequent activity never completes the response."""
+    """Deliver the real deadline signal while the response body is incomplete."""
+
+    def __init__(self, owner):
+        self.owner = owner
 
     def read(self, limit):
-        while True:
-            time.sleep(0.002)
+        remaining, interval = signal.getitimer(signal.ITIMER_REAL)
+        # deploy maps exceptions to uncertain admission. Fail the test directly
+        # if the deadline is missing, before attempting to deliver any signal.
+        if not (remaining > 0 and interval == 0 and callable(signal.getsignal(signal.SIGALRM))):
+            pytest.fail("restart body lacks its one-shot remaining-budget alarm")
+        try:
+            signal.raise_signal(signal.SIGALRM)
+        except dr.HTTPDeadline:
+            self.owner.interrupted_body = True
+            raise
+        pytest.fail("the alarm failed to interrupt the response body")
 
 
 class Transport:
@@ -54,7 +66,11 @@ class Transport:
             raise urllib.error.HTTPError(request.full_url, code, "fixture", {}, None)
         if self.owner.case == "ambiguous":
             raise OSError("injected loss after POST")
-        return DripResponse() if self.owner.case == "drip" else Response()
+        if self.owner.case == "drip":
+            if timeout != self.owner.deadline - self.owner.now:
+                pytest.fail("request exceeded the remaining observation budget")
+            return DripResponse(self.owner)
+        return Response()
 
 
 class Operations:
@@ -202,12 +218,25 @@ class Operations:
         self.paths[label].unlink()
 
     def restart(self, timeout):
-        if self.case == "drip":
-            # Inject almost-expired observation time; the real request guard
-            # gets the remaining budget, without changing production defaults.
-            self.now = self.deadline - 0.025
         self.sender.deadline = self.deadline
-        self.sender.restart(timeout)
+        if self.case != "drip":
+            return self.sender.restart(timeout)
+
+        self.now = self.deadline - 0.025
+        self.alarms = []
+        self.interrupted_body = False
+        set_timer = signal.setitimer
+
+        def arm(which, seconds, interval=0):
+            if seconds > 0:
+                # Observe the requested budget. Leave a real hang guard
+                # armed while read() delivers the signal at a known point.
+                self.alarms.append((which, seconds, interval))
+                seconds = 10
+            return set_timer(which, seconds, interval)
+
+        with patch.object(signal, "setitimer", arm):
+            self.sender.restart(timeout)
 
     def accept_process(self, child):
         assert child["pid"] == 77 and child["created"] == "200"
@@ -256,6 +285,9 @@ def test_dev_run_production_refusal_transaction_and_bounded_restart(tmp_path):
                 assert ops.paths["old"].read_bytes() == b"someone else's backup"
             if case == "timeout":
                 assert ops.now <= ops.deadline and ops.posts == 1
+            if case == "drip":
+                assert ops.alarms == [(signal.ITIMER_REAL, ops.deadline - ops.now, 0)]
+                assert ops.interrupted_body and ops.posts == 1
         assert all((ops.root / name).read_bytes() == data for name, data in protected.items())
         assert signal.getsignal(signal.SIGALRM) is prior_handler
         assert signal.getitimer(signal.ITIMER_REAL) == prior_timer == (0.0, 0.0)

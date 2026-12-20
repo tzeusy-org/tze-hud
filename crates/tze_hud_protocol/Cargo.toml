@@ -11,6 +11,8 @@ autotests = false
 ## Required by integration tests that build a HudSessionImpl directly from a
 ## SceneGraph without going through the production config path.
 dev-mode = []
+## Observe real session backpressure in the headless event-loop harness.
+test-harness = []
 
 [dependencies]
 tze_hud_scene = { path = "../tze_hud_scene", version = "0.1.0" }

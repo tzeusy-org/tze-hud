@@ -89,7 +89,7 @@ pub struct PointerEvent {
     /// Defaults to 0 (primary pointer device).
     #[serde(default)]
     pub device_id: u32,
-    /// Monotonic timestamp (microseconds since process start).
+    /// Monotonic arrival time, retained when replaying queued input.
     #[serde(skip)]
     pub timestamp: Option<Instant>,
 }
@@ -2026,7 +2026,8 @@ impl InputProcessor {
         display_height: f32,
         is_header_band: bool,
     ) -> DragEventOutcome {
-        let now = Instant::now();
+        // A delayed delivery must not shorten or prolong a touch hold.
+        let now = event.timestamp.unwrap_or_else(Instant::now);
         let device_id = event.device_id;
 
         // Store the legacy 250ms mouse threshold or 1000ms touch threshold;

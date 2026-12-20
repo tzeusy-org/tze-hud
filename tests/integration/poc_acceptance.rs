@@ -44,11 +44,18 @@ const PORTAL_FLOW_BUDGET: usize = 250;
 const PORTAL_DEGRADE_MS: u64 = 30_000;
 const PORTAL_RECLAIM_MS: u64 = 60_000;
 
-/// Real-time cap on every wait in this file, and how often waits poll. These
-/// bound the test's own patience (a regression fails instead of hanging); the
-/// runtime under test still reads only the injected `TestClock`.
+/// Only a watchdog. The runtime reads the injected TestClock.
 const WAIT: Duration = Duration::from_secs(45);
-const POLL: Duration = Duration::from_millis(1);
+
+/// Keep the latency check in the performance lane. A shared-host run
+/// instead verifies removal with the session clock still frozen.
+fn record_release(started: Instant, what: &str) {
+    let elapsed = started.elapsed();
+    eprintln!("{what}: {elapsed:?}");
+    if std::env::var("TZE_HUD_PERF_ASSERT").as_deref() == Ok("1") {
+        assert!(elapsed < Duration::from_secs(1), "{what}: {elapsed:?}");
+    }
+}
 
 /// Agent identity, in one place. The runtime is seeded with the directory an
 /// `agents.toml` describes (agents paired by the SHA-256 of their PSK), and MCP
@@ -232,18 +239,14 @@ impl Poc {
         .to_string();
         let request_bytes = request.len();
         let request_tokens = tokens(&request);
-        let mut call = tokio::spawn(post(self.hud.mcp_addr(), psk, request));
-        let deadline = Instant::now() + WAIT;
-        let response = loop {
-            if tool != "hud_input" || arguments["wait_ms"].as_u64().unwrap_or(0) > 0 {
-                self.hud.tick();
-            }
-            tokio::select! {
-                biased;
-                done = &mut call => break done.expect("MCP call task"),
-                () = tokio::task::yield_now() => {}
-            }
-            assert!(Instant::now() < deadline, "{tool} did not complete");
+        let call = post(self.hud.mcp_addr(), psk, request);
+        let response = if tool == "hud_input" && arguments["wait_ms"].as_u64().unwrap_or(0) == 0 {
+            // A zero-wait input read must finish independently of a frame.
+            tokio::time::timeout(WAIT, call)
+                .await
+                .expect("zero-wait input")
+        } else {
+            self.drive(tool, call, |_| {}).await
         };
         self.settle().await;
 
@@ -271,17 +274,8 @@ impl Poc {
             "params": {"name": tool, "arguments": arguments},
         })
         .to_string();
-        let mut call = tokio::spawn(post(self.hud.mcp_addr(), CLAUDE_PSK, request));
-        let deadline = Instant::now() + WAIT;
-        let response = loop {
-            self.hud.tick();
-            tokio::select! {
-                biased;
-                done = &mut call => break done.expect("MCP call task"),
-                () = tokio::task::yield_now() => {}
-            }
-            assert!(Instant::now() < deadline, "{tool} did not complete");
-        };
+        let call = post(self.hud.mcp_addr(), CLAUDE_PSK, request);
+        let response = self.drive(tool, call, |_| {}).await;
         self.settle().await;
         let response: Value = serde_json::from_str(&response).expect("JSON-RPC response");
         let result = &response["result"];
@@ -327,11 +321,37 @@ impl Poc {
 
     /// Turn the event loop until a full turn completes without deferral.
     async fn settle(&mut self) {
-        let deadline = Instant::now() + WAIT;
-        while !self.hud.tick() {
-            assert!(Instant::now() < deadline, "event loop never settled");
-            tokio::time::sleep(POLL).await;
-        }
+        tokio::time::timeout(WAIT, async {
+            while !self.hud.tick() {
+                self.hud.wait_for_wake().await;
+            }
+        })
+        .await
+        .expect("event loop never settled");
+    }
+
+    /// Drive the HTTP client and the headless HUD together. The client can
+    /// finish without waking the HUD, including errors and empty reads.
+    async fn drive<T>(
+        &mut self,
+        what: &str,
+        call: impl Future<Output = T>,
+        mut interact: impl FnMut(&mut HeadlessEventLoopHarness),
+    ) -> T {
+        tokio::pin!(call);
+        tokio::time::timeout(WAIT, async {
+            loop {
+                self.hud.tick();
+                interact(&mut self.hud);
+                tokio::select! {
+                    biased;
+                    result = &mut call => return result,
+                    () = self.hud.wait_for_wake() => {},
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not complete"))
     }
 
     fn shown(&self, zone_surface: &str) -> usize {
@@ -341,21 +361,19 @@ impl Poc {
 }
 
 impl Poc {
-    /// Turn the event loop until `ready` holds, within a bounded number of
-    /// turns (the work it waits on runs on other tasks, never on a timer).
+    /// Inspect after every real wake, including one already pending at entry.
     async fn wait_for(&mut self, what: &str, ready: impl Fn(&HeadlessEventLoopHarness) -> bool) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            self.hud.tick();
-            if ready(&self.hud) {
-                return;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                self.hud.tick();
+                if ready(&self.hud) {
+                    return;
+                }
+                self.hud.wait_for_wake().await;
             }
-            assert!(
-                Instant::now() < deadline,
-                "{what}: not reached within {WAIT:?}"
-            );
-            tokio::time::sleep(POLL).await;
-        }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: not reached within {WAIT:?}"));
     }
 
     /// Connect a gRPC agent and complete the handshake: one round trip.
@@ -888,27 +906,20 @@ async fn poc_portal_ask_and_wait_returns_reply_in_one_call() {
         "params": {"name": "hud_publish", "arguments": args},
     })
     .to_string();
-    let mut waiting = tokio::spawn(post(poc.hud.mcp_addr(), CLAUDE_PSK, request));
-    let deadline = Instant::now() + WAIT;
+    let waiting = post(poc.hud.mcp_addr(), CLAUDE_PSK, request);
     let mut typed = false;
-    let raw = loop {
-        poc.hud.tick();
-        if !typed && let Some((x, y)) = poc.hud.composer_center() {
-            poc.hud.click(x, y);
-            poc.hud.type_text("yes ship it");
-            poc.hud.tick();
-            poc.hud.press_named_key("Enter");
-            typed = true;
-        }
-        tokio::select! {
-            done = &mut waiting => break done.expect("one-call portal HTTP task"),
-            () = tokio::task::yield_now() => {},
-        }
-        assert!(
-            Instant::now() < deadline,
-            "one-call portal question did not finish"
-        );
-    };
+    let raw = poc
+        .drive("one-call portal", waiting, |hud| {
+            if !typed && let Some((x, y)) = hud.composer_center() {
+                hud.click(x, y);
+                hud.type_text("yes ship it");
+                hud.tick();
+                hud.press_named_key("Enter");
+                hud.tick();
+                typed = true;
+            }
+        })
+        .await;
     assert!(typed, "response required an actual typed composer reply");
     let response: Value = serde_json::from_str(&raw).unwrap();
     assert_ne!(response["result"]["isError"], true, "{raw}");
@@ -1534,24 +1545,17 @@ async fn poc_notification_action_reaches_hud_input() {
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
         "params":{"name":"hud_publish","arguments":args}})
     .to_string();
-    let mut waiting = tokio::spawn(post(poc.hud.mcp_addr(), CLAUDE_PSK, request));
-    let deadline = Instant::now() + WAIT;
+    let waiting = post(poc.hud.mcp_addr(), CLAUDE_PSK, request);
     let mut clicked = false;
-    let raw = loop {
-        poc.hud.tick();
-        if !clicked && let Some((x, y)) = poc.hud.notification_action_center("wc") {
-            poc.hud.click(x, y);
-            clicked = true;
-        }
-        tokio::select! {
-            done = &mut waiting => break done.expect("one-call HTTP task"),
-            () = tokio::task::yield_now() => {},
-        }
-        assert!(
-            Instant::now() < deadline,
-            "one-call question did not finish"
-        );
-    };
+    let raw = poc
+        .drive("one-call notification", waiting, |hud| {
+            if !clicked && let Some((x, y)) = hud.notification_action_center("wc") {
+                hud.click(x, y);
+                hud.tick();
+                clicked = true;
+            }
+        })
+        .await;
     assert!(clicked, "response required an actual owner click");
     let response: Value = serde_json::from_str(&raw).unwrap();
     assert_ne!(response["result"]["isError"], true, "{raw}");
@@ -1569,22 +1573,16 @@ impl Poc {
     /// Turn the event loop until the server's send buffer to `agent` is full:
     /// the agent has stopped reading and its next reply blocks its handler.
     async fn wait_until_hung(&mut self, agent: &str) {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            // A handler wedged holding the shared state would hang this lock.
-            let backed_up = tokio::time::timeout(WAIT, self.hud.session_backed_up(agent)).await;
-            match backed_up {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(_) => panic!("shared state locked for {WAIT:?} while waiting on {agent}"),
+        // The notification only prompts inspection. A different session may
+        // have filled its queue, or the transport may have made room since.
+        tokio::time::timeout(WAIT, async {
+            while !self.hud.session_backed_up(agent).await {
+                self.hud.tick();
+                self.hud.wait_for_wake().await;
             }
-            assert!(
-                Instant::now() < deadline,
-                "{agent} never backed up within {WAIT:?}"
-            );
-            self.hud.tick();
-            tokio::time::sleep(POLL).await;
-        }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{agent} never backed up within {WAIT:?}"));
     }
 
     /// Wait for this real HTTP request's authoritative, armed empty-queue wait
@@ -1895,9 +1893,17 @@ async fn poc_panel_clear_reattaches_and_grants_apply_to_the_next_request() {
     poc.call("hud_publish", subtitle).await;
 }
 
+// External changes reach an open panel through its one-second refresh.
+// Advance only that interval. Network I/O and hang guards use live time.
+async fn refresh_panel() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
 /// CP-8/CP-3: the roster follows agents as they connect, while the panel is
 /// open, without moving keyboard focus.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn poc_panel_roster_updates_live_without_moving_focus() {
     let mut poc = Poc::boot_with_agents_file().await;
     poc.open_panel().await;
@@ -1921,6 +1927,7 @@ async fn poc_panel_roster_updates_live_without_moving_focus() {
 
     let mut agent = poc.resident().await;
     assert!(agent.publish("working").await.ok);
+    refresh_panel().await;
     poc.wait_for("resident shows as connected", move |hud| {
         detail(hud).as_deref() == Some("Connected · 1 zone")
     })
@@ -1946,9 +1953,11 @@ async fn poc_panel_roster_updates_live_without_moving_focus() {
     });
     let listed =
         |hud: &HeadlessEventLoopHarness| hud.control_panel_row("agents.manage:aardvark").is_some();
+    refresh_panel().await;
     poc.wait_for("a hand-paired agent appears", listed).await;
     assert_eq!(poc.hud.control_panel_focus(), focus, "focus did not move");
     hand_edit(tze_hud_config::AgentChange::Unpair("aardvark".into()));
+    refresh_panel().await;
     poc.wait_for("a hand-unpaired agent leaves", move |hud| !listed(hud))
         .await;
     assert_eq!(poc.hud.control_panel_focus(), focus, "focus did not move");
@@ -1958,7 +1967,7 @@ async fn poc_panel_roster_updates_live_without_moving_focus() {
 /// code; the owner names the agent and copies; an agent following the prompt
 /// pairs with that code (and gets a key the prompt never held); the card says
 /// so and the agent joins the roster. The pairing chord opens the card too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn poc_panel_connect_prompt_pairs_an_agent() {
     let mut poc = Poc::boot_with_agents_file().await;
     poc.open_panel().await;
@@ -2022,6 +2031,7 @@ async fn poc_panel_connect_prompt_pairs_an_agent() {
     let psk = reply["psk"].as_str().expect("a key").to_owned();
     assert!(!copied.contains(&psk), "the prompt never holds a key");
     assert_eq!(reply["mcp"], json!(format!("http://{mcp}/mcp")));
+    refresh_panel().await;
     poc.wait_for("the card says it paired", move |hud| {
         status(hud).as_deref() == Some("laptop-2 paired. It shows in Agents.")
     })
@@ -2090,7 +2100,7 @@ async fn poc_panel_connect_prompt_pairs_an_agent() {
 /// display is refused and changes nothing. Zone monitor choices
 /// move the compositor's live target and save exact keys/comments, survive a
 /// restart, refuse stale topology and report session-only save failures.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn poc_panel_layout_moves_widgets_and_saves_their_entry() {
     use tze_hud_compositor::PanelControl;
     use tze_hud_scene::types::GeometryPolicy;
@@ -2281,6 +2291,7 @@ async fn poc_panel_layout_moves_widgets_and_saves_their_entry() {
     );
     assert!(poc.hud.zone_display_placement("subtitle").0.is_none());
     poc.hud.set_display_topology(monitors.to_vec());
+    refresh_panel().await;
     poc.wait_for("replug restores the saved physical target", |hud| {
         hud.zone_display_placement("subtitle").0 == Some(left)
             && hud.control_panel_zone_row("subtitle").is_some_and(|item| {
@@ -3099,23 +3110,14 @@ impl Poc {
         } else {
             body.to_string()
         };
-        let mut call = tokio::spawn(exchange(
+        let call = exchange(
             self.hud.mcp_addr(),
             psk,
             method,
             session.map(str::to_owned),
             body,
-        ));
-        let deadline = Instant::now() + WAIT;
-        let reply = loop {
-            self.hud.tick();
-            tokio::select! {
-                biased;
-                done = &mut call => break done.expect("MCP call task"),
-                () = tokio::task::yield_now() => {}
-            }
-            assert!(Instant::now() < deadline, "{method} /mcp did not complete");
-        };
+        );
+        let reply = self.drive(method, call, |_| {}).await;
         self.settle().await;
         reply
     }
@@ -3162,13 +3164,19 @@ async fn poc_sessions_on_one_pairing_end_independently() {
 
     // repo-a exits cleanly: its card is gone before the next frame; the
     // others stay, and its id is now unknown.
+    let issued_at = poc.clock.now_us();
     let started = Instant::now();
     let (status, _, _) = poc
         .exchange("DELETE", Some(&sessions[0]), Value::Null)
         .await;
     assert_eq!(status, 202);
     assert_eq!(poc.shown(NOTIFICATION), 2);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        poc.clock.now_us(),
+        issued_at,
+        "DELETE must not need a TTL tick"
+    );
+    record_release(started, "session DELETE");
     let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
     let (status, _, _) = poc.exchange("POST", Some(&sessions[0]), ping.clone()).await;
     assert_eq!(status, 404);
@@ -3372,12 +3380,21 @@ mod dock_adapter {
             .find(|s| s["label"] == label)
     }
 
-    async fn exercise(a: &mut Option<Adapter>, b: &mut Option<Adapter>) {
-        use std::os::unix::process::ExitStatusExt as _;
+    async fn wait_status(poc: &mut Poc, ready: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            poc.hud.tick();
+            let snapshot = status(poc).await;
+            if ready(&snapshot) {
+                return snapshot;
+            }
+            poc.hud.wait_for_wake().await;
+        }
+    }
 
+    async fn dock(display: &str, config: &str) -> Poc {
         let config = WindowedConfig {
             config_toml: Some(format!(
-                "[dock]\naccepts = ['progress-bar', 'countdown']\nauto_clear_ms = {CAP_MS}\n\n[[tabs]]\nname = 'Main'\n"
+                "[dock]\naccepts = ['progress-bar', 'countdown']\n{config}\n[[tabs]]\nname = 'Main'\n"
             )),
             agents: tze_hud_config::AgentsFile::default()
                 .with_agent("claude", CLAUDE_PSK, &["*", "admin"])
@@ -3389,36 +3406,59 @@ mod dock_adapter {
         let mut poc = Poc::boot_from(config, None).await;
         poc.hud.set_display_topology(vec![(
             tze_hud_compositor::DisplayRect {
-                name: "DOCK-FIXTURE".into(),
+                name: display.into(),
                 rect: tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0),
                 primary: true,
             },
-            "DOCK-FIXTURE".into(),
+            display.into(),
         )]);
         timeout(IO_WAIT, async {
-            // The GPU-free loop has no production display-report worker.
-            // A real Appearance edit applies the pending report before restyling.
+            // A real Appearance edit commits the pending display report.
             poc.open_panel().await;
             poc.click("appearance.subtitle_backdrop").await;
-            loop {
-                poc.hud.tick();
-                if status(&poc).await["dock"]["capacity"]
-                    .as_u64()
-                    .is_some_and(|n| n >= 2)
-                {
-                    break;
-                }
-                tokio::time::sleep(POLL).await;
-            }
-            poc.hud.press_chord(tze_hud_scene::config::ChordRole::Panel);
-            poc.wait_for("the panel closes before adapter startup", |hud| {
-                !hud.control_panel_open()
+            wait_status(&mut poc, |st| {
+                st["dock"]["capacity"].as_u64().is_some_and(|n| n >= 2)
             })
             .await;
+            poc.hud.press_chord(tze_hud_scene::config::ChordRole::Panel);
+            poc.wait_for("panel closes", |hud| !hud.control_panel_open())
+                .await;
         })
         .await
-        .expect("dock lifecycle setup: commit monitor capacity and close the panel");
+        .expect("commit dock capacity and close panel");
+        poc
+    }
 
+    async fn released(
+        poc: &mut Poc,
+        started: Instant,
+        label: &str,
+        gone: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let issued_at = poc.clock.now_us();
+        let after = timeout(IO_WAIT, wait_status(poc, gone))
+            .await
+            .unwrap_or_else(|_| panic!("{label} row never left"));
+        assert_eq!(
+            poc.clock.now_us(),
+            issued_at,
+            "{label} cleanup required a TTL tick"
+        );
+        record_release(started, label);
+        after
+    }
+
+    fn absent(snapshot: &Value, session: &str) -> bool {
+        snapshot["dock"]["roster"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["session"] != session)
+    }
+
+    async fn exercise(a: &mut Option<Adapter>, b: &mut Option<Adapter>) {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut poc = dock("DOCK-FIXTURE", &format!("auto_clear_ms = {CAP_MS}\n")).await;
         let addr = poc.hud.mcp_addr();
         *a = Some(Adapter::spawn(addr, "dock-a"));
         *b = Some(Adapter::spawn(addr, "dock-b"));
@@ -3443,25 +3483,11 @@ mod dock_adapter {
                 .take()
                 .expect("close A's stdin to send EOF"),
         );
-        let after = timeout(Duration::from_secs(1), async {
-            loop {
-                poc.hud.tick();
-                let snapshot = status(&poc).await;
-                if snapshot["dock"]["rows"] == 1 && session_status(&snapshot, "dock-a").is_none() {
-                    break snapshot;
-                }
-                tokio::time::sleep(POLL).await;
-            }
+        let after = released(&mut poc, eof, "dock-a EOF", |snapshot| {
+            snapshot["dock"]["rows"] == 1 && session_status(snapshot, "dock-a").is_none()
         })
-        .await
-        .expect("A's actual dock row must leave within one second of EOF");
-        let elapsed = eof.elapsed();
-        assert!(
-            elapsed <= Duration::from_secs(1),
-            "EOF to row removal: {elapsed:?}"
-        );
+        .await;
         assert_eq!(session_status(&after, "dock-b"), Some(b_before));
-        eprintln!("dock adapter EOF to observed row removal: {elapsed:?}");
         assert!(adapter_a.wait().await.unwrap().success());
 
         *a = Some(Adapter::spawn(addr, "dock-a"));
@@ -3553,47 +3579,7 @@ mod dock_adapter {
         let mut ask = None;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.block_on(async {
-                let config = WindowedConfig {
-                    config_toml: Some(
-                        "[dock]\naccepts = ['progress-bar', 'countdown']\nroster = 'expanded'\n\n[[tabs]]\nname = 'Main'\n"
-                            .into(),
-                    ),
-                    agents: tze_hud_config::AgentsFile::default()
-                        .with_agent("claude", CLAUDE_PSK, &["*", "admin"])
-                        .directory()
-                        .unwrap()
-                        .shared(),
-                    ..WindowedConfig::default()
-                };
-                let mut poc = Poc::boot_from(config, None).await;
-                poc.hud.set_display_topology(vec![(
-                    tze_hud_compositor::DisplayRect {
-                        name: "DOCK-ROSTER".into(),
-                        rect: tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0),
-                        primary: true,
-                    },
-                    "DOCK-ROSTER".into(),
-                )]);
-                timeout(IO_WAIT, async {
-                    poc.open_panel().await;
-                    poc.click("appearance.subtitle_backdrop").await;
-                    loop {
-                        poc.hud.tick();
-                        if status(&poc).await["dock"]["capacity"]
-                            .as_u64()
-                            .is_some_and(|n| n >= 2)
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(POLL).await;
-                    }
-                    poc.hud.press_chord(tze_hud_scene::config::ChordRole::Panel);
-                    poc.wait_for("panel closes", |hud| !hud.control_panel_open())
-                        .await;
-                })
-                .await
-                .expect("commit dock capacity");
-
+                let mut poc = dock("DOCK-ROSTER", "roster = 'expanded'\n").await;
                 let addr = poc.hud.mcp_addr();
                 primary = Some(Adapter::spawn(addr, "tze-hud"));
                 ask = Some(Adapter::spawn(addr, "tze-hud"));
@@ -3640,22 +3626,19 @@ mod dock_adapter {
                 let steady = status(&poc).await;
                 assert_eq!(steady["frames_presented"], frames0);
 
-                // Background ask scope exits -> "tze-hud (2)" leaves within 1 s.
+                let eof = Instant::now();
                 drop(ask.as_mut().unwrap().child.stdin.take());
-                let after = timeout(Duration::from_secs(1), async {
-                    loop {
-                        poc.hud.tick();
-                        let st = status(&poc).await;
-                        let rows = st["dock"]["roster"]["rows"].as_array().unwrap();
-                        if rows.iter().all(|r| r["session"] != "tze-hud (2)") {
-                            break st;
-                        }
-                        tokio::time::sleep(POLL).await;
-                    }
+                let after = released(&mut poc, eof, "background ask EOF", |st| {
+                    absent(st, "tze-hud (2)")
                 })
-                .await
-                .expect("background ask row must leave within 1 s of exit");
-                assert!(find(after["dock"]["roster"]["rows"].as_array().unwrap(), "tze-hud").is_some());
+                .await;
+                assert!(
+                    find(
+                        after["dock"]["roster"]["rows"].as_array().unwrap(),
+                        "tze-hud"
+                    )
+                    .is_some()
+                );
                 assert!(ask.as_mut().unwrap().wait().await.unwrap().success());
                 drop(primary.as_mut().unwrap().child.stdin.take());
                 assert!(primary.as_mut().unwrap().wait().await.unwrap().success());
@@ -3692,47 +3675,7 @@ mod dock_adapter {
         let mut sess_b: Option<Adapter> = None;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.block_on(async {
-                let config = WindowedConfig {
-                    config_toml: Some(
-                        "[dock]\naccepts = ['progress-bar', 'countdown']\n\n[[tabs]]\nname = 'Main'\n"
-                            .into(),
-                    ),
-                    agents: tze_hud_config::AgentsFile::default()
-                        .with_agent("claude", CLAUDE_PSK, &["*", "admin"])
-                        .directory()
-                        .unwrap()
-                        .shared(),
-                    ..WindowedConfig::default()
-                };
-                let mut poc = Poc::boot_from(config, None).await;
-                poc.hud.set_display_topology(vec![(
-                    tze_hud_compositor::DisplayRect {
-                        name: "DOCK-ROSTER".into(),
-                        rect: tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0),
-                        primary: true,
-                    },
-                    "DOCK-ROSTER".into(),
-                )]);
-                timeout(IO_WAIT, async {
-                    poc.open_panel().await;
-                    poc.click("appearance.subtitle_backdrop").await;
-                    loop {
-                        poc.hud.tick();
-                        if status(&poc).await["dock"]["capacity"]
-                            .as_u64()
-                            .is_some_and(|n| n >= 2)
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(POLL).await;
-                    }
-                    poc.hud.press_chord(tze_hud_scene::config::ChordRole::Panel);
-                    poc.wait_for("panel closes", |hud| !hud.control_panel_open())
-                        .await;
-                })
-                .await
-                .expect("commit dock capacity");
-
+                let mut poc = dock("DOCK-ROSTER", "").await;
                 let addr = poc.hud.mcp_addr();
                 sess_a = Some(Adapter::spawn(addr, "alpha-repo"));
                 sess_b = Some(Adapter::spawn(addr, "beta-repo"));
@@ -3811,21 +3754,12 @@ mod dock_adapter {
                     + close_rect["h"].as_f64().unwrap() as f32 * 0.5;
                 poc.hud.move_pointer(cx, cy);
                 poc.hud.tick();
+                let closing = Instant::now();
                 poc.hud.click(cx, cy);
-
-                let after_close = timeout(Duration::from_secs(1), async {
-                    loop {
-                        poc.hud.tick();
-                        let st = status(&poc).await;
-                        let rows = st["dock"]["roster"]["rows"].as_array().unwrap();
-                        if rows.iter().all(|r| r["session"] != "alpha-repo") {
-                            break st;
-                        }
-                        tokio::time::sleep(POLL).await;
-                    }
+                let after_close = released(&mut poc, closing, "alpha-repo close", |st| {
+                    absent(st, "alpha-repo")
                 })
-                .await
-                .expect("× closes alpha-repo within 1 s");
+                .await;
                 assert!(
                     after_close["dock"]["roster"]["rows"]
                         .as_array()

@@ -16,8 +16,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep_until, timeout_at};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const SUBTITLE: &str = "zone:subtitle";
@@ -57,21 +58,29 @@ impl Mcp<'_> {
     /// result. Only the explicit scene-busy `hud_input` error is retried, for
     /// at most 100 ms; every attempt's request and response are counted.
     pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value> {
-        let input_deadline = tokio::time::Instant::now()
+        let addr = &self.0.mcp;
+        self.call_over(tool, arguments, || TcpStream::connect(addr))
+            .await
+    }
+
+    async fn call_over<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        tool: &str,
+        mut arguments: Value,
+        mut open: impl AsyncFnMut() -> std::io::Result<S>,
+    ) -> Result<Value> {
+        let input_deadline = Instant::now()
             + Duration::from_millis(clamped_wait_ms(arguments["wait_ms"].as_u64().unwrap_or(0)));
         let input_response_deadline = input_deadline + Duration::from_millis(100);
-        let mut arguments = arguments;
-        let mut recovery_deadline: Option<tokio::time::Instant> = None;
+        let mut recovery_deadline: Option<Instant> = None;
         loop {
-            let attempt = self.call_once(tool, &arguments);
+            let attempt = self.call_once(tool, &arguments, &mut open);
             let (is_error, parsed) = match recovery_deadline {
                 // Leave fixed response-drain time after the original input wait.
                 // Busy/backoff recovery still uses its own unchanged deadline.
-                Some(deadline) => {
-                    tokio::time::timeout_at(deadline.max(input_response_deadline), attempt)
-                        .await
-                        .map_err(|_| "hud_input recovery response deadline exceeded")??
-                }
+                Some(deadline) => timeout_at(deadline.max(input_response_deadline), attempt)
+                    .await
+                    .map_err(|_| "hud_input recovery response deadline exceeded")??,
                 None => attempt.await?,
             };
             if !is_error {
@@ -85,36 +94,35 @@ impl Mcp<'_> {
                 return Err(error.into());
             }
             let deadline = *recovery_deadline
-                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(100));
-            let next_attempt = tokio::time::Instant::now() + Duration::from_millis(10);
-            if next_attempt >= deadline {
-                return Err(format!("{error}; 100 ms client recovery budget exhausted").into());
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+            let next_attempt = Instant::now() + Duration::from_millis(10);
+            if next_attempt < deadline {
+                sleep_until(next_attempt).await;
             }
-            tokio::time::sleep_until(next_attempt).await;
-            if tokio::time::Instant::now() >= deadline {
+            let now = Instant::now();
+            if next_attempt >= deadline || now >= deadline {
                 return Err(format!("{error}; 100 ms client recovery budget exhausted").into());
             }
             // Retrying a poll must not restart its human-input waiting window.
             // Omitted/default-zero ACK requests retain their exact arguments.
             if let Some(wait_ms) = arguments.get_mut("wait_ms") {
-                *wait_ms = json!(
-                    input_deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .as_millis() as u64
-                );
+                let remaining = input_deadline.saturating_duration_since(now);
+                *wait_ms = json!(remaining.as_millis() as u64);
             }
         }
     }
 
-    async fn call_once(&self, tool: &str, arguments: &Value) -> Result<(bool, Value)> {
+    async fn call_once<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        open: &mut impl AsyncFnMut() -> std::io::Result<S>,
+    ) -> Result<(bool, Value)> {
         let body = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": tool, "arguments": arguments},
         })
         .to_string();
-        let mut stream = TcpStream::connect(&self.0.mcp)
-            .await
-            .map_err(|e| format!("connect to MCP at {}: {e}", self.0.mcp))?;
         // HTTP/1.0: the server answers and closes, so no framing to parse.
         let request = format!(
             "POST /mcp HTTP/1.0\r\nAuthorization: Bearer {}\r\n\
@@ -122,6 +130,9 @@ impl Mcp<'_> {
             self.0.mcp_psk,
             body.len()
         );
+        let mut stream = open()
+            .await
+            .map_err(|e| format!("connect to MCP at {}: {e}", self.0.mcp))?;
         stream.write_all(request.as_bytes()).await?;
         let mut raw = String::new();
         stream.read_to_string(&mut raw).await?;
@@ -150,11 +161,8 @@ impl Mcp<'_> {
     /// Say what the next stage shows, on `zone:subtitle`.
     pub async fn narrate(&self, text: &str) -> Result<()> {
         println!("\n{text}");
-        self.call(
-            "hud_publish",
-            json!({"surface": SUBTITLE, "content": text, "ttl_ms": 8_000}),
-        )
-        .await?;
+        let args = json!({"surface": SUBTITLE, "content": text, "ttl_ms": 8_000});
+        self.call("hud_publish", args).await?;
         tokio::time::sleep(self.0.pace).await;
         Ok(())
     }
@@ -223,14 +231,9 @@ pub async fn zones(target: &Target) -> Result<()> {
         "\nPress Ship or Hold on the notification ({} s)...",
         target.human_wait.as_secs()
     );
-    let polled = mcp
-        .call(
-            "hud_input",
-            json!({"wait_ms": clamped_wait_ms(target.human_wait.as_millis() as u64)}),
-        )
-        .await?;
-    let items = polled["items"].as_array().cloned().unwrap_or_default();
-    match items.first() {
+    let wait_ms = clamped_wait_ms(target.human_wait.as_millis() as u64);
+    let polled = mcp.call("hud_input", json!({"wait_ms": wait_ms})).await?;
+    match polled["items"].get(0) {
         Some(item) => {
             println!("  pressed: {}", item["action"]);
             mcp.call("hud_input", json!({"ack": [item["id"]]})).await?;
@@ -248,16 +251,10 @@ pub async fn widgets(target: &Target) -> Result<()> {
     mcp.narrate("Widgets: typed params, no styling or geometry in the call")
         .await?;
     for (level, label) in [(0.25, "building"), (0.6, "testing"), (0.95, "shipping")] {
-        mcp.call(
-            "hud_publish",
-            json!({"surface": GAUGE, "params": {"level": level, "label": label}}),
-        )
-        .await?;
-        mcp.call(
-            "hud_publish",
-            json!({"surface": PROGRESS, "params": {"progress": level, "label": label}}),
-        )
-        .await?;
+        let gauge = json!({"surface": GAUGE, "params": {"level": level, "label": label}});
+        let progress = json!({"surface": PROGRESS, "params": {"progress": level, "label": label}});
+        mcp.call("hud_publish", gauge).await?;
+        mcp.call("hud_publish", progress).await?;
         tokio::time::sleep(target.pace).await;
     }
     mcp.call("hud_clear", json!({"surface": GAUGE})).await?;
@@ -281,6 +278,9 @@ pub fn psk_from_file_text(text: &str) -> Result<String> {
     }
     Ok(psk.to_string())
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {

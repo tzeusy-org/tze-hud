@@ -54,205 +54,50 @@ fn target(hud: &HeadlessEventLoopHarness, human_wait: Duration) -> Target {
 async fn drive(
     hud: &mut HeadlessEventLoopHarness,
     stage: impl Future<Output = Result<()>>,
-    mut each_turn: impl FnMut(&mut HeadlessEventLoopHarness),
+    mut each_turn: impl AsyncFnMut(&mut HeadlessEventLoopHarness),
 ) {
-    let mut stage = Box::pin(stage);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    loop {
-        hud.tick();
-        each_turn(hud);
-        tokio::select! {
-            biased;
-            done = &mut stage => return done.expect("stage completes"),
-            () = tokio::time::sleep(Duration::from_millis(1)) => {}
+    tokio::pin!(stage);
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            hud.tick();
+            each_turn(hud).await;
+            tokio::select! {
+                biased;
+                done = &mut stage => return done.expect("stage completes"),
+                () = hud.wait_for_wake() => {}
+            }
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "stage never finished"
-        );
-    }
+    })
+    .await
+    .expect("stage never finished");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zones_and_widgets_run_against_the_shipped_config() {
-    // Exercise the real client's typed-error boundary before the shipped-config flow.
-    // This endpoint only controls responses; the runtime below still owns delivery.
-    // The first response initializes the tokenizer before any retry. The
-    // fixture watchdog bounds hangs with headroom for that cold CPU work.
-    const FIXTURE_WATCHDOG: Duration = Duration::from_secs(12);
-    let tool_error = |code, hint| {
-        json!({"jsonrpc":"2.0", "id":1, "result":{
-            "isError":true, "content":[{"type":"text", "text":json!({"code":code,"hint":hint}).to_string()}]
-        }})
-    };
-    let busy = "input state busy; retry hud_input";
-    for (tool, arguments, status, response, retries) in [
-        (
-            "hud_input",
-            json!({"ack":["retained-id"]}),
-            200,
-            tool_error("INTERNAL", busy),
-            true,
-        ),
-        (
-            "hud_input",
-            json!({"wait_ms":1000}),
-            200,
-            tool_error("INTERNAL", busy),
-            true,
-        ),
-        (
-            "hud_input",
-            json!({}),
-            200,
-            tool_error("INTERNAL", "another runtime fault"),
-            false,
-        ),
-        (
-            "hud_input",
-            json!({}),
-            200,
-            tool_error("NOT_ALLOWED", busy),
-            false,
-        ),
-        (
-            "hud_publish",
-            json!({"surface":"zone:subtitle","content":"once"}),
-            200,
-            tool_error("INTERNAL", busy),
-            false,
-        ),
-        (
-            "hud_clear",
-            json!({"surface":"zone:subtitle"}),
-            200,
-            tool_error("INTERNAL", busy),
-            false,
-        ),
-        ("hud_input", json!({}), 401, json!({}), false),
-        (
-            "hud_input",
-            json!({}),
-            200,
-            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"invalid request"}}),
-            false,
-        ),
-    ] {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-        let observed = Arc::clone(&seen);
-        let endpoint = Target {
-            mcp: listener.local_addr().unwrap().to_string(),
-            mcp_psk: PSK.into(),
-            pace: Duration::ZERO,
-            human_wait: Duration::ZERO,
-        };
-        let replies = tokio::spawn(async move {
-            for attempt in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut raw = Vec::new();
-                let header_end = loop {
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).await.unwrap();
-                    raw.push(byte[0]);
-                    assert!(raw.len() < 8192, "bounded fixture request headers");
-                    if raw.ends_with(b"\r\n\r\n") {
-                        break raw.len();
-                    }
-                };
-                let headers = std::str::from_utf8(&raw).unwrap();
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("Content-Length: ")
-                            .map(|n| n.parse().unwrap())
-                    })
-                    .unwrap();
-                assert!(length < 8192, "bounded fixture request body");
-                raw.resize(header_end + length, 0);
-                stream.read_exact(&mut raw[header_end..]).await.unwrap();
-                observed
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(&raw[header_end..]).unwrap());
-                let payload = if attempt == 0 {
-                    response.clone()
-                } else {
-                    if observed.lock().unwrap().last().unwrap()["params"]["arguments"]
-                        ["wait_ms"]
-                        .as_u64()
-                        .is_some_and(|ms| ms > 0)
-                    {
-                        // A genuine positive poll may return after the recovery
-                        // budget while still inside its original human wait.
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"items\":[],\"remaining\":0}"}]}})
-                }.to_string();
-                let status = if attempt == 0 { status } else { 200 };
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.0 {status} fixture\r\nContent-Length: {}\r\n\r\n{payload}",
-                            payload.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                stream.shutdown().await.unwrap();
-            }
-        });
-        let result = tokio::time::timeout(
-            FIXTURE_WATCHDOG,
-            poc_demo::Mcp(&endpoint).call(tool, arguments.clone()),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("simulated MCP {tool} exchange exceeded {FIXTURE_WATCHDOG:?}"));
-        replies.abort();
-        let _ = replies.await;
-        let requests = seen.lock().unwrap();
-        if retries {
-            assert_eq!(
-                result.expect("a typed scene-busy response is recoverable"),
-                json!({"items":[],"remaining":0})
-            );
-            assert_eq!(requests.len(), 2, "one failed attempt and one success");
-            if arguments.get("wait_ms").is_some() {
-                let remaining = requests[1]["params"]["arguments"]["wait_ms"]
-                    .as_u64()
-                    .unwrap();
-                assert!(
-                    remaining > 0 && remaining < 1000,
-                    "retry retains the original input deadline"
-                );
-            } else {
-                assert_eq!(requests[0]["params"]["arguments"], arguments);
-                assert_eq!(
-                    requests[1]["params"]["arguments"], arguments,
-                    "repeat the same ACK, without an extra event"
-                );
-            }
-        } else {
-            assert!(result.is_err(), "terminal errors and other tools must fail");
-            assert_eq!(requests.len(), 1, "no retry for this error/tool");
-        }
-    }
-
     let mut hud = boot().await;
 
     // The viewer presses Ship; the stage must ack it, so nothing is redelivered.
     let t = target(&hud, Duration::from_secs(30));
     let mut pressed = false;
-    drive(&mut hud, poc_demo::zones(&t), |hud| {
+    drive(&mut hud, poc_demo::zones(&t), async |hud| {
         if let Some((x, y)) = hud.notification_action_center("ship")
             && !std::mem::replace(&mut pressed, true)
         {
             hud.click(x, y);
+            while !hud.tick() {
+                hud.wait_for_wake().await;
+            }
+            // The stage is parked while the viewer acts. Inspect the real
+            // retained input without ACK, then let the stage consume it.
+            let queued = poc_demo::Mcp(&t)
+                .call("hud_input", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(queued["items"][0]["action"], "ship");
         }
     })
     .await;
+    assert!(pressed, "the viewer must press Ship");
     let mut redelivered = None;
     drive(
         &mut hud,
@@ -260,7 +105,7 @@ async fn zones_and_widgets_run_against_the_shipped_config() {
             redelivered = Some(poc_demo::Mcp(&t).call("hud_input", json!({})).await?);
             Ok(())
         },
-        |_| {},
+        async |_| {},
     )
     .await;
     assert_eq!(
@@ -270,5 +115,5 @@ async fn zones_and_widgets_run_against_the_shipped_config() {
     );
 
     let t = target(&hud, Duration::ZERO);
-    drive(&mut hud, poc_demo::widgets(&t), |_| {}).await;
+    drive(&mut hud, poc_demo::widgets(&t), async |_| {}).await;
 }

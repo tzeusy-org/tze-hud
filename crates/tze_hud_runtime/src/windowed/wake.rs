@@ -273,6 +273,8 @@ pub(super) struct WindowedWake {
     compositor_availability_waiting: Arc<AtomicBool>,
     #[cfg(test)]
     waiter_events: Option<std::sync::mpsc::Sender<waiter::Step>>,
+    #[cfg(feature = "test-harness")]
+    pub(super) turn_ready: Arc<tokio::sync::Notify>,
     compositor: CompositorWake,
     counters: Arc<IdleEfficiencyCounters>,
     #[cfg(target_os = "windows")]
@@ -294,6 +296,8 @@ impl WindowedWake {
             proxy,
             #[cfg(test)]
             waiter_events: None,
+            #[cfg(feature = "test-harness")]
+            turn_ready: Arc::default(),
             main_event: Arc::new(Mutex::new(MainEventState::default())),
             main_work: Arc::new(Mutex::new(MainWorkState::default())),
             main_availability_waiting: Arc::new(AtomicBool::new(false)),
@@ -490,6 +494,8 @@ impl WindowedWake {
         let mut main_event = self.lock_main_event();
         main_event.source = source;
         after_source_write();
+        #[cfg(feature = "test-harness")]
+        self.turn_ready.notify_one();
         #[cfg(test)]
         if let Some(observed) = &main_event.observed {
             let _ = observed.try_send(());
@@ -516,6 +522,8 @@ impl WindowedWake {
 
     pub(super) fn notify_compositor(&self, source: RuntimeWakeupSource) {
         self.compositor.notify(source);
+        #[cfg(feature = "test-harness")]
+        self.turn_ready.notify_one();
     }
 
     pub(super) fn compositor(&self) -> &CompositorWake {

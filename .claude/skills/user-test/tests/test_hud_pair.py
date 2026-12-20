@@ -5,6 +5,7 @@ import json
 import hashlib
 import os
 import re
+import select
 import selectors
 import signal
 import socket
@@ -36,7 +37,7 @@ class FakeHud(BaseHTTPRequestHandler):
     grpc_target = "h:50051"
     sessions = set()  # live Mcp-Session-Id values
     opened = 0
-    deletes = []  # (session id, monotonic time) per DELETE /mcp
+    deletes = []  # session id per DELETE /mcp
     inputs = {}  # session id -> hud_input items for that session
     parents = {}
     card_slots = {}
@@ -54,7 +55,7 @@ class FakeHud(BaseHTTPRequestHandler):
     def do_DELETE(self):
         session = self.headers.get("Mcp-Session-Id")
         with self.condition:
-            self.deletes.append((session, time.monotonic()))
+            self.deletes.append(session)
             live = session in self.sessions
             self.sessions.discard(session)
             for sibling, parent in self.parents.items():
@@ -529,7 +530,6 @@ class AdapterProcess:
 
     def stop(self, sig=None):
         self.sample()
-        started = time.monotonic()
         if self.process.poll() is None:
             if sig is None:
                 self.process.stdin.close()
@@ -550,7 +550,6 @@ class AdapterProcess:
             finally:
                 os.close(fd)
         assert not any(child_live(pid, identity) for pid, identity in self.children.items())
-        self.elapsed_cleanup = time.monotonic() - started
         self.stderr = self.process.stderr.read().decode()
         assert "Traceback" not in self.stderr
         return self.process.returncode
@@ -797,10 +796,9 @@ def test_card_admission_fails_without_a_wait_or_a_second_initialize(hud, failure
                 FakeHud.card_refusal = "link"
             else:
                 FakeHud.modes["tze-hud-card"] = "drop"
-            started = time.monotonic()
             with card_peer(adapter) as peer:
                 assert receive_card(peer) == {"end":"error"}
-            assert time.monotonic() - started < 1
+                assert peer.recv(1) == b""
             linked = [entry for entry in FakeHud.requests if entry["body"].get("id") == "tze-hud-card"]
             assert len(linked) == 1 and linked[0]["body"]["method"] == "initialize"
             assert not card_calls("hud_input") and not card_calls("hud_publish")
@@ -824,10 +822,25 @@ def test_card_zone_hold_rearms_without_clearing(hud, other_kind):
                 else:
                     nudge = None
                 try:
-                    wait_call(lambda entry: entry["body"].get("params", {}).get("name") == "hud_surfaces")
-                    question.settimeout(0.08)
-                    with pytest.raises(TimeoutError):
-                        receive_card(question)
+                    # A new poll after inspection proves the held zone has
+                    # rearmed. An erroneous expiry would already be readable.
+                    def rearmed():
+                        inspected = False
+                        for request in FakeHud.requests[start:]:
+                            if request["session"] != sibling:
+                                continue
+                            params = request["body"].get("params", {})
+                            if params.get("name") == "hud_surfaces":
+                                inspected = True
+                            if (inspected and params.get("name") == "hud_input"
+                                    and params["arguments"].get("wait_ms", 0) > 0):
+                                return True
+                        return False
+
+                    with FakeHud.condition:
+                        start = len(FakeHud.requests)
+                        assert FakeHud.condition.wait_for(rearmed, 3)
+                    assert not select.select([question], [], [], 0)[0]
                     question.settimeout(3)
                     if other_kind:
                         with FakeHud.condition:
@@ -1009,7 +1022,7 @@ def test_live_hook_state_and_mirror_share_the_primary_scope(hud):
             adapter.send("ping", 100)
             assert adapter.receive()["id"] == 100
         assert not path.exists()
-        assert [sid for sid, _ in FakeHud.deletes] == [primary]
+        assert FakeHud.deletes == [primary]
 
 
 def test_todo_counts_only_change_private_presence_not_the_transcript(hud):
@@ -1399,9 +1412,11 @@ def test_admin_doctor_diagnostics_and_owned_process_deadlines(tmp_path, monkeypa
         return send_signal(pidfd, sig)
 
     def blocked_c_call():
-        # libc sleep does not execute Python handlers; force the KILL fallback.
+        # Do not let the parent start expiry until TERM is blocked. The
+        # kernel wait has no natural completion to race with the supervisor.
         admin.signal.pthread_sigmask(admin.signal.SIG_BLOCK, {admin.signal.SIGTERM})
-        admin.ctypes.CDLL(None).sleep(2)
+        os.write(blocked, b"B")
+        admin.ctypes.CDLL(None).pause()
 
     monkeypatch.setattr(admin.os, "fork", fork_owned)
     monkeypatch.setattr(admin.signal, "pidfd_send_signal", signal_owned)
@@ -1630,7 +1645,31 @@ def test_admin_doctor_diagnostics_and_owned_process_deadlines(tmp_path, monkeypa
 
     # Real C blocking cannot defer the parent's deadline. Prove no later layer,
     # TERM/KILL fallback and actual child reaping for DNS and HTTP open/read.
-    monkeypatch.setattr(admin, "DOCTOR_LAYER_SECONDS", 0.03)
+    from types import SimpleNamespace
+
+    def fork_blocked_probe():
+        nonlocal pinned
+        pid = fork_owned()
+        if pid:
+            # The child is still behind the startup gate. Retain our own
+            # handle even if the supervisor closes its pidfd without KILL.
+            pinned = pid, os.pidfd_open(pid)
+        return pid
+
+    def supervisor_wait(read, write, error, timeout):
+        waits.append((tuple(signals), timeout))
+        if len(waits) == 1:
+            # All phase notices are in the production pipe. Charge the
+            # parent for 250 ms of scheduling delay before it reads them.
+            assert select.select([ready], [], [], 5)[0] and os.read(ready, 1) == b"B"
+            clock[0] += 0.25
+        elif signal.SIGKILL not in signals:
+            # Advance the layer and TERM deadlines while the child is
+            # still blocked. Neither descriptor can be ready yet.
+            clock[0] += timeout
+            return select.select(read, write, error, 0)
+        return select.select(read, write, error, 5)
+
     for fault, layer, expected in [("block_dns", "dns", ["dns"]),
                                    ("block_http", "auth", ["dns", "tcp", "auth"]),
                                    ("block_read", "auth", ["dns", "tcp", "auth"])]:
@@ -1638,13 +1677,39 @@ def test_admin_doctor_diagnostics_and_owned_process_deadlines(tmp_path, monkeypa
         outcome[fault] = True
         trace_path.write_text("")
         signals.clear()
-        started = time.monotonic()
-        assert admin.main(["--host", host, "doctor"]) == 1
-        assert time.monotonic() - started < 1.5  # The child C sleep is two seconds.
-        observed = json.loads(capsys.readouterr().out)
-        assert observed["layer"] == layer and observed["reason"] == "deadline_exceeded"
-        assert trace_path.read_text().splitlines() == expected
-        assert signals == [signal.SIGTERM, signal.SIGKILL]
+        ready, blocked = os.pipe()
+        clock, waits = [100.0], []
+        pinned = None
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(admin.os, "fork", fork_blocked_probe)
+                patch.setattr(admin, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+                patch.setattr(admin, "select", SimpleNamespace(select=supervisor_wait))
+                assert admin.main(["--host", host, "doctor"]) == 1
+            assert waits == [((), 5), ((), 4.75), ((signal.SIGTERM,), 0.2),
+                             ((signal.SIGTERM, signal.SIGKILL), 0.2)]
+            observed = json.loads(capsys.readouterr().out)
+            assert observed["layer"] == layer and observed["reason"] == "deadline_exceeded"
+            assert trace_path.read_text().splitlines() == expected
+            assert signals == [signal.SIGTERM, signal.SIGKILL]
+            # Require the supervisor itself to reap before fixture cleanup.
+            assert pinned is not None
+            with pytest.raises(ChildProcessError):
+                os.waitpid(pinned[0], os.WNOHANG)
+        finally:
+            os.close(ready)
+            os.close(blocked)
+            if pinned is not None:
+                pid, pidfd = pinned
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        send_signal(pidfd, signal.SIGKILL)
+                        assert select.select([pidfd], [], [], 5)[0], "blocked probe stayed live"
+                        os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass  # Already reaped by the supervisor.
+                finally:
+                    os.close(pidfd)
     for pid in births:
         with pytest.raises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)  # Already reaped, never left as a zombie.
@@ -1869,7 +1934,8 @@ def test_adapter_deadlines_charge_parsing_and_distinguish_startup_from_input(mon
     clock = [100.0]
     with monkeypatch.context() as patch:
         patch.setattr(module["time"], "monotonic", lambda: clock[0])
-        patch.setattr(module["subprocess"], "Popen", lambda *a, **kw: process)
+        popen = Mock(return_value=process)
+        patch.setattr(module["subprocess"], "Popen", popen)
         patch.setattr(module["os"], "pidfd_open", lambda pid: 99)
         patch.setattr(module["os"], "set_blocking", lambda *a: None)
         send_signal = Mock()
@@ -1878,7 +1944,7 @@ def test_adapter_deadlines_charge_parsing_and_distinguish_startup_from_input(mon
                    "params": {"name": "hud_input", "arguments": {"wait_ms": 30000}}}
         client.admit(request)
         task = client.tasks[0]
-        assert task.deadline == 160.0
+        assert task.deadline == float(popen.call_args.args[0][-1]) == 160.0
         clock[0] = 159.999
         assert client.reap() and not task.cancelled and not client.output
         send_signal.assert_not_called()
@@ -1902,10 +1968,14 @@ def test_adapter_deadlines_charge_parsing_and_distinguish_startup_from_input(mon
 
         patch.setattr(module["json"], "loads", delayed_parse)
         client.frames()
-        assert client.tasks[0].deadline == 303.0  # Charged before parsing/worker startup.
+        # Both adapter and worker charge the same pre-parse deadline.
+        assert client.tasks[0].deadline == float(popen.call_args.args[0][-1]) == 303.0
         patch.setattr(module["json"], "loads", original_loads)
         clock[0] = 302.999
+        client.admit({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                      "params": {"requestId": "clock-init"}})
         assert client.reap() and not client.tasks[0].cancelled
+        assert not client.output and client.initializing
         clock[0] = 303.0
         assert client.reap() and client.tasks[0].cancelled
         assert "phase unavailable" in json.loads(client.output)["error"]["message"]
@@ -1916,18 +1986,35 @@ def test_initialize_worker_failure_categories_hide_private_details(hud, paired_h
     # Controlled worker failures execute the actual key/network/error path in
     # private subprocesses. Exception details must never become MCP output.
     endpoint = {"host": "127.0.0.1", "url": f"http://{host}/mcp", "explicit": True}
+    # A premature alarm or read timeout would produce the same error as a
+    # held initialize. Observe the real timer and HTTP constructor after
+    # charging 250 ms for startup and another 1.25 s for worker setup.
+    worker_code = """
+import http.client, os, signal, sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+sys.path.insert(0, sys.argv[1])
+import hud_mcp_stdio as adapter
+ticks = iter((100.25, 101.5))
+adapter.time = SimpleNamespace(monotonic=lambda: next(ticks))
+{injection}
+signal.setitimer = Mock(wraps=signal.setitimer)
+http.client.HTTPConnection = Mock(wraps=http.client.HTTPConnection)
+rc = adapter.worker(os.getppid(), 103.0)
+signal.setitimer.assert_called_once_with(signal.ITIMER_REAL, 2.75)
+assert http.client.HTTPConnection.call_args.kwargs["timeout"] == 1.5
+raise SystemExit(rc)
+"""
     for layer, injection in [
         ("DNS", "import socket; socket.getaddrinfo=lambda *a,**kw: (_ for _ in ()).throw(socket.gaierror(-3,'PRIVATE_FAILURE_SENTINEL'))"),
         ("TCP", "import http.client; http.client.HTTPConnection.connect=lambda s: (_ for _ in ()).throw(ConnectionRefusedError('PRIVATE_FAILURE_SENTINEL'))"),
         ("TCP", "import http.client; http.client.HTTPConnection.connect=lambda s: (_ for _ in ()).throw(TimeoutError('PRIVATE_FAILURE_SENTINEL'))"),
         ("response/read", "import http.client; http.client.HTTPConnection.getresponse=lambda s: (_ for _ in ()).throw(TimeoutError('PRIVATE_FAILURE_SENTINEL'))"),
     ]:
-        worker_code = ("import runpy,sys,os; m=runpy.run_path(sys.argv[1],run_name='worker_fixture'); "
-                       + injection + "; raise SystemExit(m['worker'](os.getppid(),float(sys.argv[2])))")
         job = {"request": {"jsonrpc": "2.0", "id": "controlled-" + layer, "method": "initialize"},
                "endpoint": endpoint, "protocol": None}
-        result = subprocess.run([sys.executable, "-c", worker_code, str(SCRIPTS / "hud_mcp_stdio.py"),
-                                 str(time.monotonic() + 3.0)], input=json.dumps(job), capture_output=True,
+        result = subprocess.run([sys.executable, "-c", worker_code.format(injection=injection),
+                                 str(SCRIPTS)], input=json.dumps(job), capture_output=True,
                                 text=True, env={**os.environ, "HOME": str(home)}, timeout=5)
         assert result.returncode == 0 and not result.stderr
         refused = json.loads(result.stdout)["response"]
@@ -1988,21 +2075,20 @@ def test_held_initialize_obeys_deadline_and_reaps_worker(paired_home):
     home = paired_home
     FakeHud.modes["initialize-held"] = "hold"
     with AdapterProcess(home) as adapter:
-        started = time.monotonic()
         adapter.send("initialize", "initialize-held")
         wait_request("initialize-held")
-        held = owned_children(adapter.process.pid)
+        held = adapter.sample()
+        assert len(held) == 1
         adapter.send("notifications/cancelled", params={"requestId": "initialize-held"})
         refused = adapter.receive(timeout=6)
-        elapsed = time.monotonic() - started
         assert refused["id"] == "initialize-held" and refused["error"]["code"] == -32603
         message = refused["error"]["message"]
         assert message == "HUD initialize response/read failed" or ("deadline" in message and "phase unavailable" in message)
-        assert 2.7 <= elapsed < 5.5
+        assert not FakeHud.release.is_set()
         adapter.send("ping", "after-held-init")
         assert adapter.receive()["error"]["message"] == NOT_READY
         assert adapter.stop() == 0
-        assert held and all(not Path(f"/proc/{pid}").exists() for pid in held)
+        assert all(not Path(f"/proc/{pid}").exists() for pid in held)
     assert sum(r["body"].get("id") == "initialize-held" for r in FakeHud.requests) == 1
     assert FakeHud.last_psk not in adapter.stderr
 
@@ -2047,7 +2133,7 @@ def test_adapter_eof_reaps_four_workers_with_one_cleanup_budget(paired_home):
         adapter.send("ping", 24)
         assert adapter.receive()["id"] == 24 and not any(r["body"].get("id") == 24 for r in FakeHud.requests)
         assert adapter.stop() == 0  # EOF aborts all four with ONE global cleanup budget.
-        assert adapter.elapsed_cleanup < 2.8
+        assert not FakeHud.release.is_set()
         assert all(not Path(f"/proc/{pid}").exists() for pid in four)
     FakeHud.release.set()
 
@@ -2064,7 +2150,7 @@ def test_adapter_signal_stops_owned_workers(paired_home, sig):
         assert children
         code = adapter.stop(sig)
         assert code == (-signal.SIGKILL if sig == signal.SIGKILL else 0)
-        assert adapter.elapsed_cleanup < 2.8
+        assert not FakeHud.release.is_set()
         assert all(not child_live(pid, identity) for pid, identity in children.items())
         # SIGKILL leaves reaping to the worker's new parent.
         if sig != signal.SIGKILL:
@@ -2220,8 +2306,8 @@ PROJECT_META = {
 @pytest.mark.parametrize("stop", [None, signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
 def test_adapter_is_one_labeled_session_released_on_a_clean_stop(hud, stop):
     """Initialize sends the folder label and keeps the session id for later
-    calls; every clean stop DELETEs the session within 1 s, even with a call
-    in flight."""
+    calls. Every clean stop DELETEs the session even with a call in flight.
+    The controlled shutdown test checks the one-second DELETE deadline."""
     host, home = hud
     pair_for_adapter(host, home)
     FakeHud.modes["in-flight"] = "hold"
@@ -2234,10 +2320,8 @@ def test_adapter_is_one_labeled_session_released_on_a_clean_stop(hud, stop):
         assert FakeHud.requests[-1]["session"] == "session-1"  # the readiness ping
         adapter.send("tools/call", "in-flight", {"name": "hud_input", "arguments": {"wait_ms": 30000}})
         wait_request("in-flight")
-        started = time.monotonic()
-        adapter.stop(stop)
-        assert [d[0] for d in FakeHud.deletes] == ["session-1"]
-        assert FakeHud.deletes[0][1] - started < 1.0
+        assert adapter.stop(stop) == 0
+        assert FakeHud.deletes == ["session-1"] and not FakeHud.release.is_set()
         assert "session-1" not in FakeHud.sessions
 
 
@@ -2469,7 +2553,7 @@ def test_death_watcher_only_fires_after_exit_and_pins_each_incarnation(hud):
         assert adapter.stop() == 0
         assert clock.recv(128) == b""  # Clean shutdown cancels the armed watcher.
     assert len(notices()) == 2
-    assert [scope for scope, _ in FakeHud.deletes] == ["session-1"]
+    assert FakeHud.deletes == ["session-1"]
 
 
 def test_recover_same_client_then_release_on_clean_exit(hud):
@@ -2618,7 +2702,7 @@ def reinit_adapter(monkeypatch):
     clock: (module, client, exits, clock). Set exits[pid] to exit a worker."""
     import runpy
     from types import SimpleNamespace
-    from unittest.mock import Mock
+    from unittest.mock import MagicMock, Mock
 
     module = runpy.run_path(str(SCRIPTS / "hud_mcp_stdio.py"), run_name="reinit_fixture")
     client = module["Adapter"].__new__(module["Adapter"])
@@ -2631,9 +2715,10 @@ def reinit_adapter(monkeypatch):
     exits = {}  # pid -> exit code once the worker has exited
     workers = []
 
-    def popen(*a, **kw):
+    def popen(command, **kw):
         pid = 100 + len(workers)
-        workers.append(SimpleNamespace(pid=pid, stdin=Mock(), stdout=Mock(), returncode=None,
+        workers.append(SimpleNamespace(pid=pid, args=command, stdin=MagicMock(), stdout=Mock(),
+                                       wait=Mock(), returncode=None,
                                        poll=lambda: exits.get(pid)))
         return workers[-1]
 
@@ -2645,6 +2730,76 @@ def reinit_adapter(monkeypatch):
     monkeypatch.setattr(module["os"], "set_blocking", lambda *a: None)
     monkeypatch.setattr(module["signal"], "pidfd_send_signal", Mock())
     return module, client, exits, clock
+
+
+@pytest.mark.parametrize("refusal", ["link", "publish"])
+def test_card_admission_shares_one_second_and_refuses_immediately(hook_listener, monkeypatch, refusal):
+    # Drive real IPC admission with a late worker result, before any timeout
+    # can fire. Linking a sibling must not restart the admission clock.
+    with monkeypatch.context() as patch:
+        module, client, _, clock = reinit_adapter(patch)
+        patch.setattr(module["time"], "sleep", lambda _: pytest.fail("delayed admission"))
+        client.session = "primary"
+        client.hooks, client.peers, client.env = hook_listener, {}, os.environ
+        with card_peer(client, kind="permission") as peer:
+            client.accept_hook()
+            conn, = client.peers
+            assert client.peers[conn] == 101
+            clock[0] = 100.25
+            client.hook_ready(conn)
+            client.cards.start(clock[0])
+            link, = client.tasks
+            assert link.card.name == "link" and float(link.process.args[-1]) == 101
+            if refusal == "publish":
+                clock[0] = 100.75
+                client.cards.result(client.tasks.pop().card, {"result": {}}, "sibling", False, now=clock[0])
+                client.cards.start(clock[0])
+                publish, = client.tasks
+                assert publish.card.name == "publish" and float(publish.process.args[-1]) == 101
+            clock[0] = 100.999
+            client.cards.result(client.tasks.pop().card, {"error": {}}, None, False, now=clock[0])
+            peer.setblocking(False)
+            assert receive_card(peer) == {"end": "error"} and peer.recv(1) == b""
+            assert not client.cards.pending and not client.cards.cards.live
+
+
+def test_adapter_shutdown_uses_one_delete_and_shared_term_kill_deadlines(monkeypatch, capsys):
+    # The real loop gets four workers which never exit, even after KILL.
+    # Charge each signal 125 ms so per-worker deadline resets are visible.
+    from unittest.mock import Mock
+
+    module, client, _, clock = reinit_adapter(monkeypatch)
+    client.session = "primary"
+    for index in range(4):
+        client.admit({"jsonrpc": "2.0", "id": index, "method": "ping"})
+    workers = [task.pidfd for task in client.tasks]
+    assert len(workers) == 4
+    client.__dict__.update(stop=True, hooks=None, peers={}, input=bytearray(),
+                           old_handlers={}, old_wakeup=-1, wake_read=-2, wake_write=-3, claim=Mock())
+    sent, waits = [], []
+
+    def send(fd, sig):
+        sent.append((fd, sig))
+        clock[0] += 0.125
+
+    def advance(timeout):
+        assert len(waits) < 2, "shutdown extended an expired cleanup deadline"
+        waits.append((timeout, [t.abort_deadline for t in client.tasks]))
+        clock[0] += timeout
+        return []
+
+    module["signal"].pidfd_send_signal.side_effect = send
+    monkeypatch.setattr(module["signal"], "set_wakeup_fd", Mock())
+    monkeypatch.setattr(module["time"], "sleep", lambda _: pytest.fail("cleanup started polling"))
+    client.selector.select.side_effect = advance
+    assert client.drive() == 1 and "unreaped worker" in capsys.readouterr().err
+    assert sent == [(fd, sig) for sig in (signal.SIGTERM, signal.SIGKILL) for fd in workers]
+    assert waits == [(0.5, [101] * 4), (0.5, [102] * 4)]
+    assert float(client.ending.args[-1]) == client.ending_deadline == 101
+    client.ending.stdin.write.assert_called_once()
+    release = json.loads(client.ending.stdin.write.call_args.args[0])
+    assert release["end"] is True and release["session"] == "primary"
+    client.ending.wait.assert_called_once_with(timeout=0.05)  # Only the reap allowance remains.
 
 
 def test_a_new_reinitialize_starts_while_the_abandoned_one_is_still_exiting(monkeypatch):

@@ -122,6 +122,34 @@ permissions the adapter checks. The large Cargo targets stay on disk.
 - Input repeat and multi-click windows use Tokio time. Pause it before
   injecting a sequence and advance it explicitly across the boundary.
   Advancing the scene clock alone leaves Tokio time unchanged.
+- Supply `PointerEvent.timestamp` to replay a held touch grip at specific
+  offsets. Exercise down, move and release on the same nonzero device.
+- In the headless network harness, drive the client and
+  `HeadlessEventLoopHarness::wait_for_wake` together. The single driver
+  checks the real state after a wake. A pending wake can come from a
+  different request. For a stalled gRPC peer, check that peer's actual
+  reply capacity. For an external change visible on the next panel refresh,
+  advance Tokio time on a current-thread runtime and resume before waiting
+  for real network traffic.
+- Run `just test --offline -p poc_demo only_busy_input` to check the retry
+  window, backoff and original input deadline. The HTTP client uses in-memory
+  streams so paused Tokio time can advance without racing a socket. Run
+  `just test --offline -p poc_demo zones_and_widgets` for the real loopback
+  exchange. It checks the retained Ship action before the demo acknowledges
+  it and verifies that the next poll is empty.
+- After dispatching a large Markdown miss, use `wait_for_worker` before
+  checking the cache and rendering hit-only frames. It observes the
+  requested worker epoch. An inline parse has no worker to wait for.
+
+The shared gate checks session removal while the scene clock is frozen.
+To measure the original one-second bound on a quiet Linux host, run the
+optimized cases separately. The release build can take several minutes.
+
+```bash
+TZE_HUD_PERF_ASSERT=1 .venv/bin/python3 tools/_capacity.py -- \
+  cargo test --release --locked --offline -p integration --test it -- \
+  poc_acceptance::dock_adapter poc_sessions_on_one_pairing --test-threads=1 --nocapture
+```
 
 ## Local fleet measurements
 
@@ -152,6 +180,12 @@ edits reduced the total slightly. The rows above averaged 1.4–3.7 other busy
 cores. These are sizing observations for a small CPU package. A full graphics
 build has a much larger footprint. Compare like edits and host load before
 changing the limits.
+
+For a separate concurrency check, twelve processes each ran the same 28
+`poc_acceptance::` cases serially from one prebuilt integration binary. All
+336 executions passed in 10.96 seconds of wall time. This probes isolation
+of the live loopback fixtures. The timing excludes compilation and discovery.
+Run one copy with `just test --offline -p integration poc_acceptance::`.
 
 ## Full-suite checks
 
