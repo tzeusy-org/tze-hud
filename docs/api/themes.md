@@ -158,7 +158,13 @@ visible 1.36:1 (its limit is about `0.05`). The control panel and the
 dock's Reply and close chips draw the token as is, with no floor or boost.
 The panel keeps exactly one hover layer under any
 pixel: a hovered part (Reset, a Choice arrow, a stepper button) tints itself
-and its row keeps only its focus ring. Blueprint's `color.primary` is its
+and its row keeps only its focus ring. Colours the renderer picks for a
+card control's own surface (accent, destructive and error labels, and a
+focus ring set to no offset) must hold their minimum both at rest and under
+that control's hover layer. One exception awaits an owner palette
+decision: Blueprint's filled primary action (white on `#2D72D2`, 4.72:1 at
+rest) drops to 4.15:1 hovered, and no candidate colour holds there in both
+states. Blueprint's `color.primary` is its
 dark-theme text shade, blue5 `#8ABBFF`, at 4.5:1 or more on every container
 tier at rest. This does not certify translucent surfaces
 (notification, alert and system cards over a light desktop), pressed layers,

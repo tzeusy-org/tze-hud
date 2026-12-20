@@ -260,11 +260,12 @@ impl super::Compositor {
         out: &mut Vec<crate::pipeline::RoundedRectDrawCmd>,
         bounds: Rect,
         state: ChromeLocalState,
-        fill: Option<Rgba>,
+        idle: Option<Rgba>,
         style: &NotificationStyle,
         tone: super::notification_style::NotificationTone,
         opacity: f32,
     ) {
+        let fill = style.control_fill(state, idle);
         let radius = style
             .control_radius
             .min(bounds.width * 0.5)
@@ -295,12 +296,13 @@ impl super::Compositor {
                 .min(ring_rect.width * 0.5)
                 .min(ring_rect.height * 0.5)
                 .max(0.0);
-            let ring_bg = if style.focus_offset > 0.0 {
-                tone.fill
+            // Offset out onto the card, the ring sees no hover; at no offset it
+            // covers the control's edge, which takes the hover layer.
+            let mut ring = if style.focus_offset > 0.0 {
+                style.focus_color_on(tone.fill, tone)
             } else {
-                fill.unwrap_or(tone.fill)
+                style.focus_color_on_control(idle.unwrap_or(tone.fill), tone)
             };
-            let mut ring = style.focus_color_on(ring_bg, tone);
             ring.a *= opacity;
             out.push(self.border_only_cmd(ring_rect, ring_r, style.focus_width, ring));
         }
@@ -479,15 +481,7 @@ impl super::Compositor {
                             let state = chrome_state(notification_dismiss_interaction_id(
                                 zone_name, record,
                             ));
-                            self.push_card_control_cmds(
-                                out,
-                                b,
-                                state,
-                                style.control_fill(state, None),
-                                &style,
-                                tone,
-                                opacity,
-                            );
+                            self.push_card_control_cmds(out, b, state, None, &style, tone, opacity);
                         }
                         let font_family = policy.font_family.unwrap_or(FontFamily::SystemSansSerif);
                         let goto = {
@@ -509,13 +503,7 @@ impl super::Compositor {
                                 ),
                             );
                             self.push_card_control_cmds(
-                                out,
-                                bounds,
-                                state,
-                                style.control_fill(state, None),
-                                &style,
-                                tone,
-                                opacity,
+                                out, bounds, state, None, &style, tone, opacity,
                             );
                         }
                         // Action buttons: at exactly the bounds
@@ -566,7 +554,7 @@ impl super::Compositor {
                                 out,
                                 b,
                                 state,
-                                style.control_fill(state, style.action_fill(payload, index)),
+                                style.action_fill(payload, index),
                                 &style,
                                 tone,
                                 opacity,
