@@ -71,10 +71,14 @@ impl AgentSession {
     }
 }
 
+async fn subtitle_listener() -> std::io::Result<TcpListener> {
+    TcpListener::bind("[::1]:0").await
+}
+
 /// Bind once, retain the listener through GPU initialization, and serve on it.
 async fn start_runtime_with_subtitle_zone()
 -> Result<(HeadlessRuntime, JoinHandle<()>, SocketAddr), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("[::1]:0").await?;
+    let listener = subtitle_listener().await?;
     let addr = listener.local_addr()?;
     let config = HeadlessConfig {
         width: DISPLAY_W,
@@ -203,21 +207,11 @@ async fn zone_publish_stream_text(
 #[tokio::test]
 async fn test_grpc_zone_publish_with_breakpoints_forwarded()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Occupy the former fixed endpoint for the entire scenario. An existing
-    // listener is also a valid precondition; all other bind errors must fail.
-    let former_port_listener = match TcpListener::bind("[::1]:50056").await {
-        Ok(listener) => Some(listener),
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
-        Err(error) => return Err(error.into()),
-    };
+    // Keep a second instance of the same fixture bound for the entire test.
+    // A fixed listener would collide even when this case runs alone.
+    let peer = subtitle_listener().await?;
     let (runtime, _server_handle, addr) = start_runtime_with_subtitle_zone().await?;
-    if former_port_listener.is_some() {
-        assert_ne!(
-            addr.port(),
-            50056,
-            "the occupied former port must not be reused"
-        );
-    }
+    assert_ne!(addr, peer.local_addr()?);
 
     let mut agent = connect_agent_with_zone_publish_cap(addr, "grpc-stream-agent").await?;
 

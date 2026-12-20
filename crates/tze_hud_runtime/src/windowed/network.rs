@@ -143,7 +143,7 @@ fn start_enabled_network_services(
     #[cfg(test)]
     let initial_ips = tailnet_fixture
         .as_ref()
-        .map_or_else(|| listen_ips(&remote), |f| f.initial_ips.clone());
+        .map_or_else(|| listen_ips(&remote), |_| Vec::new());
     let addrs = listen_addrs(&initial_ips, grpc_port);
 
     let service = HudSessionImpl::from_deps(SessionDeps {
@@ -241,7 +241,9 @@ fn start_enabled_network_services(
                     let local = l.local_addr().expect("bound listener has an address");
                     tracing::info!(addr = %local, "gRPC listener bound (address change/retry)");
                     grpc_binds.lock().unwrap_or_else(|e| e.into_inner()).push(local);
-                    tokio::spawn(accept_into(l, conn_tx.clone(), Some(cut.clone())));
+                    let _task = tokio::spawn(accept_into(l, conn_tx.clone(), Some(cut.clone())));
+                    #[cfg(test)]
+                    crate::net_addrs::InjectedBind::track(injected.as_ref(), local, _task);
                     Some(local)
                 }
                 Err(e) => {
@@ -569,6 +571,10 @@ mod tests {
     use super::super::test_support::make_shared_state;
     use super::*;
     use crate::operator::status::HotkeyStatus;
+    use tze_hud_protocol::proto::session::{
+        ClientMessage, ServerMessage, SessionInit, client_message::Payload,
+        hud_session_client::HudSessionClient, server_message::Payload as Reply,
+    };
     use tze_hud_scene::config::ChordRole;
 
     #[test]
@@ -711,8 +717,40 @@ mod tests {
         }
     }
 
-    // Positive fixtures keep the OS-selected listener owned until the shared
-    // enabled startup adopts it; releasing only its port would leave a race.
+    fn msg(sequence: u64, payload: Payload) -> ClientMessage {
+        ClientMessage {
+            sequence,
+            payload: Some(payload),
+            ..Default::default()
+        }
+    }
+
+    /// Both loopback and injected tailnet binds run the real session handshake.
+    async fn session(
+        addr: std::net::SocketAddr,
+        agent: &str,
+        key: &str,
+    ) -> (
+        tokio::sync::mpsc::Sender<ClientMessage>,
+        tonic::Streaming<ServerMessage>,
+    ) {
+        let mut client = HudSessionClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let init = SessionInit {
+            agent_id: agent.into(),
+            auth_credential: Some(tze_hud_protocol::auth::psk_credential(key)),
+        };
+        tx.send(msg(1, Payload::SessionInit(init))).await.unwrap();
+        let rx = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let mut stream = client.session(rx).await.unwrap().into_inner();
+        let established = stream.message().await.unwrap().unwrap().payload;
+        assert!(matches!(established, Some(Reply::SessionEstablished(_))));
+        let initial = stream.message().await.unwrap().unwrap().payload;
+        assert!(matches!(initial, Some(Reply::DegradationNotice(_))));
+        (tx, stream)
+    }
 
     /// `start_network_services` binds loopback and must succeed, not just avoid
     /// erroring on an early-exit code path.
@@ -737,43 +775,12 @@ mod tests {
         assert!(rt.is_some(), "loopback bind must create a NetworkRuntime");
         assert!(!handles.is_empty(), "loopback bind must spawn task handles");
         let verify_live_default = async {
-            use tze_hud_protocol::proto::session::client_message::Payload;
-            use tze_hud_protocol::proto::session::server_message::Payload as ServerPayload;
-            use tze_hud_protocol::proto::session::{ClientMessage, Publish, SessionInit};
+            use tze_hud_protocol::proto::session::Publish;
             use tze_hud_protocol::proto::{
                 NotificationActionProto, NotificationPayload, ZoneContent,
             };
 
-            let mut client =
-                tze_hud_protocol::proto::session::hud_session_client::HudSessionClient::connect(
-                    format!("http://{}", grpc_addrs[0]),
-                )
-                .await
-                .expect("the real gRPC server accepts a transport connection");
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
-            tx.send(ClientMessage {
-                sequence: 1,
-                payload: Some(Payload::SessionInit(SessionInit {
-                    agent_id: "bootstrap".into(),
-                    auth_credential: Some(tze_hud_protocol::auth::psk_credential("bootstrap-key")),
-                })),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-            let mut stream = client
-                .session(tokio_stream::wrappers::ReceiverStream::new(rx))
-                .await
-                .unwrap()
-                .into_inner();
-            assert!(matches!(
-                stream.message().await.unwrap().unwrap().payload,
-                Some(ServerPayload::SessionEstablished(_))
-            ));
-            assert!(matches!(
-                stream.message().await.unwrap().unwrap().payload,
-                Some(ServerPayload::DegradationNotice(_))
-            ));
+            let (tx, mut stream) = session(grpc_addrs[0], "bootstrap", "bootstrap-key").await;
             for (sequence, ms) in [(2, 30_000), (3, 120_000)] {
                 defaults.set_answer_window_ms(ms);
                 let now = scene.lock().await.now_wall_us();
@@ -794,19 +801,14 @@ mod tests {
                         ),
                     ),
                 };
-                tx.send(ClientMessage {
-                    sequence,
-                    payload: Some(Payload::Publish(Publish {
-                        surface: "zone:notification-area".into(),
-                        content: Some(content),
-                        ..Default::default()
-                    })),
+                let publish = Payload::Publish(Publish {
+                    surface: "zone:notification-area".into(),
+                    content: Some(content),
                     ..Default::default()
-                })
-                .await
-                .unwrap();
+                });
+                tx.send(msg(sequence, publish)).await.unwrap();
                 let result = stream.message().await.unwrap().unwrap();
-                assert!(matches!(result.payload, Some(ServerPayload::RequestResult(r)) if r.ok));
+                assert!(matches!(result.payload, Some(Reply::RequestResult(r)) if r.ok));
                 let scene = scene.lock().await;
                 let expiry = scene.zone_registry.active_publishes["notification-area"]
                     .last()
@@ -834,9 +836,7 @@ mod tests {
     /// working; on late-binds the tailnet again.
     #[test]
     fn remote_agents_off_ends_tailnet_grpc_streams() {
-        use tze_hud_protocol::proto::session::client_message::Payload;
-        use tze_hud_protocol::proto::session::server_message::Payload as Reply;
-        use tze_hud_protocol::proto::session::{ClientMessage, Heartbeat, Publish, SessionInit};
+        use tze_hud_protocol::proto::session::{Heartbeat, Publish};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let loopback = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -861,39 +861,15 @@ mod tests {
             Some(fixture),
         )
         .unwrap();
-        let msg = |sequence, payload| ClientMessage {
-            sequence,
-            payload: Some(payload),
-            ..Default::default()
-        };
-        rt.as_ref().unwrap().rt.block_on(async {
-            let session = async |addr: std::net::SocketAddr, agent: &str| {
-                let mut client =
-                    tze_hud_protocol::proto::session::hud_session_client::HudSessionClient::connect(
-                        format!("http://{addr}"),
-                    )
-                    .await
-                    .unwrap();
-                let (tx, rx) = tokio::sync::mpsc::channel(8);
-                let init = SessionInit {
-                    agent_id: agent.into(),
-                    auth_credential: Some(tze_hud_protocol::auth::psk_credential("k")),
-                };
-                tx.send(msg(1, Payload::SessionInit(init))).await.unwrap();
-                let rx = tokio_stream::wrappers::ReceiverStream::new(rx);
-                let mut stream = client.session(rx).await.unwrap().into_inner();
-                let established = stream.message().await.unwrap().unwrap().payload;
-                assert!(matches!(established, Some(Reply::SessionEstablished(_))));
-                (tx, stream)
-            };
+        let verify = async {
             let v4 = control.next_bound(control.v4).await;
             control
                 .addresses
                 .send(vec![control.v4, control.v6])
                 .unwrap();
             let v6 = control.next_bound(control.v6).await;
-            let (local_tx, mut local) = session(loopback, "local").await;
-            let (tailnet_tx, mut tailnet) = session(v4, "remote").await;
+            let (local_tx, mut local) = session(loopback, "local", "k").await;
+            let (tailnet_tx, mut tailnet) = session(v4, "remote", "k").await;
             let scene = Arc::clone(&state.lock().await.scene);
             scene.lock().await.zone_registry = tze_hud_scene::ZoneRegistry::with_defaults();
             let t = tze_hud_protocol::proto::zone_content::Payload::StreamText("held".into());
@@ -905,9 +881,8 @@ mod tests {
                 ..rest
             });
             tailnet_tx.send(msg(2, publish)).await.unwrap();
-            while !matches!(tailnet.message().await.unwrap().unwrap().payload,
-                Some(Reply::RequestResult(r)) if r.ok)
-            {}
+            let result = tailnet.message().await.unwrap().unwrap().payload;
+            assert!(matches!(result, Some(Reply::RequestResult(r)) if r.ok && r.seq == 2));
             let held = async || {
                 let scene = scene.lock().await;
                 scene
@@ -916,34 +891,35 @@ mod tests {
                     .contains_key("subtitle")
             };
             assert!(held().await);
+            let cleanup = {
+                let state = state.lock().await;
+                let session = state.sessions.session_for_namespace("remote").unwrap();
+                session.closer.clone()
+            };
+            let started = std::time::Instant::now();
             remote.set(false);
-            let second = std::time::Duration::from_secs(1);
-            tokio::time::timeout(second, async {
-                while let Ok(Some(_)) = tailnet.message().await {}
-                while state.lock().await.sessions.session_count() > 1 || held().await {
-                    tokio::task::yield_now().await;
-                }
-                while [v4, v6]
-                    .iter()
-                    .any(|a| std::net::TcpStream::connect(a).is_ok())
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("tailnet stream ended, its session and content left, connects are refused");
+            while let Ok(Some(_)) = tailnet.message().await {}
+            cleanup.ended().await;
+            assert!(!held().await);
+            assert_eq!(state.lock().await.sessions.session_count(), 1);
+            control.closed([v4, v6], started).await;
             assert_eq!(*grpc_binds.lock().unwrap(), [loopback]);
             let beat = Payload::Heartbeat(Heartbeat {
                 timestamp_mono_us: 2,
             });
             local_tx.send(msg(2, beat)).await.unwrap();
-            while !matches!(
-                local.message().await.unwrap().unwrap().payload,
-                Some(Reply::Heartbeat(_))
-            ) {}
+            let echo = local.message().await.unwrap().unwrap().payload;
+            assert!(matches!(echo, Some(Reply::Heartbeat(h)) if h.timestamp_mono_us == 2));
 
             remote.set(true);
             control.next_bound(control.v4).await;
+            let rebound = control.next_bound(control.v6).await;
+            let _ = session(rebound, "remote", "k").await;
+        };
+        rt.as_ref().unwrap().rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), verify)
+                .await
+                .expect("tailnet stream, session or listener stalled");
         });
         for h in handles {
             h.abort();
@@ -956,9 +932,6 @@ mod tests {
     #[test]
     fn deferred_bind_waits_for_the_gate_and_the_old_listener() {
         use crate::operator::handoff::{BindGate, tests::GateStep};
-        use tze_hud_protocol::proto::session::{
-            ClientMessage, hud_session_client::HudSessionClient, server_message::Payload,
-        };
         let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = old.local_addr().unwrap();
         let port = addr.port();
@@ -1015,7 +988,7 @@ mod tests {
             let mut stream = client.session(messages).await.unwrap().into_inner();
             let reply = stream.message().await.unwrap().unwrap();
             assert!(
-                matches!(reply.payload, Some(Payload::SessionError(_))),
+                matches!(reply.payload, Some(Reply::SessionError(_))),
                 "the real session handler must reject the missing handshake"
             );
             assert!(grpc_binds.lock().unwrap().contains(&late));

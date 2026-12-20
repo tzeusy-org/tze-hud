@@ -606,6 +606,7 @@ mod tests {
     /// are still registered, and a missing on-disk root does not break startup.
     #[test]
     fn builtin_bundles_register_without_any_paths() {
+        let roots = tempfile::tempdir().unwrap();
         let expected = [
             "countdown",
             "elapsed",
@@ -619,7 +620,7 @@ mod tests {
             RawConfig::default(),
             RawConfig {
                 widget_bundles: Some(RawWidgetBundles {
-                    paths: vec!["/tmp/tze_hud_nonexistent_widget_dir_99999_a1b2c3".into()],
+                    paths: vec![roots.path().join("missing").to_str().unwrap().into()],
                 }),
                 ..RawConfig::default()
             },
@@ -657,7 +658,6 @@ mod tests {
         "#,
         )
         .unwrap();
-        let roots = tempfile::tempdir().unwrap();
         raw.widget_bundles = Some(RawWidgetBundles {
             paths: (0..100)
                 .map(|n| {
@@ -903,7 +903,8 @@ mod tests {
         use tze_hud_config::tokens::{DesignTokenMap, OsPreferences};
         use tze_hud_scene::render_wake::RenderWakeNotifier;
 
-        let root = std::env::temp_dir().join(format!("tze_hud_override_{}", std::process::id()));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_owned();
         let bundle = root.join("my-gauge");
         std::fs::create_dir_all(&bundle).unwrap();
         for (file, bytes) in BUILTIN_BUNDLES
@@ -1087,7 +1088,6 @@ height_pct = 1
             scene.widget_registry.dock_presentation("gauge").unwrap(),
             &owner_dock,
         ));
-        std::fs::remove_dir_all(&root).ok();
 
         assert_eq!(
             registered_types(&scene),

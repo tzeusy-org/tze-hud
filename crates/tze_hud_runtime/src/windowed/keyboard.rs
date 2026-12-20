@@ -3901,48 +3901,25 @@ mod tests {
                 .unwrap()
                 .tile_scroll_offset_local(tile_id);
             let scene_guard = scene_handle.try_lock().unwrap();
-            let mut generation = app.state.wake.main_work_generation();
-            if wheel_after_edit {
+            let replay = app.state.wake.observe_main_replay();
+            let held = if wheel_after_edit {
                 app.reset_input_history_scroll_to_tail(tile_id);
                 drop(scene_guard);
                 app.enqueue_scroll_event(0.0, -50.0, tze_hud_input::WheelStep::Pixels);
+                None
             } else {
                 app.enqueue_scroll_event(0.0, -50.0, tze_hud_input::WheelStep::Pixels);
                 app.dispatch_character_event(&RawCharacterEvent {
                     character: "?".into(),
                     timestamp_mono_us: tze_hud_scene::MonoUs(9),
                 });
-                drop(scene_guard);
-            }
-            // Retaining a wheel already schedules availability. A reset alone
-            // uses about_to_wait's deferred-work wake. Observe the scheduled
-            // completion without creating a competing fixture waiter.
-            if app.state.pending_pointer_buttons.is_empty() && app.state.pending_scroll.is_empty() {
-                app.schedule_shared_scene_availability_wake();
-            }
-            for _ in 0..2 {
-                let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_micros(tze_hud_scene::perf_budget::test_budget(
-                        1_000_000,
-                    ));
-                while app.state.wake.main_work_generation() == generation {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "scene availability must wake deferred input"
-                    );
-                    std::thread::yield_now();
-                }
-                app.settle_scene_work();
-                if app.state.pending_keyboard_events.is_empty()
-                    && app.state.pending_pointer_buttons.is_empty()
-                {
-                    break;
-                }
-                // The earlier pointer used this turn; about_to_wait schedules
-                // the remaining keyboard work through the same availability seam.
-                generation = app.state.wake.main_work_generation();
-                app.schedule_shared_scene_availability_wake();
-            }
+                Some(scene_guard)
+            };
+            // Retaining the wheel schedules a single wake. Its turn drains
+            // earlier keys before the wheel and later keys immediately after.
+            assert_eq!(app.state.pending_pointer_buttons.len(), 1);
+            replay(held);
+            app.settle_scene_work();
             assert!(app.state.pending_keyboard_events.is_empty());
             assert!(app.state.pending_pointer_buttons.is_empty());
             assert!(app.state.pending_scroll.is_empty());

@@ -19,10 +19,9 @@ SPEC.loader.exec_module(check_windows_perf_budgets)
 
 class WindowsPerfBudgetCheckerTests(unittest.TestCase):
     def test_load_json_reports_missing_file_without_traceback(self) -> None:
-        missing = Path(tempfile.gettempdir()) / "tze_hud_missing_benchmark.json"
-
-        with self.assertRaises(SystemExit) as raised:
-            check_windows_perf_budgets.load_json(missing)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(SystemExit) as raised:
+                check_windows_perf_budgets.load_json(Path(directory) / "missing.json")
 
         self.assertIn("unable to read", str(raised.exception))
 

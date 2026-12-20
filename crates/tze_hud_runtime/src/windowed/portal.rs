@@ -4089,19 +4089,6 @@ mod tests {
     /// (leverages the #991 geometry-epoch path: no `scene.version` bump).
     #[test]
     fn header_band_anchor_is_the_frame_and_band_drag_is_position_only() {
-        fn release_and_wait<T>(app: &WinitApp, held: T) {
-            let generation = app.state.wake.main_work_generation();
-            drop(held);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            while app.state.wake.main_work_generation() == generation {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "release availability must precede settlement"
-                );
-                std::thread::yield_now();
-            }
-        }
-
         let (mut scene, _tab, frame_id, transcript_id, composer_id, _shield, _fm) =
             multi_surface_portal_scene();
 
@@ -4258,6 +4245,7 @@ mod tests {
         // event is retained once and a newer Down cannot steal its identity.
         let shared_state = Arc::clone(&app.state.shared_state);
         let held = shared_state.try_lock().unwrap();
+        let replay = app.state.wake.observe_main_replay();
         let original_press = app.state.primary_drag_gesture.as_ref().unwrap().press_start;
         app.enqueue_pointer_event(PointerEventKind::Up);
         assert!(
@@ -4275,7 +4263,7 @@ mod tests {
         );
         // The real availability waiter briefly reacquires both scene locks.
         // Settle only after its completion, as the event loop does on its wake.
-        release_and_wait(&app, held);
+        replay(Some(held));
         let checkpoint = app.state.wake.main_work_checkpoint();
         let settled = app.settle_scene_work();
         assert!(
@@ -4335,6 +4323,7 @@ mod tests {
         let original_press = app.state.primary_drag_gesture.as_ref().unwrap().press_start;
         let scene_arc = Arc::clone(&shared_state.try_lock().unwrap().scene);
         let held = scene_arc.try_lock().unwrap();
+        let replay = app.state.wake.observe_main_replay();
         app.enqueue_pointer_event(PointerEventKind::Up);
         assert!(
             app.state
@@ -4344,7 +4333,7 @@ mod tests {
                 .terminal
                 .is_some()
         );
-        release_and_wait(&app, held);
+        replay(Some(held));
         app.enqueue_pointer_event(PointerEventKind::Down);
         let replacement = app.state.primary_drag_gesture.as_ref().unwrap();
         assert_ne!(replacement.press_start, original_press);
@@ -4363,6 +4352,7 @@ mod tests {
             app.state.cursor_x += 5.0;
             app.enqueue_pointer_event(PointerEventKind::Move);
             let held = shared_state.try_lock().unwrap();
+            let replay = app.state.wake.observe_main_replay();
             app.enqueue_pointer_event(PointerEventKind::Up);
             let saved_override = held.element_store.entries[&frame_id].geometry_override;
             if invalid_window {
@@ -4374,7 +4364,7 @@ mod tests {
                 let different_lease = scene.grant_lease("portal-agent", 60_000);
                 scene.tiles.get_mut(&frame_id).unwrap().lease_id = different_lease;
             }
-            release_and_wait(&app, held);
+            replay(Some(held));
             app.settle_scene_work();
             assert!(app.state.primary_drag_gesture.is_none());
             assert!(!app.state.input_processor.drag_states.contains_key(&0));
@@ -4394,6 +4384,7 @@ mod tests {
         app.state.cursor_x += 5.0;
         app.enqueue_pointer_event(PointerEventKind::Move);
         let held = shared_state.try_lock().unwrap();
+        let replay = app.state.wake.observe_main_replay();
         app.enqueue_pointer_event(PointerEventKind::Up);
         let saved_override = held.element_store.entries[&frame_id].geometry_override;
         held.scene
@@ -4401,7 +4392,7 @@ mod tests {
             .unwrap()
             .delete_tile(frame_id, "portal-agent")
             .unwrap();
-        release_and_wait(&app, held);
+        replay(Some(held));
         app.settle_scene_work();
         assert!(app.state.primary_drag_gesture.is_none());
         assert!(!app.state.input_processor.drag_states.contains_key(&0));
@@ -4456,6 +4447,7 @@ mod tests {
             app.enqueue_pointer_event(PointerEventKind::Move);
             let shared_state = Arc::clone(&app.state.shared_state);
             let held = shared_state.try_lock().unwrap();
+            let replay = app.state.wake.observe_main_replay();
             app.enqueue_pointer_event(PointerEventKind::Up);
             assert!(
                 app.state
@@ -4497,7 +4489,7 @@ mod tests {
                     _ => unreachable!(),
                 }
             }
-            release_and_wait(&app, held);
+            replay(Some(held));
             app.settle_scene_work();
             assert!(app.state.primary_drag_gesture.is_none());
             assert!(app.state.input_processor.drag_states.is_empty());
@@ -4803,6 +4795,7 @@ mod tests {
         app.state.cursor_y -= 60.0;
         let shared_state = Arc::clone(&app.state.shared_state);
         let held = shared_state.try_lock().unwrap();
+        let replay = app.state.wake.observe_main_replay();
         app.enqueue_pointer_event(PointerEventKind::Up);
         assert!(
             app.state
@@ -4811,16 +4804,7 @@ mod tests {
                 .is_some_and(|g| g.terminal.is_some()),
             "the Up is retained for its gesture"
         );
-        let generation = app.state.wake.main_work_generation();
-        drop(held);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while app.state.wake.main_work_generation() == generation {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "release wakes the main loop"
-            );
-            std::thread::yield_now();
-        }
+        replay(Some(held));
         app.settle_scene_work();
         assert!(app.state.primary_drag_gesture.is_none());
         assert!(app.state.input_processor.drag_states.is_empty());

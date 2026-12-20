@@ -92,29 +92,20 @@ pub(crate) fn xdg_config_home() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// WHEN no config file exists at any path THEN Err with all searched paths.
+    /// An explicit missing file stops the search before ambient defaults.
     #[test]
     fn test_resolve_returns_error_with_searched_paths_when_not_found() {
-        // Use a non-existent explicit path so we get deterministic behaviour.
-        let result = resolve_config_path(Some("/tmp/tze_hud_nonexistent_test_file_j90m.toml"));
-        match result {
-            Err(paths) => {
-                assert!(!paths.is_empty(), "searched paths must be non-empty");
-                assert!(
-                    paths[0].contains("tze_hud_nonexistent_test_file_j90m"),
-                    "searched paths should include the CLI path"
-                );
-            }
-            Ok(_) => panic!("should not find a non-existent file"),
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.toml");
+        let missing = path.to_str().unwrap();
+        assert_eq!(resolve_config_path(Some(missing)).unwrap_err(), [missing]);
     }
 
     /// WHEN a file exists at the given CLI path THEN it is returned.
     #[test]
     fn test_resolve_cli_path_found() {
-        // Create a temp file.
-        let dir = std::env::temp_dir();
-        let file = dir.join("tze_hud_test_j90m_cli.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cli.toml");
         std::fs::write(
             &file,
             b"[runtime]\nprofile = \"headless\"\n[[tabs]]\nname = \"T\"\n",
@@ -123,6 +114,5 @@ mod tests {
         let result = resolve_config_path(Some(file.to_str().unwrap()));
         assert!(result.is_ok(), "should find the file");
         assert_eq!(result.unwrap(), file.to_string_lossy().as_ref());
-        let _ = std::fs::remove_file(&file);
     }
 }

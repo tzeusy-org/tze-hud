@@ -1,6 +1,7 @@
 //! Real resident streams crossing the runtime's existing pairing/Unpair seam.
 use super::*;
-use tokio::sync::mpsc;
+use std::task::{Context, Waker};
+use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tze_hud_protocol::proto::session::{
     self, ClientMessage, ResourceMetadata, ResourceUploadStart, ServerMessage, SessionInit,
@@ -13,7 +14,18 @@ use tze_hud_resource::{
 };
 use tze_hud_scene::config::agents::PairingAuthorization;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), future)
+        .await
+        .unwrap()
+}
+
+fn pending_end(closer: tze_hud_protocol::session::SessionCloser) -> impl Future<Output = ()> {
+    let mut ended = Box::pin(closer.ended());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(ended.as_mut().poll(&mut cx).is_pending());
+    ended
+}
 
 struct Resident {
     tx: mpsc::Sender<ClientMessage>,
@@ -71,13 +83,8 @@ impl Resident {
     }
 
     async fn next(&mut self) -> ServerPayload {
-        tokio::time::timeout(WAIT, self.rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .payload
-            .unwrap()
+        let message = bounded(self.rx.message()).await.unwrap().unwrap();
+        message.payload.unwrap()
     }
 
     async fn publish_image(&mut self, bytes: &[u8], zone: &str, at: u64) -> session::RequestResult {
@@ -160,6 +167,7 @@ struct RasterRig {
     store: ResourceStore,
     ledger: ResidentLedger,
     clock: Arc<tze_hud_scene::clock::TestClock>,
+    render_wake: Arc<Notify>,
     endpoint: String,
     server: tokio::task::JoinHandle<()>,
 }
@@ -207,14 +215,17 @@ impl RasterRig {
             render_wake: Default::default(),
             main_wake: Default::default(),
         };
-        let service = HudSessionImpl::from_deps(SessionDeps::new(shared, pairing.agents.clone()));
+        let render_wake = Arc::new(Notify::new());
+        let wake = render_wake.clone();
+        let mut deps = SessionDeps::new(shared, pairing.agents.clone());
+        deps.render_wake = RenderWakeNotifier::new(move || wake.notify_waiters());
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(HudSessionServer::new(service))
+                .add_service(HudSessionServer::new(HudSessionImpl::from_deps(deps)))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -225,9 +236,16 @@ impl RasterRig {
             store,
             ledger,
             clock,
+            render_wake,
             endpoint,
             server,
         }
+    }
+
+    async fn closer(&self, agent: &str) -> tze_hud_protocol::session::SessionCloser {
+        let state = self.control.shared.lock().await;
+        let session = state.sessions.session_for_namespace(agent).unwrap();
+        session.closer.clone()
     }
 
     fn pair(&self, agent: &str) -> String {
@@ -519,9 +537,7 @@ async fn runtime_unpair_blocks_old_resident_raster_commit_across_repair() {
                 }
                 let (entered, release) = rig.store.pause_before_raster_commit(target_id);
                 a.upload(target, 1, 1, 1, inline).await;
-                tokio::time::timeout(WAIT, entered.notified())
-                    .await
-                    .unwrap();
+                bounded(entered.notified()).await;
                 let (new_key_a, unpair) = if replacement {
                     // Actual serialized Pair edit with the same test key, without
                     // closing the old stream: its denied completion is observable.
@@ -536,27 +552,22 @@ async fn runtime_unpair_blocks_old_resident_raster_commit_across_repair() {
                     (key_a.clone(), None)
                 } else {
                     let control = rig.control.clone();
+                    let closer = rig.closer("raster-a").await;
                     let unpair = tokio::spawn(async move { control.unpair("raster-a").await });
-                    tokio::time::timeout(WAIT, async {
-                        while auth_a.with_live_grants(|_| ()).is_some() {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .unwrap();
+                    let refusal = bounded(a.rx.message()).await.unwrap_err();
+                    assert_eq!(refusal.code(), tonic::Code::Unauthenticated);
+                    assert!(auth_a.with_live_grants(|_| ()).is_none());
+                    let ended = pending_end(closer);
                     // Pair through the production HTTP implementation while the
                     // old upload remains parked, before waiting for its cleanup.
-                    (rig.pair("raster-a"), Some(unpair))
+                    (rig.pair("raster-a"), Some((unpair, ended)))
                 };
                 let new_auth_a = rig.authorization("raster-a", &new_key_a);
                 assert_ne!(new_auth_a, auth_a);
                 release.notify_one();
-                if let Some(unpair) = unpair {
-                    tokio::time::timeout(WAIT, unpair)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .unwrap();
+                if let Some((unpair, ended)) = unpair {
+                    bounded(unpair).await.unwrap().unwrap();
+                    bounded(ended).await;
                 } else {
                     error(
                         a.next().await,
@@ -891,43 +902,32 @@ async fn resident_disconnect_cancels_due_raster_before_stalled_upload_joins() {
         .store
         .pause_before_raster_commit(ResourceId::from_content(&pending));
     a.upload(&pending, 1, 1, 1, true).await;
-    tokio::time::timeout(WAIT, entered.notified())
-        .await
-        .unwrap();
+    bounded(entered.notified()).await;
+    let closer = rig.closer("raster-a").await;
+    {
+        let scene = rig.control.scene.lock().await;
+        let active = scene.zone_registry.active_for_zone("ambient-background");
+        assert_eq!(active.len(), 1);
+        assert_eq!(scene.scheduled_publications.len(), 1);
+    }
+    // Publication receipts follow their render wakes. Arm for the cleanup
+    // wake before EOF while the decoder is still parked.
+    let mut cleared = std::pin::pin!(rig.render_wake.notified());
+    assert!(!cleared.as_mut().enable());
     drop(a.tx);
-    // EOF ends the verb loop. Cleanup may not defer active/scheduled origin
-    // removal behind a decoder that cannot publish anything itself.
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let scene = rig.control.scene.lock().await;
-            if scene
-                .zone_registry
-                .active_publishes
-                .values()
-                .all(Vec::is_empty)
-                && scene.scheduled_publications.is_empty()
-            {
-                break;
-            }
-            drop(scene);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    bounded(cleared).await;
+    let ended = pending_end(closer);
     {
         let mut scene = rig.control.scene.lock().await;
+        assert!(scene.scheduled_publications.is_empty());
+        let empty = |s: &SceneGraph| s.zone_registry.active_publishes.values().all(Vec::is_empty);
+        assert!(empty(&scene));
         rig.clock.advance_us(10_000);
         assert!(scene.apply_due_publications().is_empty());
-        assert!(
-            scene
-                .zone_registry
-                .active_publishes
-                .values()
-                .all(Vec::is_empty)
-        );
+        assert!(empty(&scene));
     }
     release.notify_one();
+    bounded(ended).await;
     assert!(
         granted(&rig.authorization("raster-a", &key), &pixels),
         "ordinary disconnect retains pairing grants"

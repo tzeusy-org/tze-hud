@@ -32,6 +32,7 @@ import argparse
 import json
 import math
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -231,16 +232,16 @@ def render_markdown_table(deltas: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_step_summary(text: str) -> None:
+def write_step_summary(text: str, environ: Mapping[str, str] | None = None) -> None:
     """Append ``text`` to the GitHub Actions step summary, if configured."""
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    summary_path = (os.environ if environ is None else environ).get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
     with open(summary_path, "a", encoding="utf-8") as handle:
         handle.write(text)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--current",
@@ -258,7 +259,7 @@ def main() -> int:
         "latest main attempt with successful Windows and constrained budget jobs. "
         "Optional if that artifact is unavailable.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     current = load_report(args.current)
 
@@ -283,7 +284,8 @@ def main() -> int:
         print(notice)
         write_step_summary(
             "### Windows performance budget — cross-run trend\n\n"
-            f"{notice}\n"
+            f"{notice}\n",
+            environ,
         )
         return 0
 
@@ -297,7 +299,8 @@ def main() -> int:
         print(notice)
         write_step_summary(
             "### Windows performance budget — cross-run trend\n\n"
-            f"{notice}\n"
+            f"{notice}\n",
+            environ,
         )
         return 0
 
@@ -305,7 +308,7 @@ def main() -> int:
     for entry in deltas:
         print(f"  {render_line(entry)}")
 
-    write_step_summary(render_markdown_table(deltas))
+    write_step_summary(render_markdown_table(deltas), environ)
     return 0
 
 

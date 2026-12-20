@@ -638,9 +638,10 @@ mod tests {
     /// WHEN [widget_bundles].paths contains a non-existent absolute path THEN error.
     #[test]
     fn nonexistent_bundle_path_produces_error() {
+        let root = tempfile::tempdir().unwrap();
         let mut raw = RawConfig::default();
         raw.widget_bundles = Some(crate::raw::RawWidgetBundles {
-            paths: vec!["/tmp/tze_hud_nonexistent_widget_dir_99999".into()],
+            paths: vec![root.path().join("missing").to_str().unwrap().into()],
         });
         let mut errors = Vec::new();
         validate_widget_bundles(&raw, None, &[], &mut errors);
@@ -683,15 +684,13 @@ mod tests {
     /// directory is available.
     #[test]
     fn relative_bundle_path_with_config_parent_is_still_validated() {
+        let root = tempfile::tempdir().unwrap();
         let mut raw = RawConfig::default();
         raw.widget_bundles = Some(crate::raw::RawWidgetBundles {
-            paths: vec!["nonexistent_subdir_tze_hud_99999".into()],
+            paths: vec!["missing".into()],
         });
         let mut errors = Vec::new();
-        // Use a known-good base dir (e.g. "/tmp") so the relative path resolves
-        // to /tmp/nonexistent_subdir_tze_hud_99999, which should not exist.
-        let base = std::path::Path::new("/tmp");
-        validate_widget_bundles(&raw, Some(base), &[], &mut errors);
+        validate_widget_bundles(&raw, Some(root.path()), &[], &mut errors);
         assert!(
             errors
                 .iter()

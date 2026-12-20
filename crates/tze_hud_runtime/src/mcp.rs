@@ -326,6 +326,8 @@ async fn start_mcp_http_server_inner(
             shutdown.clone(),
             addr,
             cut(i),
+            #[cfg(test)]
+            None,
         )));
     }
 
@@ -396,14 +398,18 @@ fn spawn_tailnet_watcher(
                         tracing::info!(addr = %local, "MCP HTTP listener bound (address change/retry)");
                         binds().push(local);
                         switched();
-                        tokio::spawn(run_accept_loop(
+                        let _task = tokio::spawn(run_accept_loop(
                             listener,
                             Arc::clone(&server),
                             Arc::clone(&admin),
                             shutdown.clone(),
                             local,
                             Some(cut.clone()),
+                            #[cfg(test)]
+                            injected.as_ref().map(|f| f.accepted.clone()),
                         ));
+                        #[cfg(test)]
+                        crate::net_addrs::InjectedBind::track(injected.as_ref(), local, _task);
                         Some(local)
                     }
                     Err(e) => {
@@ -471,6 +477,8 @@ async fn run_deferred_listeners(
                     shutdown.clone(),
                     local,
                     cut,
+                    #[cfg(test)]
+                    None,
                 )));
             }
             Err(e) if i == 0 => {
@@ -514,6 +522,7 @@ async fn run_accept_loop(
     shutdown: ShutdownToken,
     local_addr: SocketAddr,
     cut: Option<Cut>,
+    #[cfg(test)] accepted: Option<tokio::sync::mpsc::UnboundedSender<crate::net_addrs::Accepted>>,
 ) {
     let ended = cut_off(cut.clone());
     let stop = wait_shutdown(&shutdown);
@@ -528,7 +537,11 @@ async fn run_accept_loop(
                     Ok((stream, peer)) => {
                         let srv = Arc::clone(&server);
                         let admin = Arc::clone(&admin);
-                        let connection = handle_connection(stream, peer, srv, admin, cut.clone(), shutdown.clone());
+                        let connection = handle_connection(
+                            stream, peer, srv, admin, cut.clone(), shutdown.clone(),
+                            #[cfg(test)]
+                            accepted.clone(),
+                        );
                         if tracing::enabled!(target: "tze_hud_mcp_phases", tracing::Level::DEBUG) {
                             // One HTTP request per connection. The subscriber owns
                             // this process-local ID; it is not a JSON-RPC or agent ID.
@@ -570,12 +583,25 @@ async fn handle_connection(
     admin: Arc<StatusSource>,
     cut: Option<Cut>,
     shutdown: ShutdownToken,
+    #[cfg(test)] accepted: Option<tokio::sync::mpsc::UnboundedSender<crate::net_addrs::Accepted>>,
 ) {
+    #[cfg(test)]
+    let on_cut = accepted.map(|accepted| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = accepted.send((peer, rx));
+        tx
+    });
     tokio::select! {
         biased;
         _ = wait_shutdown(&shutdown) => {}
         _ = serve_connection(stream, peer, server, admin, &shutdown) => {}
-        _ = cut_off(cut) => tracing::debug!(peer = %peer, "MCP: Remote agents off, connection closed"),
+        _ = cut_off(cut) => {
+            #[cfg(test)]
+            if let Some(tx) = on_cut {
+                let _ = tx.send(());
+            }
+            tracing::debug!(peer = %peer, "MCP: Remote agents off, connection closed");
+        }
     }
 }
 
@@ -1020,7 +1046,7 @@ mod tests {
         handle.await.expect("task");
     }
 
-    fn admin_source(log_path: std::path::PathBuf) -> StatusSource {
+    fn admin_agents() -> SharedAgents {
         let mut dir = tze_hud_scene::config::AgentDirectory::default();
         let perms = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         dir.insert(
@@ -1033,13 +1059,18 @@ mod tests {
             tze_hud_scene::config::hash_psk("star-psk"),
             perms(&["*"]),
         );
-        StatusSource {
+        dir.shared()
+    }
+
+    fn admin_source() -> (tempfile::TempDir, StatusSource) {
+        let logs = tempfile::tempdir().unwrap();
+        let src = StatusSource {
             sessions: None,
             scene: None,
             portals: None,
             startup: None,
             appearance: None,
-            agents: dir.shared(),
+            agents: admin_agents(),
             binds: Arc::new(std::sync::Mutex::new(vec![
                 "127.0.0.1:9090".parse().unwrap(),
             ])),
@@ -1056,8 +1087,9 @@ mod tests {
                     rule: None,
                 }
             })),
-            log_path,
-        }
+            log_path: logs.path().join("hud.log"),
+        };
+        (logs, src)
     }
 
     fn admin_get(path_and_query: &str, bearer: Option<&str>) -> crate::http::Request {
@@ -1077,7 +1109,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn admin_requires_the_admin_entry_not_just_star() {
         use crate::http::AdminRoute::{Logs, Status};
-        let src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (_logs, src) = admin_source();
         for (bearer, status) in [
             (None, 401),
             (Some("wrong"), 401),
@@ -1144,7 +1176,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn admin_status_names_the_open_panel_display() {
-        let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (_logs, mut src) = admin_source();
         let ui = crate::operator::surface_status::UiHandle::default();
         src.surfaces = Some(crate::operator::surface_status::probe(
             Arc::new(Mutex::new(SceneGraph::new(1280.0, 720.0))),
@@ -1167,7 +1199,7 @@ mod tests {
     #[tokio::test]
     async fn admin_screenshot_is_guarded_then_served_as_png() {
         use crate::http::AdminRoute::Screenshot;
-        let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (_logs, mut src) = admin_source();
         let (signal, mut wake) = tokio::sync::mpsc::unbounded_channel();
         let (endpoint, inbox) =
             crate::operator::screenshot::capture_channel(move || signal.send(()).unwrap());
@@ -1212,7 +1244,7 @@ mod tests {
     async fn admin_restart_is_guarded_single_flight_and_ignores_the_body() {
         use crate::http::AdminRoute::Restart;
         use crate::operator::handoff::RestartHandle;
-        let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (_logs, mut src) = admin_source();
         let post = |bearer: Option<&str>| {
             let mut req = admin_get("/admin/restart", bearer);
             req.method = "POST".into();
@@ -1274,7 +1306,7 @@ mod tests {
         use crate::http::AdminRoute::Update;
         use crate::operator::install::InstallPaths;
         use crate::operator::update::{UpdateConfig, UpdateHandle};
-        let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (root, mut src) = admin_source();
         let post = |bearer: Option<&str>, body: &str| {
             let mut req = admin_get("/admin/update", bearer);
             req.method = "POST".into();
@@ -1300,15 +1332,13 @@ mod tests {
             503
         );
 
-        let paths = InstallPaths::from_dirs(
-            std::path::Path::new("/nonexistent/Local"),
-            std::path::Path::new("/nonexistent/Roaming"),
-        );
-        // Nothing listens on this base: a download failure must surface as the
-        // one constant UPDATE_FAILED answer.
+        let root = root.path();
+        let paths = InstallPaths::from_dirs(&root.join("Local"), &root.join("Roaming"));
+        // Fail the downloader before any network access. The updater may
+        // discard staged files, so its install directory must be private.
         let cfg = UpdateConfig {
-            base_url: "http://127.0.0.1:1/releases".into(),
-            curl: "curl".into(),
+            base_url: "https://example.invalid/releases".into(),
+            curl: root.join("missing-curl"),
             fetch_timeout: std::time::Duration::from_secs(2),
         };
         let handle = |exe: &std::path::Path| {
@@ -1348,9 +1378,10 @@ mod tests {
             &src,
         )
         .await;
+        assert_eq!(again.status, 502);
         assert_eq!(failed.body, again.body);
 
-        src.update = Some(handle(std::path::Path::new("/elsewhere/tze_hud.exe")));
+        src.update = Some(handle(&root.join("elsewhere").join("tze_hud.exe")));
         let outside = handle_admin(Update, &post(Some("root-psk"), ok), &src).await;
         assert_eq!(outside.status, 409);
         assert!(body_of(&outside).contains("NOT_INSTALLED"));
@@ -1360,7 +1391,7 @@ mod tests {
     /// much it holds, so a leaked session is visible.
     #[tokio::test]
     async fn admin_status_lists_live_sessions() {
-        let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (_logs, mut src) = admin_source();
         let scopes = Arc::new(tze_hud_mcp::scopes::Scopes::default());
         let (busy, _) = scopes.open("claude", Some("tze-hud"), |_| true);
         scopes.open("claude", Some("tze-hud"), |_| true);
@@ -1404,7 +1435,7 @@ mod tests {
     /// `?cpu=0` answers without the CPU sample window, for polling harnesses.
     #[tokio::test(start_paused = true)]
     async fn admin_status_cpu_0_skips_the_sample() {
-        let src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (_logs, src) = admin_source();
         for (query, sampled) in [("/admin/status", true), ("/admin/status?cpu=0", false)] {
             let started = tokio::time::Instant::now();
             let r = handle_admin(
@@ -1438,7 +1469,7 @@ mod tests {
             ]),
             &["PRIMARY", "DISPLAY6"],
         );
-        let src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
+        let (_logs, src) = admin_source();
         let r = handle_admin(
             crate::http::AdminRoute::Status,
             &admin_get("/admin/status", Some("root-psk")),
@@ -1983,13 +2014,12 @@ mod tests {
     #[tokio::test]
     async fn admin_logs_returns_the_requested_tail() {
         use std::io::Write;
-        let path =
-            std::env::temp_dir().join(format!("tze_hud_admin_logs_{}.log", std::process::id()));
-        let mut f = std::fs::File::create(&path).unwrap();
+        let (_logs, src) = admin_source();
+        let mut f = std::fs::File::create(&src.log_path).unwrap();
         for i in 0..20 {
             writeln!(f, "line {i}").unwrap();
         }
-        let src = admin_source(path.clone());
+        drop(f);
         let get = |q: &'static str| {
             let src = &src;
             async move {
@@ -2003,9 +2033,14 @@ mod tests {
         };
         let r = get("/admin/logs?tail=5").await;
         assert_eq!(r.content_type, "text/plain; charset=utf-8");
-        assert_eq!(String::from_utf8(r.body).unwrap().lines().count(), 5);
+        assert_eq!(
+            String::from_utf8(r.body)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["line 15", "line 16", "line 17", "line 18", "line 19"]
+        );
         assert_eq!(get("/admin/logs?tail=abc").await.status, 400);
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -2146,51 +2181,41 @@ mod tests {
         handle.await.expect("task");
     }
 
+    async fn serve_fixture(
+        config: McpServerConfig,
+        fixture: crate::net_addrs::TailnetFixture,
+    ) -> (ShutdownToken, tokio::task::JoinHandle<()>, Vec<SocketAddr>) {
+        let shutdown = ShutdownToken::new();
+        let (handle, addrs) = start_mcp_http_server_inner(
+            make_scene(),
+            config,
+            shutdown.clone(),
+            None,
+            Default::default(),
+            Default::default(),
+            Arc::default(),
+            None,
+            Some(fixture),
+        )
+        .await
+        .expect("bind");
+        (shutdown, handle, addrs)
+    }
+
     /// One server answers on every listener it is given (loopback plus, in
     /// production, each Tailscale address). 127.0.0.2 stands in for a second
     /// interface address without needing Tailscale.
     #[tokio::test]
     async fn mcp_http_tools_list_on_every_listener() {
         let rig = crate::pairing::tests::rig();
-        let config = McpServerConfig {
-            startup: None,
-            text_fit: None,
-            appearance: None,
-            publication_defaults: Default::default(),
-            widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(
-                &Default::default(),
-                "motion.state.ms",
-            ),
-            bind_addrs: vec![
-                "127.0.0.1:0".parse().unwrap(),
-                "127.0.0.2:0".parse().unwrap(),
-            ],
-            late_tailnet_port: Some(9090),
-            agents: admin_source(std::env::temp_dir().join("no-log")).agents,
-            presents: None,
-            surfaces: None,
-            capture: None,
-            restart: None,
-            update: None,
-            bind_gate: None,
-            pairing: Some(Arc::clone(&rig.pairing)),
-        };
+        let mut config = make_config(0, "root-psk");
+        config.bind_addrs.push("127.0.0.2:0".parse().unwrap());
+        config.late_tailnet_port = Some(9090);
+        config.agents = admin_agents();
+        config.pairing = Some(Arc::clone(&rig.pairing));
         rig.pairing.binds(&[]).lock().unwrap().clear();
-        let shutdown = ShutdownToken::new();
         let (fixture, mut control) = crate::net_addrs::tailnet_fixture();
-        let (handle, addrs) = start_mcp_http_server_inner(
-            make_scene(),
-            config.clone(),
-            shutdown.clone(),
-            None,
-            tze_hud_scene::render_wake::RenderWakeNotifier::default(),
-            tze_hud_scene::render_wake::RenderWakeNotifier::default(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            None,
-            Some(fixture),
-        )
-        .await
-        .expect("bind");
+        let (shutdown, handle, addrs) = serve_fixture(config.clone(), fixture).await;
         assert_eq!(addrs.len(), 2);
         rig.pairing.open();
         let eager = rig
@@ -2262,24 +2287,10 @@ mod tests {
         // on the first successful listener, without any real tailnet interface.
         let rig = crate::pairing::tests::rig();
         rig.pairing.binds(&[]).lock().unwrap().clear();
-        let shutdown = ShutdownToken::new();
         let (fixture, mut control) = crate::net_addrs::tailnet_fixture();
-        let mut empty = config;
-        empty.bind_addrs.clear();
-        empty.pairing = Some(Arc::clone(&rig.pairing));
-        let (handle, addrs) = start_mcp_http_server_inner(
-            make_scene(),
-            empty,
-            shutdown.clone(),
-            None,
-            tze_hud_scene::render_wake::RenderWakeNotifier::default(),
-            tze_hud_scene::render_wake::RenderWakeNotifier::default(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            None,
-            Some(fixture),
-        )
-        .await
-        .unwrap();
+        config.bind_addrs.clear();
+        config.pairing = Some(Arc::clone(&rig.pairing));
+        let (shutdown, handle, addrs) = serve_fixture(config, fixture).await;
         assert!(addrs.is_empty());
         rig.pairing.open();
         let before = rig
@@ -2333,47 +2344,40 @@ mod tests {
     /// Network › Remote agents at the real listener seam: off at startup
     /// binds no tailnet address and runs no watcher; on late-binds IPv4 and
     /// IPv6; off ends a waiting tailnet connection and closes both listeners
-    /// within a second, while loopback serves and pairs loopback-only.
+    /// while loopback still serves and pairs loopback-only.
     #[tokio::test]
     async fn remote_agents_switch_cuts_and_rebinds_tailnet_listeners() {
+        tokio::time::timeout(std::time::Duration::from_secs(15), verify_remote_switch())
+            .await
+            .expect("MCP switch or socket operation stalled");
+    }
+
+    async fn verify_remote_switch() {
         use std::sync::atomic::Ordering::Release;
         use tokio::{io::AsyncReadExt, net::TcpStream};
-        let second = std::time::Duration::from_secs(1);
         let rig = crate::pairing::tests::rig();
         rig.pairing.binds(&[]).lock().unwrap().clear();
         let remote = rig.pairing.remote.clone();
         remote.set(false);
         let mut config = make_config(0, "root-psk");
         (config.late_tailnet_port, config.pairing) = (Some(9090), Some(Arc::clone(&rig.pairing)));
-        config.agents = admin_source(std::env::temp_dir().join("no-log")).agents;
+        config.agents = admin_agents();
         let (fixture, mut control) = crate::net_addrs::tailnet_fixture();
         fixture.already_bound.lock().unwrap().clear();
         control.fail.store(false, Release);
-        let shutdown = ShutdownToken::new();
-        let (handle, addrs) = start_mcp_http_server_inner(
-            make_scene(),
-            config,
-            shutdown.clone(),
-            None,
-            Default::default(),
-            Default::default(),
-            Arc::default(),
-            None,
-            Some(fixture),
-        )
-        .await
-        .unwrap();
+        let (shutdown, handle, addrs) = serve_fixture(config, fixture).await;
         let idle_while_off = async |control: &mut crate::net_addrs::TailnetControl| {
-            let both = vec![control.v4, control.v6];
-            control.addresses.send(both).unwrap();
-            // Drive only the negative observation window virtually. Real
-            // socket operations below still use the normal monotonic clock.
-            tokio::time::pause();
-            let attempt = tokio::time::timeout(second, control.attempts.recv()).await;
-            tokio::time::resume();
-            assert!(attempt.is_err(), "unexpected bind while off: {attempt:?}");
-            // Only the fixture may hold an address receiver until re-enabled.
+            control.switched(false).await;
+            control
+                .addresses
+                .send(vec![control.v4, control.v6])
+                .unwrap();
+            // The fixture alone holds a receiver. No active watcher can bind.
             assert_eq!(control.addresses.receiver_count(), 1);
+            assert!(matches!(
+                control.attempts.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
             assert_eq!(*rig.pairing.binds(&[]).lock().unwrap(), addrs);
         };
         idle_while_off(&mut control).await;
@@ -2381,24 +2385,18 @@ mod tests {
         remote.set(true);
         let v4 = control.next_bound(control.v4).await;
         let v6 = control.next_bound(control.v6).await;
+        control.switched(true).await;
         let mut waiting = TcpStream::connect(v6).await.unwrap();
+        let (peer, cut) = control.accepted.recv().await.expect("accepted connection");
+        assert_eq!(peer, waiting.local_addr().unwrap());
+        let started = std::time::Instant::now();
         remote.set(false);
-        let ended = tokio::time::timeout(second, waiting.read(&mut [0u8; 1])).await;
-        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        // A pending TCP connect or the request read timeout cannot prove a cut.
+        cut.await.expect("switch must cut the waiting connection");
+        let ended = waiting.read(&mut [0u8; 1]).await;
+        assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
         drop(waiting);
-        let wait_for = async |done: &dyn Fn() -> bool, msg| {
-            tokio::time::timeout(second, async {
-                while !done() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect(msg);
-        };
-        let free = |a: SocketAddr| std::net::TcpListener::bind(a).is_ok();
-        let closed = "listeners closed (not refusals, which Windows retries ~2 s) in 1 s";
-        wait_for(&|| free(v4) && free(v6), closed).await;
-        assert!(TcpStream::connect(v4).await.is_err() && TcpStream::connect(v6).await.is_err());
+        control.closed([v4, v6], started).await;
         let body = r#"{"jsonrpc":"2.0","method":"tools/list","params":{},"id":1}"#;
         let ok = http_post(addrs[0], body, Some("root-psk")).await;
         assert!(ok.contains("HTTP/1.1 200"));
@@ -2429,10 +2427,13 @@ mod tests {
         };
         assert!(says_off() && rig.pairing.firewall().last().is_some());
         remote.set(true);
-        wait_for(&|| !says_off(), "Off -> On cleared REMOTE_OFF").await;
+        control.switched(true).await;
+        assert!(!says_off(), "Off -> On cleared REMOTE_OFF");
         assert!(control.attempts.try_recv().is_err() && rig.pairing.firewall().last().is_none());
         control.addresses.send(vec![control.v4]).unwrap();
-        control.next_bound(control.v4).await;
+        let rebound = control.next_bound(control.v4).await;
+        let reply = http_post(rebound, body, Some("root-psk")).await;
+        assert!(reply.contains("HTTP/1.1 200") && reply.contains("hud_publish"));
         shutdown.trigger(crate::threads::ShutdownReason::Clean);
         handle.await.expect("task");
     }
@@ -2441,26 +2442,9 @@ mod tests {
     /// bind (192.0.2.1 is not local) is skipped, a loopback failure is not.
     #[tokio::test]
     async fn mcp_http_only_loopback_bind_failure_is_fatal() {
-        let agents = tze_hud_scene::config::AgentDirectory::unrestricted("k").shared();
         let cfg = |addrs: [&str; 2]| McpServerConfig {
-            startup: None,
-            text_fit: None,
-            appearance: None,
-            publication_defaults: Default::default(),
-            widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(
-                &Default::default(),
-                "motion.state.ms",
-            ),
             bind_addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
-            late_tailnet_port: None,
-            agents: agents.clone(),
-            presents: None,
-            surfaces: None,
-            capture: None,
-            restart: None,
-            update: None,
-            bind_gate: None,
-            pairing: None,
+            ..make_config(0, "k")
         };
         let shutdown = ShutdownToken::new();
         let (handle, addrs) = start_mcp_http_server(

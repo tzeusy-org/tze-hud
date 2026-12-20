@@ -654,41 +654,34 @@ async fn ending_a_session_releases_everything_it_owns() {
 
 /// R4.3 S5: a released session's armed waits return at once: `hud_input`
 /// with its deadline reply, a question wait with `gone: cleared`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ending_a_session_returns_its_armed_waits_at_once() {
+    use std::task::Poll::Ready;
     let (server, _) = server();
-    let a = session(&server, "a").await;
-    let a_ns = scope_of(&server, &a).namespace.clone();
-    let mut probe = server.input_notifiers.observe_input_wait(&a_ns);
-    let wait_input = json!({"jsonrpc": "2.0", "id": probe.request_id(), "method": "tools/call",
-        "params": {"name": "hud_input", "arguments": {"wait_ms": 30000}}});
-    let wait_input = wait_input.to_string();
-    let mut asking = question("wait");
-    asking["wait_ms"] = json!(30000);
-    let (input, (asked, is_error), ()) =
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(
-                server.dispatch(&wait_input, &a),
-                call_as(&server, &a, "hud_publish", asking),
-                async {
-                    assert!(probe.wait_until_waiting().await);
-                    while card_count(&server).await == 0 {
-                        tokio::task::yield_now().await;
-                    }
-                    assert_eq!(server.end_session(&a).await, SessionEnd::Released);
-                }
-            )
-        })
-        .await
-        .expect("release ends armed waits at once");
-    let input: Value = serde_json::from_str(&input).unwrap();
-    let input: Value =
-        serde_json::from_str(input["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(input, json!({"items": [], "remaining": 0}));
-    assert!(!is_error, "{asked}");
-    assert_eq!(asked["gone"], "cleared");
-    assert!(!server.state.knows(&a_ns));
-    assert_eq!(card_count(&server).await, 0);
+    // A question can wake all waiters on its own. Also release a session
+    // with only an input wait, which needs the explicit release wake.
+    for (label, ask) in [("both", true), ("input", false)] {
+        let caller = session(&server, label).await;
+        let ns = scope_of(&server, &caller).namespace.clone();
+        let arm = |tool, args| armed_call(&server, &caller, &ns, tool, args);
+        let mut input = arm("hud_input", json!({"wait_ms": 30000}));
+        let asked = ask.then(|| {
+            let mut req = question("wait");
+            req["wait_ms"] = json!(30000);
+            arm("hud_publish", req)
+        });
+        assert_eq!(card_count(&server).await, usize::from(ask));
+        assert!(input().is_pending(), "publishing alone supplies no input");
+        assert_eq!(server.end_session(&caller).await, SessionEnd::Released);
+        assert_eq!(input(), Ready(json!({"items": [], "remaining": 0})));
+        if let Some(mut asked) = asked {
+            assert_eq!(asked(), Ready(json!({"ok": true, "gone": "cleared"})));
+        }
+        assert!(!server.state.knows(&ns));
+        assert_eq!(card_count(&server).await, 0);
+        let registered = server.input_notifiers.agents.lock().unwrap();
+        assert!(!registered.contains_key(&ns));
+    }
 }
 
 /// R4.3 S6: the 65th session releases the least-recently-called idle one.

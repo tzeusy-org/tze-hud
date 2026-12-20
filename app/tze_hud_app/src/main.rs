@@ -317,12 +317,13 @@ fn runtime_launch_args(
 /// including when rejecting private input. Only normal startup initializes them.
 fn prepare_startup<T>(
     args: &[String],
+    get_env: impl Fn(&'static str) -> Option<std::ffi::OsString>,
     initialize_normal: impl FnOnce(&StartupOptions) -> T,
 ) -> Result<StartupAction<T>, String> {
     if let Some(request) = tze_hud_runtime::remote_firewall::parse_private_child(args)? {
         return Ok(StartupAction::Child(request));
     }
-    let opts = parse_options(args)?;
+    let opts = parse_options(args, get_env)?;
     if let Some(action) = opts.remote_action {
         return Ok(StartupAction::Remote(action, opts));
     }
@@ -467,7 +468,11 @@ fn parse_emit_path(value: String, source: &str) -> Result<String, String> {
 /// Parse startup options from CLI arguments and environment variables.
 ///
 /// CLI flags take priority over environment variables.
-fn parse_options(args: &[String]) -> Result<StartupOptions, String> {
+fn parse_options(
+    args: &[String],
+    get_env: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+) -> Result<StartupOptions, String> {
+    let text = |key| get_env(key)?.into_string().ok();
     let mut opts = StartupOptions::default();
     let mut scan = 0;
     while scan < args.len() {
@@ -535,50 +540,50 @@ fn parse_options(args: &[String]) -> Result<StartupOptions, String> {
     // Normal startup retains its existing environment parsing behavior.
     if opts.remote_action.is_none() {
         // Apply environment variables first (lowest priority).
-        if let Ok(v) = std::env::var("TZE_HUD_WINDOW_MODE") {
+        if let Some(v) = text("TZE_HUD_WINDOW_MODE") {
             opts.window_mode = parse_window_mode(&v)?;
             opts.sources.window_mode = Source::Env("TZE_HUD_WINDOW_MODE");
         }
-        if let Ok(v) = std::env::var("TZE_HUD_WINDOW_WIDTH") {
+        if let Some(v) = text("TZE_HUD_WINDOW_WIDTH") {
             opts.width = v
                 .parse::<u32>()
                 .map_err(|_| format!("TZE_HUD_WINDOW_WIDTH: invalid integer: {v:?}"))?;
             opts.explicit_width = true;
             opts.sources.window_width = Source::Env("TZE_HUD_WINDOW_WIDTH");
         }
-        if let Ok(v) = std::env::var("TZE_HUD_WINDOW_HEIGHT") {
+        if let Some(v) = text("TZE_HUD_WINDOW_HEIGHT") {
             opts.height = v
                 .parse::<u32>()
                 .map_err(|_| format!("TZE_HUD_WINDOW_HEIGHT: invalid integer: {v:?}"))?;
             opts.explicit_height = true;
             opts.sources.window_height = Source::Env("TZE_HUD_WINDOW_HEIGHT");
         }
-        if let Ok(v) = std::env::var("TZE_HUD_GRPC_PORT") {
+        if let Some(v) = text("TZE_HUD_GRPC_PORT") {
             opts.grpc_port = v
                 .parse::<u16>()
                 .map_err(|_| format!("TZE_HUD_GRPC_PORT: invalid port: {v:?}"))?;
             opts.sources.grpc_port = Source::Env("TZE_HUD_GRPC_PORT");
         }
-        if let Ok(v) = std::env::var("TZE_HUD_MCP_PORT") {
+        if let Some(v) = text("TZE_HUD_MCP_PORT") {
             opts.mcp_port = v
                 .parse::<u16>()
                 .map_err(|_| format!("TZE_HUD_MCP_PORT: invalid port: {v:?}"))?;
             opts.sources.mcp_port = Source::Env("TZE_HUD_MCP_PORT");
         }
-        if let Ok(v) = std::env::var("TZE_HUD_FPS") {
+        if let Some(v) = text("TZE_HUD_FPS") {
             opts.fps = v
                 .parse::<u32>()
                 .map_err(|_| format!("TZE_HUD_FPS: invalid integer: {v:?}"))?;
             opts.sources.fps = Source::Env("TZE_HUD_FPS");
         }
-        if std::env::var("TZE_HUD_DEBUG_ZONES").as_deref() == Ok("1") {
+        if text("TZE_HUD_DEBUG_ZONES").as_deref() == Some("1") {
             opts.debug_zones = true;
             opts.sources.debug_zones = Source::Env("TZE_HUD_DEBUG_ZONES");
         }
-        if std::env::var_os("TZE_HUD_FILE_LOG").is_some() {
+        if get_env("TZE_HUD_FILE_LOG").is_some() {
             opts.sources.log_level = Source::Env("TZE_HUD_FILE_LOG");
         }
-        if let Ok(v) = std::env::var("TZE_HUD_QUIESCENT_EFFICIENCY_EMIT") {
+        if let Some(v) = text("TZE_HUD_QUIESCENT_EFFICIENCY_EMIT") {
             opts.quiescent_efficiency_emit =
                 Some(parse_emit_path(v, "TZE_HUD_QUIESCENT_EFFICIENCY_EMIT")?);
         }
@@ -592,7 +597,7 @@ fn parse_options(args: &[String]) -> Result<StartupOptions, String> {
             ),
         ] {
             if !cli_override {
-                if let Ok(value) = std::env::var(variable) {
+                if let Some(value) = text(variable) {
                     *destination = value
                         .parse::<u16>()
                         .map_err(|_| format!("{variable}: invalid listen port"))?;
@@ -1095,7 +1100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         raw_args.clone()
     };
 
-    let startup = prepare_startup(&args, |opts| {
+    let startup = prepare_startup(&args, std::env::var_os, |opts| {
         let installed = cfg!(windows)
             && match (std::env::current_exe(), InstallPaths::from_env()) {
                 (Ok(exe), Ok(paths)) => install::same_path(&exe, &paths.exe),
@@ -1436,72 +1441,55 @@ set {DEV_ALLOW_INSECURE_STARTUP_ENV}=1 only in debug/dev runs if you need fallba
 mod tests {
     use super::*;
 
-    // Serialize all tests that mutate env vars.
-    // Rust's test harness runs tests in parallel by default; without this mutex,
-    // concurrent tests can observe or overwrite each other's env var changes,
-    // causing data races (UB) and flaky failures.
-    // Pattern mirrors tze_hud_compositor::renderer::ENV_VAR_MUTEX.
-    static ENV_VAR_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn clear_parse_options_env() {
-        // Safety: callers hold ENV_VAR_MUTEX, so no other test mutates these
-        // process-global environment variables while they are cleared.
-        unsafe {
-            for key in [
-                "TZE_HUD_WINDOW_MODE",
-                "TZE_HUD_CONFIG",
-                "TZE_HUD_WINDOW_WIDTH",
-                "TZE_HUD_WINDOW_HEIGHT",
-                "TZE_HUD_GRPC_PORT",
-                "TZE_HUD_MCP_PORT",
-                "TZE_HUD_FPS",
-                "TZE_HUD_DEBUG_ZONES",
-                "TZE_HUD_FILE_LOG",
-                "TZE_HUD_BENCHMARK_EMIT",
-                "TZE_HUD_BENCHMARK_FRAMES",
-                "TZE_HUD_BENCHMARK_WARMUP_FRAMES",
-                "TZE_HUD_QUIESCENT_EFFICIENCY_EMIT",
-            ] {
-                std::env::remove_var(key);
-            }
-        }
-    }
-
-    // ── parse_options (table-driven) ──────────────────────────────────────────
-
     type Env<'a> = &'a [(&'a str, &'a str)];
 
-    /// Exercise the real startup dispatch with exactly `env` set, without
+    /// Give the real startup dispatch a private environment without
     /// opening files or executing a remote operation.
     fn parse_with_env(env: Env, args: &[&str]) -> Result<StartupOptions, String> {
-        let _guard = ENV_VAR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        clear_parse_options_env();
-        // Safety: ENV_VAR_MUTEX is held.
-        unsafe {
-            for (k, v) in env {
-                std::env::set_var(k, v);
-            }
-        }
+        let get_env = |key| {
+            env.iter()
+                .find_map(|&(name, value)| (key == name).then(|| value.into()))
+        };
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let initialized = std::cell::Cell::new(false);
         let result =
-            prepare_startup(&args, |_| initialized.set(true)).map(|startup| match startup {
-                StartupAction::Normal(opts, ()) => {
-                    assert!(initialized.get());
-                    opts
-                }
-                StartupAction::Remote(action, opts) => {
-                    assert!(!initialized.get());
-                    assert_eq!(opts.remote_action, Some(action));
-                    opts
-                }
-                StartupAction::Child(_) => panic!("unexpected private child in public parser case"),
-            });
+            prepare_startup(&args, get_env, |_| initialized.set(true)).map(
+                |startup| match startup {
+                    StartupAction::Normal(opts, ()) => {
+                        assert!(initialized.get());
+                        opts
+                    }
+                    StartupAction::Remote(action, opts) => {
+                        assert!(!initialized.get());
+                        assert_eq!(opts.remote_action, Some(action));
+                        opts
+                    }
+                    StartupAction::Child(_) => {
+                        panic!("unexpected private child in public parser case")
+                    }
+                },
+            );
         if result.is_err() {
             assert!(!initialized.get());
         }
-        clear_parse_options_env();
         result
+    }
+
+    /// Text settings ignore invalid Unicode, while any file log override
+    /// reserves its place above the config even when the OS value is opaque.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn startup_preserves_non_unicode_environment_semantics() {
+        use std::ffi::OsString;
+        #[cfg(unix)]
+        let opaque = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let opaque = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+        let opts = parse_options(&[], |_| Some(opaque.clone())).unwrap();
+        assert_eq!(opts.sources.log_level, Source::Env("TZE_HUD_FILE_LOG"));
+        assert_eq!(opts.sources.mcp_port, Source::Default);
+        assert_eq!(opts.sources.window_mode, Source::Default);
+        assert!(opts.quiescent_efficiency_emit.is_none());
     }
 
     /// Normal startup selects one config identity and log directory; real file
@@ -1511,8 +1499,7 @@ mod tests {
         use std::cell::Cell;
         use tracing_subscriber::layer::SubscriberExt;
 
-        let scratch = std::env::temp_dir().join(format!("tze_hud_file_log_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
+        let scratch = tempfile::tempdir().unwrap();
         // Launch settings are (installed, explicit, resolved config).
         let config = Some("selected/config.toml");
         let installed = (true, true, config);
@@ -1550,7 +1537,7 @@ mod tests {
         for (index, (name, launch, overrides, expected)) in cases.into_iter().enumerate() {
             let (installed, explicit, resolved) = launch;
             let (log_override, diag_override) = overrides;
-            let root = scratch.join(index.to_string());
+            let root = scratch.path().join(index.to_string());
             let resolved = resolved.map(|path| {
                 if path.starts_with("./") || path == "tze_hud.toml" {
                     path.to_owned()
@@ -1640,7 +1627,7 @@ mod tests {
                 "{name}"
             );
         }
-        std::fs::remove_dir_all(scratch).unwrap();
+        scratch.close().unwrap();
     }
 
     /// The window's mode and size keep where they came from for the
@@ -2006,21 +1993,18 @@ mod tests {
         }
         // Valid private input also bypasses ordinary initialization and the
         // alternate administrator's startup environment. No child is executed.
-        let _guard = ENV_VAR_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        clear_parse_options_env();
-        unsafe { std::env::set_var("TZE_HUD_MCP_PORT", "invalid") };
         let payload = r#"{"version":1,"action":"allow","program":"C:\\HUD\\tze_hud.exe","ports":[9090,50051],"parent_pid":123,"parent_created":456,"nonce":"1234567890abcdef1234567890abcdef"}"#.into();
         let initialized = std::cell::Cell::new(false);
         assert!(matches!(
             prepare_startup(
                 &[tze_hud_runtime::remote_firewall::CHILD_FLAG.into(), payload],
+                |key| panic!("private child read {key}"),
                 |_| initialized.set(true)
             )
             .unwrap(),
             StartupAction::Child(_)
         ));
         assert!(!initialized.get());
-        clear_parse_options_env();
     }
 
     /// Every distinct (env, args) -> error case; the message must carry the hint.
@@ -2393,19 +2377,21 @@ mod tests {
         ignore_console_ctrl_c();
     }
 
-    #[test]
-    fn render_attach_info_block_has_sections() {
-        let _guard = ENV_VAR_MUTEX.lock().unwrap();
-        clear_parse_options_env();
-        // Explicit (nonexistent) config path keeps resolution deterministic and
-        // independent of env/cwd — attach-info never requires a readable config.
-        let opts = StartupOptions {
-            config_path: Some("/nonexistent/tze_hud.toml".to_string()),
-            mcp_port: 9090,
+    fn attach_without_config(mcp_port: u16) -> String {
+        let root = tempfile::tempdir().unwrap();
+        let block = render_attach_info_block(&StartupOptions {
+            config_path: Some(root.path().join("missing.toml").to_str().unwrap().into()),
+            mcp_port,
             grpc_port: 50051,
             ..StartupOptions::default()
-        };
-        let block = render_attach_info_block(&opts);
+        });
+        assert!(block.contains("none resolved"));
+        block
+    }
+
+    #[test]
+    fn render_attach_info_block_has_sections() {
+        let block = attach_without_config(9090);
         assert!(
             block.contains("http://127.0.0.1:9090/mcp"),
             "MCP endpoint URL missing:\n{block}"
@@ -2426,14 +2412,7 @@ mod tests {
 
     #[test]
     fn render_attach_info_block_disabled_mcp_omits_snippet() {
-        let _guard = ENV_VAR_MUTEX.lock().unwrap();
-        clear_parse_options_env();
-        let opts = StartupOptions {
-            config_path: Some("/nonexistent/tze_hud.toml".to_string()),
-            mcp_port: 0,
-            ..StartupOptions::default()
-        };
-        let block = render_attach_info_block(&opts);
+        let block = attach_without_config(0);
         assert!(
             block.contains("MCP endpoint : disabled"),
             "disabled MCP must be reported:\n{block}"

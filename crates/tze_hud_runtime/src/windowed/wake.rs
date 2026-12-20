@@ -565,6 +565,26 @@ pub(super) mod waiter {
             }
         }
 
+        /// Subscribe before dispatch. If the lock is still held, wait for
+        /// worker admission before releasing it for the single replay wake.
+        pub(crate) fn observe_main_replay<T>(&mut self) -> impl FnOnce(Option<T>) + use<T> {
+            let timeout = Duration::from_secs(5);
+            let expect = self.observe_waiters_within(timeout);
+            let notified = self.observe_main_within(timeout);
+            let before = self.main_work_generation();
+            let wake = self.clone();
+            move |held| {
+                expect(Step::Started, 1);
+                if let Some(guard) = held {
+                    assert_eq!(wake.main_work_generation(), before);
+                    drop(guard);
+                }
+                expect(Step::Delivered, 1);
+                notified("scene availability must wake deferred input");
+                assert_eq!(wake.main_work_generation(), before + 1);
+            }
+        }
+
         pub(super) fn report_waiter(&self, step: Step) {
             if let Some(events) = &self.waiter_events {
                 let _ = events.send(step);

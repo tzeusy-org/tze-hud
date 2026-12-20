@@ -161,6 +161,7 @@ impl Drop for DegradationNoticeReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use DegradationLevel::{Normal, RenderingSimplified};
 
     fn notice(level: DegradationLevel) -> DegradationNotice {
         DegradationNotice {
@@ -170,71 +171,64 @@ mod tests {
         }
     }
 
+    async fn next_level(receiver: &mut DegradationNoticeReceiver) -> i32 {
+        receiver.recv().await.expect("missing transition").level
+    }
+
     #[tokio::test]
     async fn subscribe_captures_current_before_future_transitions() {
         let sender = DegradationNoticeSender::new(2);
-        sender
-            .publish(notice(DegradationLevel::RenderingSimplified))
-            .await;
+        sender.publish(notice(RenderingSimplified)).await;
 
         let (mut receiver, current) = sender.subscribe_with_current();
-        assert_eq!(current.level, DegradationLevel::RenderingSimplified as i32);
+        assert_eq!(current.level, RenderingSimplified as i32);
 
-        sender.publish(notice(DegradationLevel::Normal)).await;
-        assert_eq!(
-            receiver.recv().await.unwrap().level,
-            DegradationLevel::Normal as i32
-        );
+        sender.publish(notice(Normal)).await;
+        assert_eq!(next_level(&mut receiver).await, Normal as i32);
     }
 
     #[tokio::test]
     async fn full_queue_backpressures_instead_of_dropping_notice() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+        struct Signal(AtomicBool);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let sender = DegradationNoticeSender::new(1);
         let (mut receiver, _) = sender.subscribe_with_current();
-        sender
-            .publish(notice(DegradationLevel::RenderingSimplified))
-            .await;
+        sender.publish(notice(RenderingSimplified)).await;
 
-        let publisher = {
-            let sender = sender.clone();
-            tokio::spawn(async move { sender.publish(notice(DegradationLevel::Normal)).await })
-        };
-        tokio::task::yield_now().await;
+        let mut publisher = std::pin::pin!(sender.publish(notice(Normal)));
+        let signal = Arc::new(Signal(AtomicBool::new(false)));
+        let waker = Waker::from(signal.clone());
+        let mut cx = Context::from_waker(&waker);
         assert!(
-            !publisher.is_finished(),
+            publisher.as_mut().poll(&mut cx).is_pending(),
             "a full live queue must backpressure"
         );
-
-        assert_eq!(
-            receiver.recv().await.unwrap().level,
-            DegradationLevel::RenderingSimplified as i32
+        assert_eq!(sender.current().level, Normal as i32);
+        assert!(!signal.0.load(Ordering::Relaxed));
+        assert_eq!(next_level(&mut receiver).await, RenderingSimplified as i32);
+        assert!(
+            signal.0.load(Ordering::Relaxed),
+            "freeing space must wake the publisher"
         );
-        assert_eq!(publisher.await.unwrap(), 1);
-        assert_eq!(
-            receiver.recv().await.unwrap().level,
-            DegradationLevel::Normal as i32
-        );
+        assert_eq!(publisher.as_mut().poll(&mut cx), Poll::Ready(1));
+        assert_eq!(next_level(&mut receiver).await, Normal as i32);
     }
 
     #[tokio::test]
     async fn dropped_receiver_unregisters_only_its_own_lane_without_a_transition() {
         let sender = DegradationNoticeSender::new(1);
-        let baseline = sender
-            .inner
-            .lock()
-            .expect("degradation notice registry poisoned")
-            .subscribers
-            .len();
-
+        let lanes = || sender.inner.lock().unwrap().subscribers.len();
+        let baseline = lanes();
         let (receiver, _) = sender.subscribe_with_current();
         let (mut remaining_receiver, _) = sender.subscribe_with_current();
         assert_eq!(
-            sender
-                .inner
-                .lock()
-                .expect("degradation notice registry poisoned")
-                .subscribers
-                .len(),
+            lanes(),
             baseline + 2,
             "each live receiver must have its own registered lane"
         );
@@ -242,26 +236,19 @@ mod tests {
         drop(receiver);
 
         assert_eq!(
-            sender
-                .inner
-                .lock()
-                .expect("degradation notice registry poisoned")
-                .subscribers
-                .len(),
+            lanes(),
             baseline + 1,
             "dropping one receiver must unregister only its own lane without waiting for an unrelated transition"
         );
 
         assert_eq!(
-            sender
-                .publish(notice(DegradationLevel::RenderingSimplified))
-                .await,
+            sender.publish(notice(RenderingSimplified)).await,
             1,
             "the remaining live receiver must still receive future transitions"
         );
         assert_eq!(
-            remaining_receiver.recv().await.unwrap().level,
-            DegradationLevel::RenderingSimplified as i32
+            next_level(&mut remaining_receiver).await,
+            RenderingSimplified as i32
         );
     }
 }

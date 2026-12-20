@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -166,174 +168,117 @@ class MarkdownAndIndexTests(unittest.TestCase):
 
 
 class MainEntrypointTests(unittest.TestCase):
-    def _write(self, payload: dict) -> Path:
-        handle = tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", delete=False, encoding="utf-8"
-        )
-        json.dump(payload, handle)
-        handle.close()
-        return Path(handle.name)
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.current = root / "current.json"
+        self.baseline = root / "baseline.json"
+        self.summary = root / "summary.md"
 
-    def _run_main(self, argv: list[str], step_summary: Path | None) -> int:
-        old_argv = sys.argv
-        old_env = trend.os.environ.get("GITHUB_STEP_SUMMARY")
-        sys.argv = ["report_telemetry_trend.py", *argv]
-        if step_summary is not None:
-            trend.os.environ["GITHUB_STEP_SUMMARY"] = str(step_summary)
-        else:
-            trend.os.environ.pop("GITHUB_STEP_SUMMARY", None)
-        try:
-            return trend.main()
-        finally:
-            sys.argv = old_argv
-            if old_env is not None:
-                trend.os.environ["GITHUB_STEP_SUMMARY"] = old_env
-            else:
-                trend.os.environ.pop("GITHUB_STEP_SUMMARY", None)
+    def _write_latency(self, path: Path, observed: int) -> None:
+        report = _report([_latency_result("steady_state_render", "frame_time_p99", observed)])
+        path.write_text(json.dumps(report), encoding="utf-8")
+
+    def _run_main(self, *options: str) -> int:
+        return trend.main(
+            ["--current", str(self.current), *options],
+            environ={"GITHUB_STEP_SUMMARY": str(self.summary)},
+        )
+
+    def _assert_no_baseline(self, *options: str) -> None:
+        self.assertEqual(self._run_main(*options), 0)
+        notice = self.summary.read_text(encoding="utf-8")
+        self.assertIn("No main-pinned Windows performance baseline available", notice)
+        self.assertNotIn("| Session |", notice)
+        self.summary.unlink()
 
     def test_no_baseline_arg_exits_zero(self) -> None:
-        # No main-pinned baseline supplied.
-        current = self._write(
-            _report([_latency_result("steady_state_render", "frame_time_p99", 5000)])
+        # Exercise the command's default argv and environment wiring once.
+        self._write_latency(self.current, 5000)
+        run = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "--current", str(self.current)],
+            env={**os.environ, "GITHUB_STEP_SUMMARY": str(self.summary)},
+            capture_output=True, text=True, timeout=10,
         )
-        summary = Path(tempfile.mktemp(suffix=".md"))
-        rc = self._run_main(["--current", str(current)], summary)
-        self.assertEqual(rc, 0)
-        text = summary.read_text(encoding="utf-8")
-        self.assertIn("No main-pinned Windows performance baseline available", text)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        notice = "No main-pinned Windows performance baseline available"
+        self.assertIn(notice, run.stdout)
+        self.assertIn(notice, self.summary.read_text(encoding="utf-8"))
 
     def test_baseline_arg_points_to_missing_file_exits_zero(self) -> None:
-        current = self._write(
-            _report([_latency_result("steady_state_render", "frame_time_p99", 5000)])
-        )
-        missing = Path(tempfile.gettempdir()) / "tze_hud_no_such_baseline.json"
-        summary = Path(tempfile.mktemp(suffix=".md"))
-        rc = self._run_main(
-            ["--current", str(current), "--baseline", str(missing)], summary
-        )
-        self.assertEqual(rc, 0)
-        self.assertIn(
-            "No main-pinned Windows performance baseline available",
-            summary.read_text(encoding="utf-8"),
-        )
+        self._write_latency(self.current, 5000)
+        self._assert_no_baseline("--baseline", str(self.baseline))
 
     def test_full_run_against_baseline_writes_table(self) -> None:
-        # The qualifying main-pinned budget summary is the comparison.
-        baseline = self._write(
-            _report([_latency_result("steady_state_render", "frame_time_p99", 14100)])
-        )
-        current = self._write(
-            _report([_latency_result("steady_state_render", "frame_time_p99", 14800)])
-        )
-        summary = Path(tempfile.mktemp(suffix=".md"))
-        rc = self._run_main(
-            ["--current", str(current), "--baseline", str(baseline)], summary
-        )
-        self.assertEqual(rc, 0)
-        text = summary.read_text(encoding="utf-8")
+        self._write_latency(self.baseline, 14100)
+        self._write_latency(self.current, 14800)
+        self.assertEqual(self._run_main("--baseline", str(self.baseline)), 0)
+        text = self.summary.read_text(encoding="utf-8")
         self.assertIn("14100us | 14800us", text)
         self.assertIn("+5.0%", text)
 
     def test_bad_optional_baseline_is_informational(self) -> None:
         valid = _report([_latency_result("steady_state_render", "frame_time_p99", 5000)])
-        with tempfile.TemporaryDirectory() as directory:
-            current = Path(directory) / "current.json"
-            current.write_text(json.dumps(valid), encoding="utf-8")
-            baseline = Path(directory) / "baseline.json"
-            for payload in (
-                b"\xff",
-                b"{",
-                b"{}",
-                json.dumps({**valid, "verdict": "fail"}).encode(),
-                json.dumps({**valid, "failures": ["over budget"]}).encode(),
-                json.dumps({**valid, "results": None}).encode(),
-            ):
-                with self.subTest(payload=payload):
-                    baseline.write_bytes(payload)
-                    summary = Path(directory) / "summary.md"
-                    rc = self._run_main(
-                        ["--current", str(current), "--baseline", str(baseline)], summary
-                    )
-                    self.assertEqual(rc, 0)
-                    self.assertIn(
-                        "No main-pinned Windows performance baseline available",
-                        summary.read_text(encoding="utf-8"),
-                    )
-                    self.assertNotIn("| Session |", summary.read_text(encoding="utf-8"))
-                    summary.unlink()
+        self.current.write_text(json.dumps(valid), encoding="utf-8")
+        for payload in (
+            b"\xff",
+            b"{",
+            b"{}",
+            json.dumps({**valid, "verdict": "fail"}).encode(),
+            json.dumps({**valid, "failures": ["over budget"]}).encode(),
+            json.dumps({**valid, "results": None}).encode(),
+        ):
+            with self.subTest(payload=payload):
+                self.baseline.write_bytes(payload)
+                self._assert_no_baseline("--baseline", str(self.baseline))
 
     def test_bad_current_report_remains_fatal(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            current = Path(directory) / "current.json"
-            current.write_bytes(b"\xff")
-            baseline = Path(directory) / "baseline.json"
-            baseline.write_text(json.dumps(_report([])), encoding="utf-8")
-            summary = Path(directory) / "summary.md"
-            with self.assertRaisesRegex(SystemExit, "current.json: invalid JSON"):
-                self._run_main(["--current", str(current), "--baseline", str(baseline)], summary)
-            self.assertFalse(summary.exists())
+        self.current.write_bytes(b"\xff")
+        self.baseline.write_text(json.dumps(_report([])), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "current.json: invalid JSON"):
+            self._run_main("--baseline", str(self.baseline))
+        self.assertFalse(self.summary.exists())
 
     def test_invalid_optional_number_suppresses_all_trend_deltas(self) -> None:
         latency = _latency_result("steady_state_render", "frame_time_p99", 5000)
         counter = _counter_result("steady_state_render", "scene_lock_misses", 0)
-        with tempfile.TemporaryDirectory() as directory:
-            current = Path(directory) / "current.json"
-            current.write_text(json.dumps(_report([latency, counter])), encoding="utf-8")
-            baseline = Path(directory) / "baseline.json"
-            summary = Path(directory) / "summary.md"
-            for field, value in (
-                ("observed_us", float("nan")),
-                ("observed_us", float("inf")),
-                ("observed_us", float("-inf")),
-                ("observed", 10**400),
-            ):
-                with self.subTest(field=field, value=value):
-                    results = [
-                        {**item, field: value} if field in item else item
-                        for item in (latency, counter)
-                    ]
-                    baseline.write_text(json.dumps(_report(results)), encoding="utf-8")
-                    rc = self._run_main(
-                        ["--current", str(current), "--baseline", str(baseline)], summary
-                    )
-                    self.assertEqual(rc, 0)
-                    notice = summary.read_text(encoding="utf-8")
-                    self.assertIn("No main-pinned Windows performance baseline available", notice)
-                    self.assertNotIn("| Session |", notice)
-                    summary.unlink()
+        self.current.write_text(json.dumps(_report([latency, counter])), encoding="utf-8")
+        for field, value in (
+            ("observed_us", float("nan")),
+            ("observed_us", float("inf")),
+            ("observed_us", float("-inf")),
+            ("observed", 10**400),
+        ):
+            with self.subTest(field=field, value=value):
+                results = [
+                    {**item, field: value} if field in item else item
+                    for item in (latency, counter)
+                ]
+                self.baseline.write_text(json.dumps(_report(results)), encoding="utf-8")
+                self._assert_no_baseline("--baseline", str(self.baseline))
 
     def test_previous_alias_still_accepted(self) -> None:
-        # ``--previous`` is retained as a back-compat alias for ``--baseline``.
-        baseline = self._write(
-            _report([_latency_result("steady_state_render", "frame_time_p99", 14100)])
-        )
-        current = self._write(
-            _report([_latency_result("steady_state_render", "frame_time_p99", 14800)])
-        )
-        summary = Path(tempfile.mktemp(suffix=".md"))
-        rc = self._run_main(
-            ["--current", str(current), "--previous", str(baseline)], summary
-        )
-        self.assertEqual(rc, 0)
-        self.assertIn("14100us | 14800us", summary.read_text(encoding="utf-8"))
+        self._write_latency(self.baseline, 14100)
+        self._write_latency(self.current, 14800)
+        self.assertEqual(self._run_main("--previous", str(self.baseline)), 0)
+        self.assertIn("14100us | 14800us", self.summary.read_text(encoding="utf-8"))
 
 
 class LoadReportTests(unittest.TestCase):
     def test_rejects_wrong_schema(self) -> None:
-        handle = tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", delete=False, encoding="utf-8"
-        )
-        json.dump({"schema": "something.else", "results": []}, handle)
-        handle.close()
-        with self.assertRaises(SystemExit) as raised:
-            trend.load_report(Path(handle.name))
-        self.assertIn("unexpected schema", str(raised.exception))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wrong.json"
+            path.write_text(json.dumps({"schema": "something.else", "results": []}), encoding="utf-8")
+            with self.assertRaises(SystemExit) as raised:
+                trend.load_report(path)
+            self.assertIn("unexpected schema", str(raised.exception))
 
     def test_missing_file_reports_cleanly(self) -> None:
-        missing = Path(tempfile.gettempdir()) / "tze_hud_missing_trend_report.json"
-        with self.assertRaises(SystemExit) as raised:
-            trend.load_report(missing)
-        self.assertIn("unable to read", str(raised.exception))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(SystemExit) as raised:
+                trend.load_report(Path(directory) / "missing.json")
+            self.assertIn("unable to read", str(raised.exception))
 
 
 if __name__ == "__main__":

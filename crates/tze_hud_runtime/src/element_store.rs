@@ -457,13 +457,6 @@ mod tests {
         scene
     }
 
-    fn test_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "tze_hud_runtime_element_store_{name}_{}",
-            SceneId::new()
-        ))
-    }
-
     // ── TOML and I/O tests ────────────────────────────────────────────────
 
     fn sample_store() -> ElementStore {
@@ -514,8 +507,8 @@ mod tests {
 
     #[test]
     fn missing_file_loads_empty_store() {
-        let path = test_path("missing-load");
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elements.toml");
         let store = load_element_store(&path).expect("load default");
         assert!(store.entries.is_empty());
     }
@@ -524,8 +517,8 @@ mod tests {
     fn persist_atomic_replaces_existing_file() {
         use tze_hud_scene::element_store::ElementStoreEntry;
 
-        let path = test_path("atomic-replace");
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elements.toml");
 
         let first = sample_store();
         persist_element_store_to_path(&first, &path).expect("first persist");
@@ -547,8 +540,6 @@ mod tests {
 
         let restored = load_element_store(&path).expect("reload");
         assert_eq!(restored, second);
-
-        let _ = std::fs::remove_file(&path);
     }
 
     // ── Path resolution tests ─────────────────────────────────────────────
@@ -651,8 +642,8 @@ mod tests {
 
     #[test]
     fn bootstrap_round_trip_reuses_ids_across_restart() {
-        let path = test_path("restart");
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elements.toml");
 
         let mut first_scene = make_scene_with_zone_and_widget();
         let first = bootstrap_scene_element_store_with_path(&mut first_scene, path.clone());
@@ -715,8 +706,6 @@ mod tests {
             second_scene.widget_registry.instances["gauge-main"].id,
             first_widget_id
         );
-
-        let _ = std::fs::remove_file(path);
     }
 
     /// the `viewer_geometry_locked` set is serde-skip (dropped on

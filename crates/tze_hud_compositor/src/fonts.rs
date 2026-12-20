@@ -1304,15 +1304,15 @@ mod tests {
 
     #[test]
     fn fonts_dir_family_is_loaded_and_selected() {
-        let dir = std::env::temp_dir().join(format!("tze_hud_fonts_dir_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         // DejaVu Serif stands in for an operator font: it is a family the
         // roles do not use for sans, so selecting it proves the lookup path.
         std::fs::write(dir.join("Operator.TTF"), DEJAVU_SERIF).unwrap();
         std::fs::write(dir.join("notes.txt"), b"not a font").unwrap();
         let config = FontConfig {
             sans: Some("DejaVu Serif".into()),
-            fonts_dir: Some(dir.clone()),
+            fonts_dir: Some(dir.to_owned()),
             ..Default::default()
         };
         let (mut fs, resolved, mut warnings) = build_font_system_with_diagnostics(&config);
@@ -1325,7 +1325,6 @@ mod tests {
                 .unwrap()
                 .contains(dir.to_str().unwrap())
         );
-        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(resolved.sans, "DejaVu Serif");
         assert_eq!(fs.db().faces().count(), BUNDLED_FONT_FACE_COUNT + 1);
         // Widget text mirrors exactly the non-bundled file.
@@ -1335,8 +1334,9 @@ mod tests {
 
     #[test]
     fn missing_fonts_dir_is_not_fatal() {
+        let root = tempfile::tempdir().unwrap();
         let config = FontConfig {
-            fonts_dir: Some(PathBuf::from("/nonexistent/tze_hud/fonts")),
+            fonts_dir: Some(root.path().join("fonts")),
             ..Default::default()
         };
         let (fs, resolved, warnings) = build_font_system_with_diagnostics(&config);

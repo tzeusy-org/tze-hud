@@ -132,10 +132,11 @@ pub fn install_paths(paths: LogPaths) {
 }
 
 fn process_paths() -> LogPaths {
-    PROCESS_PATHS
-        .get()
-        .cloned()
-        .unwrap_or_else(|| LogPaths::from_environment(None, false))
+    #[cfg(test)]
+    let fallback = tests::private_logs;
+    #[cfg(not(test))]
+    let fallback = || LogPaths::from_environment(None, false);
+    PROCESS_PATHS.get().cloned().unwrap_or_else(fallback)
 }
 
 pub(crate) fn log_dir() -> PathBuf {
@@ -323,15 +324,35 @@ pub(crate) fn tail(path: &Path, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tze_hud_logs_{}_{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join(LOG_FILE_NAME)
+    /// Contended gestures can write diagnostics even without app startup.
+    /// Keep the real log writer and release its directory on worker exit.
+    pub(super) fn private_logs() -> LogPaths {
+        thread_local! {
+            static ROOT: tempfile::TempDir = tempfile::tempdir().unwrap();
+        }
+        ROOT.with(|root| LogPaths::select(None, false, None, None, root.path().to_owned()))
+    }
+
+    #[test]
+    fn implicit_logs_belong_to_the_test_worker() {
+        let own = log_dir();
+        let other = std::thread::spawn(move || {
+            let dir = log_dir();
+            assert_ne!(dir, own, "workers must not share diagnostic files");
+            assert_eq!(log_path(), dir.join(LOG_FILE_NAME));
+            crate::diag::diag_write("worker marker");
+            assert!(tail(&dir.join("hud-diag.log"), 1).contains("worker marker"));
+            dir
+        })
+        .join()
+        .unwrap();
+        assert!(!other.exists(), "worker left its log directory behind");
     }
 
     #[test]
     fn rotates_at_the_cap_and_tail_spans_the_boundary() {
-        let path = temp("rotate");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join(LOG_FILE_NAME);
         let file = RotatingFile::open(path.clone(), 100).unwrap();
         let mut w = LogWriter(file);
         for i in 0..12 {
@@ -353,8 +374,7 @@ mod tests {
         }
 
         // The rare-writer path (hud-diag.log) is bounded by the same rotation.
-        let diag = temp("rotate_diag").with_file_name("hud-diag.log");
-        std::fs::create_dir_all(diag.parent().unwrap()).unwrap();
+        let diag = dir.path().join("hud-diag.log");
         for i in 0..12 {
             append_rotating(&diag, format!("diag {i:02} xxxxxxxxxx\n").as_bytes(), 100).unwrap();
         }
@@ -366,7 +386,8 @@ mod tests {
     #[test]
     fn a_failed_rotation_keeps_every_line() {
         // `<path>.1` is a non-empty directory, so the rotate rename fails.
-        let path = temp("stuck");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE_NAME);
         std::fs::create_dir_all(rotated(&path).join("x")).unwrap();
         let mut w = LogWriter(RotatingFile::open(path.clone(), 50).unwrap());
         for i in 0..6 {
@@ -398,7 +419,8 @@ mod tests {
             }
             open_append(p)
         }
-        let path = temp("reopen");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE_NAME);
         let mut w = LogWriter(RotatingFile::open_with(path.clone(), 30, flaky).unwrap());
         w.write_all(b"one xxxxxxxxxxxxxxxxxxxxx\n").unwrap();
         FAIL_OPEN.store(true, Ordering::SeqCst);
@@ -421,7 +443,8 @@ mod tests {
 
     #[test]
     fn tail_reads_backwards_across_blocks_and_clamps() {
-        let path = temp("blocks");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE_NAME);
         let file = RotatingFile::open(path.clone(), MAX_LOG_BYTES).unwrap();
         let mut w = LogWriter(file);
         for i in 0..3000 {
@@ -433,13 +456,14 @@ mod tests {
             "entry 2995\nentry 2996\nentry 2997\nentry 2998\nentry 2999\n"
         );
         assert_eq!(tail(&path, 10_000).lines().count(), MAX_TAIL_LINES);
-        assert_eq!(tail(&temp("missing"), 5), "");
+        let missing = dir.path().join("missing");
+        assert_eq!(tail(&missing, 5), "");
         // tail=0 does no I/O at all (it would fail on a missing file).
-        assert!(last_lines(&temp("missing"), 0).unwrap().is_empty());
+        assert!(last_lines(&missing, 0).unwrap().is_empty());
         assert_eq!(tail(&path, 0), "");
 
         // One 2 MiB line spans 256 blocks; each byte is scanned once.
-        let path = temp("long");
+        let path = dir.path().join("long.log");
         let mut w = LogWriter(RotatingFile::open(path.clone(), MAX_LOG_BYTES).unwrap());
         let long = "x".repeat(2 << 20);
         writeln!(w, "{long}").unwrap();

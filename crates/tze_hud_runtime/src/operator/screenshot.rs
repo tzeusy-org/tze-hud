@@ -309,18 +309,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_one_capture_is_in_flight_and_abandoned_requests_are_skipped() {
         let (endpoint, inbox) = capture_channel(|| {});
-        let first = tokio::spawn({
-            let e = endpoint.clone();
-            async move { e.capture_png(0).await }
-        });
-        tokio::task::yield_now().await;
+        let mut first = std::pin::pin!(endpoint.capture_png(0));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
         // While the first waits, a second is refused outright.
         assert_eq!(endpoint.capture_png(0).await, Err(ScreenshotError::Busy));
         // The first times out; its queued request is now abandoned.
-        assert!(matches!(
-            first.await.unwrap(),
-            Err(ScreenshotError::Unavailable(_))
-        ));
+        assert_eq!(inbox.0.lock().unwrap().len(), 1);
+        assert!(matches!(first.await, Err(ScreenshotError::Unavailable(_))));
         assert!(inbox.next_live().is_none());
+        assert_eq!(endpoint.in_flight.available_permits(), 1);
     }
 }

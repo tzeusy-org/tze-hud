@@ -664,9 +664,10 @@ impl UpdateJob {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::http::{READ_TIMEOUT, Response, read_request};
     use std::net::TcpListener;
     use std::sync::atomic::Ordering;
+    use tokio::{io::AsyncWriteExt, sync::oneshot};
 
     // A throwaway keypair (secret discarded) and signatures over `PAYLOAD`,
     // made with the minisign crate's `sign` (prehashed, as the release
@@ -684,62 +685,84 @@ pub(crate) mod tests {
     const SIG_OTHER_KEY: &str = "untrusted comment: test\nRUTlbrSBtkcBNPh/2TGCX3+BXfFU7m18kLiB0azWllODMRYEt8LYlRu8CEkb5cXCh9zMm6wnFqbCy6a0AQuQIsjJZQ1DiVXyuwE=\ntrusted comment: tze_hud dev aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nriaXodszhU3w921k5m5SCUgo7mdih/ZU3oPYyElz+ZVqnC0WMLQ9ZX4OffzqmJm4Y/K/vZYLlb6Y5s2QMjT0Bg==\n";
     const OLD_EXE: &[u8] = b"MZ the old running exe";
 
-    /// Serves `files` over HTTP on loopback until dropped; records request paths.
+    type Files = std::collections::HashMap<String, Vec<u8>>;
+
+    /// Own the HTTP worker so dropping even an unused fixture closes its listener.
     struct Server {
         base: String,
         seen: Arc<Mutex<Vec<String>>>,
+        worker: Option<(oneshot::Sender<()>, std::thread::JoinHandle<()>)>,
     }
 
-    fn serve(files: Vec<(&'static str, Vec<u8>)>) -> Server {
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let (stop, worker) = self.worker.take().unwrap();
+            let _ = stop.send(());
+            let result = worker.join();
+            if !std::thread::panicking() {
+                result.expect("release server failed");
+            }
+        }
+    }
+
+    fn serve(files: Files) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}/releases", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        std::thread::spawn(move || {
-            for mut conn in listener.incoming().flatten() {
-                let mut buf = [0u8; 2048];
-                let n = conn.read(&mut buf).unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let path = head.split(' ').nth(1).unwrap_or("").to_owned();
-                log.lock().unwrap().push(path.clone());
-                let reply = match files.iter().find(|(p, _)| *p == path) {
-                    Some((_, body)) => {
-                        let mut r = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        )
-                        .into_bytes();
-                        r.extend_from_slice(body);
-                        r
+        let (stop, stopped) = oneshot::channel();
+        // curl blocks the caller. Keep all socket work on one independent thread
+        // and make shutdown cancel accept, a partial request or a pending write.
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let serving = async {
+                    loop {
+                        let (mut conn, _) = listener.accept().await.unwrap();
+                        let Ok(req) = read_request(&mut conn, READ_TIMEOUT).await else {
+                            continue;
+                        };
+                        assert!(req.method == "GET" && req.query.is_empty());
+                        let reply = files
+                            .get(&req.path)
+                            .cloned()
+                            .map_or_else(Response::not_found, Response::text);
+                        log.lock().unwrap().push(req.path);
+                        let _ = conn.write_all(&reply.to_bytes()).await;
                     }
-                    None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
                 };
-                let _ = conn.write_all(&reply);
-            }
+                tokio::select! { biased; _ = stopped => {}, _ = serving => unreachable!() }
+            });
         });
-        Server { base, seen }
+        Server {
+            base,
+            seen,
+            worker: Some((stop, worker)),
+        }
     }
 
-    fn release_files(prefix: &'static str, exe: &[u8], sig: &str) -> Vec<(&'static str, Vec<u8>)> {
-        let exe_path: &'static str = Box::leak(format!("{prefix}/tze_hud.exe").into_boxed_str());
-        let sig_path: &'static str =
-            Box::leak(format!("{prefix}/tze_hud.exe.minisig").into_boxed_str());
-        vec![
-            (exe_path, exe.to_vec()),
-            (sig_path, sig.as_bytes().to_vec()),
-        ]
+    fn release_files(prefix: &str, exe: &[u8], sig: &str) -> Files {
+        Files::from([
+            (format!("{prefix}/tze_hud.exe"), exe.to_vec()),
+            (
+                format!("{prefix}/tze_hud.exe.minisig"),
+                sig.as_bytes().to_vec(),
+            ),
+        ])
     }
 
-    fn installed(tag: &str) -> InstallPaths {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("tze_hud_update_{tag}{n}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn installed() -> (tempfile::TempDir, InstallPaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let paths = InstallPaths::from_dirs(&root.join("Local"), &root.join("Roaming"));
         fs::create_dir_all(&paths.install_dir).unwrap();
         fs::write(&paths.exe, OLD_EXE).unwrap();
-        paths
+        (dir, paths)
     }
 
     fn cfg(base: &str) -> UpdateConfig {
@@ -759,17 +782,21 @@ pub(crate) mod tests {
         names
     }
 
-    fn stage_dev(sig: &str, exe: &[u8], current: &str) -> (Result<Staged, Failure>, InstallPaths) {
+    fn stage_dev(
+        sig: &str,
+        exe: &[u8],
+        current: &str,
+    ) -> (Result<Staged, Failure>, tempfile::TempDir, InstallPaths) {
         let server = serve(release_files("/releases/download/dev", exe, sig));
-        let paths = installed("stage");
+        let (dir, paths) = installed();
         let r = stage(&cfg(&server.base), TEST_KEY, &paths, &Channel::Dev, current);
-        (r, paths)
+        (r, dir, paths)
     }
 
     #[test]
     fn valid_signature_is_staged_beside_the_exe_and_nothing_is_swapped() {
         let server = serve(release_files("/releases/download/dev", PAYLOAD, SIG_DEV_A));
-        let paths = installed("valid");
+        let (_dir, paths) = installed();
         let staged = stage(&cfg(&server.base), TEST_KEY, &paths, &Channel::Dev, "old").unwrap();
         assert_eq!(
             staged,
@@ -784,8 +811,11 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read(&paths.exe).unwrap(), OLD_EXE);
         assert!(!paths.old_exe.exists());
+        let seen = Arc::clone(&server.seen);
+        drop(server);
+        let seen = Arc::into_inner(seen).expect("server thread still owns the request log");
         assert_eq!(
-            *server.seen.lock().unwrap(),
+            seen.into_inner().unwrap(),
             [
                 "/releases/download/dev/tze_hud.exe",
                 "/releases/download/dev/tze_hud.exe.minisig"
@@ -806,7 +836,7 @@ pub(crate) mod tests {
             ("not a signature", PAYLOAD, "garbage signature"),
         ];
         for (sig, exe, what) in cases {
-            let (r, paths) = stage_dev(sig, exe, "old");
+            let (r, _dir, paths) = stage_dev(sig, exe, "old");
             assert_eq!(r, Err(Failure::Signature), "{what}");
             assert_eq!(dir_listing(&paths), ["tze_hud.exe"], "{what}");
             assert_eq!(fs::read(&paths.exe).unwrap(), OLD_EXE, "{what}");
@@ -815,8 +845,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_missing_download_fails_without_residue() {
-        let server = serve(vec![]);
-        let paths = installed("missing");
+        let server = serve(Files::new());
+        let (_dir, paths) = installed();
         let r = stage(&cfg(&server.base), TEST_KEY, &paths, &Channel::Dev, "old");
         assert_eq!(r, Err(Failure::Fetch));
         assert_eq!(dir_listing(&paths), ["tze_hud.exe"]);
@@ -825,17 +855,14 @@ pub(crate) mod tests {
     #[test]
     fn the_signed_ref_must_belong_to_the_requested_channel() {
         // Validly signed, but by a `main` build: a dev request must refuse it.
-        let (r, paths) = stage_dev(SIG_MAIN_A, PAYLOAD, "old");
+        let (r, _dir, paths) = stage_dev(SIG_MAIN_A, PAYLOAD, "old");
         assert_eq!(r, Err(Failure::Channel));
         assert_eq!(dir_listing(&paths), ["tze_hud.exe"]);
 
-        let ok = |channel: &Channel, sig: &str| {
-            let dir = std::env::temp_dir().join(format!("tze_hud_verify_{}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            let exe = dir.join("x.exe");
-            fs::write(&exe, PAYLOAD).unwrap();
-            verify(TEST_KEY, &exe, sig, channel)
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("x.exe");
+        fs::write(&exe, PAYLOAD).unwrap();
+        let ok = |channel: &Channel, sig: &str| verify(TEST_KEY, &exe, sig, channel);
         let tag = |t: &str| Channel::Tag(t.into());
         assert!(ok(&Channel::Dev, SIG_DEV_A).is_ok());
         assert!(ok(&tag("v1.2.3"), SIG_TAG_B).is_ok());
@@ -870,7 +897,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_running_sha_is_up_to_date_and_leaves_nothing() {
-        let (r, paths) = stage_dev(SIG_DEV_A, PAYLOAD, SHA_A);
+        let (r, _dir, paths) = stage_dev(SIG_DEV_A, PAYLOAD, SHA_A);
         assert_eq!(r, Ok(Staged::UpToDate));
         assert_eq!(dir_listing(&paths), ["tze_hud.exe"]);
     }
@@ -922,13 +949,13 @@ pub(crate) mod tests {
     fn swap_replaces_the_exe_and_a_failed_handoff_restores_it_byte_for_byte() {
         let stage_new = |paths: &InstallPaths| fs::write(staged_paths(paths).0, PAYLOAD).unwrap();
 
-        let paths = installed("swap_ok");
+        let (_dir, paths) = installed();
         stage_new(&paths);
         swap_in(&paths, || Ok(())).unwrap();
         assert_eq!(fs::read(&paths.exe).unwrap(), PAYLOAD);
         assert_eq!(fs::read(&paths.old_exe).unwrap(), OLD_EXE);
 
-        let paths = installed("swap_rollback");
+        let (_dir, paths) = installed();
         fs::write(&paths.old_exe, b"stale previous upgrade").unwrap();
         stage_new(&paths);
         let seen_during = Mutex::new(Vec::new());
@@ -945,14 +972,14 @@ pub(crate) mod tests {
         assert_eq!(dir_listing(&paths), ["tze_hud.exe", "tze_hud.failed.exe"]);
 
         // A panicking handoff is a failed handoff.
-        let paths = installed("swap_panic");
+        let (_dir, paths) = installed();
         stage_new(&paths);
         let r = swap_in(&paths, || panic!("boom"));
         assert!(matches!(r, Err(Failure::Handoff(_))));
         assert_eq!(fs::read(&paths.exe).unwrap(), OLD_EXE);
 
         // No staged exe: nothing is renamed.
-        let paths = installed("swap_none");
+        let (_dir, paths) = installed();
         assert!(matches!(swap_in(&paths, || Ok(())), Err(Failure::Io(_))));
         assert_eq!(dir_listing(&paths), ["tze_hud.exe"]);
     }
@@ -968,7 +995,7 @@ pub(crate) mod tests {
                 Err(io::ErrorKind::NotFound.into())
             }
         };
-        let paths = installed("swap_locked");
+        let (_dir, paths) = installed();
         fs::write(staged_paths(&paths).0, PAYLOAD).unwrap();
         fs::write(paths.failed_exe(), b"leftover from an earlier rollback").unwrap();
         let r = swap_in_with(&paths, &locked, || Err("never ready".into()));
@@ -980,7 +1007,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_rollback_that_cannot_restore_is_reported_distinctly() {
-        let paths = installed("swap_unrestorable");
+        let (_dir, paths) = installed();
         fs::write(staged_paths(&paths).0, PAYLOAD).unwrap();
         // The parked exe vanishes during the handoff, so nothing can be put back.
         let r = swap_in(&paths, || {
@@ -989,7 +1016,7 @@ pub(crate) mod tests {
         });
         assert_eq!(r, Err(Failure::RestoreFailed));
 
-        let mut rig = rig("handle_unrestorable", Box::new(|_| unreachable!()));
+        let mut rig = rig(Box::new(|_| unreachable!()));
         let old = rig.paths.old_exe.clone();
         let handle = &mut rig.handle;
         Arc::get_mut(&mut handle.0).unwrap().spawn = Box::new(move |_| {
@@ -1009,7 +1036,7 @@ pub(crate) mod tests {
     fn update_and_restart_exclude_each_other_through_one_busy_flag() {
         use super::handoff::{RestartError, RestartHandle, tests::parked};
         let (spawn, release_update) = parked();
-        let rig = rig("shared_busy", spawn);
+        let rig = rig(spawn);
         let update = &rig.handle;
         let (spawn, release_restart) = parked();
         let restart = RestartHandle::with_spawner(
@@ -1049,11 +1076,12 @@ pub(crate) mod tests {
         toasts: Arc<Mutex<Vec<String>>>,
         finished: Box<dyn Fn() -> bool>,
         _server: Server,
+        _dir: tempfile::TempDir,
     }
 
-    fn rig(tag: &str, spawn: Box<Spawner>) -> Rig {
+    fn rig(spawn: Box<Spawner>) -> Rig {
         let server = serve(release_files("/releases/download/dev", PAYLOAD, SIG_DEV_A));
-        let paths = installed(tag);
+        let (dir, paths) = installed();
         let toasts = Arc::new(Mutex::new(Vec::new()));
         let t = Arc::clone(&toasts);
         let (busy, finished) = Busy::observed();
@@ -1076,18 +1104,20 @@ pub(crate) mod tests {
             toasts,
             finished,
             _server: server,
+            _dir: dir,
         }
     }
 
-    pub(crate) fn missing_downloader() -> UpdateHandle {
-        let mut handle = rig("panel", Box::new(|_| unreachable!())).handle;
+    pub(crate) fn missing_downloader() -> (tempfile::TempDir, UpdateHandle) {
+        let rig = rig(Box::new(|_| unreachable!()));
+        let mut handle = rig.handle;
         Arc::get_mut(&mut handle.0).unwrap().cfg.curl = PathBuf::new();
-        handle
+        (rig._dir, handle)
     }
 
     #[test]
     fn dropping_an_unstarted_job_releases_staging_and_busy() {
-        let rig = rig("unstarted", Box::new(|_| unreachable!()));
+        let rig = rig(Box::new(|_| unreachable!()));
         let inner = &rig.handle.0;
         let (exe, sig) = staged_paths(&rig.paths);
         fs::write(&exe, PAYLOAD).unwrap();
@@ -1104,7 +1134,7 @@ pub(crate) mod tests {
 
     #[test]
     fn failure_to_clear_a_parked_exe_discards_the_download() {
-        let rig = rig("locked", Box::new(|_| unreachable!()));
+        let rig = rig(Box::new(|_| unreachable!()));
         fs::create_dir(&rig.paths.old_exe).unwrap();
         rig.handle.request("dev").unwrap();
         assert!((rig.finished)());
@@ -1116,10 +1146,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_failed_handoff_rolls_back_toasts_and_frees_the_next_attempt() {
-        let rig = rig(
-            "handle_rollback",
-            Box::new(|_| Ok(Box::new(Fake(Some("exit 3".into()))))),
-        );
+        let rig = rig(Box::new(|_| Ok(Box::new(Fake(Some("exit 3".into()))))));
         assert_eq!(rig.handle.last_json(), Value::Null);
         assert_eq!(
             rig.handle.request("dev"),
@@ -1151,13 +1178,10 @@ pub(crate) mod tests {
     fn a_ready_handoff_keeps_the_new_exe_and_stays_busy() {
         let quits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let q = Arc::clone(&quits);
-        let rig = rig(
-            "handle_ok",
-            Box::new(|spec| {
-                handoff::report_ready(spec)?;
-                Ok(Box::new(Fake(None)))
-            }),
-        );
+        let rig = rig(Box::new(|spec| {
+            handoff::report_ready(spec)?;
+            Ok(Box::new(Fake(None)))
+        }));
         let paths = rig.paths;
         let mut handle = rig.handle;
         let inner = Arc::get_mut(&mut handle.0).unwrap();
@@ -1178,7 +1202,7 @@ pub(crate) mod tests {
     #[test]
     fn failures_expose_only_the_latest_fixed_guidance_until_install() {
         use Failure::*;
-        let mut rig = rig("reasons", Box::new(|_| unreachable!()));
+        let mut rig = rig(Box::new(|_| unreachable!()));
         let handle = &mut rig.handle;
         Arc::get_mut(&mut handle.0).unwrap().current_sha = SHA_A.into();
         for (why, step) in [
@@ -1207,7 +1231,8 @@ pub(crate) mod tests {
 
     #[test]
     fn only_an_installed_update_handoff_reports_the_running_build() {
-        let handle = rig("launch", Box::new(|_| unreachable!())).handle;
+        let rig = rig(Box::new(|_| unreachable!()));
+        let handle = &rig.handle;
         for (handoff, marker) in [(false, None), (false, Some(SHA_A)), (true, None)] {
             handle.record_launch(handoff, marker);
             assert_eq!(handle.last_json(), Value::Null);
@@ -1221,10 +1246,7 @@ pub(crate) mod tests {
 
     #[test]
     fn requests_are_checked_before_any_download_and_busy_is_panic_safe() {
-        let rig = rig(
-            "handle_checks",
-            Box::new(|_| Err(io::Error::other("no spawn"))),
-        );
+        let rig = rig(Box::new(|_| Err(io::Error::other("no spawn"))));
         let hits = || rig._server.seen.lock().unwrap().len();
         assert_eq!(rig.handle.request("main"), Err(UpdateError::BadChannel));
         assert_eq!(rig.handle.request("../x"), Err(UpdateError::BadChannel));
@@ -1241,10 +1263,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_panic_on_the_update_thread_does_not_wedge_updates() {
-        let rig = rig(
-            "handle_panic",
-            Box::new(|_| Err(io::Error::other("no spawn"))),
-        );
+        let rig = rig(Box::new(|_| Err(io::Error::other("no spawn"))));
         let mut handle = rig.handle;
         let paths = rig.paths;
         Arc::get_mut(&mut handle.0).unwrap().notify = Box::new(|_| panic!("toast sink panics"));

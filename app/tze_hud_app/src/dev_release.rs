@@ -216,9 +216,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rolling_targets_timeout_and_no_catch_up() {
         let signal = watch::Sender::new(false);
-        let mut samples = ['b', 'c', '?', 'd', 'e', 'a'].into_iter();
+        let count = std::cell::Cell::new(0);
         let worker = monitor(&signal, || {
-            let next = samples.next().unwrap();
+            let next = ['b', 'c', '?', 'd', 'e', 'a'][count.get()];
+            count.set(count.get() + 1);
             async move {
                 if next == '?' {
                     std::future::pending::<()>().await;
@@ -226,21 +227,23 @@ mod tests {
                 check(responses(&next.to_string().repeat(40))).await
             }
         });
-        let observe = async {
-            for (seconds, expected) in [
-                (21599, false),
-                (1, true),
-                (86400, true),
-                (21, false),
-                (21600, false),
-                (21600, true),
-                (21600, false),
-            ] {
-                tokio::time::advance(Duration::from_secs(seconds)).await;
-                tokio::task::yield_now().await;
-                assert_eq!(*signal.borrow(), expected, "after advancing {seconds}s");
-            }
-        };
-        tokio::select! { biased; _ = worker => unreachable!(), _ = observe => {} }
+        tokio::pin!(worker);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for (seconds, samples, expected) in [
+            (0, 1, false),
+            (21599, 1, false),
+            (1, 2, true),
+            (86400, 3, true),
+            (19, 3, true),
+            (1, 3, false),
+            (21599, 3, false),
+            (1, 4, false),
+            (21600, 5, true),
+            (21600, 6, false),
+        ] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            assert!(worker.as_mut().poll(&mut cx).is_pending());
+            assert_eq!((count.get(), *signal.borrow()), (samples, expected));
+        }
     }
 }

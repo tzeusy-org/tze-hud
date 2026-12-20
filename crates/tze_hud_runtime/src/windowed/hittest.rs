@@ -1331,8 +1331,8 @@ mod tests {
                 app.state.cursor_y = action.y + action.height + 8.0;
             }
             let shared_state = std::sync::Arc::clone(&app.state.shared_state);
-            let availability = app.state.wake.main_work_generation();
             let held = (case == "busy").then(|| shared_state.try_lock().unwrap());
+            let replay = held.as_ref().map(|_| app.state.wake.observe_main_replay());
             if case != "release-only" {
                 let receipt = native.begin(true);
                 app.handle_mouse_button(winit::event::MouseButton::Left, true, window, None);
@@ -1396,18 +1396,8 @@ mod tests {
             app.handle_mouse_button(winit::event::MouseButton::Left, false, release_window, None);
             native.complete(receipt);
             drop(native);
-            drop(held);
-            if case == "busy" {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-                while app.state.wake.main_work_generation() == availability
-                    && std::time::Instant::now() < deadline
-                {
-                    tokio::task::yield_now().await;
-                }
-                assert!(
-                    app.state.wake.main_work_generation() > availability,
-                    "lock release delivers the existing completion wake before settlement"
-                );
+            if let Some(replay) = replay {
+                replay(held);
             }
             app.tick_context_menu_auto_dismiss();
             assert!(

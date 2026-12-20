@@ -332,19 +332,19 @@ mod tests {
     #[test]
     fn fonts_dir_is_config_dir_fonts_when_present_and_never_user_set() {
         use tze_hud_compositor::fonts::RUNTIME_FONTS_DIR_KEY as KEY;
-        let parent = std::env::temp_dir().join(format!("tze_hud_font_dir_{}", std::process::id()));
-        std::fs::create_dir_all(&parent).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
         let smuggled = || -> DesignTokenMap { [(KEY.to_owned(), "/elsewhere".to_owned())].into() };
 
         // No fonts/ beside the config: key absent, a smuggled value dropped.
         let mut tokens = smuggled();
-        resolve_font_dir(&mut tokens, Some(&parent));
+        resolve_font_dir(&mut tokens, Some(parent));
         assert!(!tokens.contains_key(KEY));
 
         // fonts/ exists: key is its absolute path, overriding any smuggled value.
         std::fs::create_dir_all(parent.join("fonts")).unwrap();
         let mut tokens = smuggled();
-        resolve_font_dir(&mut tokens, Some(&parent));
+        resolve_font_dir(&mut tokens, Some(parent));
         assert_eq!(
             tokens.get(KEY).map(String::as_str),
             Some(parent.join("fonts").to_string_lossy().as_ref())
@@ -354,7 +354,6 @@ mod tests {
         let mut tokens = smuggled();
         resolve_font_dir(&mut tokens, None);
         assert!(tokens.is_empty());
-        std::fs::remove_dir_all(&parent).ok();
     }
 
     /// The config crate's reserved-key list must name the compositor's key.

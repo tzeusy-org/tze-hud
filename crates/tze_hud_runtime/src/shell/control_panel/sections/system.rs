@@ -309,7 +309,7 @@ mod tests {
     async fn failed_panel_update_shows_the_same_recovery_as_status() {
         let dir = tempfile::tempdir().unwrap();
         let mut control = fake(&dir.path().join("hud.toml"), Default::default(), None);
-        let update = crate::operator::update::tests::missing_downloader();
+        let (_install, update) = crate::operator::update::tests::missing_downloader();
         control.update = Some(update.clone());
         control.channel = "dev".into();
         let section = SystemSection::new(Some(control.clone()));

@@ -3669,6 +3669,7 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "toml 0.8.23",
@@ -3693,6 +3694,7 @@ dependencies = [
  "rayon",
  "resvg",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tiny-skia 0.12.0",
  "tokio",

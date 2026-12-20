@@ -36,6 +36,7 @@ ab_glyph = { workspace = true }
 rayon = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tze_hud_portal = { path = "../tze_hud_portal", version = "0.1.0" }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }

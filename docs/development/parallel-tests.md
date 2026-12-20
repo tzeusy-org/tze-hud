@@ -105,6 +105,22 @@ permissions the adapter checks. The large Cargo targets stay on disk.
 
 ## Keep runtime tests independent of host load
 
+- Give each file test a `tempfile::TempDir`. Put missing paths there too.
+  Keep the guard until writers, readers and background workers have exited.
+  Pass a private settings lookup to the startup parser. A mutex around
+  environment changes still leaves unrelated readers exposed.
+  In runtime unit tests, implicit logs belong to the writing thread and
+  disappear when it exits. Pass explicit paths for cross-thread log checks.
+  In Python use `TemporaryDirectory` and pass arguments and settings to the
+  entry point. Exercise the real command with a private child environment.
+  When testing a forced shutdown, have the parent set the child's `TMPDIR`
+  and wait for any surviving workers before deleting it. A process killed
+  with `SIGKILL` cannot remove its own nextest manifests.
+- Bind loopback port zero and pass the live listener to the server.
+  To check that two instances can coexist, keep the first listener open
+  while creating the second. On shutdown, wait for the actual connection,
+  session and listener tasks. Reserve released addresses without listening
+  while checking that connections are refused.
 - For a panel action, subscribe to the panel's test progress before checking
   the resulting model or effect. Use `test_progress::wait_within` when a
   fixture has a specific hang limit.
@@ -152,13 +168,20 @@ permissions the adapter checks. The large Cargo targets stay on disk.
   before reporting a missing reply.
 
 The shared gate checks session removal while the scene clock is frozen.
-To measure the original one-second bound on a quiet Linux host, run the
-optimized cases separately. The release build can take several minutes.
+For the remote switch it checks the connection cut, listener exits and a
+successful rebind. The one-second switch measurement ends when cleanup and
+both accept loops finish. It excludes OS delays when probing closed ports.
+To check the one-second bounds on a quiet Linux host, run the optimized
+cases separately. The release build can take several minutes.
 
 ```bash
 TZE_HUD_PERF_ASSERT=1 .venv/bin/python3 tools/_capacity.py -- \
   cargo test --release --locked --offline -p integration --test it -- \
   poc_acceptance::dock_adapter poc_sessions_on_one_pairing --test-threads=1 --nocapture
+TZE_HUD_PERF_ASSERT=1 .venv/bin/python3 tools/_capacity.py -- \
+  cargo test --release --locked --offline -p tze_hud_runtime --lib -- \
+  remote_agents_off_ends_tailnet_grpc_streams remote_agents_switch_cuts_and_rebinds \
+  --test-threads=1 --nocapture
 ```
 
 ## Local fleet measurements
@@ -196,6 +219,23 @@ For a separate concurrency check, twelve processes each ran the same 28
 336 executions passed in 10.96 seconds of wall time. This probes isolation
 of the live loopback fixtures. The timing excludes compilation and discovery.
 Run one copy with `just test --offline -p integration poc_acceptance::`.
+
+To check file isolation, 52 tests across four prebuilt binaries shared a
+temporary parent with a pre-existing file. Before cleanup, a single run
+passed every test, overwrote that file and left 32 other entries. With
+private directories, 12 workers each ran the same cases three times. All
+1,872 executions passed, preserved the original file and left no entries.
+The same 12-worker check on both switch tests passed 240 executions across
+ten rounds. These runs test fixture isolation and exclude compilation.
+
+A separate 12-case stress run found two portal tests appending diagnostics
+to the same file on lock contention. With private logs, all 432 executions
+across 12 workers and three rounds passed without leaving files behind.
+
+The two Python reporting modules left 11 files after one run. Pre-existing
+files with the old shared names caused two failures. With private paths,
+12 concurrent copies passed all 408 checks and left the parent unchanged.
+Run one copy with `just test --suite python-scripts-ci test_check_windows_perf_budgets test_report_telemetry_trend`.
 
 ## Full-suite checks
 

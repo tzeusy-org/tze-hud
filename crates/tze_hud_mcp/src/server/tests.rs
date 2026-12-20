@@ -133,13 +133,11 @@ async fn call_as(
     tool: &str,
     args: Value,
 ) -> (Value, bool) {
-    let resp = rpc(
-        server,
-        ctx,
-        "tools/call",
-        json!({"name": tool, "arguments": args}),
-    )
-    .await;
+    let params = json!({"name": tool, "arguments": args});
+    decoded_tool_reply(rpc(server, ctx, "tools/call", params).await)
+}
+
+fn decoded_tool_reply(resp: Value) -> (Value, bool) {
     assert!(resp["error"].is_null(), "protocol error: {resp}");
     let result = &resp["result"];
     let content = result["content"].as_array().expect("content blocks");
@@ -147,6 +145,48 @@ async fn call_as(
     assert_eq!(content[0]["type"], "text");
     let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
     (text, result["isError"] == true)
+}
+
+/// Poll a real dispatch once into its correlated wait. Subsequent checks
+/// must either find it armed again or see a wake and a complete reply.
+fn armed_call<'a>(
+    server: &'a McpServer,
+    caller: &'a CallerContext,
+    namespace: &str,
+    tool: &str,
+    args: Value,
+) -> impl FnMut() -> std::task::Poll<Value> + use<'a> {
+    use std::task::{Context, Wake, Waker};
+    struct Signal(AtomicBool);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let signal = Arc::new(Signal(AtomicBool::new(false)));
+    let waker = Waker::from(signal.clone());
+    let probe = server.input_notifiers.observe_input_wait(namespace);
+    let body = json!({"jsonrpc": "2.0", "id": probe.request_id(), "method": "tools/call",
+        "params": {"name": tool, "arguments": args}})
+    .to_string();
+    let mut call = Box::pin(async move { server.dispatch(&body, caller).await });
+    let armed_at = tokio::time::Instant::now();
+    let mut check = move || {
+        let woken = signal.0.swap(false, Ordering::Relaxed);
+        let reply = call.as_mut().poll(&mut Context::from_waker(&waker));
+        assert_eq!(tokio::time::Instant::now(), armed_at, "a timer advanced");
+        assert_eq!(reply.is_pending(), probe.is_waiting());
+        reply.map(|raw| {
+            assert!(woken, "completion must wake the waiting task");
+            let response: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(response["id"], probe.request_id());
+            let (value, error) = decoded_tool_reply(response);
+            assert!(!error, "{value}");
+            value
+        })
+    };
+    assert!(check().is_pending());
+    check
 }
 
 async fn call(server: &McpServer, tool: &str, args: Value) -> Value {
@@ -6727,10 +6767,10 @@ async fn mcp_admission_marks_only_the_owner_answer_window() {
 /// when already visible; explicit-TTL and no-action cards stay on their own
 /// schedule; move-3 waits, key replacement, clear, `hud_surfaces`, and wire
 /// bytes follow the existing contracts with no new fields.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lock_aware_answer_windows_hold_freeze_and_resume() {
+    use std::task::Poll::Ready;
     let (server, clock) = server();
-    let server = Arc::new(server);
     let ask = |body: &str, extra: Value| {
         let mut args = json!({
             "surface": "zone:notification-area",
@@ -6801,22 +6841,15 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
     }
 
     // S5: held card replaced by key or cleared before unlock is never shown.
-    let rep_wait = {
-        let srv = server.clone();
-        let req = ask("rep-old", json!({"key": "rep", "wait_ms": 5_000}));
-        tokio::spawn(async move { call(&srv, "hud_publish", req).await })
+    let caller = ctx();
+    let held = |body, key: &str| {
+        let req = ask(body, json!({"key": key, "wait_ms": 5_000}));
+        armed_call(&server, &caller, &psk_agent(), "hud_publish", req)
     };
-    let clr_wait = {
-        let srv = server.clone();
-        let req = ask("clr-old", json!({"key": "clr", "wait_ms": 5_000}));
-        tokio::spawn(async move { call(&srv, "hud_publish", req).await })
-    };
-    loop {
-        if server.scene.lock().await.scheduled_publications.len() == 4 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    let mut rep_wait = held("rep-old", "rep");
+    let mut clr_wait = held("clr-old", "clr");
+    assert_eq!(server.scene.lock().await.scheduled_publications.len(), 4);
+    assert!(rep_wait().is_pending(), "unrelated key");
     let rep_new = call(
         &server,
         "hud_publish",
@@ -6824,20 +6857,15 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
     )
     .await;
     assert_eq!(rep_new, json!({"ok": true, "expires_in_ms": 60_000}));
-    assert_eq!(
-        rep_wait.await.unwrap(),
-        json!({"ok": true, "gone": "replaced"})
-    );
+    assert_eq!(rep_wait(), Ready(json!({"ok": true, "gone": "replaced"})));
+    assert!(clr_wait().is_pending(), "unrelated key");
     call(
         &server,
         "hud_clear",
         json!({"surface": "zone:notification-area", "key": "clr"}),
     )
     .await;
-    assert_eq!(
-        clr_wait.await.unwrap(),
-        json!({"ok": true, "gone": "cleared"})
-    );
+    assert_eq!(clr_wait(), Ready(json!({"ok": true, "gone": "cleared"})));
 
     // S4: move-3 armed wait on a held card returns at wait_ms with today's deadline reply.
     let wait_reply = call(
@@ -6923,23 +6951,15 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
     assert_eq!(input["items"][0]["key"], "w");
 
     // Visible frozen card expires 20 s after unlock; held cards expire 60 s after unlock.
+    let expire = async || server.scene.lock().await.drain_expired_zone_publications();
     clock.advance(19_999);
-    assert_eq!(
-        server.scene.lock().await.drain_expired_zone_publications(),
-        0
-    );
+    assert_eq!(expire().await, 0);
     clock.advance(1);
-    assert_eq!(
-        server.scene.lock().await.drain_expired_zone_publications(),
-        1
-    );
+    assert_eq!(expire().await, 1);
     // Only held cards remain; verify frozen hud_surfaces directly on a solo card
     // after re-locking (S2/S7 remaining time check without held cards masking it).
     clock.advance(39_999);
-    assert_eq!(
-        server.scene.lock().await.drain_expired_zone_publications(),
-        0
-    );
+    assert_eq!(expire().await, 0);
     assert!(server.scene.lock().await.set_owner_away(true));
     clock.advance(600_000);
     let solo = call(&server, "hud_surfaces", json!({})).await;
@@ -6952,10 +6972,7 @@ async fn lock_aware_answer_windows_hold_freeze_and_resume() {
     assert_eq!(solo_row["expires_in_ms"], 1);
     assert!(server.scene.lock().await.set_owner_away(false));
     clock.advance(1);
-    assert_eq!(
-        server.scene.lock().await.drain_expired_zone_publications(),
-        3
-    );
+    assert_eq!(expire().await, 3);
 
     // S1 (delayed before lock, coming due while locked): waits unpresented until unlock.
     let prelock = call(

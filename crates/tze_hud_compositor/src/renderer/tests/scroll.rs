@@ -12,7 +12,8 @@ fn scroll_text(content: &str, bounds: Rect, overflow: TextOverflow) -> Node {
 #[tokio::test]
 async fn icon_texture_retries_missing_tokens_and_rasterizes_at_the_current_token_size() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(64, 64).await);
-    let path = std::env::temp_dir().join(format!("tze_hud_scroll_icon_{}.svg", std::process::id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("scroll.svg");
     std::fs::write(
         &path,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
@@ -34,7 +35,6 @@ async fn icon_texture_retries_missing_tokens_and_rasterizes_at_the_current_token
     compositor.set_token_map(tokens);
     assert!(compositor.ensure_icon_texture(icon));
     assert_eq!(compositor.image_texture_cache[&id].width, 20);
-    std::fs::remove_file(&path).unwrap();
 }
 
 #[tokio::test]

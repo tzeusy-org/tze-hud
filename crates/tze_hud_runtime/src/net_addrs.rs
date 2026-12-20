@@ -10,6 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::sync::watch;
+#[cfg(test)]
+use tokio::{sync::mpsc, task::JoinHandle};
 
 /// Network › Remote agents: whether the HUD listens on the tailnet. Both
 /// servers follow a switch at once; nothing polls it.
@@ -81,6 +83,10 @@ pub(crate) async fn serve_tailnet(
         // that both land before this task wakes coalesce, so nothing is cut.
         drop(std::mem::replace(&mut session, watch::channel(()).0));
         off(&std::mem::take(&mut bound));
+        #[cfg(test)]
+        if let Some(f) = &fixture {
+            f.switched.send_replace(Some(false));
+        }
         if changes.wait_for(|on| *on).await.is_err() {
             return;
         }
@@ -183,13 +189,7 @@ pub(crate) async fn watch_for_tailnet(
         let snapshot = fixture.addresses.clone();
         let startup = std::mem::take(&mut *fixture.already_bound.lock().unwrap());
         let bound = bound.into_iter().chain(startup).collect();
-        maintain_tailnet_listeners(
-            bound,
-            &mut fixture.addresses,
-            || snapshot.borrow().clone(),
-            bind,
-        )
-        .await;
+        maintain_tailnet_listeners(bound, &mut fixture, || snapshot.borrow().clone(), bind).await;
         return;
     }
     match address_changes::Notifications::new() {
@@ -205,7 +205,7 @@ pub(crate) fn bind_listener(
 ) -> std::io::Result<std::net::TcpListener> {
     #[cfg(test)]
     if let Some(bind) = injected {
-        let listener = bind(addr)?;
+        let listener = bind.socket(addr)?;
         listener.set_nonblocking(true)?;
         return Ok(listener);
     }
@@ -214,9 +214,18 @@ pub(crate) fn bind_listener(
     Ok(listener)
 }
 
+/// The peer address and a witness sent only when the switch cuts this connection.
 #[cfg(test)]
-type InjectedBind =
-    std::sync::Arc<dyn Fn(SocketAddr) -> std::io::Result<std::net::TcpListener> + Send + Sync>;
+pub(crate) type Accepted = (SocketAddr, tokio::sync::oneshot::Receiver<()>);
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct InjectedBind {
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    attempts: mpsc::UnboundedSender<(IpAddr, Option<SocketAddr>)>,
+    listeners: mpsc::UnboundedSender<(SocketAddr, JoinHandle<()>)>,
+    pub(crate) accepted: mpsc::UnboundedSender<Accepted>,
+}
 
 /// Inject events/outcomes at the actual MCP/gRPC listener-management callers.
 /// Synthetic tailnet addresses map to owned loopback sockets, never live VPN IPs.
@@ -224,87 +233,46 @@ type InjectedBind =
 #[derive(Clone)]
 pub(crate) struct TailnetFixture {
     /// Startup owns only loopback; synthetic served v4 seeds the watcher below.
-    pub(crate) initial_ips: Vec<IpAddr>,
     pub(crate) already_bound: std::sync::Arc<std::sync::Mutex<Vec<IpAddr>>>,
-    addresses: tokio::sync::watch::Receiver<Vec<IpAddr>>,
+    addresses: watch::Receiver<Vec<IpAddr>>,
+    switched: watch::Sender<Option<bool>>,
     pub(crate) bind: InjectedBind,
 }
 
 #[cfg(test)]
-impl AddressChanges for tokio::sync::watch::Receiver<Vec<IpAddr>> {
-    async fn changed(&mut self) -> std::io::Result<()> {
-        tokio::sync::watch::Receiver::changed(self)
-            .await
-            .map_err(std::io::Error::other)
-    }
-}
-
-#[cfg(test)]
 pub(crate) struct TailnetControl {
-    pub(crate) addresses: tokio::sync::watch::Sender<Vec<IpAddr>>,
+    pub(crate) addresses: watch::Sender<Vec<IpAddr>>,
+    switched: watch::Receiver<Option<bool>>,
+    listeners: mpsc::UnboundedReceiver<(SocketAddr, JoinHandle<()>)>,
+    pub(crate) accepted: mpsc::UnboundedReceiver<Accepted>,
     pub(crate) fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) attempts: tokio::sync::mpsc::UnboundedReceiver<(IpAddr, Option<SocketAddr>)>,
+    pub(crate) attempts: mpsc::UnboundedReceiver<(IpAddr, Option<SocketAddr>)>,
     pub(crate) v4: IpAddr,
     pub(crate) v6: IpAddr,
 }
 
 #[cfg(test)]
-impl TailnetControl {
-    pub(crate) async fn next_attempt(&mut self) -> (IpAddr, Option<SocketAddr>) {
-        tokio::time::timeout(Duration::from_secs(5), self.attempts.recv())
-            .await
-            .expect("listener manager did not consume the address event")
-            .expect("listener manager exited")
-    }
-
-    pub(crate) async fn next_bound(&mut self, expected: IpAddr) -> SocketAddr {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            // OS events may coalesce or arrive while the first snapshot is read.
-            // Drain earlier failures without mistaking one for this recovery.
-            while let Some((requested, bound)) = self.attempts.recv().await {
-                assert_eq!(requested, expected);
-                if let Some(bound) = bound {
-                    return bound;
-                }
-            }
-            panic!("listener manager exited before binding");
-        })
-        .await
-        .expect("listener manager did not recover the late bind")
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn tailnet_fixture() -> (TailnetFixture, TailnetControl) {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     let v4 = "100.100.1.2".parse().unwrap();
     let v6 = "fd7a:115c:a1e0::1".parse().unwrap();
-    let (addresses, receiver) = tokio::sync::watch::channel(vec![v4]);
+    let (addresses, receiver) = watch::channel(vec![v4]);
+    let (switched, state) = watch::channel(None);
+    let (listeners, tasks) = mpsc::unbounded_channel();
+    let (accepted, peers) = mpsc::unbounded_channel();
     let fail = Arc::new(AtomicBool::new(true));
-    let failing = Arc::clone(&fail);
-    let (tx, attempts) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, attempts) = mpsc::unbounded_channel();
     let fixture = TailnetFixture {
-        initial_ips: Vec::new(),
         already_bound: Arc::new(std::sync::Mutex::new(vec![v4])),
         addresses: receiver,
-        bind: Arc::new(move |addr| {
-            let result = if failing.load(Ordering::Acquire) {
-                Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))
-            } else {
-                std::net::TcpListener::bind(if addr.is_ipv6() {
-                    "[::1]:0"
-                } else {
-                    "127.0.0.1:0"
-                })
-            };
-            tx.send((
-                addr.ip(),
-                result.as_ref().ok().map(|l| l.local_addr().unwrap()),
-            ))
-            .unwrap();
-            result
-        }),
+        switched,
+        bind: InjectedBind {
+            listeners,
+            accepted,
+            fail: Arc::clone(&fail),
+            attempts: tx,
+        },
     };
     (
         fixture,
@@ -312,10 +280,124 @@ pub(crate) fn tailnet_fixture() -> (TailnetFixture, TailnetControl) {
             addresses,
             fail,
             attempts,
+            switched: state,
+            listeners: tasks,
+            accepted: peers,
             v4,
             v6,
         },
     )
+}
+
+#[cfg(test)]
+mod fixture {
+    use super::*;
+
+    impl AddressChanges for TailnetFixture {
+        async fn changed(&mut self) -> std::io::Result<()> {
+            // The first snapshot (even an empty one) and status refresh are complete.
+            self.switched.send_replace(Some(true));
+            self.addresses
+                .changed()
+                .await
+                .map_err(std::io::Error::other)
+        }
+    }
+
+    impl InjectedBind {
+        pub(crate) fn track(bind: Option<&Self>, addr: SocketAddr, task: JoinHandle<()>) {
+            if let Some(bind) = bind {
+                let _ = bind.listeners.send((addr, task));
+            }
+        }
+
+        pub(super) fn socket(&self, addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+            let result = if self.fail.load(std::sync::atomic::Ordering::Acquire) {
+                Err(std::io::ErrorKind::AddrNotAvailable.into())
+            } else {
+                let local = if addr.is_ipv6() {
+                    "[::1]:0"
+                } else {
+                    "127.0.0.1:0"
+                };
+                std::net::TcpListener::bind(local)
+            };
+            let bound = result.as_ref().ok().map(|l| l.local_addr().unwrap());
+            self.attempts.send((addr.ip(), bound)).unwrap();
+            result
+        }
+    }
+
+    impl TailnetControl {
+        pub(crate) async fn next_attempt(&mut self) -> (IpAddr, Option<SocketAddr>) {
+            tokio::time::timeout(Duration::from_secs(5), self.attempts.recv())
+                .await
+                .expect("listener manager did not consume the address event")
+                .expect("listener manager exited")
+        }
+
+        pub(crate) async fn next_bound(&mut self, expected: IpAddr) -> SocketAddr {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // OS events may coalesce or arrive while the first snapshot is read.
+                // Drain earlier failures without mistaking one for this recovery.
+                while let Some((requested, bound)) = self.attempts.recv().await {
+                    assert_eq!(requested, expected);
+                    if let Some(bound) = bound {
+                        return bound;
+                    }
+                }
+                panic!("listener manager exited before binding");
+            })
+            .await
+            .expect("listener manager did not recover the late bind")
+        }
+
+        pub(crate) async fn switched(&mut self, on: bool) {
+            self.switched.wait_for(|v| *v == Some(on)).await.unwrap();
+        }
+
+        /// The switch removes the advertised binds before the accept loops
+        /// necessarily exit. Join both tasks before probing each socket once.
+        pub(crate) async fn closed(&mut self, addrs: [SocketAddr; 2], started: std::time::Instant) {
+            self.switched(false).await;
+            for expected in addrs {
+                let (addr, task) = self.listeners.recv().await.expect("missing listener");
+                assert_eq!(addr, expected);
+                task.await.expect("accept loop failed");
+            }
+            // Include stream and session cleanup. The OS can spend seconds
+            // retrying a refused connection on Windows after both tasks exit.
+            let elapsed = started.elapsed();
+            eprintln!("remote shutdown: {elapsed:?}");
+            if std::env::var("TZE_HUD_PERF_ASSERT").as_deref() == Ok("1") {
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "remote shutdown: {elapsed:?}"
+                );
+            }
+            // Prove both addresses are reusable and keep them reserved without
+            // listening. A concurrent fixture must not take one during a probe.
+            let _reserved = addrs.map(|addr| {
+                use tokio::net::TcpSocket;
+                let socket = if addr.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }
+                .unwrap();
+                // Match TcpListener::bind when an accepted stream is in TIME_WAIT.
+                #[cfg(unix)]
+                socket.set_reuseaddr(true).unwrap();
+                socket.bind(addr).expect("listener released its address");
+                socket
+            });
+            let refused = async |addr| {
+                let err = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{addr}");
+            };
+            tokio::join!(refused(addrs[0]), refused(addrs[1]));
+        }
+    }
 }
 
 async fn maintain_tailnet_listeners(

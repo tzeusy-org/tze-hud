@@ -2964,8 +2964,9 @@ mod tests {
         }
 
         let now = Instant::now();
+        let dir = tempfile::tempdir().unwrap();
         let config = WindowedQuiescentEfficiencyConfig {
-            emit_path: std::env::temp_dir().join("quiescent-efficiency-test.json"),
+            emit_path: dir.path().join("quiescent-efficiency-test.json"),
             build: "test-build".to_string(),
         };
         let adapter = tze_hud_compositor::CompositorAdapterInfo {

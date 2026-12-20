@@ -806,14 +806,6 @@ mod tests {
         InstallPaths::from_dirs(Path::new("/u/Local"), Path::new("/u/Roaming"))
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("tze_hud_install_{tag}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn decision_table() {
         let p = paths();
@@ -887,17 +879,19 @@ mod tests {
 
     #[test]
     fn default_config_is_not_overwritten() {
-        let dir = scratch("cfg");
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let file = dir.join("nested").join("config.toml");
         assert!(write_default_config(&file, "first").unwrap());
         assert!(!write_default_config(&file, "second").unwrap());
         assert_eq!(fs::read_to_string(&file).unwrap(), "first");
-        fs::remove_dir_all(dir).unwrap();
+        scratch.close().unwrap();
     }
 
     #[test]
     fn stage_files_installs_upgrades_and_is_idempotent() {
-        let dir = scratch("stage");
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let p = InstallPaths::from_dirs(&dir.join("L"), &dir.join("R"));
         let src = dir.join("download.exe");
         fs::write(&src, "v1").unwrap();
@@ -927,18 +921,19 @@ mod tests {
         fs::write(&p.exe, "v2").unwrap();
         cleanup_old_exe(&p);
         assert!(!p.old_exe.exists());
-        fs::remove_dir_all(dir).unwrap();
+        scratch.close().unwrap();
     }
 
     #[test]
     fn stage_files_restores_previous_exe_when_copy_fails() {
-        let dir = scratch("restore");
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let p = InstallPaths::from_dirs(&dir.join("L"), &dir.join("R"));
         fs::create_dir_all(&p.install_dir).unwrap();
         fs::write(&p.exe, "installed").unwrap();
         assert!(stage_files(&dir.join("missing.exe"), &p, "cfg").is_err());
         assert_eq!(fs::read_to_string(&p.exe).unwrap(), "installed");
-        fs::remove_dir_all(dir).unwrap();
+        scratch.close().unwrap();
     }
 
     #[test]

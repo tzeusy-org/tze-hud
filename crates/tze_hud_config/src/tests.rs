@@ -195,7 +195,10 @@ default_tab = true
 /// CONFIG_WIDGET_BUNDLE_PATH_NOT_FOUND is produced.
 #[test]
 fn widget_bundle_path_not_found_error() {
-    let toml = r#"
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("missing");
+    let toml = format!(
+        r#"
 [runtime]
 profile = "full-display"
 
@@ -203,9 +206,11 @@ profile = "full-display"
 name = "Main"
 
 [widget_bundles]
-paths = ["/tmp/tze_hud_nonexistent_widget_bundle_dir_mim2_7_test"]
-"#;
-    let loader = parse_ok(toml);
+paths = [{}]
+"#,
+        toml::Value::String(path.to_str().unwrap().into())
+    );
+    let loader = parse_ok(&toml);
     let errors = loader.validate();
     assert!(
         errors

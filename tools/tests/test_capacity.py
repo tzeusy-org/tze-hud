@@ -214,6 +214,7 @@ else:
     assert action == "run"
     if "TEST_OWNER_PORT" in os.environ:
         with socket.create_connection(("127.0.0.1", int(os.environ["TEST_OWNER_PORT"])), timeout=10) as peer:
+            peer.sendall(os.getpid().to_bytes(8, "big"))
             peer.recv(1)
         raise SystemExit(0)
     if case == "draw":
@@ -228,7 +229,9 @@ else:
     print("Summary [0s] 1 test run: 1 passed, 0 skipped", file=sys.stderr)
 """)
             (root / "cargo").chmod(0o755)
-            env = dict(os.environ, HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"])
+            # SIGKILL bypasses the runner's cleanup. Keep its manifests under
+            # the parent fixture until the surviving child has exited.
+            env = dict(os.environ, HOME=tmp, TMPDIR=tmp, PATH=tmp + os.pathsep + os.environ["PATH"])
             env.pop("TZE_HUD_SHARED_TARGET_GUARD", None)
             cmd = [sys.executable, str(TOOLS / "run-tests"), "-p", "demo", "-j", "1"]
             locks = root / ".cache/tze-hud/capacity"
@@ -267,7 +270,10 @@ else:
                                       stderr=subprocess.DEVNULL) as runner:
                     try:
                         peer, _ = listener.accept()
-                        with peer:
+                        with peer, peer.makefile("rb") as channel:
+                            peer.settimeout(10)
+                            child = os.pidfd_open(int.from_bytes(channel.read(8), "big"))
+                            self.addCleanup(os.close, child)
                             runner.kill()
                             runner.wait(timeout=5)
                             for resource in ("cpu", "target", "gpu"):
@@ -279,6 +285,11 @@ else:
                                         except BlockingIOError:
                                             held += 1
                                 self.assertEqual(held, 1, resource)
+                            peer.shutdown(socket.SHUT_WR)
+                            self.assertTrue(select.select([child], [], [], 10)[0], "child stayed live")
+                            for path in locks.glob("*.lock"):
+                                with path.open() as fd:
+                                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     finally:
                         if runner.poll() is None:
                             runner.kill()
