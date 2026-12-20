@@ -10416,6 +10416,97 @@ mod tests {
         assert_eq!(focused(&harness), None, "both degraded");
     }
 
+    /// A drawer closed with x does not hide a waiting portal from the answer
+    /// chord: it reopens on that conversation with the caret in its composer.
+    /// With nothing waiting, the closed drawer stays closed.
+    #[test]
+    fn answer_chord_reopens_a_closed_drawer_on_the_waiting_portal() {
+        use crate::portal::DrawerAction;
+        use tze_hud_portal::hub::{PortalKey, Publish};
+        fn request_answer(harness: &mut HeadlessEventLoopHarness) {
+            harness
+                .app
+                .state
+                .answer_keyboard
+                .requested
+                .store(true, std::sync::atomic::Ordering::Release);
+            harness.drain();
+        }
+        fn publish(harness: &mut HeadlessEventLoopHarness, id: &str, ask: bool) {
+            let portals = harness.app.state.portal_projection_driver.portal_handle();
+            let now = portals.clock.now_us();
+            portals
+                .hub
+                .lock()
+                .unwrap()
+                .publish(
+                    &PortalKey::new("ops", id),
+                    Publish {
+                        text: Some(format!("{id} asks: {ask}")),
+                        expects_reply: ask,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .expect("publish accepted");
+            harness.tick();
+        }
+        fn close_drawer(harness: &mut HeadlessEventLoopHarness) {
+            let mut scene = harness.scene();
+            harness
+                .app
+                .state
+                .portal_projection_driver
+                .drawer_action(&mut scene, DrawerAction::Close);
+        }
+        fn focused(harness: &HeadlessEventLoopHarness) -> Option<SceneId> {
+            let scene = harness.scene();
+            let tab = scene.active_tab?;
+            harness.app.state.focus_manager.current_owner(tab).tile_id()
+        }
+        let tile = |harness: &HeadlessEventLoopHarness, id: &str| {
+            let key = PortalKey::new("ops", id);
+            let driver = &harness.app.state.portal_projection_driver;
+            harness
+                .scene()
+                .tiles
+                .keys()
+                .copied()
+                .find(|t| driver.key_for_tile(*t).as_ref() == Some(&key))
+                .expect("portal tile")
+        };
+
+        let mut harness = HeadlessEventLoopHarness::new();
+        // Nothing waiting: the chord leaves a closed drawer closed.
+        publish(&mut harness, "quiet", false);
+        close_drawer(&mut harness);
+        request_answer(&mut harness);
+        let driver = &harness.app.state.portal_projection_driver;
+        assert_eq!(driver.active_conversation(), None, "still closed");
+        assert_eq!(focused(&harness), None, "no composer focused");
+
+        // A waiting portal behind the closed drawer: shown and focused.
+        publish(&mut harness, "ask", true);
+        close_drawer(&mut harness);
+        let ask = tile(&harness, "ask");
+        assert!(
+            harness.scene().overlay.parked_portals.contains(&ask),
+            "closed with x"
+        );
+        request_answer(&mut harness);
+        assert_eq!(
+            harness
+                .app
+                .state
+                .portal_projection_driver
+                .active_conversation(),
+            Some(ask),
+            "the drawer shows the waiting conversation"
+        );
+        assert!(!harness.scene().overlay.parked_portals.contains(&ask));
+        assert_eq!(focused(&harness), Some(ask), "its composer has the caret");
+    }
+
     /// A question card wins over a waiting portal.
     #[test]
     fn answer_chord_prefers_a_question_card_over_a_waiting_portal() {

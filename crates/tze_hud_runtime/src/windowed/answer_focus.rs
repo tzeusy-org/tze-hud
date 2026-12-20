@@ -166,8 +166,9 @@ pub(super) fn route_answer_key(
     outcome
 }
 
-/// The shown, live portal on `tab_id` whose latest output expects a reply,
-/// newest by that output's time.
+/// The live portal on `tab_id` whose latest output expects a reply, newest by
+/// that output's time. A portal in a drawer closed with x still counts; one
+/// the owner hid does not.
 fn newest_waiting_portal(
     scene: &tze_hud_scene::graph::SceneGraph,
     tab_id: tze_hud_scene::SceneId,
@@ -183,7 +184,6 @@ fn newest_waiting_portal(
             tile.tab_id == tab_id
                 && tile.namespace == crate::portal::PORTAL_DRIVER_NAMESPACE
                 && !scene.owner_hidden().portals
-                && driver.active_conversation().is_some()
         })
         .filter_map(|(tile_id, _)| {
             let portal = hub.get(&driver.key_for_tile(*tile_id)?)?;
@@ -290,8 +290,9 @@ impl WinitApp {
     }
 
     /// With no question, the chord puts the caret in the composer of the
-    /// newest shown, live portal whose latest output expects a reply, exactly
-    /// as a click there would. No agent sees the move.
+    /// newest live portal whose latest output expects a reply, exactly as a
+    /// click there would, showing a drawer closed with x on that conversation.
+    /// No agent sees the move.
     fn focus_waiting_portal(&mut self) -> Result<bool, ()> {
         let (transition, bounds) = {
             let state = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET).ok_or(())?;
@@ -307,6 +308,10 @@ impl WinitApp {
             self.state
                 .portal_projection_driver
                 .drawer_action(&mut scene, crate::portal::DrawerAction::Select(tile_id));
+            // Never focus a tile the selection left parked.
+            if !scene.tile_id_shown(tile_id) {
+                return Ok(false);
+            }
             let tile = &scene.tiles[&tile_id];
             let bounds = tile.bounds;
             let Some(composer) = tze_hud_input::find_composer_node(tile.root_node, &scene.nodes)

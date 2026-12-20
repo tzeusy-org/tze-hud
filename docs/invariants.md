@@ -163,9 +163,10 @@ HUD foreground window, a newer foreground app cancels handoff, successful activa
 return focus, replaced/expired cards cannot activate from a pending lookup, and neither queues input.
 
 The fourth owner chord (`answer_hotkey`, Ctrl+Shift+F9) pins the newest rendered unanswered
-question card, or else the newest waiting portal's composer (no target is a no-op; safe mode still
-captures input). Digits 1–4, arrows, Tab/Shift+Tab, and Enter/Space never retarget stale
-publications or leak text/repeats/releases to an editor; URL digits keep the 2 s limiter and card
+question card, or else the newest waiting portal's composer, reopening a drawer closed with × on
+that conversation (no target is a no-op; safe mode still captures input). Digits 1–4, arrows,
+Tab/Shift+Tab, and Enter/Space never retarget stale publications or leak text/repeats/releases to
+an editor; URL digits keep the 2 s limiter and card
 lifetime; chord hints reserve geometry in both states. Esc removes only the innermost selection or
 nested card/control state before outer exit and never drops draft text; owned HWND handoff retains
 card focus, external loss cancels it; a running panel yields to an explicit answer request only

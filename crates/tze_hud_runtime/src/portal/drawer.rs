@@ -714,6 +714,9 @@ impl PortalDriver {
                 };
                 d.active = Some(d.tabs[next].id);
                 d.tabs[next].unread = false;
+                // Selecting shows the drawer; only the answer chord can
+                // select while it is closed.
+                d.closed = false;
                 d.minimized = false;
                 d.settings = false;
                 focus = true;
