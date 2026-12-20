@@ -122,6 +122,75 @@ fn accent_labels_hold_contrast_when_hovered() {
     }
 }
 
+/// Colours picked for a control's own surface hold their minimum at rest and
+/// hovered on every tone of every shipped theme: a failed action's error text
+/// (on the filled primary and on transparent actions), the Go to error cue
+/// (on the card under its transparent control), and a focus ring drawn over
+/// its control's edge (no ring offset). The one surface where no candidate
+/// can hold hovered text is Blueprint's filled primary action (white on
+/// `#2D72D2` is 4.72:1 at rest, 4.15:1 under its 0.04 hover): there the error
+/// text keeps the label's resting pick, and the test pins that exception.
+#[test]
+fn control_surface_picks_hold_contrast_when_hovered() {
+    use crate::renderer::control_panel::{MIN_TEXT_CONTRAST, contrast};
+    use crate::renderer::notification_style::MIN_SWEEP_CONTRAST;
+    let steady = |tokens: &HashMap<String, String>, c: Rgba, bg: Rgba| {
+        contrast(c, bg).min(contrast(c, hovered(tokens, bg)))
+    };
+    let mut palette_gaps = Vec::new();
+    for theme in tze_hud_config::themes::builtin_theme_names() {
+        let tokens = theme_tokens(theme);
+        let col = |k: &str| super::token_colors::parse_hex_color(&tokens[k]).unwrap();
+        for zone in [ZONE, "alert-banner"] {
+            let style = NotificationStyle::for_zone(zone, &tokens, &RenderingPolicy::default());
+            for urgency in 0..=3 {
+                let card = payload(
+                    urgency,
+                    &[("Open", false), ("Later", false), ("Drop", true)],
+                );
+                let tone = style.tone(urgency);
+                let fill = Rgba {
+                    a: 1.0,
+                    ..tone.fill
+                };
+                let cue = style.error_text_on(tone.fill, tone.title);
+                let ratio = steady(&tokens, cue, fill);
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{theme} {zone} urgency {urgency}: Go to error {ratio:.2}:1"
+                );
+                for index in 0..card.actions.len() {
+                    let idle = style.action_fill(&card, index).unwrap_or(tone.fill);
+                    let bg = Rgba { a: 1.0, ..idle };
+                    let label = style.action_label_color(&card, index, false);
+                    let err = style.action_error_color(&card, index);
+                    let holdable = [col("color.error"), label, col("color.on_surface")]
+                        .iter()
+                        .any(|&c| steady(&tokens, c, bg) >= MIN_TEXT_CONTRAST);
+                    if holdable {
+                        let ratio = steady(&tokens, err, bg);
+                        assert!(
+                            ratio >= MIN_TEXT_CONTRAST,
+                            "{theme} {zone} urgency {urgency} action {index}: error {ratio:.2}:1"
+                        );
+                    } else {
+                        assert!(contrast(err, bg) >= MIN_TEXT_CONTRAST);
+                        palette_gaps.push((theme, index));
+                    }
+                    let ring = style.focus_color_on_control(idle, tone);
+                    let ratio = steady(&tokens, ring, bg);
+                    assert!(
+                        ratio >= MIN_SWEEP_CONTRAST,
+                        "{theme} {zone} urgency {urgency} action {index}: ring {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+    palette_gaps.dedup();
+    assert_eq!(palette_gaps, [("blueprint", 0)], "palette gaps changed");
+}
+
 /// Destructive labels hold WCAG AA on every card tone of every shipped theme:
 /// `color.error` on the neutral tones, the tone's own text role on caution and
 /// error (the outline carries the cue there).

@@ -896,7 +896,7 @@ impl super::Compositor {
                 let alpha = if chrome.pressed {
                     pressed_opacity
                 } else {
-                    hover_opacity.max(0.08)
+                    hover_opacity
                 };
                 let bg = tze_hud_scene::Rgba::new(base.r, base.g, base.b, base.a * alpha);
                 marks.push(solid_rect(r, pill_radius.min(r.height * 0.5), bg, None));
@@ -1628,6 +1628,35 @@ pub(super) fn layout_dock_tooltip(
 mod tests {
     use super::*;
     use tze_hud_scene::{dock::*, scope::scoped_namespace};
+
+    /// An active dock chip's label (`color.on_surface`) holds 4.5:1 on the
+    /// `color.surface.container.low` pill colour (taken as opaque; the pill
+    /// itself is drawn at `opacity.surface`) under the theme's own hover
+    /// layer, blended in linear light, in every shipped theme.
+    #[test]
+    fn dock_chip_label_holds_contrast_under_theme_hover() {
+        use super::super::control_panel::{MIN_TEXT_CONTRAST, contrast};
+        for theme in tze_hud_config::themes::builtin_theme_names() {
+            let tokens =
+                tze_hud_config::themes::resolve_config_tokens(&std::collections::HashMap::from([
+                    ("theme".to_string(), theme.to_string()),
+                ]));
+            let col = |k: &str| resolve_token_color(&tokens, k).unwrap();
+            let (text, pill) = (col("color.on_surface"), col("color.surface.container.low"));
+            let h: f32 = tokens["state.hover.opacity"].parse().unwrap();
+            let hovered = tze_hud_scene::Rgba::new(
+                pill.r + (text.r - pill.r) * h,
+                pill.g + (text.g - pill.g) * h,
+                pill.b + (text.b - pill.b) * h,
+                1.0,
+            );
+            let ratio = contrast(text, hovered);
+            assert!(
+                ratio >= MIN_TEXT_CONTRAST,
+                "{theme}: hovered dock chip label {ratio:.2}:1"
+            );
+        }
+    }
     #[test]
     fn dock_tooltip_anchors_captions_to_visible_row_band_and_clamps_edges() {
         let d = Rect::new(-3840.0, 0.0, 3840.0, 2160.0);

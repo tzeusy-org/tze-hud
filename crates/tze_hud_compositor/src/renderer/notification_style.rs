@@ -612,8 +612,23 @@ impl NotificationStyle {
         }
     }
 
+    /// The first candidate holding `min` on `bg` both at rest and under one
+    /// hover layer ([`steady_contrast`]), for colours drawn on a control's own
+    /// surface. Where none holds in both states the palette cannot meet the
+    /// rule there; the resting pick ([`best_contrast`]) keeps the colour the
+    /// control's other text uses.
+    fn steady_best(&self, bg: Rgba, min: f32, candidates: &[Rgba]) -> Rgba {
+        candidates
+            .iter()
+            .copied()
+            .find(|&c| steady_contrast(c, bg, self.on_surface, self.hover) >= min)
+            .unwrap_or_else(|| best_contrast(bg, min, candidates))
+    }
+
+    /// Error text on a hoverable control (a failed action, the Go to cue):
+    /// judged at rest and hovered so it cannot drop below AA under the pointer.
     pub(super) fn error_text_on(&self, bg: Rgba, fallback: Rgba) -> Rgba {
-        best_contrast(
+        self.steady_best(
             bg,
             MIN_TEXT_CONTRAST,
             &[self.error, fallback, self.on_surface],
@@ -638,13 +653,21 @@ impl NotificationStyle {
         self.tone(urgency).hold_fill
     }
 
-    /// Contrast-guarded focus ring colour (>=3:1 against `bg`).
+    /// Contrast-guarded focus ring colour (>=3:1 against `bg`). The ring
+    /// usually sits outside its control, on the card, which takes no hover.
     pub(super) fn focus_color_on(&self, bg: Rgba, tone: NotificationTone) -> Rgba {
-        best_contrast(
-            bg,
-            MIN_SWEEP_CONTRAST,
-            &[self.focus, tone.title, self.on_surface],
-        )
+        best_contrast(bg, MIN_SWEEP_CONTRAST, &self.focus_candidates(tone))
+    }
+
+    /// Focus ring colour for a ring drawn over its control's edge (no ring
+    /// offset): >=3:1 against the control's idle surface `bg` at rest and
+    /// hovered.
+    pub(super) fn focus_color_on_control(&self, bg: Rgba, tone: NotificationTone) -> Rgba {
+        self.steady_best(bg, MIN_SWEEP_CONTRAST, &self.focus_candidates(tone))
+    }
+
+    fn focus_candidates(&self, tone: NotificationTone) -> [Rgba; 3] {
+        [self.focus, tone.title, self.on_surface]
     }
 }
 

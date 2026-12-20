@@ -917,6 +917,110 @@ async fn notification_actions_layout_matches_hit_regions() {
     assert!(card.actions[3].y + card.actions[3].height <= card.bounds.y + card.bounds.height);
 }
 
+/// With `focus.ring.offset` 0 the ring covers its control's edge, so its
+/// colour is judged against the control's idle surface at rest and hovered,
+/// never against the hover layer alone. The palette here makes the two
+/// differ: `color.primary` holds 3:1 on the hovered grey fill but not at rest.
+#[tokio::test]
+async fn edge_focus_ring_is_judged_on_the_idle_control_surface() {
+    let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(1280, 720).await);
+    compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let tokens = tze_hud_config::themes::resolve_config_tokens(&HashMap::from([
+        ("focus.ring.offset".into(), "0".into()),
+        ("state.hover.opacity".into(), "0.3".into()),
+        ("color.on_surface".into(), "#FFFFFF".into()),
+        ("color.primary".into(), "#4A4A4A".into()),
+        ("color.primary.container".into(), "#808080".into()),
+    ]));
+    compositor.set_token_map(tokens);
+    let mut scene = SceneGraph::new(1280.0, 720.0);
+    scene.create_tab("Main", 0).unwrap();
+    let zone = ZoneRegistry::with_defaults()
+        .zones
+        .remove("notification-area")
+        .unwrap();
+    scene.register_zone(zone);
+    let payload = NotificationPayload {
+        title: "Deploy".into(),
+        text: "Ready".into(),
+        actions: ["Ship", "Later"]
+            .iter()
+            .map(|label| NotificationAction {
+                label: (*label).into(),
+                callback_id: Some((*label).into()),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    scene
+        .publish_to_zone(
+            "notification-area",
+            ZoneContent::Notification(payload.clone()),
+            "agent",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    compositor.prime_notification_layouts(&scene, 1280.0, 720.0);
+    compositor.populate_zone_hit_regions(&mut scene, 1280.0, 720.0);
+    let primary = scene
+        .overlay
+        .zone_hit_regions
+        .iter()
+        .find(|r| matches!(r.kind, ZoneInteractionKind::Action { index: 0 }))
+        .unwrap()
+        .clone();
+    scene.set_chrome_hovered(&primary.interaction_id, true);
+    scene.focus_notification(Some(primary.interaction_id.clone()));
+    let style = crate::renderer::notification_style::NotificationStyle::resolve(
+        compositor.zone_tokens("notification-area"),
+        &scene.zone_registry.zones["notification-area"].rendering_policy,
+    );
+    assert_eq!(style.focus_offset, 0.0);
+    let tone = style.tone(payload.urgency);
+    let idle = style.action_fill(&payload, 0).unwrap();
+    let want = style.focus_color_on_control(idle, tone);
+    let hovered = style
+        .control_fill(
+            ChromeLocalState {
+                hovered: true,
+                ..Default::default()
+            },
+            Some(idle),
+        )
+        .unwrap();
+    assert_ne!(
+        want,
+        style.focus_color_on(hovered, tone),
+        "the palette must tell the idle-surface pick from the hovered-fill pick"
+    );
+    let b = primary.bounds;
+    let w = style.focus_width;
+    let ring: Vec<_> = compositor
+        .collect_all_rounded_rect_cmds(&scene, 1280.0, 720.0)
+        .chrome
+        .into_iter()
+        .filter(|c| {
+            c.border.is_some()
+                && (c.x - (b.x - w)).abs() < 0.01
+                && (c.y - (b.y - w)).abs() < 0.01
+                && (c.width - (b.width + 2.0 * w)).abs() < 0.01
+                && (c.height - (b.height + 2.0 * w)).abs() < 0.01
+        })
+        .collect();
+    assert_eq!(ring.len(), 1, "one ring over the primary action's edge");
+    let drawn = ring[0].border.as_ref().unwrap().color;
+    let expected = compositor.gpu_color(want);
+    for c in 0..3 {
+        assert!(
+            (drawn[c] - expected[c]).abs() < 1e-4,
+            "ring {drawn:?} must be the idle-surface pick {expected:?}"
+        );
+    }
+}
+
 /// a notification with actions reserves its button row in the
 /// slot height, so stacked one- and two-line notifications draw their text
 /// strictly above their buttons; a notification without actions keeps its

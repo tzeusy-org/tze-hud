@@ -3276,7 +3276,7 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
     );
     // Restore canonical amber #FFAA00 for the hook-fed mark glyph checks below.
     token_map.insert("color.caution".into(), "#FFAA00".into());
-    gpu.compositor.set_token_map(token_map);
+    gpu.compositor.set_token_map(token_map.clone());
 
     // R10.9 S1 & R10.10 S6: hovering A paints trailing × at close_rect, and session_hue = true
     // paints a 3 dp color.session.1 swatch inside A's caption (absent when false).
@@ -3306,6 +3306,59 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
         a_hovered_text[0] > 200,
         "hovering a roster row must keep the session label visible: {a_hovered_text:?}"
     );
+    // A hovered close chip's state layer is exactly `state.hover.opacity` of
+    // `color.on_surface`, blended in linear light, with no floor (0.02 is
+    // below any floor a renderer might add).
+    let prev_hover = token_map.insert("state.hover.opacity".into(), "0.02".into());
+    gpu.compositor.set_token_map(token_map.clone());
+    let probe = (
+        (close_a.x + 3.0) as u32,
+        (close_a.y + close_a.height * 0.5) as u32,
+    );
+    let (_, chip_rest) = render(&mut gpu, &mut scene);
+    scene.overlay.chrome_states.insert(
+        format!("dock-close:{a}"),
+        tze_hud_scene::ChromeLocalState {
+            hovered: true,
+            ..Default::default()
+        },
+    );
+    let (_, chip_hover) = render(&mut gpu, &mut scene);
+    scene
+        .overlay
+        .chrome_states
+        .remove(&format!("dock-close:{a}"));
+    let to_lin = |v: u8| {
+        let c = f32::from(v) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let to_srgb = |l: f32| {
+        let c = if l <= 0.003_130_8 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        (c * 255.0).round() as i32
+    };
+    let rest_px = pixel_at(&chip_rest, 640, probe.0, probe.1);
+    let hover_px = pixel_at(&chip_hover, 640, probe.0, probe.1);
+    for c in 0..3 {
+        // `color.on_surface` is #FFFFFF here: linear 1.0.
+        let want = to_srgb(to_lin(rest_px[c]) * 0.98 + 0.02);
+        assert!(
+            (i32::from(hover_px[c]) - want).abs() <= 2,
+            "close chip hover must be the 0.02 token layer: rest {rest_px:?}, hovered {hover_px:?}, channel {c} want {want}"
+        );
+    }
+    match prev_hover {
+        Some(v) => token_map.insert("state.hover.opacity".into(), v),
+        None => token_map.remove("state.hover.opacity"),
+    };
+    gpu.compositor.set_token_map(token_map);
     assert!(scene.set_dock_hovered_row(None));
     assert!(scene.set_dock_session_hue(false));
 
