@@ -26,7 +26,7 @@
 "color.outline.variant"           = "#404854"   # dark-gray5
 "color.primary"                   = "#8ABBFF"   # blue5 (dark intent text)
 "color.on_primary"                = "#0B1B36"
-"color.primary.container"         = "#2D72D2"   # blue3 (primary button fill)
+"color.primary.container"         = "#215DB0"   # blue2 (primary button fill; white holds 4.5:1 hovered)
 "color.on_primary.container"      = "#FFFFFF"
 "color.success"                   = "#72CA9B"   # green5
 "color.caution"                   = "#FBB360"   # orange5
