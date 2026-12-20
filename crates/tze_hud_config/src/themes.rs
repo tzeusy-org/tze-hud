@@ -553,11 +553,6 @@ mod tests {
             ),
             ("color.caution.container", &["color.on_caution.container"]),
         ];
-        // The one known palette gap, owner item nyotu13-blueprint-primary:
-        // Blueprint primary is 4.51:1 on its card unhovered, so any hover
-        // drops it below 4.5:1. Only an owner colour change can fix it.
-        const OWNER_PALETTE: &[(&str, &str, &str)] =
-            &[("blueprint", "color.surface.container", "color.primary")];
         let mut failures = Vec::new();
         for name in ["classic", "tonal-glass", "blueprint"] {
             let t = resolve_config_tokens(&tokens(&[(THEME_KEY, name)]));
@@ -571,17 +566,6 @@ mod tests {
                     std::array::from_fn(|i| base[i] * (1.0 - hover) + layer[i] * hover);
                 for text in texts {
                     let cr = contrast(rgb(text), bg);
-                    if OWNER_PALETTE.contains(&(name, surface, text)) {
-                        // Expires loudly: once the owner palette fix lands,
-                        // drop the exception.
-                        if cr >= 4.5 {
-                            failures.push(format!(
-                                "{name}: {text} on hovered {surface} now passes ({cr:.2}); \
-                                 remove its OWNER_PALETTE exception"
-                            ));
-                        }
-                        continue;
-                    }
                     if cr < 4.5 {
                         failures.push(format!(
                             "{name}: {text} on hovered {surface} at {hover}: {cr:.2}"
@@ -591,6 +575,39 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Blueprint's accent is its dark-theme text shade (blue5), so resting
+    /// accent text (links, readouts, keywords) clears 4.5:1 on every container
+    /// tier and `color.on_primary` clears it on the accent. Hovered accent
+    /// text is covered where hover applies, by the hover test above. Its
+    /// severity and notification copies follow the roles.
+    #[test]
+    fn blueprint_primary_is_aa_on_every_container() {
+        let t = resolve_config_tokens(&tokens(&[(THEME_KEY, "blueprint")]));
+        let rgb = |key: &str| opaque_rgb(&t[key]).map(linearize);
+        let primary = rgb("color.primary");
+        let failures: Vec<String> = [
+            "color.surface.container.low",
+            "color.surface.container",
+            "color.surface.container.high",
+            "color.surface.container.highest",
+        ]
+        .into_iter()
+        .filter_map(|surface| {
+            let cr = contrast(primary, rgb(surface));
+            (cr < 4.5).then(|| format!("primary on {surface}: {cr:.2}"))
+        })
+        .collect();
+        let on = contrast(rgb("color.on_primary"), primary);
+        assert!(on >= 4.5, "on_primary on primary: {on:.2}");
+        assert!(failures.is_empty(), "{failures:#?}");
+        // Portal copies are pinned to their roles in builtin_themes_are_valid.
+        assert_eq!(t["color.severity.info"], t["color.primary"]);
+        assert_eq!(
+            t["color.on_notification.variant"],
+            t["color.on_surface.variant"]
+        );
     }
 
     /// Every built-in theme declares a complete semantic palette. Shared

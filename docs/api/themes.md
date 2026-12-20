@@ -153,9 +153,9 @@ tiles. Tonal Glass uses `0.034` (limit: `color.on_surface.variant` on
 `color.surface.container`) and Blueprint `0.01`. The control panel draws the
 token as is, with no floor or boost, and exactly one hover layer under any
 pixel: a hovered part (Reset, a Choice arrow, a stepper button) tints itself
-and its row keeps only its focus ring. Blueprint's `color.primary` is 4.51:1
-on its card unhovered, so hovered primary text there falls just short; that
-is an owner palette item. This does not certify translucent surfaces
+and its row keeps only its focus ring. Blueprint's `color.primary` is its
+dark-theme text shade, blue5 `#8ABBFF`, at 4.5:1 or more on every container
+tier at rest. This does not certify translucent surfaces
 (notification, alert and system cards over a light desktop), pressed layers,
 fades or explicit config overrides; consumers must validate their actual
 composition.
