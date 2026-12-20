@@ -515,8 +515,7 @@ pub(super) fn system_card_layout(
     }
     let pair = |fg: &str, bg: &str| {
         let (f, b) = (color(tokens, fg), color(tokens, bg));
-        let hover = number(tokens, "state.hover.opacity").clamp(0.0, 1.0);
-        if super::notification_style::steady_contrast(f, b, primary, hover) >= 4.5 {
+        if super::control_panel::contrast(f, b) >= 4.5 {
             (f, b)
         } else {
             (
@@ -984,23 +983,12 @@ mod tests {
                         .iter()
                         .find(|s| s.rect == *rect)
                         .expect("pill");
-                    // The themed pair when it holds 4.5:1 at rest and under
-                    // one hover layer; else the canonical pair (Blueprint's
-                    // white on blue3 is 4.72:1 at rest, 4.15:1 hovered).
-                    let steady = |fg| {
-                        super::notification_style::steady_contrast(
-                            fg,
-                            pill.fill,
-                            color(&tokens, "color.on_surface"),
-                            number(&tokens, "state.hover.opacity"),
-                        )
-                    };
-                    let fg = if theme == "blueprint" {
-                        canonical_color("color.on_primary.container").unwrap()
-                    } else {
-                        color(&tokens, "color.on_primary.container")
-                    };
-                    assert!(steady(fg) >= 4.5 && pill.border.is_some(), "{theme}");
+                    let fg = color(&tokens, "color.on_primary.container");
+                    assert!(
+                        super::control_panel::contrast(fg, pill.fill) >= 4.5
+                            && pill.border.is_some(),
+                        "{theme}"
+                    );
                     assert_eq!(labels[0].color, crate::text::rgba_to_srgb_u8(fg));
                 }
                 for (hovered, pressed, layer) in [
@@ -1051,26 +1039,16 @@ mod tests {
                 let copy = geometry.controls[1].1;
                 let text = shown.texts.iter().find(|t| inside(t, &copy)).unwrap();
                 let pill = shown.shapes.iter().find(|s| s.rect == copy).unwrap();
-                // The themed pair unless it drops below 4.5:1 at rest or
-                // hovered; then the canonical pair, which holds in both.
-                let steady = |fg, bg| {
-                    super::notification_style::steady_contrast(
-                        fg,
-                        bg,
-                        color(&tokens, "color.on_surface"),
-                        number(&tokens, "state.hover.opacity"),
-                    )
-                };
-                let (mut fg, mut bg) = (color(&tokens, f_k), color(&tokens, b_k));
-                if steady(fg, bg) < 4.5 {
-                    (fg, bg) = (canonical_color(f_k).unwrap(), canonical_color(b_k).unwrap());
-                }
+                let (fg, bg) = (color(&tokens, f_k), color(&tokens, b_k));
                 assert_eq!(shown.geometry.as_ref(), Some(&geometry));
                 assert_eq!(
                     (&*text.text, text.color, pill.fill),
                     (label, crate::text::rgba_to_srgb_u8(fg), bg)
                 );
-                assert!(steady(fg, bg) >= 4.5, "{theme} {label}");
+                assert!(
+                    super::control_panel::contrast(fg, bg) >= 4.5,
+                    "{theme} {label}"
+                );
             }
             let mut unbound = pairing();
             unbound.lines[1] = "this machine, port 9090".into();
