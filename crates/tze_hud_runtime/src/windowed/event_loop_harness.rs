@@ -2446,23 +2446,53 @@ mod tests {
         let center = |r: &Value, axis: &str, len: &str| {
             (r[axis].as_f64().unwrap() + r[len].as_f64().unwrap() / 2.0) as f32
         };
-        runtime.events.app.state.cursor_x = center(output, "x", "w");
-        runtime.events.app.state.cursor_y = center(output, "y", "h");
-        runtime
-            .events
-            .app
-            .enqueue_scroll_event(0.0, -400.0, tze_hud_input::WheelStep::Pixels);
-        runtime.settle(&clock);
+        let scroll_back = |runtime: &mut CaptureRenderHarness| {
+            runtime.events.app.state.cursor_x = center(output, "x", "w");
+            runtime.events.app.state.cursor_y = center(output, "y", "h");
+            runtime
+                .events
+                .app
+                .enqueue_scroll_event(0.0, -400.0, tze_hud_input::WheelStep::Pixels);
+            runtime.settle(&clock);
+            portal()
+        };
+        let scrolled = scroll_back(&mut runtime);
         assert!(counters.idle_since_ms() < 1_000, "the scroll presented");
-        let scrolled = portal();
         assert_eq!(scrolled["output"]["at_tail"], false);
         let first = scrolled["output"]["first_visible_line"].clone();
         assert_ne!(first, at_tail["output"]["first_visible_line"]);
-        assert_eq!(
-            scrolled["panes"]["unread_badge"],
-            Value::Null,
-            "nothing unread: no pill even when scrolled back"
+        let latest = scrolled["panes"]["unread_badge"].clone();
+        assert!(
+            latest["w"].as_f64().unwrap() > 0.0,
+            "nothing unread, scrolled back: a countless Latest pill"
         );
+        // The pill adds no idle repaint while scrolled back.
+        let presents = counters.snapshot().presents;
+        for _ in 0..3 {
+            clock.advance(50);
+            assert!(
+                !runtime.turn(true),
+                "a scrolled-back idle HUD renders nothing"
+            );
+        }
+        assert_eq!(counters.snapshot().presents, presents);
+        // Clicking it jumps to the tail, where it hides.
+        runtime
+            .events
+            .click(center(&latest, "x", "w"), center(&latest, "y", "h"));
+        runtime.settle(&clock);
+        let jumped = portal();
+        assert_eq!(
+            jumped["output"]["at_tail"], true,
+            "the pill jumps to the tail"
+        );
+        assert_eq!(
+            jumped["panes"]["unread_badge"],
+            Value::Null,
+            "hidden at the tail"
+        );
+        let scrolled = scroll_back(&mut runtime);
+        assert_eq!(scrolled["output"]["first_visible_line"], first);
 
         // New output while scrolled back keeps the reading position.
         publish(45);

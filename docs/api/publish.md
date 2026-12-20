@@ -374,8 +374,11 @@ with `gone:"cleared"`.
   The native unread badge counts newly appended output units until the viewer
   reaches the measured OUTPUT tail. Render batches, keyed replacements and
   viewer replies do not inflate it; backscroll without new output keeps it clear.
-  At zero unread, the portal badge background, label and click target disappear
-  together, including when the viewer scrolls back through already-read output.
+  Scrolled above the tail, the jump pill reads "↓ N unread" while output is
+  unread and "↓ Latest" (no count) at zero unread; either jumps to the tail
+  when clicked. At the tail the pill's background, label and click target
+  disappear together. The pill changes only when the viewer crosses the tail,
+  so an idle scrolled-back portal schedules no repaint.
   Closing the drawer preserves live sessions until clear, expiry or disconnect.
   Transcript prose wraps at the theme's reading measure
   (`portal.transcript.max_measure_px`, 720 dp in the built-in themes) while
