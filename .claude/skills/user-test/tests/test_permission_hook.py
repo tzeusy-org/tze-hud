@@ -21,6 +21,7 @@ for _path in (TESTS_DIR, HOOK_SCRIPTS, USER_TEST_SCRIPTS):
 
 import permission_hook
 import portal_hook
+from card_hook_fixture import observed_card_hook
 from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     AdapterProcess,
     FakeHud,
@@ -467,17 +468,23 @@ def test_e2e_signal_closes_socket_clears_card_and_falls_back(hud, sig):
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
-            proc = spawn_hook(slice1_payload("Bash", {"command": "git status"}), env=adapter.env)
-            wait_card("permission")
-            # Give hook a moment to enter blocking second recv after admission.
-            time.sleep(0.05)
-            proc.send_signal(sig)
-            out, err = proc.communicate(timeout=3)
-            assert (proc.returncode, out, err) == (0, b"", b"")
+            request = slice1_payload("Bash", {"command": "git status"})
+            with observed_card_hook(PERM_HOOK, request, adapter.env) as (proc, wait):
+                sibling, _ = wait_card("permission")
+                assert wait() > 1  # The hook accepted admission and armed the answer wait.
+                proc.send_signal(sig)
+                out, err = proc.communicate(timeout=3)
+                assert (proc.returncode, out, err) == (0, b"", b"")
             clear = wait_call(lambda e: e["body"].get("params", {}).get("name") == "hud_clear")
+            assert clear["session"] == sibling
             assert clear["body"]["params"]["arguments"] == {
                 "surface": "zone:notification-area", "key": "permission",
             }
+            with FakeHud.condition:
+                assert FakeHud.condition.wait_for(
+                    lambda: "permission" not in FakeHud.card_slots.get(sibling, {}), 3,
+                )
+        assert len(card_calls("hud_publish")) == len(card_calls("hud_clear")) == 1
 
 
 def test_e2e_wall_clock_ceiling_clears_card_before_hook_timeout(hud):

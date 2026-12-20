@@ -8,10 +8,10 @@ from pathlib import Path
 import signal
 import sys
 import tempfile
-import time
 
 import pytest
 
+from card_hook_fixture import observed_card_hook
 from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     AdapterProcess,
     FakeHud,
@@ -168,8 +168,34 @@ def test_ask_consumes_scoped_actions_or_falls_back(ask_adapter, mode):
     assert not card_calls("hud_clear")
 
 
+@pytest.mark.parametrize("answer_at", [5.000, 5.001], ids=["press-grace", "press-grace-end"])
+def test_ask_press_grace_after_admission(hook_listener, answer_at):
+    # 1 ms of answer time plus exactly 5 s of grace for an in-progress press.
+    # Both answers arrive after the separate 1 s admission deadline.
+    with observed_card_hook(ASK_HOOK, payload(False), os.environ, answer_at=answer_at) as (proc, wait):
+        hook_listener.socket.settimeout(3)
+        with hook_listener.socket.accept()[0] as peer:
+            peer.settimeout(3)
+            assert json.loads(peer.recv(16 * 1024))["kind"] == "question"
+            peer.sendall(b'{"ok":true,"expires_in_ms":1}')
+            assert wait() == pytest.approx(5.001)
+            peer.sendall(b'{"end":"answer","index":0}')
+            if answer_at == 5.001:
+                assert_fallback(proc)
+            else:
+                out, err = proc.communicate(timeout=3)
+                assert (proc.returncode, err) == (0, b"")
+                assert json.loads(out)["hookSpecificOutput"]["updatedInput"]["answers"] == {
+                    "Which framework?": "React",
+                }
+            assert peer.recv(1) == b""
+        hook_listener.socket.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            hook_listener.socket.accept()
+
+
 @pytest.mark.parametrize("mode", ["no-socket", "admission-timeout", "zero", "negative", "bool", "large",
-                                  "disconnect", "malformed-answer", "superseded", "press-grace", "expiry",
+                                  "disconnect", "malformed-answer", "superseded", "expiry",
                                   "duplicate-admission", "contradictory-admission", "duplicate-answer",
                                   "contradictory-answer", "truncated-answer", "explicit-ttl"])
 def test_ask_obeys_adapter_expiry_and_validates_terminal_packets(monkeypatch, mode):
@@ -232,15 +258,6 @@ def test_ask_obeys_adapter_expiry_and_validates_terminal_packets(monkeypatch, mo
                         out, err = proc.communicate(timeout=3)
                         assert (proc.returncode, err) == (0, b"")
                         assert json.loads(out) == {"end": "answer", "index": 0}
-                        return
-                    if mode == "press-grace":
-                        time.sleep(0.025)
-                        peer.sendall(b'{"end":"answer","index":0}')
-                        out, err = proc.communicate(timeout=3)
-                        assert (proc.returncode, err) == (0, b"")
-                        assert json.loads(out)["hookSpecificOutput"]["updatedInput"]["answers"] == {
-                            "Which framework?": "React",
-                        }
                         return
                     if mode == "expiry":
                         peer.settimeout(7)

@@ -1,15 +1,16 @@
 """Held-PR lifecycle with a fake gh executable and loopback MCP."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import http.server
 import json
 import os
 from pathlib import Path
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
-import time
 import urllib.error
 import urllib.request
 
@@ -30,23 +31,30 @@ PAIR = "synthetic-pair"
 PR_URL = "https://example.com/example/project/pull/7"
 TITLE = "A pull request with a title that is substantially longer than sixty characters"
 
-CLEANUP_CHILD = """
-from pathlib import Path
+# Observe the real CLI in the child. A watch pauses after releasing its lock
+# and finalizing state. A hold/release reports its actual exit-wait descriptor.
+OBSERVED_CHILD = """
+import socket
 import sys
-import time
 sys.path.insert(0, sys.argv[1])
 import hud_pr
-barrier = Path(sys.argv[2])
-log = hud_pr.PrState.log
-def pause_after_final_state(state, phase):
-    log(state, phase)
-    if phase == "no watcher":
-        (barrier / "finalized").touch()
-        until = time.monotonic() + 6
-        while not (barrier / "exit").exists() and time.monotonic() < until:
-            time.sleep(0.01)
-hud_pr.PrState.log = pause_after_final_state
-sys.exit(hud_pr.main(["watch", "7"]))
+channel = socket.socket(fileno=int(sys.argv[2]))
+watch = sys.argv[3] == "watch"
+target = hud_pr.PrState.finish_watch if watch else hud_pr.wait_for_exit
+transition = "return" if watch else "call"
+
+def observe(frame, event, arg):
+    if event == transition and frame.f_code is target.__code__:
+        sys.setprofile(None)
+        if watch:
+            channel.sendall(b"finalized")
+            channel.settimeout(10)
+            channel.recv(1)  # Parent closes the channel to allow exit.
+        else:
+            channel.sendall(str(frame.f_locals["pidfd"]).encode())
+
+sys.setprofile(observe)
+sys.exit(hud_pr.main(sys.argv[3:]))
 """
 
 FAKE_GH = """
@@ -271,6 +279,7 @@ class HeldHud:
         self.initialize_release = None
         self.hold = False
         self.poll_entered = threading.Event()
+        self.second_poll = threading.Event()
         self.poll_release = None
         self.delete_entered = threading.Event()
         self.delete_release = None
@@ -380,6 +389,8 @@ class HeldHud:
             if "ack" in args:
                 return {"items": [], "remaining": 0}
             self.poll_entered.set()
+            if scope == "scope-2":
+                self.second_poll.set()
             if self.poll_release is not None:
                 self.poll_release.wait(10)
             if self.inputs:
@@ -405,12 +416,64 @@ def hud(scenario, monkeypatch):
         fake.close()
 
 
-def wait_for(predicate, seconds=5):
-    deadline = time.monotonic() + seconds
-    while not predicate():
-        if time.monotonic() >= deadline:
-            pytest.fail("timed out waiting for the synthetic watcher")
-        time.sleep(0.02)
+@contextmanager
+def observed_command(command):
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with parent, child:
+        parent.settimeout(5)
+        fd = child.fileno()
+        args = [sys.executable, "-c", OBSERVED_CHILD, str(SCRIPTS), str(fd), command, "7"]
+        with subprocess.Popen(args, pass_fds=(fd,), stdout=subprocess.PIPE, text=True) as process:
+            child.close()
+            try:
+                yield process, parent
+            finally:
+                parent.close()
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()  # Popen's context manager reaps the child.
+
+
+def assert_waiting_for(process, channel, pid):
+    descriptor = channel.recv(32)
+    assert descriptor.isdigit(), "CLI exited before waiting for the watcher"
+    assert process.poll() is None
+    proc = Path(f"/proc/{process.pid}")
+    fd = descriptor.decode()
+    assert os.readlink(proc / "fd" / fd) == "anon_inode:[pidfd]"
+    assert f"Pid:\t{pid}" in (proc / "fdinfo" / fd).read_text().splitlines(), "wrong watcher pidfd"
+
+
+@contextmanager
+def expect_watcher_exit(state, timeout_ms=0):
+    """Bind this observation to the live process before release can recycle its PID."""
+    pid = state["pid"]
+    fd = os.pidfd_open(pid)
+    try:
+        if state["pid_start"] is None or hud_pr.process_start(pid) != state["pid_start"]:
+            raise ProcessLookupError("watcher already exited")
+        exited = select.poll()
+        exited.register(fd, select.POLLIN)
+        try:
+            yield fd
+            # Release must already have waited. A direct signal is asynchronous.
+            assert any(mask & select.POLLIN for _, mask in exited.poll(timeout_ms)), "watcher did not exit"
+        except BaseException:
+            # Even a broken stop handler must not leave a detached worker.
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                exited.poll(5_000)
+            raise
+    finally:
+        os.close(fd)
+
+
+def signal_and_wait(state, signum):
+    with expect_watcher_exit(state, timeout_ms=5_000) as fd:
+        signal.pidfd_send_signal(fd, signum)
 
 
 def stop_is_pending(pid):
@@ -429,10 +492,10 @@ def held_child(scenario):
     try:
         yield
     finally:
-        pid = scenario.state.read().get("pid")
-        if pid and hud_pr.process_start(pid) == scenario.state.read().get("pid_start"):
-            os.kill(pid, signal.SIGTERM)
-            wait_for(lambda: hud_pr.process_start(pid) is None)
+        state = scenario.state.read()
+        if state.get("pid") and state.get("pid_start") is not None:
+            with suppress(ProcessLookupError):
+                signal_and_wait(state, signal.SIGTERM)
 
 
 def test_hold_reserves_one_detached_child_and_release_clears_it(scenario, hud):
@@ -442,7 +505,8 @@ def test_hold_reserves_one_detached_child_and_release_clears_it(scenario, hud):
         started = scenario.cli("hold", "7", "--review-url", "https://example.com/review/old")
         assert (started.returncode, started.stdout, started.stderr) == (0, "watcher started\n", "")
         assert hud.poll_entered.wait(5)
-        pid = scenario.state.read()["pid"]
+        state = scenario.state.read()
+        pid = state["pid"]
         assert os.getsid(pid) == pid
         again = scenario.cli("hold", "7", "--review-url", "https://example.com/review/new")
         assert (again.returncode, again.stdout, again.stderr) == (0, "already running\n", "")
@@ -451,9 +515,9 @@ def test_hold_reserves_one_detached_child_and_release_clears_it(scenario, hud):
         assert len(scenario.calls("label create")) == 1
         assert hud.cards()[0][3]["content"]["actions"][1]["url"] == "https://example.com/review/old"
         assert "card up" in scenario.cli("list").stdout
-        release = scenario.cli("release", "7")
-        assert (release.returncode, release.stdout, release.stderr) == (0, "released\n", "")
-        assert hud_pr.process_start(pid) is None
+        with expect_watcher_exit(state):
+            release = scenario.cli("release", "7")
+            assert (release.returncode, release.stdout, release.stderr) == (0, "released\n", "")
         assert len(hud.request("DELETE")) == 1
         assert not hud.scopes
         assert scenario.cli("list").stdout == ""
@@ -469,16 +533,16 @@ def test_hold_rearms_after_a_hard_kill(scenario, hud):
     with held_child(scenario):
         assert scenario.cli("hold", "7").stdout == "watcher started\n"
         assert hud.poll_entered.wait(5)
-        first = scenario.state.read()["pid"]
-        os.kill(first, signal.SIGKILL)
-        wait_for(lambda: hud_pr.process_start(first) is None)
+        first = scenario.state.read()
+        signal_and_wait(first, signal.SIGKILL)
         assert scenario.cli("list").stdout == "#7 no watcher\n"
         assert hud.cards()[0][3]["ttl_ms"] == 600_000
         assert not hud.request("DELETE")
         assert scenario.cli("hold", "7").stdout == "watcher started\n"
         second = scenario.state.read()["pid"]
-        assert first != second
-        wait_for(lambda: len(hud.cards()) == 2)
+        assert first["pid"] != second
+        assert hud.second_poll.wait(5)
+        assert len(hud.cards()) == 2
         assert scenario.cli("release", "7").returncode == 0
         assert [call[2] for call in hud.request("DELETE")] == [hud.cards()[1][2]]
 
@@ -490,56 +554,44 @@ def test_rehold_waits_for_delayed_release_before_rearming(scenario, hud):
     with held_child(scenario):
         assert scenario.cli("hold", "7").stdout == "watcher started\n"
         assert hud.poll_entered.wait(5)
-        old = scenario.state.read()["pid"]
-        with subprocess.Popen([*cmd, "release", "7"], stdout=subprocess.PIPE, text=True) as release:
+        old = scenario.state.read()
+        with expect_watcher_exit(old), subprocess.Popen(
+            [*cmd, "release", "7"], stdout=subprocess.PIPE, text=True
+        ) as release:
             try:
                 assert hud.delete_entered.wait(5)
-                with subprocess.Popen([*cmd, "hold", "7"], stdout=subprocess.PIPE, text=True) as hold:
+                with observed_command("hold") as (hold, channel):
+                    assert_waiting_for(hold, channel, old["pid"])
                     assert release.poll() is None and hold.poll() is None
-                    def waiting_for_previous_watcher():
-                        for fd in Path(f"/proc/{hold.pid}/fd").iterdir():
-                            try:
-                                if os.readlink(fd) == "anon_inode:[pidfd]":
-                                    return True
-                            except FileNotFoundError:
-                                pass
-                        return False
-
-                    wait_for(waiting_for_previous_watcher, seconds=2)
                     hud.delete_release.set()
                     assert release.communicate(timeout=5)[0] == "released\n"
                     assert hold.communicate(timeout=5)[0] == "watcher started\n"
             finally:
                 hud.delete_release.set()
-        assert hud_pr.process_start(old) is None
-        assert scenario.state.read()["pid"] != old
-        wait_for(lambda: len(hud.cards()) == 2)
+        assert scenario.state.read()["pid"] != old["pid"]
+        assert hud.second_poll.wait(5)
+        assert len(hud.cards()) == 2
         assert hud.cards()[0][2] != hud.cards()[1][2]
 
 
 def test_rehold_can_rearm_as_soon_as_the_old_state_is_finalized(scenario, hud):
     hud.poll_release = threading.Event()
-    barrier = scenario.directory
-    cmd = [sys.executable, str(SCRIPTS / "hud_pr.py")]
-    with held_child(scenario), subprocess.Popen(
-        [sys.executable, "-c", CLEANUP_CHILD, str(SCRIPTS), str(barrier)], stdout=subprocess.DEVNULL,
-    ) as prior:
-        try:
-            assert hud.poll_entered.wait(5)
-            with subprocess.Popen([*cmd, "release", "7"], stdout=subprocess.PIPE, text=True) as release:
-                try:
-                    wait_for(lambda: (barrier / "finalized").exists())
-                    assert prior.poll() is None
-                    assert scenario.cli("hold", "7").stdout == "watcher started\n"
-                    assert scenario.state.read()["pid"] != prior.pid
-                    wait_for(lambda: len(hud.cards()) == 2)
-                finally:
-                    (barrier / "exit").touch()
-                assert release.communicate(timeout=5)[0] == "released\n"
-        finally:
-            (barrier / "exit").touch()
-            if prior.poll() is None:
-                prior.terminate()
+    cmd = [sys.executable, str(SCRIPTS / "hud_pr.py"), "release", "7"]
+    with held_child(scenario), observed_command("watch") as (prior, channel):
+        assert hud.poll_entered.wait(5)
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as release:
+            try:
+                assert channel.recv(32) == b"finalized"
+                assert prior.poll() is None and release.poll() is None
+                assert scenario.cli("hold", "7").stdout == "watcher started\n"
+                assert scenario.state.read()["pid"] != prior.pid
+                assert hud.second_poll.wait(5)
+                assert len(hud.cards()) == 2
+                assert prior.poll() is None and release.poll() is None
+            finally:
+                channel.close()
+            assert release.communicate(timeout=5)[0] == "released\n"
+            assert prior.wait(timeout=5) == 0
         assert scenario.cli("list").stdout == "#7 card up\n"
         assert len(hud.request("DELETE")) == 1
 
@@ -825,9 +877,7 @@ def test_clean_signal_releases_the_detached_watchers_own_scope(scenario, hud, si
     with held_child(scenario):
         assert scenario.cli("hold", "7").stdout == "watcher started\n"
         assert hud.poll_entered.wait(5)
-        pid = scenario.state.read()["pid"]
-        os.kill(pid, signum)
-        wait_for(lambda: hud_pr.process_start(pid) is None)
+        signal_and_wait(scenario.state.read(), signum)
         assert [call[2] for call in hud.request("DELETE")] == [hud.cards()[0][2]]
         assert scenario.cli("list").stdout == "#7 no watcher\n"
 
@@ -842,15 +892,15 @@ def test_release_during_scope_transition_deletes_the_scope_before_returning(scen
         hud.inputs.append({"gone": "cleared"})
         hud.delete_release = unblock
         entered = hud.delete_entered
-    cmd = [sys.executable, str(SCRIPTS / "hud_pr.py")]
     with held_child(scenario):
         assert scenario.cli("hold", "7").stdout == "watcher started\n"
         assert entered.wait(5)
         pid = scenario.state.read()["pid"]
         assert hud.scopes == {"scope-1"}
-        with subprocess.Popen([*cmd, "release", "7"], stdout=subprocess.PIPE, text=True) as release:
+        with observed_command("release") as (release, channel):
             try:
-                wait_for(lambda: stop_is_pending(pid) or hud_pr.process_start(pid) is None, seconds=2)
+                assert_waiting_for(release, channel, pid)
+                assert stop_is_pending(pid), "watcher must defer SIGTERM during scope transition"
             finally:
                 unblock.set()
             assert release.communicate(timeout=5)[0] == "released\n"
