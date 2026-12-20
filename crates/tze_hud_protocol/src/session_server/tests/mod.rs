@@ -5,6 +5,8 @@ mod allow;
 mod events;
 mod invariants;
 mod lifecycle_verbs;
+#[path = "live.rs"]
+mod live_tests;
 mod reconnect;
 mod render_wake;
 mod resource_upload;

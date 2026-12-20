@@ -340,6 +340,15 @@ impl Surface {
     }
 }
 
+/// A request may have waited for the scene lock across a pairing rotation.
+/// Recheck before an old namespace can affect its successor's live pip.
+fn check_pip_pairing(ctx: &ToolCtx<'_>, zone: &str) -> McpResult<()> {
+    if zone == "pip" && ctx.agent.authorization.with_live_grants(|_| ()).is_none() {
+        return Err(tool_err("NOT_ALLOWED", "pair again and retry"));
+    }
+    Ok(())
+}
+
 /// Reject a surface the agent's allow list doesn't cover.
 fn check_allowed(ctx: &ToolCtx<'_>, surface: &Surface) -> McpResult<()> {
     let (permission, entry) = surface.permission();
@@ -408,7 +417,7 @@ fn remaining_ms(expires_at_us: Option<u64>, now_us: u64) -> Option<u64> {
     expires_at_us.map(|e| e.saturating_sub(now_us) / 1_000)
 }
 
-fn accepts(types: &[ZoneMediaType]) -> String {
+fn accepts(types: &[ZoneMediaType], live: bool) -> String {
     types
         .iter()
         .filter_map(|t| match t {
@@ -416,6 +425,7 @@ fn accepts(types: &[ZoneMediaType]) -> String {
             ZoneMediaType::ShortTextWithIcon => Some("notification"),
             ZoneMediaType::KeyValuePairs => Some("status_bar"),
             ZoneMediaType::StaticImage => None,
+            ZoneMediaType::LiveSurface => live.then_some("live_surface"),
             ZoneMediaType::SolidColor => Some("solid_color"),
         })
         .collect::<Vec<_>>()
@@ -505,7 +515,11 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
             }
             let mut o = Map::new();
             o.insert("s".into(), json!(format!("zone:{}", z.name)));
-            o.insert("accepts".into(), json!(accepts(&z.accepted_media_types)));
+            let live = z.name == "pip" && scene.live.can_publish(&ctx.agent.authorization);
+            o.insert(
+                "accepts".into(),
+                json!(accepts(&z.accepted_media_types, live)),
+            );
             let active = scene.zone_registry.active_for_zone(&z.name);
             match z.contention_policy {
                 tze_hud_scene::ContentionPolicy::LatestWins
@@ -793,6 +807,9 @@ pub fn scene_error(e: &ValidationError) -> McpError {
             "CONTENT_REJECTED",
             format!("widget {widget} is full; retry later"),
         ),
+        V::InvalidField { field, .. } if field == "stream_id" => {
+            invalid("open a ready live stream for pip")
+        }
         // The two MCP-reachable `key` reasons are complete hints already.
         V::InvalidField { field, reason }
             if field == "key" && KEY_REASONS.contains(&reason.as_str()) =>
@@ -857,6 +874,10 @@ async fn publish_zone<'a>(
             invalid("zone publish needs content (a string, or an object for structured zones)")
         })?;
     let delay_ms = p.delay_ms.unwrap_or(0);
+    let live = raw.get("type").and_then(Value::as_str) == Some("live_surface");
+    if live && (zone != "pip" || delay_ms > 0 || matches!(p.ttl_ms, Some(0 | 60_001..))) {
+        return Err(invalid("use pip now with ttl_ms 1..60000"));
+    }
     if delay_ms > MAX_DELAY_MS {
         return Err(tool_err(
             "TIMESTAMP_TOO_FUTURE",
@@ -874,7 +895,9 @@ async fn publish_zone<'a>(
         _ => None,
     };
     let mut scene = measured_scene(ctx, "publish_zone").await;
+    check_not_safe_mode(ctx)?;
     check_scope_live(ctx)?;
+    check_pip_pairing(ctx, zone)?;
     let Some(def) = scene.zone_registry.zones.get(zone) else {
         return Err(tool_err(
             "ZONE_NOT_FOUND",
@@ -918,7 +941,9 @@ async fn publish_zone<'a>(
     let answer_window = p.ttl_ms.is_none()
         && matches!(&content, ZoneContent::Notification(n) if !n.actions.is_empty());
     let ttl_ms = p.ttl_ms.unwrap_or_else(|| {
-        if answer_window {
+        if live {
+            30_000
+        } else if answer_window {
             u64::from(ctx.publication_defaults.answer_window_ms())
         } else {
             DEFAULT_ZONE_TTL_MS
@@ -970,7 +995,31 @@ async fn publish_zone<'a>(
         scene_error(error)
     };
     let ttl_us = (ttl_ms > 0).then(|| ttl_ms.saturating_mul(1_000));
-    let (now, expires_at) = if delay_ms > 0 {
+    let (now, expires_at) = if live {
+        let now = scene.now_wall_us();
+        let expires_at = ttl_us.map(|ttl| now.saturating_add(ttl));
+        let publisher = Publisher {
+            lease_id: Some(lease_id),
+            resident_authorization: Some(ctx.agent.authorization.clone()),
+            ..Publisher::namespace(ns.clone())
+        };
+        scene
+            .publish(
+                &publisher,
+                &Publication::Zone {
+                    zone_name: zone.into(),
+                    content,
+                    merge_key: None,
+                    expires_at_wall_us: expires_at,
+                    content_classification: None,
+                    breakpoints: Vec::new(),
+                    held: false,
+                    answer_window: false,
+                },
+            )
+            .map_err(|error| refused(&mut scene, &error))?;
+        (now, expires_at)
+    } else if delay_ms > 0 {
         let now = scene.now_wall_us();
         let present_at = now.saturating_add(delay_ms.saturating_mul(1_000));
         let expires_at = ttl_us.map(|ttl| present_at.saturating_add(ttl));
@@ -1697,10 +1746,16 @@ pub async fn hud_hold(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
     check_not_safe_mode(ctx)?;
     check_scope_live(ctx)?;
     existing_lease(ctx, &scene)?;
+    if let Surface::Zone(zone) = &surface {
+        check_pip_pairing(ctx, zone)?;
+    }
     let now = scene.now_wall_us();
     let ttl_us = ttl.map(|ms| ms.saturating_mul(1_000));
     let expires = ttl_us.map(|t| now.saturating_add(t));
     let expiry = match surface {
+        Surface::Zone(zone) if scene.live_hold_invalid(&zone, &ns, ttl_us) => {
+            return Err(invalid("live pip needs ttl_ms 1..60000"));
+        }
         Surface::Zone(zone) if scene.hold_zone_publications(&zone, &ns, ttl_us) => ttl,
         Surface::Widget(widget) if scene.hold_widget_publications(&widget, &ns, expires) => {
             widget_expires_in(&scene, &widget, &ns, scene.now_wall_us())
@@ -1751,6 +1806,7 @@ pub async fn hud_clear(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
     match surface {
         Surface::Zone(zone) => {
             let mut scene = ctx.scene.lock().await;
+            check_pip_pairing(ctx, &zone)?;
             match key {
                 Some(key) => scene.clear_notification_key(&zone, &ns, key),
                 None => scene.clear_zone_and_cancel_pending(&zone, &ns),
@@ -2120,6 +2176,11 @@ const CONTENT_KEYS: &[(&str, &[&str], &str)] = &[
         r#"{"r":..,"g":..,"b":..}"#,
     ),
     (
+        "live_surface",
+        &["type", "stream_id"],
+        r#"{"stream_id":..}"#,
+    ),
+    (
         "static_image",
         &["type", "resource_id"],
         r#"{"resource_id":..}"#,
@@ -2159,7 +2220,7 @@ fn parse_zone_content(content: &Value) -> Result<ZoneContent, McpError> {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
                     invalid(
-                        "object content must have a \"type\" field (one of: stream_text, notification, status_bar, solid_color, static_image)".to_string(),
+                        "object content must have a \"type\" field (one of: stream_text, notification, status_bar, solid_color, static_image, live_surface)".to_string(),
                     )
                 })?;
             reject_unknown_keys(obj, type_str)?;
@@ -2317,6 +2378,12 @@ fn parse_zone_content(content: &Value) -> Result<ZoneContent, McpError> {
                     let a = obj.get("a").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
                     Ok(ZoneContent::SolidColor(Rgba { r, g, b, a }))
                 }
+                "live_surface" => obj
+                    .get("stream_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty() && id.len() <= 128)
+                    .map(|id| ZoneContent::LiveSurface(id.to_owned()))
+                    .ok_or_else(|| invalid("open a ready live stream for pip")),
                 "static_image" => {
                     use tze_hud_scene::types::ResourceId;
                     let hex = obj
@@ -2349,7 +2416,7 @@ fn parse_zone_content(content: &Value) -> Result<ZoneContent, McpError> {
                     Ok(ZoneContent::StaticImage(ResourceId::from_bytes(raw)))
                 }
                 other => Err(invalid(format!(
-                    "unknown content type \"{other}\"; expected one of: stream_text, notification, status_bar, solid_color, static_image"
+                    "unknown content type \"{other}\"; expected one of: stream_text, notification, status_bar, solid_color, static_image, live_surface"
                 ))),
             }
         }

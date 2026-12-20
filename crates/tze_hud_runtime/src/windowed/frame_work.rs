@@ -43,6 +43,58 @@ impl WindowedFrameWork {
         }
     }
 
+    /// Called only on a pixel-only wake with no ordinary deadline due. Never
+    /// acknowledge scene changes or a capture by replaying a cached image.
+    pub(super) fn replay_pixels(
+        &mut self,
+        compositor: &mut Compositor,
+        primary: &dyn tze_hud_compositor::CompositorSurface,
+        secondaries: &mut [super::displays::SecondaryTarget],
+        targets: &super::displays::SharedDisplayTargets,
+    ) -> Option<FrameTelemetry> {
+        let cached = self.cached_build.as_ref()?;
+        let build = &cached.build;
+        let display = build.live_display()?;
+        let sample = if display.is_empty() {
+            let (w, h) = cached.size;
+            let target = tze_hud_compositor::FrameTarget::primary(w, h);
+            let sig = (!secondaries.is_empty()).then(|| compositor.frame_signature(build, &target));
+            let outcome = compositor.present_windowed_frame_to(build, &target, primary);
+            if outcome.surface_acquired {
+                self.wake.counters().record_surface_acquisition();
+            }
+            if outcome.gpu_submitted {
+                self.wake.counters().record_gpu_submission();
+            }
+            let submitted = outcome.telemetry.stage7_gpu_submit_us > 0;
+            if let Some(sig) = sig {
+                self.primary_ledger.record_current(
+                    sig,
+                    submitted,
+                    outcome.signature_current,
+                    Instant::now(),
+                );
+            }
+            if !submitted {
+                return None;
+            }
+            outcome.telemetry
+        } else {
+            let secondary = secondaries.iter_mut().find(|s| s.name == display)?;
+            super::displays::present_to_secondaries(
+                compositor,
+                build,
+                std::slice::from_mut(secondary),
+                self.wake.counters(),
+                targets,
+            )?
+        };
+        let _ = self.frame_ready.send(true);
+        self.wake
+            .notify_main(crate::idle_efficiency::RuntimeWakeupSource::FrameReady);
+        Some(sample)
+    }
+
     pub(super) fn invalidate_cache(&mut self) {
         self.cached_build = None;
     }
@@ -292,6 +344,101 @@ mod tests {
             retry_only: false,
             cadence: needs,
         }
+    }
+
+    #[tokio::test]
+    async fn live_jpeg_submission_replays_without_a_scene_or_glyph_prepare() {
+        use tze_hud_scene::{
+            graph::{Publication, Publisher},
+            live::{LiveConfig, LiveEncoding},
+            render_wake::RenderWakeNotifier,
+        };
+        let _gpu = crate::test_support::lock_headless_runtime().await;
+        let mut compositor = Compositor::new_headless(320, 200).await.unwrap();
+        compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
+        let surface = HeadlessSurface::new(&compositor.device, 320, 200);
+        let (mut fw, inbox) = test_frame_work();
+        let mut scene = SceneGraph::new(320., 200.);
+        scene.zone_registry = ZoneRegistry::with_defaults();
+        let live = scene.live.clone();
+        let auth = tze_hud_scene::config::agents::PairingAuthorization::default();
+        let id = live
+            .open(
+                "producer",
+                auth.clone(),
+                LiveConfig {
+                    width: 8,
+                    height: 8,
+                    fps: 15,
+                    encoding: LiveEncoding::Jpeg,
+                },
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let jpeg = |color: [u8; 3]| {
+            let mut bytes = vec![];
+            image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                .encode(&color.repeat(64), 8, 8, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            bytes
+        };
+        live.push("producer", &id, 1, jpeg([255, 0, 0]));
+        let limit = Instant::now() + std::time::Duration::from_secs(3);
+        while live.query("producer", &id) != Some((true, 1)) {
+            assert!(Instant::now() < limit, "initial JPEG never decoded");
+            std::thread::yield_now();
+        }
+        let publisher = Publisher {
+            resident_authorization: Some(auth),
+            ..Publisher::namespace("worker")
+        };
+        scene
+            .publish(
+                &publisher,
+                &Publication::Zone {
+                    zone_name: "pip".into(),
+                    content: ZoneContent::LiveSurface(id.clone()),
+                    merge_key: None,
+                    expires_at_wall_us: Some(scene.now_wall_us() + 30_000_000),
+                    content_classification: None,
+                    breakpoints: vec![],
+                    held: false,
+                    answer_window: false,
+                },
+            )
+            .unwrap();
+        let build = prepare_full(&mut fw, &mut compositor, &mut scene, &inbox)
+            .render
+            .unwrap();
+        let versions = (scene.version, scene.geometry_epoch);
+        let out =
+            compositor.present_windowed_frame_to(&build, &FrameTarget::primary(320, 200), &surface);
+        assert!(fw.record_primary_present(None, &out, versions));
+        fw.store_cached_build(build, versions, (320, 200));
+        let prepares = compositor.glyphon_prepare_count();
+        let (tx, rx) = std::sync::mpsc::channel();
+        live.set_pixel_wake(RenderWakeNotifier::new(move || {
+            let _ = tx.send(());
+        }));
+        live.push("producer", &id, 2, jpeg([0, 255, 0]));
+        rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert!(live.frame(&id).unwrap().pixels[1] > 240);
+        let sample = fw
+            .replay_pixels(&mut compositor, &surface, &mut [], &Default::default())
+            .unwrap();
+        assert!(sample.stage7_gpu_submit_us > 0);
+        assert!(live.record_submit(&id, 2).is_none());
+        assert_eq!(compositor.glyphon_prepare_count(), prepares);
+        assert_eq!((scene.version, scene.geometry_epoch), versions);
+        live.disconnect("producer");
+        assert!(
+            prepare_full(&mut fw, &mut compositor, &mut scene, &inbox)
+                .render
+                .unwrap()
+                .live_display()
+                .is_none()
+        );
     }
 
     #[tokio::test]

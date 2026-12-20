@@ -174,6 +174,7 @@ impl super::Compositor {
         resident_layer: Option<LayerAttachment>,
     ) -> bool {
         let selected = |cmd: &&TexturedDrawCmd| match &cmd.source {
+            super::draw_cmds::ImageSource::Live(_) => false,
             super::draw_cmds::ImageSource::Generic => resident_layer.is_none(),
             super::draw_cmds::ImageSource::Resident { layer, .. } => resident_layer == Some(*layer),
         };
@@ -667,6 +668,7 @@ impl super::Compositor {
         );
         let backdrop_rgba: Option<Rgba> = match content {
             ZoneContent::SolidColor(rgba) => Some(*rgba),
+            ZoneContent::LiveSurface(_) => None,
             ZoneContent::StaticImage(_) => {
                 Some(static_image_placeholder_color(self.zone_tokens(zone_name)))
             }

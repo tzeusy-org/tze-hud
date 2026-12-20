@@ -125,6 +125,12 @@ frame coalescing never wait on a resident input feed.
 
 **Anchor:** [`action_presses_are_delivered_until_acked`](../crates/tze_hud_mcp/src/server/tests.rs)
 
+[Live pip](api/live-preview.md) control requests are transactions. Frames
+coalesce by producer sequence and never advance scene version, extend a holding,
+or imply presentation. Only the opening resident writes. The current pairing
+can bind the ready stream once. Displaced or revoked generations cannot update
+or clear their successor. Replaying pixels leaves scene and hit geometry intact.
+
 ## 3. The runtime owns the screen; the human override always wins
 
 The runtime alone controls layering, chrome, focus, capture, and overrides; agents state intent and

@@ -12,6 +12,7 @@ pub mod dock;
 pub mod element_store;
 pub mod error_codes;
 pub mod graph;
+pub mod live;
 pub mod perf_budget;
 pub mod portal_defaults;
 pub mod portal_reading;

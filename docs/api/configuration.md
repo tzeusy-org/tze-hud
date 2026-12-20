@@ -167,6 +167,15 @@ environment variable (`TZE_HUD_MCP_PORT`, `TZE_HUD_GRPC_PORT`,
 `TZE_HUD_FPS`, `TZE_HUD_DEBUG_ZONES=1`, `TZE_HUD_FILE_LOG`), `[runtime]`, the
 default. Ports are read at start; the rest change live from the panel.
 
+## Live preview budget
+
+The built-in pip accepts [one live image stream](live-preview.md).
+Opening reserves 64 MiB in the LiveSurface class against the existing aggregate
+resident limit, including the shared ring, ingress and decode buffers, staging
+and GPU slots. No additional configuration key is required. The runtime refuses
+an open when the aggregate cannot cover it. The reservation persists until
+the last in-flight use retires.
+
 ## Widget dock
 
 With a `[dock]` table in the config ([Configuration](#configuration)), each

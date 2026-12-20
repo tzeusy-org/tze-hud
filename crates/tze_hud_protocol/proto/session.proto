@@ -51,6 +51,10 @@ message ClientMessage {
     Publish   publish    = 41;  // zone:<name> or widget:<name>
     Clear     clear      = 42;  // zone:<name> or widget:<name>
     Hold      hold       = 43;  // Renew a holding without resending content
+    OpenLiveSurface open_live_surface = 44;
+    PushLiveFrame push_live_frame = 45;
+    string query_live_surface = 46;
+    string close_live_surface = 47;
   }
 
   // Fields 60–66 and 80–81 carried media signaling and cloud relay, removed in
@@ -248,6 +252,7 @@ message SessionEstablished {
   // portal, so the runtime no longer ships its resolved portal tokens.
   reserved 12;
   reserved "portal_part_tokens";
+  bool live_surface = 13; // Server supports producer controls for this session.
 }
 
 // Server response: session error (auth failure, protocol violation, etc.)
@@ -315,6 +320,7 @@ message RequestResult {
   bool   ok = 2;
   string code = 3;
   string hint = 4;
+  LiveSurfaceStatus live = 9;
   uint64 ttl_ms = 7;       // Granted or renewed TTL
 }
 
@@ -433,4 +439,24 @@ message DegradationNotice {
   reserved 3;  // affected_capabilities, always empty (removed in T5 S1)
   reserved "affected_capabilities";
   uint64           timestamp_wall_us  = 4;  // Wall-clock time of the level change (UTC µs)
+}
+
+// Frames are coalesced state. Transport controls are acknowledged transactions.
+message OpenLiveSurface {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 fps = 3;
+  string encoding = 4; // rgba8, nv12, jpeg or qoi
+  bool shared_memory = 5; // Local raw formats only
+}
+message PushLiveFrame {
+  string stream_id = 1;
+  uint64 frame_sequence = 2;
+  bytes pixels = 3; // Empty doorbell for a completed shared slot
+}
+message LiveSurfaceStatus {
+  string stream_id = 1;
+  bool ready = 2;
+  uint64 admitted_sequence = 3;
+  string mapping = 4; // Local mapping name returned only at Open
 }

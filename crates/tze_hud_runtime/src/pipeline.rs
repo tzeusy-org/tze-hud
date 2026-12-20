@@ -109,6 +109,15 @@ impl FrameTurnState {
             );
         }
         sweep_timed_scene_state(scene);
+        scene.live.drain_revoked();
+        scene.sync_live_surface();
+        scene.live.set_view(
+            scene.owner_hidden().zones,
+            request
+                .degradation
+                .as_ref()
+                .is_some_and(|p| p.level == tze_hud_scene::DegradationLevel::Simplified),
+        );
         if let Some(renderer) = compositor.as_mut() {
             if let Some(policy) = request.degradation {
                 renderer.set_degradation_policy(policy);

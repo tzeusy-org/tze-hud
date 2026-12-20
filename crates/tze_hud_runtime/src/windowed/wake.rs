@@ -125,6 +125,8 @@ pub(super) fn deadline_from_wall_us_at(
 
 #[derive(Debug)]
 struct WakeState {
+    last_regular: u64,
+    pixels_pending: bool,
     generation: u64,
     source: RuntimeWakeupSource,
 }
@@ -133,6 +135,8 @@ impl Default for WakeState {
     fn default() -> Self {
         Self {
             generation: 0,
+            last_regular: 0,
+            pixels_pending: false,
             source: RuntimeWakeupSource::SceneChange,
         }
     }
@@ -168,9 +172,29 @@ impl CompositorWake {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.generation = state.generation.wrapping_add(1);
+        state.last_regular = state.generation;
         state.source = source;
         drop(state);
         ready.notify_one();
+    }
+
+    pub(super) fn pixel_notifier(&self) -> tze_hud_scene::render_wake::RenderWakeNotifier {
+        let wake = self.clone();
+        tze_hud_scene::render_wake::RenderWakeNotifier::new(move || {
+            let mut state = wake.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.pixels_pending = true;
+            state.source = RuntimeWakeupSource::SceneChange;
+            drop(state);
+            wake.inner.1.notify_one();
+        })
+    }
+
+    /// Claim the newest generation atomically. A concurrent ordinary notification
+    /// must always take the full scene path, even if a newer pixel wake followed.
+    pub(super) fn take_pixels(&self, since: u64) -> Option<(u64, bool)> {
+        let mut s = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut s.pixels_pending).then_some((s.generation, s.last_regular <= since))
     }
 
     pub(super) fn wait(&self, checkpoint: u64, deadline: Option<Deadline>) -> WakeObservation {
@@ -660,6 +684,21 @@ mod tests {
             !cursor_entry_armed(false, true, true),
             "fullscreen captures all"
         );
+    }
+
+    #[test]
+    fn live_pixels_never_obscure_a_concurrent_scene_wake() {
+        let wake = CompositorWake::default();
+        let pixels = wake.pixel_notifier();
+        let before = wake.checkpoint();
+        pixels.notify();
+        pixels.notify();
+        let (checkpoint, only) = wake.take_pixels(before).unwrap();
+        assert!(only);
+        assert_eq!(wake.take_pixels(before), None);
+        wake.notify(RuntimeWakeupSource::Resize);
+        pixels.notify();
+        assert!(!wake.take_pixels(checkpoint).unwrap().1);
     }
 
     #[test]

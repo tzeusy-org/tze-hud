@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PausedLive {
+    pub id: SceneId,
+    pub remaining_us: u64,
+    suspended_ms: u64,
+}
+
 impl SceneGraph {
     // ─── Lease operations ────────────────────────────────────────────────
 
@@ -270,6 +277,17 @@ impl SceneGraph {
 
     /// Suspend all active leases (safe mode entry).
     pub fn suspend_all_leases(&mut self, now_ms: u64) {
+        self.live.set_paused(true);
+        let now = self.now_wall_us();
+        if let Some(p) = self.live_holding_mut()
+            && let Some(expiry) = p.expires_at_wall_us.take()
+        {
+            self.paused_live_ttl = Some(PausedLive {
+                id: p.publication_id,
+                remaining_us: expiry.saturating_sub(now),
+                suspended_ms: now_ms,
+            });
+        }
         let active_ids: Vec<SceneId> = self
             .leases
             .values()
@@ -286,6 +304,16 @@ impl SceneGraph {
 
     /// Resume all suspended leases (safe mode exit).
     pub fn resume_all_leases(&mut self, now_ms: u64) {
+        self.expire_live_suspension(now_ms, Self::DEFAULT_MAX_SUSPENSION_MS);
+        self.live.set_paused(false);
+        self.sync_live_surface();
+        let now = self.now_wall_us();
+        if let Some(pause) = self.paused_live_ttl.take()
+            && let Some(p) = self.live_holding_mut()
+            && p.publication_id == pause.id
+        {
+            p.expires_at_wall_us = Some(now.saturating_add(pause.remaining_us));
+        }
         let suspended_ids: Vec<SceneId> = self
             .leases
             .values()
@@ -298,6 +326,23 @@ impl SceneGraph {
             }
         }
         self.version += 1;
+    }
+
+    // Resident pip bindings need the same suspension bound even without a lease.
+    fn expire_live_suspension(&mut self, now_ms: u64, limit_ms: u64) {
+        if let Some(pause) = self.paused_live_ttl
+            && now_ms >= pause.suspended_ms.saturating_add(limit_ms)
+        {
+            self.paused_live_ttl = None;
+            if let Some(p) = self.live_holding_mut()
+                && p.publication_id == pause.id
+                && let ZoneContent::LiveSurface(id) = &p.content
+            {
+                let id = id.clone();
+                self.live.retire(&id);
+                self.sync_live_surface();
+            }
+        }
     }
 
     /// Start finite grace for the unleased publications belonging to an origin.
@@ -345,6 +390,7 @@ impl SceneGraph {
     ) -> Vec<LeaseExpiry> {
         let now = self.clock.now_millis();
         self.reap_orphaned_publications(now);
+        self.expire_live_suspension(now, max_suspend_ms);
 
         // Collect leases that need cleanup
         let to_process: Vec<(SceneId, LeaseState)> = self
@@ -391,6 +437,10 @@ impl SceneGraph {
                 | LeaseState::Released => None,
             })
             .chain(self.publication_orphans.values().copied())
+            .chain(
+                self.paused_live_ttl
+                    .map(|p| p.suspended_ms.saturating_add(max_suspend_ms)),
+            )
             .min()
     }
 

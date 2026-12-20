@@ -5044,3 +5044,45 @@ fn test_lease_hard_cap_rejects_65th_live_lease() {
         .try_grant_lease_for_session("agent", session, 60_000)
         .expect("a terminal lease frees its slot");
 }
+
+#[test]
+fn unleased_live_pip_suspension_expires_on_sweep_or_direct_resume() {
+    for resume in [false, true] {
+        let (mut scene, clock) = scene_with_test_clock();
+        scene.zone_registry = ZoneRegistry::with_defaults();
+        let auth = crate::config::agents::PairingAuthorization::default();
+        let id = scene.live.seed_ready(auth.clone());
+        let publisher = crate::Publisher {
+            resident_authorization: Some(auth),
+            origin: Some(SceneId::new()),
+            ..crate::Publisher::namespace("preview")
+        };
+        scene
+            .publish(
+                &publisher,
+                &crate::Publication::Zone {
+                    zone_name: PIP_ZONE.into(),
+                    content: ZoneContent::LiveSurface(id.clone()),
+                    expires_at_wall_us: Some(2_000_000),
+                    merge_key: None,
+                    content_classification: None,
+                    breakpoints: vec![],
+                    held: false,
+                    answer_window: false,
+                },
+            )
+            .unwrap();
+        let limit = SceneGraph::DEFAULT_MAX_SUSPENSION_MS;
+        scene.suspend_all_leases(1_000);
+        assert_eq!(scene.next_lease_deadline_ms(limit), Some(1_000 + limit));
+        clock.advance(limit);
+        if resume {
+            scene.resume_all_leases(1_000 + limit);
+        } else {
+            scene.expire_leases();
+        }
+        assert!(scene.zone_registry.active_for_zone(PIP_ZONE).is_empty());
+        assert!(scene.live.query("test", &id).is_none());
+        assert_eq!(scene.next_lease_deadline_ms(limit), None);
+    }
+}

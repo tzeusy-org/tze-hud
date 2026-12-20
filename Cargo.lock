@@ -2418,6 +2418,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5a041e753da8b807c9255f28de81879c78c876392ff2469cde94799b2896b9d"
 
 [[package]]
+name = "qoi"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3767,6 +3776,7 @@ name = "tze_hud_protocol"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "libc",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
@@ -3781,6 +3791,7 @@ dependencies = [
  "tze_hud_resource",
  "tze_hud_scene",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3849,6 +3860,7 @@ dependencies = [
  "arc-swap",
  "blake3",
  "proptest",
+ "qoi",
  "serde",
  "serde_json",
  "sha2",
@@ -3857,6 +3869,8 @@ dependencies = [
  "tze_hud_scene",
  "url",
  "uuid",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

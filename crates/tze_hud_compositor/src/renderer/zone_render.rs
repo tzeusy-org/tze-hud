@@ -283,6 +283,40 @@ impl Compositor {
                         matches!(&latest.content, ZoneContent::Notification(_));
                     let backdrop_rgba: Option<Rgba> = match &latest.content {
                         ZoneContent::SolidColor(rgba) => Some(*rgba),
+                        ZoneContent::LiveSurface(id) => {
+                            let display = self
+                                .display_layout
+                                .zone_display_rect(zone_name)
+                                .and_then(|rect| {
+                                    self.display_layout
+                                        .displays()
+                                        .iter()
+                                        .find(|d| !d.primary && d.rect == rect)
+                                })
+                                .map(|d| d.name.clone())
+                                .unwrap_or_default();
+                            let radius = policy.backdrop_radius.unwrap_or_else(|| {
+                                super::notification_style::dp(zone_tokens, "shape.m")
+                            });
+                            textured_cmds.push(TexturedDrawCmd {
+                                resource_id: ResourceId::of(id.as_bytes()),
+                                source: super::draw_cmds::ImageSource::Live(std::sync::Arc::new(
+                                    super::live::Binding {
+                                        live: scene.live.clone(),
+                                        id: id.clone(),
+                                        display,
+                                        radius,
+                                    },
+                                )),
+                                x,
+                                y,
+                                w,
+                                h,
+                                uv_rect: [0., 0., 1., 1.],
+                                tint: [1., 1., 1., anim_opacity.clamp(0., ceiling)],
+                            });
+                            None
+                        }
                         ZoneContent::StaticImage(resource_id) => self.static_image_or_placeholder(
                             latest,
                             *resource_id,

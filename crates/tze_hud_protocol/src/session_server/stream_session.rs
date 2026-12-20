@@ -11,6 +11,8 @@ use tze_hud_scene::types::SceneId;
 
 /// Per-session state tracked by the streaming server.
 pub(super) struct StreamSession {
+    pub(super) local_peer: bool,
+    pub(super) live: Option<tze_hud_scene::live::LiveSurface>,
     pub(super) session_id: String,
     pub(super) publication_defaults: tze_hud_scene::PublicationDefaults,
     pub(super) namespace: String,

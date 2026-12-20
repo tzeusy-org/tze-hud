@@ -68,6 +68,10 @@ pub struct SceneGraph {
     /// deserialization.
     #[serde(skip, default = "default_clock")]
     clock: Arc<dyn Clock>,
+    #[serde(skip)]
+    pub live: crate::live::LiveSurface,
+    #[serde(skip)]
+    paused_live_ttl: Option<leases::PausedLive>,
     /// Process-unique identity of this `SceneGraph` instance, distinct from
     /// [`Self::version`] (which restarts at 0 per instance). Ensures compositor
     /// cache-priming guards detect a fresh or deserialized graph instance.
@@ -279,12 +283,15 @@ impl SceneGraph {
     /// time-dependent state exists. The token-footprint calibration freezes
     /// time this way so expiry bytes in its replies are reproducible.
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.live.set_clock(clock.clone());
         self.clock = clock;
     }
 
     /// Create an empty scene with injected time for deterministic lease behavior.
     pub fn new_with_clock(width: f32, height: f32, clock: Arc<dyn Clock>) -> Self {
         Self {
+            live: crate::live::LiveSurface::new(clock.clone()),
+            paused_live_ttl: None,
             clock,
             instance_id: next_scene_instance_id(),
             tabs: HashMap::new(),

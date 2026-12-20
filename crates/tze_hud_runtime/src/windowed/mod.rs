@@ -2379,12 +2379,55 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                         &mut frame_timer_guard,
                         fine_timer_wanted(next_deadline.as_ref().map(|d| d.at), Instant::now()),
                     );
-                    let observed = compositor_wake
-                        .compositor()
-                        .wait(wake_checkpoint, next_deadline);
-                    compositor_wake
-                        .counters()
-                        .record_compositor_wakeup(observed.source);
+                    // Preserve the ordinary timer across image-only submissions.
+                    // A missed acquire, dirty scene or due timer returns to the
+                    // regular frame turn with repaint debt intact.
+                    let mut checkpoint = wake_checkpoint;
+                    loop {
+                        let wake = compositor_wake.compositor();
+                        let observed = wake.wait(checkpoint, next_deadline);
+                        compositor_wake
+                            .counters()
+                            .record_compositor_wakeup(observed.source);
+                        let Some((generation, only_pixels)) = wake.take_pixels(checkpoint) else {
+                            break;
+                        };
+                        if !only_pixels
+                            || surface_repaint_pending
+                            || next_deadline.is_some_and(|d| d.at <= Instant::now())
+                        {
+                            surface_repaint_pending = true;
+                            break;
+                        }
+                        checkpoint = generation;
+                        let started = Instant::now();
+                        let Some(mut sample) = frame_work.replay_pixels(
+                            &mut compositor,
+                            surface_for_compositor.as_ref(),
+                            &mut secondaries,
+                            &display_targets,
+                        ) else {
+                            surface_repaint_pending = true;
+                            break;
+                        };
+                        let elapsed = started.elapsed().as_micros() as u64;
+                        sample.frame_time_us = elapsed;
+                        sample.degradation_work_time_us = elapsed;
+                        sample.degradation_level = degradation_controller.level().as_u8();
+                        telemetry.record(sample);
+                        if let Some(event) = degradation_controller.record_frame_at(
+                            elapsed,
+                            degradation_clock_start.elapsed().as_micros() as u64,
+                        ) {
+                            publish_degradation_transition(
+                                &degradation_controller,
+                                event,
+                                degradation_notices.as_ref(),
+                            );
+                            surface_repaint_pending = true;
+                            break;
+                        }
+                    }
                 }
 
                 tracing::info!("compositor thread: frame loop exited");
@@ -2944,6 +2987,13 @@ impl WindowedRuntime {
             startup_element_store_path,
         ) = {
             let mut scene = SceneGraph::new_with_clock(width, height, Arc::clone(&clock));
+            let ledger = runtime_context.resident_ledger.clone();
+            scene
+                .live
+                .set_budget(Arc::new(move |id| ledger.reserve_live(id)));
+            scene
+                .live
+                .set_pixel_wake(wake.compositor().pixel_notifier());
 
             // Resolve config file parent directory for path resolution.
             let config_parent_buf: Option<std::path::PathBuf> = cfg

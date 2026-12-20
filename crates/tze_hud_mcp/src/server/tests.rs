@@ -7096,3 +7096,108 @@ async fn lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim() {
 }
 
 mod scopes;
+
+#[tokio::test]
+async fn live_pip_rejects_foreign_references_and_preserves_mixed_holdings() {
+    let (server, clock, owner, other) = two_agents_for_zones(&["pip"]);
+    let auth = server.identity(&owner).unwrap().0.authorization;
+    let live = server.scene.lock().await.live.clone();
+    let id = live.seed_ready(auth);
+    for (caller, available) in [(&owner, true), (&other, false)] {
+        let (surfaces, _) = call_as(&server, caller, "hud_surfaces", json!({})).await;
+        assert_eq!(
+            surfaces["surfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["s"] == "zone:pip"
+                    && s["accepts"].as_str().unwrap().contains("live_surface")),
+            available
+        );
+    }
+    let publish = json!({"surface":"zone:pip","content":{"type":"live_surface","stream_id":id}});
+    let (foreign, rejected) = call_as(&server, &other, "hud_publish", publish.clone()).await;
+    assert!(rejected);
+    assert_eq!(foreign["code"], "INVALID_ARGUMENT");
+    for (field, value) in [("delay_ms", 1), ("ttl_ms", 0), ("ttl_ms", 60_001)] {
+        let mut args = publish.clone();
+        args[field] = json!(value);
+        assert_eq!(
+            call_as(&server, &owner, "hud_publish", args).await.0["code"],
+            "INVALID_ARGUMENT"
+        );
+    }
+    let (reply, _) = call_as(&server, &owner, "hud_publish", publish.clone()).await;
+    assert_eq!(reply["expires_in_ms"], 30_000);
+    assert_eq!(
+        call_as(&server, &owner, "hud_publish", publish).await.0,
+        foreign
+    );
+
+    let delayed = json!({"surface":"zone:pip","content":{"type":"solid_color","r":0,"g":0,"b":0,"a":1},"delay_ms":100,"ttl_ms":500});
+    assert!(!call_as(&server, &owner, "hud_publish", delayed).await.1);
+    for ttl in [0, 60_001] {
+        let hold = json!({"surface":"zone:pip","ttl_ms":ttl});
+        assert_eq!(
+            call_as(&server, &owner, "hud_hold", hold).await.0["code"],
+            "INVALID_ARGUMENT"
+        );
+    }
+    let mut scene = server.scene.lock().await;
+    assert_eq!(
+        scene.zone_registry.active_for_zone("pip")[0].expires_at_wall_us,
+        Some(31_000_000)
+    );
+    clock.advance(100);
+    scene.apply_due_publications();
+    let next = &scene.zone_registry.active_for_zone("pip")[0];
+    assert!(matches!(next.content, ZoneContent::SolidColor(_)));
+    assert_eq!(next.expires_at_wall_us, Some(1_600_000));
+    assert!(live.frame(&id).is_none());
+    scene.sync_live_surface();
+    assert_eq!(scene.zone_registry.active_for_zone("pip").len(), 1);
+}
+
+#[tokio::test]
+async fn live_pip_keeps_remaining_ttl_across_pause_and_retires_on_clear() {
+    let (server, clock) = server();
+    let before = server.identity(&ctx()).unwrap().0;
+    let agents = &server.config.agents;
+    let rotated = agents
+        .load()
+        .with_agent_change(AgentDirectory::default(), Some(&before.agent_id));
+    agents.store(Arc::new(rotated));
+    let auth = server.identity(&ctx()).unwrap().0.authorization;
+    let live = server.scene.lock().await.live.clone();
+    let id = live.seed_ready(auth);
+    let publish =
+        json!({"surface":"zone:pip","content":{"type":"live_surface","stream_id":id},"ttl_ms":500});
+    call(&server, "hud_publish", publish).await;
+    let stale = server.tool_context(&before, None, None);
+    assert!(
+        tools::hud_hold(&stale, json!({"surface":"zone:pip","ttl_ms":1000}))
+            .await
+            .is_err()
+    );
+    assert!(
+        tools::hud_clear(&stale, json!({"surface":"zone:pip"}))
+            .await
+            .is_err()
+    );
+    {
+        let mut scene = server.scene.lock().await;
+        clock.advance(200);
+        scene.suspend_all_leases(1_200);
+        clock.advance(4_000);
+        assert_eq!(scene.drain_expired_zone_publications(), 0);
+        let record = &scene.zone_registry.active_for_zone("pip")[0];
+        assert_eq!(
+            scene.reported_zone_publication_expiry(record),
+            Some(5_500_000)
+        );
+        scene.resume_all_leases(5_200);
+        assert_eq!(scene.next_publication_expiry_wall_us(), Some(5_500_000));
+    }
+    call(&server, "hud_clear", json!({"surface":"zone:pip"})).await;
+    assert!(live.frame(&id).is_none());
+}

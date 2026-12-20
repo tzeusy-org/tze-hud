@@ -530,6 +530,20 @@ impl SceneGraph {
         record.answer_window = answer_window && record.expires_at_wall_us.is_some();
         let now_us = record.published_at_wall_us;
         let expires_at = record.expires_at_wall_us;
+        // The pairing guard spans validation, single-use binding and infallible Replace.
+        if let ZoneContent::LiveSurface(id) = &record.content
+            && (zone_name != PIP_ZONE
+                || contention_policy != ContentionPolicy::Replace
+                || !expires_at.is_some_and(|end| end > now_us && end - now_us <= 60_000_000)
+                || !resident_authorization
+                    .as_ref()
+                    .is_some_and(|auth| self.live.bind(id, auth)))
+        {
+            return Err(ValidationError::InvalidField {
+                field: "stream_id".into(),
+                reason: "open a ready live stream for pip".into(),
+            });
+        }
         let (mut new_records, mut inserted_new) = (Vec::new(), false);
         let publishes = self
             .zone_registry
@@ -612,6 +626,9 @@ impl SceneGraph {
         }
         self.prune_publication_orphans();
         self.version += 1;
+        if zone_name == PIP_ZONE {
+            self.sync_live_surface();
+        }
         Ok((now_us, expires_at))
     }
 
@@ -1161,9 +1178,56 @@ impl SceneGraph {
             });
         }
         self.zone_registry.active_publishes.remove(zone_name);
+        if zone_name == PIP_ZONE {
+            self.sync_live_surface();
+        }
         self.prune_publication_orphans();
         self.version += 1;
         Ok(())
+    }
+
+    pub(super) fn live_holding_mut(&mut self) -> Option<&mut ZonePublishRecord> {
+        self.zone_registry
+            .active_publishes
+            .get_mut(PIP_ZONE)?
+            .iter_mut()
+            .find(|r| matches!(r.content, ZoneContent::LiveSurface(_)))
+    }
+
+    /// Reconcile only the active live reference. Never clear a replacement.
+    pub fn sync_live_surface(&mut self) {
+        let active = self
+            .zone_registry
+            .active_for_zone(PIP_ZONE)
+            .iter()
+            .find_map(|r| match &r.content {
+                ZoneContent::LiveSurface(id) => Some(id.as_str()),
+                _ => None,
+            });
+        if active.is_none() {
+            self.paused_live_ttl = None;
+        }
+        if self.live.reconcile(active)
+            && let Some(records) = self.zone_registry.active_publishes.get_mut(PIP_ZONE)
+        {
+            self.paused_live_ttl = None;
+            records.retain(|r| !matches!(r.content, ZoneContent::LiveSurface(_)));
+            if records.is_empty() {
+                self.zone_registry.active_publishes.remove(PIP_ZONE);
+            }
+            self.prune_publication_orphans();
+            self.version += 1;
+        }
+    }
+
+    /// Validate before changing either the active or the scheduled holding.
+    pub fn live_hold_invalid(&self, zone: &str, namespace: &str, ttl_us: Option<u64>) -> bool {
+        zone == PIP_ZONE
+            && !matches!(ttl_us, Some(1_000..=60_000_000))
+            && self.zone_registry.active_for_zone(zone).iter().any(|r| {
+                r.publisher_namespace == namespace
+                    && matches!(r.content, ZoneContent::LiveSurface(_))
+            })
     }
 
     /// Expire every publication `publisher_namespace` holds on `zone` `ttl_us`
@@ -1176,6 +1240,9 @@ impl SceneGraph {
         publisher_namespace: &str,
         ttl_us: Option<u64>,
     ) -> bool {
+        if self.live_hold_invalid(zone, publisher_namespace, ttl_us) {
+            return false;
+        }
         let expires_at_wall_us = ttl_us.map(|t| self.clock.now_us().saturating_add(t));
         let mut held = self.hold_scheduled_zone_publishes(zone, publisher_namespace, ttl_us);
         let choices = &self.overlay.notification_choices;
@@ -1259,6 +1326,9 @@ impl SceneGraph {
             let before = publishes.len();
             publishes.retain(|r| r.publisher_namespace != publisher_namespace);
             if publishes.len() != before {
+                if zone_name == PIP_ZONE {
+                    self.sync_live_surface();
+                }
                 self.prune_publication_orphans();
                 self.version += 1;
             }
@@ -1955,6 +2025,9 @@ impl SceneGraph {
                 }
                 !records.is_empty()
             });
+        if !cleared.is_empty() {
+            self.sync_live_surface();
+        }
         let changed = pending != self.scheduled_publications.len()
             || !cleared.is_empty()
             || !touched.is_empty();
@@ -2039,6 +2112,7 @@ impl SceneGraph {
             ZoneContent::Notification(_) => Some(ZoneMediaType::ShortTextWithIcon),
             ZoneContent::StatusBar(_) => Some(ZoneMediaType::KeyValuePairs),
             ZoneContent::SolidColor(_) => Some(ZoneMediaType::SolidColor),
+            ZoneContent::LiveSurface(_) => Some(ZoneMediaType::LiveSurface),
             ZoneContent::StaticImage(_) => Some(ZoneMediaType::StaticImage),
         }
     }
@@ -2089,6 +2163,7 @@ impl SceneGraph {
             total_removed += before - publishes.len();
         }
         if total_removed > 0 {
+            self.sync_live_surface();
             self.zone_registry
                 .active_publishes
                 .retain(|_, v| !v.is_empty());
