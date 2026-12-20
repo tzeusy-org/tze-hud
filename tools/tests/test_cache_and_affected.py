@@ -113,6 +113,10 @@ class AffectedTestsSelectionTests(unittest.TestCase):
             self.assertIn("python-scripts-tests", smoke["python_suites"])
             config = self._run_plan(root, meta, ["app/tze_hud_app/config/production.toml"])
             self.assertIn("python-scripts-tests", config["python_suites"])
+            render = {"packages": [{"name": "render_artifacts",
+                                    "manifest_path": str(root / "examples/render_artifacts/Cargo.toml")}]}
+            build = self._run_plan(root, render, ["examples/render_artifacts/build.rs"])
+            self.assertEqual(build["python_suites"], ["python-tools"])
             skill = self._run_plan(root, meta, [".claude/skills/hud-projection/SKILL.md"])
             self.assertEqual(skill["rust_packages"], ["benchmark", "tze_hud_mcp"])
             self.assertIn("python-scripts-ci", skill["python_suites"])
@@ -170,6 +174,67 @@ class AffectedTestsSelectionTests(unittest.TestCase):
             p3 = self._run_plan(root, meta, ["Cargo.lock"])
             self.assertTrue(p3["whole_workspace"])
             self.assertEqual(p3["rust_packages"], ["app", "core", "mid", "other"])
+
+
+class CargoRevisionTests(unittest.TestCase):
+    def test_worker_build_tracks_own_commits_packed_branch_and_detached_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main, worker = root / "main", root / "linked checkout"
+            create_synthetic_repo(main)
+            example = Path("examples/render_artifacts")
+            config = Path("app/tze_hud_app/config/production.toml")
+            for rel in (example / "build.rs", Path("tools/cargo_revision.rs")):
+                (main / rel).parent.mkdir(parents=True, exist_ok=True)
+                (main / rel).write_bytes((REPO_ROOT / rel).read_bytes())
+            for rel in (config, Path("crates/demo"), Path("assets/demo")):
+                (main / rel).parent.mkdir(parents=True, exist_ok=True)
+                (main / rel).write_text("")
+            (main / "Cargo.toml").write_text('[workspace]\nmembers=["examples/render_artifacts"]\n')
+            (main / "Cargo.lock").write_text('version = 4\n[[package]]\nname="probe"\nversion="0.1.0"\n')
+            (main / example / "Cargo.toml").write_text(
+                '[package]\nname="probe"\nversion="0.1.0"\nedition="2024"\n[lib]\npath="lib.rs"\n'
+            )
+            (main / example / "lib.rs").write_text('pub const REV: &str = env!("RENDER_SCENE_BUILD_HEAD");\n')
+            _git(main, "add", "-A")
+            _git(main, "commit", "-qm", "renderer inputs")
+            _git(main, "worktree", "add", "-b", "worker", str(worker))
+            # Simulate Cargo invoked by a hook in the other checkout.
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(CARGO_HOME=str(root / "cargo"), CARGO_TARGET_DIR=str(root / "target"),
+                       CARGO_BUILD_JOBS="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_DIR=str(main / ".git"), GIT_WORK_TREE=str(main))
+
+            def check(fresh: bool, dirty: str = "false") -> None:
+                result = subprocess.run(
+                    ["cargo", "check", "--locked", "--offline", "--manifest-path", str(worker / "Cargo.toml"),
+                     "--message-format=json"], cwd=REPO_ROOT, env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                [build] = [dict(e["env"]) for e in events if e["reason"] == "build-script-executed"]
+                self.assertEqual(build["RENDER_SCENE_BUILD_HEAD"], _git(worker, "rev-parse", "HEAD").stdout.strip())
+                self.assertEqual(build["RENDER_SCENE_BUILD_DIRTY"], dirty)
+                self.assertEqual([e["fresh"] for e in events if e.get("target", {}).get("name") == "probe"
+                                  and e["reason"] == "compiler-artifact"], [fresh])
+
+            check(False)
+            _git(main, "commit", "--allow-empty", "-qm", "unrelated agent")
+            check(True)
+            _git(worker, "commit", "--allow-empty", "-qm", "own edit")
+            check(False)
+            _git(main, "pack-refs", "--all")
+            check(False)
+            check(True)
+            # Move refs in this private fixture without a checkout. A changed
+            # index would mask a missing packed-to-loose or HEAD watcher.
+            _git(worker, "update-ref", "refs/heads/worker", "main")
+            check(False)
+            _git(worker, "update-ref", "--no-deref", "HEAD", "HEAD~1")
+            check(False)
+            check(True)
+            (worker / config).write_text("[runtime]\n")
+            check(False, "true")
 
 
 class DepCacheAndStagedBuilderTests(unittest.TestCase):

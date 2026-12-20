@@ -6,6 +6,14 @@ reports and working files private to the checkout. When using a managed target,
 follow the [source freshness policy](source-freshness.md). Keep one Cargo writer
 per checkout, including IDE checks.
 
+The app and render example [track the checkout's Git revision](../../tools/cargo_revision.rs).
+A linked worktree has its own HEAD file and usually a loose branch ref in the
+common Git directory. A commit in another loose branch can leave a warm app
+build fresh. For a packed branch, Cargo also watches the refs directory to
+detect the first new loose ref. Changing the local HEAD refreshes the
+embedded revision. The render example also tracks its index and rendering
+inputs to report uncommitted changes.
+
 ## Pick the smallest useful run
 
 | Goal | Command |

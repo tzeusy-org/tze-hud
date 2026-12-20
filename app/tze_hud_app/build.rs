@@ -26,37 +26,22 @@
 // Falls back to "unknown" when:
 //   - The build directory is not inside a git checkout (e.g. vendored builds)
 //   - `git` is not on PATH
-//   - The worktree is in a detached HEAD state with no commit reachable
+//   - HEAD does not yet name a commit
 
-use std::process::Command;
-
-fn capture_git_sha(args: &[&str]) -> String {
-    Command::new("git")
-        .args(args)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
-}
+#[path = "../../tools/cargo_revision.rs"]
+mod cargo_revision;
 
 fn main() {
-    // Emit the git SHA so the binary can include it in --version output.
-    // Re-run whenever HEAD changes (the.git/HEAD file is updated on every
-    // commit, checkout, and merge).
-    println!("cargo::rerun-if-changed=../../.git/HEAD");
-    println!("cargo::rerun-if-changed=../../.git/refs");
     // Cargo cannot infer the icon and DPI manifest referenced by the RC file.
     println!("cargo::rerun-if-changed=tze_hud.rc");
     println!("cargo::rerun-if-changed=tze_hud.ico");
     println!("cargo::rerun-if-changed=tze_hud.manifest");
-    let sha = capture_git_sha(&["rev-parse", "--short", "HEAD"]);
+    let full = cargo_revision::watch_head();
+    let sha = cargo_revision::git(&["rev-parse", "--short", &full])
+        .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo::rustc-env=TZE_HUD_GIT_SHA={sha}");
     // Full SHA and release channel for /admin/status. CI sets TZE_HUD_CHANNEL
     // (`dev` on main, the tag name on tags); local builds report `local`.
-    let full = capture_git_sha(&["rev-parse", "HEAD"]);
     println!("cargo::rustc-env=TZE_HUD_GIT_SHA_FULL={full}");
     println!("cargo::rerun-if-env-changed=TZE_HUD_CHANNEL");
     let channel = std::env::var("TZE_HUD_CHANNEL")

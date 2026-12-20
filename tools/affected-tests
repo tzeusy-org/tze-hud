@@ -120,6 +120,8 @@ def compute_affected(
                 test_consumers.update(packages)
         if rel == "app/tze_hud_app/config/production.toml":
             py_suites.add("python-scripts-tests")
+        if rel == "examples/render_artifacts/build.rs":
+            py_suites.add("python-tools")
         if rel == "app/tze_hud_app/minisign.pub":
             # Compiled into the runtime itself, so consumers are affected too.
             direct_rust.add("tze_hud_runtime")
