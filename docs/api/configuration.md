@@ -118,9 +118,11 @@ is at least 30° of OKLCH hue from every theme's `color.caution`,
 `color.on_surface.variant` or `color.primary` value; and each keeps 3:1 or
 more on the dock pill (`color.surface.container.low` at `opacity.surface`)
 over any desktop from black to white. Amber stays reserved for "needs you".
-A config test enforces the rule. `[displays."<key>"] zones = ["dock"]` moves the column to that
-display like a zone (it stays on the primary when the key matches no
-monitor), but `dock` is not a zone: `hud_surfaces` never lists `zone:dock`.
+A config test enforces the rule.
+
+`[displays."<key>"] zones = ["dock"]` moves the column to that display like
+a zone (it stays on the primary when the key matches no monitor), but `dock`
+is not a zone: `hud_surfaces` never lists `zone:dock`.
 
 `[runtime]` also holds the launch settings the control panel edits:
 `mcp_port` (default 9090) and `grpc_port` (50051), 0 disabling either and
