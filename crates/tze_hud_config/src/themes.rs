@@ -553,11 +553,6 @@ mod tests {
             ),
             ("color.caution.container", &["color.on_caution.container"]),
         ];
-        // The one known palette gap, owner item nyotu13-blueprint-primary:
-        // Blueprint primary is 4.51:1 on its card unhovered, so any hover
-        // drops it below 4.5:1. Only an owner colour change can fix it.
-        const OWNER_PALETTE: &[(&str, &str, &str)] =
-            &[("blueprint", "color.surface.container", "color.primary")];
         let mut failures = Vec::new();
         for name in ["classic", "tonal-glass", "blueprint"] {
             let t = resolve_config_tokens(&tokens(&[(THEME_KEY, name)]));
@@ -571,22 +566,117 @@ mod tests {
                     std::array::from_fn(|i| base[i] * (1.0 - hover) + layer[i] * hover);
                 for text in texts {
                     let cr = contrast(rgb(text), bg);
-                    if OWNER_PALETTE.contains(&(name, surface, text)) {
-                        // Expires loudly: once the owner palette fix lands,
-                        // drop the exception.
-                        if cr >= 4.5 {
-                            failures.push(format!(
-                                "{name}: {text} on hovered {surface} now passes ({cr:.2}); \
-                                 remove its OWNER_PALETTE exception"
-                            ));
-                        }
-                        continue;
-                    }
                     if cr < 4.5 {
                         failures.push(format!(
                             "{name}: {text} on hovered {surface} at {hover}: {cr:.2}"
                         ));
                     }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Blueprint's accent is its dark-theme text shade (blue5), so resting
+    /// accent text (links, readouts, keywords) clears 4.5:1 on every container
+    /// tier and `color.on_primary` clears it on the accent. Hovered accent
+    /// text is covered where hover applies, by the hover test above. Its
+    /// severity and notification copies follow the roles.
+    #[test]
+    fn blueprint_primary_is_aa_on_every_container() {
+        let t = resolve_config_tokens(&tokens(&[(THEME_KEY, "blueprint")]));
+        let rgb = |key: &str| opaque_rgb(&t[key]).map(linearize);
+        let primary = rgb("color.primary");
+        let failures: Vec<String> = [
+            "color.surface.container.low",
+            "color.surface.container",
+            "color.surface.container.high",
+            "color.surface.container.highest",
+        ]
+        .into_iter()
+        .filter_map(|surface| {
+            let cr = contrast(primary, rgb(surface));
+            (cr < 4.5).then(|| format!("primary on {surface}: {cr:.2}"))
+        })
+        .collect();
+        let on = contrast(rgb("color.on_primary"), primary);
+        assert!(on >= 4.5, "on_primary on primary: {on:.2}");
+        assert!(failures.is_empty(), "{failures:#?}");
+        // Portal copies are pinned to their roles in builtin_themes_are_valid.
+        assert_eq!(t["color.severity.info"], t["color.primary"]);
+        assert_eq!(
+            t["color.on_notification.variant"],
+            t["color.on_surface.variant"]
+        );
+    }
+
+    /// OKLCH hue in degrees of a linear-light sRGB color.
+    fn oklch_hue(c: [f64; 3]) -> f64 {
+        let lms = [
+            0.4122214708 * c[0] + 0.5363325363 * c[1] + 0.0514459929 * c[2],
+            0.2119034982 * c[0] + 0.6806995451 * c[1] + 0.1073969566 * c[2],
+            0.0883024619 * c[0] + 0.2817188376 * c[1] + 0.6299787005 * c[2],
+        ]
+        .map(f64::cbrt);
+        let a = 1.9779984951 * lms[0] - 2.4285922050 * lms[1] + 0.4505937099 * lms[2];
+        let b = 0.0259040371 * lms[0] + 0.7827717662 * lms[1] - 0.8086757660 * lms[2];
+        b.atan2(a).to_degrees().rem_euclid(360.0)
+    }
+
+    /// The owner-signed session-hue rule: every `color.session.N` is the same
+    /// canonical value in every theme, at least 30 degrees of OKLCH hue from
+    /// each theme's caution, error and success, equal to no status, muted or
+    /// primary color, and at least 3:1 on the dock pill (container.low at
+    /// opacity.surface) composited over any desktop from black to white.
+    #[test]
+    fn session_hues_follow_the_owner_rule_in_every_theme() {
+        let themes = ["classic", "tonal-glass", "blueprint"];
+        let resolved: Vec<_> = themes
+            .iter()
+            .map(|name| (*name, resolve_config_tokens(&tokens(&[(THEME_KEY, name)]))))
+            .collect();
+        let reserved = [
+            "color.caution",
+            "color.error",
+            "color.success",
+            "color.severity.info",
+            "color.severity.warning",
+            "color.severity.critical",
+            "color.on_surface.variant",
+            "color.primary",
+        ];
+        let mut failures = Vec::new();
+        for n in 1..=8 {
+            let key = format!("color.session.{n}");
+            let canonical = crate::tokens::canonical_token(&key).unwrap().default_value;
+            let hue = opaque_rgb(canonical).map(linearize);
+            for (name, t) in &resolved {
+                if !t[&key].eq_ignore_ascii_case(canonical) {
+                    failures.push(format!("{name}: {key} {} is not canonical", t[&key]));
+                }
+                for role in reserved {
+                    if t[role].eq_ignore_ascii_case(canonical) {
+                        failures.push(format!("{name}: {key} equals {role}"));
+                    }
+                }
+                for status in ["color.caution", "color.error", "color.success"] {
+                    let d =
+                        (oklch_hue(hue) - oklch_hue(opaque_rgb(&t[status]).map(linearize))).abs();
+                    let d = d.min(360.0 - d);
+                    if d < 30.0 {
+                        failures.push(format!("{name}: {key} is {d:.1} deg from {status}"));
+                    }
+                }
+                let alpha = t["opacity.surface"].parse::<f64>().unwrap();
+                let fill = luminance(opaque_rgb(&t["color.surface.container.low"]).map(linearize));
+                // The pill's luminance spans [over black, over white]; the
+                // nearest point of that span to the swatch is the worst desktop.
+                let (lo, hi) = (fill * alpha, fill * alpha + (1.0 - alpha));
+                let worst = luminance(hue).clamp(lo, hi);
+                let (a, b) = (luminance(hue), worst);
+                let cr = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                if cr < 3.0 {
+                    failures.push(format!("{name}: {key} on dock pill: {cr:.2}"));
                 }
             }
         }

@@ -71,6 +71,57 @@ fn theme_tokens(theme: &str) -> HashMap<String, String> {
     )]))
 }
 
+/// `fill` (opaque) under one `state.hover.opacity` layer of `color.on_surface`.
+fn hovered(tokens: &HashMap<String, String>, fill: Rgba) -> Rgba {
+    let layer = super::token_colors::parse_hex_color(&tokens["color.on_surface"]).unwrap();
+    let h: f32 = tokens["state.hover.opacity"].parse().unwrap();
+    Rgba::new(
+        fill.r + (layer.r - fill.r) * h,
+        fill.g + (layer.g - fill.g) * h,
+        fill.b + (layer.b - fill.b) * h,
+        1.0,
+    )
+}
+
+/// Transparent secondary and destructive labels hold WCAG AA on neutral
+/// cards both at rest and hovered: the accent (`color.primary`, `color.error`)
+/// where it holds in both states, else the tone's text role. Blueprint's
+/// accent and error pass at rest but not under its 0.04 hover, so both fall
+/// back there.
+#[test]
+fn accent_labels_hold_contrast_when_hovered() {
+    use crate::renderer::control_panel::{MIN_TEXT_CONTRAST, contrast};
+    for theme in tze_hud_config::themes::builtin_theme_names() {
+        let tokens = theme_tokens(theme);
+        let style = NotificationStyle::for_zone(ZONE, &tokens, &RenderingPolicy::default());
+        for urgency in 0..=1 {
+            let card = payload(
+                urgency,
+                &[("Open", false), ("Later", false), ("Drop", true)],
+            );
+            let tone = style.tone(urgency);
+            let fill = Rgba {
+                a: 1.0,
+                ..tone.fill
+            };
+            for index in [1, 2] {
+                let label = style.action_label_color(&card, index, false);
+                let (rest, hover) = (
+                    contrast(label, fill),
+                    contrast(label, hovered(&tokens, fill)),
+                );
+                assert!(
+                    rest.min(hover) >= MIN_TEXT_CONTRAST,
+                    "{theme} urgency {urgency} action {index}: {rest:.2}:1 rest, {hover:.2}:1 hovered"
+                );
+                if theme == "blueprint" {
+                    assert_eq!(label, tone.title, "blueprint action {index} falls back");
+                }
+            }
+        }
+    }
+}
+
 /// Destructive labels hold WCAG AA on every card tone of every shipped theme:
 /// `color.error` on the neutral tones, the tone's own text role on caution and
 /// error (the outline carries the cue there).
@@ -91,7 +142,7 @@ fn destructive_label_holds_contrast_on_every_tone_and_theme() {
                     a: 1.0,
                     ..tone.fill
                 };
-                let ratio = contrast(label, fill);
+                let ratio = contrast(label, fill).min(contrast(label, hovered(&tokens, fill)));
                 assert!(
                     ratio >= MIN_TEXT_CONTRAST,
                     "{theme} {zone} urgency {urgency}: destructive label {ratio:.2}:1"
@@ -101,7 +152,7 @@ fn destructive_label_holds_contrast_on_every_tone_and_theme() {
                         label, tone.title,
                         "{theme} {zone}: caution/error keep the tone"
                     );
-                } else if zone == ZONE {
+                } else if zone == ZONE && theme != "blueprint" {
                     assert_eq!(label, error, "{theme}: neutral cards draw color.error");
                 }
                 assert_eq!(style.destructive_outline(), error);

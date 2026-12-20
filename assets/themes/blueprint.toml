@@ -21,11 +21,11 @@
 
 # ── Roles ───────────────────────────────────────────────────────────────────
 "color.on_surface"                = "#F6F7F9"   # light-gray5 (dark text)
-"color.on_surface.variant"        = "#ABB3BF"   # gray4 (dark muted text)
+"color.on_surface.variant"        = "#C5CBD3"   # gray5 (dark muted text)
 "color.outline"                   = "#5F6B7C"   # gray1
 "color.outline.variant"           = "#404854"   # dark-gray5
-"color.primary"                   = "#4C90F0"   # blue4 (dark intent text)
-"color.on_primary"                = "#FFFFFF"
+"color.primary"                   = "#8ABBFF"   # blue5 (dark intent text)
+"color.on_primary"                = "#0B1B36"
 "color.primary.container"         = "#2D72D2"   # blue3 (primary button fill)
 "color.on_primary.container"      = "#FFFFFF"
 "color.success"                   = "#72CA9B"   # green5
@@ -39,9 +39,9 @@
 
 # ── State layers (minimal-button hover/active tints) ────────────────────────
 # Opaque highest card: one on_surface hover layer keeps variant text >= 4.5:1
-# in sRGB and linear-light blending. Not a guarantee for translucent surfaces,
+# (4.84:1) in linear-light blending. Not a guarantee for translucent surfaces,
 # primary text, pressed/stacked layers, fades, or explicit config overrides.
-"state.hover.opacity"             = "0.01"
+"state.hover.opacity"             = "0.04"
 "state.pressed.opacity"           = "0.30"
 "focus.ring.width"                = "2"
 "focus.ring.offset"               = "2"
@@ -114,7 +114,7 @@
 "color.notification.outline"          = "#404854"
 "color.notification.caution.outline"  = "#935610"
 "color.notification.error.outline"    = "#FA999C"
-"color.on_notification.variant"       = "#ABB3BF"
+"color.on_notification.variant"       = "#C5CBD3"
 "color.on_notification.caution"       = "#F6F7F9"
 "color.on_notification.error"         = "#F6F7F9"
 "opacity.notification"                = "0.96"
@@ -137,7 +137,7 @@
 "color.on_alert"                 = "#F6F7F9"   # light-gray5 (>= 7.1:1 on info/caution)
 "color.on_alert.variant"         = "#D8DFE8"   # body on tinted alert surfaces (>= 5.6:1)
 "color.on_alert.error"           = "#F6F7F9"   # on_error.container
-"color.severity.info"            = "#4C90F0"   # primary
+"color.severity.info"            = "#8ABBFF"   # primary
 "color.severity.warning"         = "#FBB360"   # caution
 "color.severity.critical"        = "#FA999C"   # error
 "opacity.alert"                  = "0.96"      # opacity.surface
@@ -176,37 +176,37 @@
 "portal.composer.at_capacity_color"        = "#FBB360"    # color.caution
 "portal.transcript.background"             = "#252A31"    # color.surface.container
 "portal.transcript.text_color"             = "#F6F7F9"    # color.on_surface
-"portal.transcript.system_color"           = "#ABB3BF"    # color.on_surface.variant
+"portal.transcript.system_color"           = "#C5CBD3"    # color.on_surface.variant
 "portal.transcript.code_background"        = "#2F343C"    # color.surface.container.high
 "portal.transcript.code_text"              = "#F6F7F9"    # color.on_surface
-"portal.transcript.link_color"             = "#4C90F0"    # color.primary
-"portal.transcript.dim_text_color"         = "#ABB3BF"    # color.on_surface.variant
+"portal.transcript.link_color"             = "#8ABBFF"    # color.primary
+"portal.transcript.dim_text_color"         = "#C5CBD3"    # color.on_surface.variant
 "portal.transcript.dim_background"         = "#1C2127"    # color.surface.container.low
 "portal.stale_marker.color"                = "#FBB360"    # color.caution
 "portal.disconnect_badge.color"            = "#FBB360"    # color.caution
-"portal.unread_indicator.color"            = "#ABB3BF"    # color.on_surface.variant
-"portal.awaiting_reply.color"              = "#4C90F0"    # color.primary
-"portal.empty_state.color"                 = "#ABB3BF"    # color.on_surface.variant
-"portal.connecting_marker.color"           = "#4C90F0"    # color.primary
-"portal.activity_cue.color"                = "#ABB3BF"    # color.on_surface.variant
-"portal.streaming_cursor.color"            = "#ABB3BF"    # color.on_surface.variant
-"portal.delivery.inflight_color"           = "#4C90F0"    # color.primary
+"portal.unread_indicator.color"            = "#C5CBD3"    # color.on_surface.variant
+"portal.awaiting_reply.color"              = "#8ABBFF"    # color.primary
+"portal.empty_state.color"                 = "#C5CBD3"    # color.on_surface.variant
+"portal.connecting_marker.color"           = "#8ABBFF"    # color.primary
+"portal.activity_cue.color"                = "#C5CBD3"    # color.on_surface.variant
+"portal.streaming_cursor.color"            = "#C5CBD3"    # color.on_surface.variant
+"portal.delivery.inflight_color"           = "#8ABBFF"    # color.primary
 "portal.delivery.delivered_color"          = "#72CA9B"    # color.success
 "portal.delivery.failed_color"             = "#FA999C"    # color.error
-"portal.timestamp.color"                   = "#ABB3BF"    # color.on_surface.variant
+"portal.timestamp.color"                   = "#C5CBD3"    # color.on_surface.variant
 "portal.lifecycle.active_color"            = "#72CA9B"    # color.success
-"portal.lifecycle.attached_color"          = "#4C90F0"    # color.primary
+"portal.lifecycle.attached_color"          = "#8ABBFF"    # color.primary
 "portal.lifecycle.attention_color"         = "#FBB360"    # color.caution
-"portal.lifecycle.inactive_color"          = "#ABB3BF"    # color.on_surface.variant
+"portal.lifecycle.inactive_color"          = "#C5CBD3"    # color.on_surface.variant
 "portal.unread_divider.color"              = "#5F6B7C"    # color.outline
 "portal.collapsed_card.background"         = "#252A31"    # color.surface.container
 "portal.collapsed_card.text_color"         = "#F6F7F9"    # color.on_surface
 "portal.scroll_indicator.color"            = "#5F6B7C"    # color.outline
 "portal.composer.caret_color"              = "#F6F7F9"    # color.on_surface
-"portal.composer.placeholder_color"        = "#ABB3BF"    # color.on_surface.variant
-"portal.focus_ring.color"                  = "#4C90F0"    # color.primary
+"portal.composer.placeholder_color"        = "#C5CBD3"    # color.on_surface.variant
+"portal.focus_ring.color"                  = "#8ABBFF"    # color.primary
 "portal.window.resize_grip.color"          = "#5F6B7C"    # color.outline
-"portal.window.resize_grip.hover_color"    = "#ABB3BF"    # color.on_surface.variant
+"portal.window.resize_grip.hover_color"    = "#C5CBD3"    # color.on_surface.variant
 
 # Subtitle pill: Classic keeps its outline-only presentation.
 "opacity.subtitle" = "1"
