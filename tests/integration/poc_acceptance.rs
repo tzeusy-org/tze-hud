@@ -2899,7 +2899,6 @@ async fn poc_panel_runtime_rows_apply_save_and_stage_a_restart() {
     .await;
     assert!(poc.hud.control_panel_open(), "this instance stays up");
 
-    // System's OS effects.
     poc.wait_for("autostart is read", |hud| {
         hud.control_panel_row("system.autostart")
             .is_some_and(|item| item.control == PanelControl::Toggle(false))
@@ -2918,13 +2917,14 @@ async fn poc_panel_runtime_rows_apply_save_and_stage_a_restart() {
     let effects = poc.hud.panel_effects();
     assert_eq!(effects[0], "autostart true");
     assert_eq!(effects[1], format!("open {}", config.display()));
-    // The folder the row names is the one opened.
-    let logs = poc
-        .hud
-        .control_panel_row("system.open_logs")
-        .and_then(|item| item.detail)
-        .expect("the log folder row names its folder");
-    assert_eq!(effects[2], format!("open {logs}"));
+    let log = tze_hud_runtime::operator::logs::log_path();
+    let folder = log.parent().unwrap().display().to_string();
+    assert_eq!(effects[2], format!("open {folder}"));
+    let cut = folder.rmatch_indices(['/', '\\']).nth(1);
+    let cut = cut.filter(|_| folder.len() > 42);
+    let label = cut.map_or_else(|| folder.clone(), |(i, _)| format!("…{}", &folder[i..]));
+    let row = poc.hud.control_panel_row("system.open_logs").unwrap();
+    assert_eq!(row.detail, Some(label));
 }
 
 /// A responsive agent is told what the human did (docs/api.md): safe mode
