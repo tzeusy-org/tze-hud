@@ -286,3 +286,193 @@ async fn portal_frame_corners_clip_lifecycle_accent_in_all_themes() {
         }
     }
 }
+
+/// The reading measure caps transcript prose only: a long paragraph wraps at
+/// `portal.transcript.max_measure_px` while a long code line and its backdrop
+/// keep the full pane width; the canonical `0` leaves prose uncapped.
+#[tokio::test]
+async fn transcript_measure_caps_prose_but_not_code_blocks() {
+    use tze_hud_portal::{
+        OutputKind, TranscriptUnit,
+        render::{Size, render},
+        tokens::PortalVisualTokens,
+    };
+    use tze_hud_scene::types::PortalPartKind;
+
+    let (w, h) = (1200_u32, 520_u32);
+    let (mut compositor, surface) = require_gpu!(make_text_compositor(w, h).await);
+    let cap = 300.0_f32;
+    let mut scene = SceneGraph::new(w as f32, h as f32);
+    let tile_bounds = Rect::new(20.0, 20.0, 1160.0, 480.0);
+    let tile_id = scrollable_tile(&mut scene, "measure", tile_bounds, None);
+    let title = "Measure header title deliberately longer than the three hundred pixel reading cap";
+    let mut view = empty_portal_view("measure", title);
+    let prose = "Prose keeps a comfortable reading measure even when the pane is dragged very wide across the screen.";
+    let code = "let wide = compute(alpha, beta, gamma, delta, epsilon);";
+    let indented = "indented_call(first_argument, second_argument, third);";
+    let after = "A closing paragraph after the code also wraps at the measure instead of running across the pane.";
+    view.visible_transcript.push(TranscriptUnit {
+        sequence: 1,
+        output_text: format!("{prose}\n\n```\n{code}\n```\n\n    {indented}\n\n{after}\n"),
+        output_kind: OutputKind::Assistant,
+        expects_reply: false,
+        appended_at_wall_us: 0,
+    });
+    let size = Size {
+        width: tile_bounds.width,
+        height: tile_bounds.height,
+    };
+    let rendered = render(&view, &PortalVisualTokens::default(), size, 3_000_000);
+    scene
+        .set_portal_surface(tile_id, rendered.surface, "measure")
+        .unwrap();
+    scene
+        .set_tile_root_tree(tile_id, rendered.root, rendered.children)
+        .unwrap();
+
+    // (rightmost prose glyph edge, prose rows, rightmost code glyph edge,
+    // backdrop pixel past the code line, rightmost indented-code edge,
+    // rightmost trailing-paragraph edge) for one token map.
+    let mut measure = |map: [(&str, &str); 2]| {
+        compositor.set_token_map(token_overrides(map));
+        prime_text(&mut compositor, &scene);
+        compositor.update_portal_tile_animations(&scene);
+        compositor.portal_tile_anim_states.clear();
+        compositor.render_frame_headless(&mut scene, &surface);
+        compositor.publish_portal_document_layouts(&mut scene);
+        // Second frame places the code panel from the published shaped rows.
+        compositor.render_frame_headless(&mut scene, &surface);
+        let layout =
+            scene.overlay.portal_document_layouts[&(tile_id, PortalPartKind::Transcript)].clone();
+        let span = |needle: &str| {
+            let s = layout.content.find(needle).expect("text in layout") as u32;
+            (s, s + needle.len() as u32)
+        };
+        let ((ps, pe), (cs, ce)) = (span(prose), span(code));
+        let glyphs = &layout.reading.glyphs;
+        let left = glyphs.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+        let right = |lo: u32, hi: u32| {
+            glyphs
+                .iter()
+                .filter(|g| g.start >= lo && g.end <= hi)
+                .map(|g| g.x + g.w - left)
+                .fold(0.0, f32::max)
+        };
+        let prose_rows = layout
+            .rows
+            .iter()
+            .filter(|(b, _)| (ps as usize..pe as usize).contains(b))
+            .count();
+        let code_row = layout
+            .rows
+            .iter()
+            .find(|(b, _)| *b == cs as usize)
+            .map(|(_, top)| *top)
+            .expect("code row");
+        let scroll = scene.tile_scroll_offset_local(tile_id).1;
+        let y = tile_bounds.y + layout.viewport.y + code_row - scroll + layout.line_height / 2.0;
+        // Halfway between the code line's end and the pane's right edge.
+        let code_end = right(cs, ce);
+        let x_end = tile_bounds.x
+            + layout.viewport.x
+            + left
+            + (code_end + layout.viewport.width - left) / 2.0;
+        let pixels = surface.read_pixels(&compositor.device);
+        let px = crate::test_pixels::pixel_at(&pixels, w, x_end as u32, y as u32);
+        let items = compositor.collect_text_items(&scene, w as f32, h as f32);
+        let capped =
+            |i: &crate::text::TextItem| i.prose_measure.as_ref().is_some_and(|m| m.width_px > 0.0);
+        let chrome: Vec<String> = items
+            .iter()
+            .filter(|i| capped(i) != i.text.contains(prose))
+            .map(|i| i.text.to_string())
+            .collect();
+        let header_w = items
+            .iter()
+            .find(|i| i.text.contains("Measure header"))
+            .expect("header title item")
+            .bounds_width;
+        let tm = scene
+            .nodes
+            .iter()
+            .filter(|(id, _)| {
+                scene.portal_document_kind(tile_id, **id) == Some(PortalPartKind::Composer)
+            })
+            .find_map(|(_, n)| match &n.data {
+                NodeData::TextMarkdown(tm) => Some(tm),
+                _ => None,
+            })
+            .expect("composer text node");
+        let composer_w = items
+            .iter()
+            .find(|i| *i.text == *tm.content)
+            .expect("composer item")
+            .bounds_width;
+        let ((is, ie), (as_, ae)) = (span(indented), span(after));
+        (
+            right(ps, pe),
+            prose_rows,
+            code_end,
+            px,
+            right(is, ie),
+            right(as_, ae),
+            chrome,
+            header_w,
+            composer_w,
+        )
+    };
+
+    let (
+        prose_right,
+        prose_rows,
+        code_right,
+        edge,
+        indented_right,
+        after_right,
+        chrome,
+        header_w,
+        composer_w,
+    ) = measure([
+        ("portal.transcript.max_measure_px", "300"),
+        ("portal.transcript.code_background", "#0000FF"),
+    ]);
+    assert!(
+        prose_right <= cap + 0.5,
+        "prose wraps at the cap: {prose_right}"
+    );
+    assert!(prose_rows > 1, "the paragraph wraps onto several rows");
+    // Only the transcript carries the cap; header and composer chrome keep
+    // their full width.
+    assert_eq!(chrome, Vec::<String>::new(), "capped chrome text");
+    assert!(header_w > cap, "the header keeps its width: {header_w}");
+    assert!(
+        composer_w > cap,
+        "the composer keeps its width: {composer_w}"
+    );
+    assert!(
+        indented_right > cap,
+        "indented code runs past the cap: {indented_right}"
+    );
+    assert!(
+        after_right <= cap + 0.5,
+        "prose after code wraps at the cap: {after_right}"
+    );
+    assert!(
+        code_right > cap,
+        "the code line runs past the cap: {code_right}"
+    );
+    assert!(
+        edge[2] > 200 && edge[0] < 60 && edge[1] < 60,
+        "the code backdrop spans past the code line toward the pane edge: {edge:?}"
+    );
+
+    let (uncapped, rows, ..) = measure([
+        ("portal.transcript.max_measure_px", "0"),
+        ("portal.transcript.code_background", "#0000FF"),
+    ]);
+    assert!(
+        uncapped > cap,
+        "canonical 0 leaves prose uncapped: {uncapped}"
+    );
+    assert_eq!(rows, 1, "uncapped prose fits one row");
+}

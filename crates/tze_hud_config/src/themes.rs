@@ -45,8 +45,9 @@ const BUILTIN_THEMES: &[(&str, &str)] = &[
 ];
 
 // Existing documented portal colors are valid theme overrides without adding
-// canonical defaults. Numeric/family portal keys and unknown names stay outside
-// this exception. Use exact constants rather than a portal.* prefix rule.
+// canonical defaults. Numeric/family portal keys (except the transcript prose
+// measure, validated separately) and unknown names stay outside this exception.
+// Use exact constants rather than a portal.* prefix rule.
 const PORTAL_COLOR_KEYS: &[&str] = &[
     portal_tokens::PORTAL_TOKEN_FRAME_BACKGROUND,
     portal_tokens::PORTAL_TOKEN_FRAME_BORDER_COLOR,
@@ -93,6 +94,15 @@ const PORTAL_COLOR_KEYS: &[&str] = &[
 ];
 
 fn validate_theme_value(key: &str, value: &str) -> Result<(), String> {
+    // The transcript prose measure is the one numeric portal key a theme sets.
+    if key == portal_tokens::PORTAL_TOKEN_TRANSCRIPT_MAX_MEASURE_PX {
+        return value
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|_| ())
+            .ok_or_else(|| "a non-negative number of dp".into());
+    }
     if PORTAL_COLOR_KEYS.contains(&key) {
         parse_color_hex(value)
             .map(|_| ())
@@ -107,9 +117,11 @@ pub fn builtin_theme_names() -> impl Iterator<Item = &'static str> {
     BUILTIN_THEMES.iter().map(|(name, _)| *name)
 }
 
-/// Parse and validate a theme source: canonical tokens and existing documented
-/// portal color keys, with string values valid for their kind. Errors list every
-/// bad entry. Portal colors do not add defaults or allow arbitrary portal keys.
+/// Parse and validate a theme source: canonical tokens, existing documented
+/// portal color keys and the transcript prose measure
+/// (`portal.transcript.max_measure_px`, a non-negative dp number), with string
+/// values valid for their kind. Errors list every bad entry. These portal keys
+/// do not add defaults or allow arbitrary portal keys.
 ///
 /// Other keys are checked against [`crate::tokens::CANONICAL_TOKENS`] rather than
 /// the `[design_tokens]` key pattern, so a theme can also set the runtime-only
@@ -859,6 +871,22 @@ mod tests {
         let invalid_override = tokens(&[(portal_tokens::PORTAL_TOKEN_COMPOSER_BACKGROUND, "teal")]);
         let part = portal_tokens::resolve_portal_tokens(&resolve_tokens(&theme, &invalid_override));
         assert_eq!(part.composer_background, defaults.composer_background);
+    }
+
+    #[test]
+    fn builtin_themes_cap_transcript_prose_at_720_dp() {
+        let key = portal_tokens::PORTAL_TOKEN_TRANSCRIPT_MAX_MEASURE_PX;
+        for name in builtin_theme_names() {
+            let theme = builtin_theme(name).unwrap();
+            assert_eq!(theme.get(key).map(String::as_str), Some("720"), "{name}");
+        }
+        assert!(
+            !crate::tokens::CANONICAL_TOKENS.iter().any(|t| t.key == key),
+            "no canonical default: an unthemed map stays unbounded"
+        );
+        for bad in ["-1", "nan", "inf", "wide"] {
+            assert!(parse_theme(&format!("{key:?} = {bad:?}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

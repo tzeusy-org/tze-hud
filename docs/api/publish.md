@@ -377,6 +377,9 @@ with `gone:"cleared"`.
   At zero unread, the portal badge background, label and click target disappear
   together, including when the viewer scrolls back through already-read output.
   Closing the drawer preserves live sessions until clear, expiry or disconnect.
+  Transcript prose wraps at the theme's reading measure
+  (`portal.transcript.max_measure_px`, 720 dp in the built-in themes) while
+  code blocks and their backgrounds span the full pane width.
   OUTPUT is readable in place (hud-ljhku.2). Markdown `[text](url)`, `<url>`
   and bare `https://` URLs become links only when the URL is HTTPS with a host
   and at most 2048 bytes; other links render as plain text and are never

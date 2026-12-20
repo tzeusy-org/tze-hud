@@ -120,6 +120,7 @@ impl SubtitleStyle {
             } else {
                 crate::overflow::TruncationViewport::HeadAnchored
             },
+            prose_measure: None,
         }
     }
 }

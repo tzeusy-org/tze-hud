@@ -1783,6 +1783,7 @@ impl Compositor {
             line_height_multiplier: crate::markdown::MarkdownTokens::default()
                 .line_height_multiplier,
             viewport: crate::overflow::TruncationViewport::HeadAnchored,
+            prose_measure: None,
         })
     }
 
@@ -2024,6 +2025,7 @@ impl Compositor {
             styled_runs: Box::new([]),
             line_height_multiplier,
             viewport: crate::overflow::TruncationViewport::HeadAnchored,
+            prose_measure: None,
         })
     }
 

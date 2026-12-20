@@ -164,8 +164,9 @@ Theme files accept canonical keys and the 42 existing portal color keys
 documented in `crates/tze_hud_config/src/portal_tokens.rs`, including
 `portal.frame.background`, `portal.transcript.background`, and
 `portal.composer.background`. These colors use `#RRGGBB` or `#RRGGBBAA`
-string values. Unknown keys, noncanonical portal number/font/timestamp keys,
-malformed colors, and nonstring values remain errors. Accepting these existing
+string values. Unknown keys, noncanonical portal number/font/timestamp keys
+(other than `portal.transcript.max_measure_px`, below), malformed colors, and
+nonstring values remain errors. Accepting these existing
 color overrides adds no canonical defaults and leaves built-in palettes and
 explicit config precedence unchanged.
 
@@ -176,9 +177,15 @@ content uses the low container. Text uses the corresponding on-surface roles;
 status cues keep the theme's primary, success, caution and error meanings.
 Composer selection and `portal.transcript.selection_color` (OUTPUT selection,
 defaulting to the composer selection color) keep the portal default, since no
-theme role is a selection highlight. These theme mappings do not change portal sizes,
-fonts, numeric defaults or behavior. Explicit `[design_tokens]`
+theme role is a selection highlight. These color mappings do not change
+portal sizes, fonts, numeric defaults or behavior. Explicit `[design_tokens]`
 color overrides still take precedence.
+
+Each built-in theme also sets `portal.transcript.max_measure_px = "720"`, the
+one numeric portal key a theme may set (a non-negative dp value). Transcript
+prose wraps at 720 dp on a wider pane; fenced and indented code blocks and
+their backgrounds keep the full pane width. The canonical default stays `0`
+(unbounded), and an explicit `[design_tokens]` value still wins.
 
 **Semantic families** (Tonal Glass values; sizes are dp):
 
