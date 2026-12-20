@@ -25,7 +25,7 @@ is a runtime view. Publishing and answering cards do not require hooks.
 | T5 | [Five MCP tools and resident verbs](api.md#shape), paired identity, allowlists, shared errors and token budgets. | Complete |
 | T6 | [Windows delivery](operations/windows-install.md), per-user install, pairing, firewall guidance and operator-only admin routes. Loopback and Tailscale by default, loopback only with Remote agents off. No relay or SSH dependency. | Source complete (`hud-i2e10.28`). Owner checks open. |
 | T7 | In-process portal hub and direct scene rendering. Preserve MCP and token costs. Wire fields 13–17 reserved. | Source complete. Owner check `hud-lirh2.12` complete. Reconciliation `hud-lirh2.13` deferred. |
-| T8 | Reduce code and tests while preserving [invariants](invariants.md). | [Size targets](../scripts/ci/size_report.py) still open under `hud-3n24e`. |
+| T8 | Reduce code and tests while preserving [invariants](invariants.md). | Hard size ceilings retired (2026-12-20); tracked via informational [`just size-report`](../scripts/ci/size_report.py) and periodic compaction passes. |
 | T9 | One overlay per monitor sharing a scene. EDID model and serial identify displays, with connector path for ambiguity. One global `ui.scale` multiplies per-monitor Windows scaling. | Partial. Display keys, live Layout editing and sleep/wake reassertion implemented. `hud-avr7s.4` waived. |
 | T10 | Owner-directed 2026-10-05. [Themes and fonts](api/themes.md), token-only styling, live Appearance settings saved to config. Themes supply values only. | Partial. Zone and widget reviews complete (`hud-h51u7.4.6`, `hud-h51u7.8.6`). Follow-ups tracked separately. |
 | T11 | [Control panel](api/controls.md) for owner settings, value sources, live vs restart changes, visibility and safe mode. No agent access. | Source complete (`hud-vniri`). Interaction and focus checks open. |
@@ -187,19 +187,10 @@ See [engineering principles](engineering/principles.md),
   rebases and squashes onto `origin/main`, extracts and runs the commit's own
   `tools/gate`, verifies `gate-pass/<tree-hash>`, and fast-forward pushes to `main`.
 
-The size gate compares tracked physical lines against the branch merge base
-locally and the tested merge's base in PR and merge-queue CI. It fails when a
-mapped surface and metric grow and finish above their target plus signed feature
-allowances. An over-target count may stay flat or shrink. The size report shows
-physical totals for all surfaces and distance to target where a ceiling applies.
-The [target table](../scripts/ci/size_targets.toml) maps the greenfield sketch's
-logical-line estimates to current report surfaces. Each allowance cites the
-owner-signed feature spec that granted it. Owner decision `hud-3n24e.32` also
-allows a feature signed before #1714 merged at **2026-11-26 17:38:19 UTC** to
-land with its measured growth above the effective ceiling. That entry records
-the signed spec, signing time and decision. The check matches new entries to
-the exact growth against the tested base and reports the applied amounts.
-Subsequent landings keep the entries as history and compare their own growth.
+Hard per-surface line ceilings (`size_targets.toml` / `just size-check`) were
+retired on 2026-12-20 by owner decision in favor of periodic compaction passes
+informed by `just size-report` (`scripts/ci/size_report.py`), which reports
+tracked physical lines per surface without blocking landings.
 
 Open delivery checks cover `just dev-run` (`hud-1dnk5.3`) and the
 Windows-first quickstart (`hud-1dnk5.4`).

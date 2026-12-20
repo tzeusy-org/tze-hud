@@ -192,21 +192,6 @@ Leave the verified push inside `tools/land` to the tool.
 
 ## Git / GitHub Workflow
 
-- Size policy changes in [`scripts/ci/size_targets.toml`](scripts/ci/size_targets.toml)
-  require a citation to the owner's signed approval in the commit and any PR. Apply the
-  `owner-merge` hold to changes to the policy, ceilings, mappings or permanent
-  allowances. Cite the signed feature spec in the commit, any PR and the table for every
-  feature allowance. The owner verifies the scope of permanent allowances.
-- Agents may land measured in-flight allowances under owner decision
-  `hud-3n24e.32` for feature specs signed before **2026-11-26 17:38:19 UTC**,
-  when #1714 merged. Add a new `[[inflight_allowances]]` entry for each
-  affected target in the feature change. Cite both the signed spec and the owner
-  decision in the commit, any PR and entry, including the signing date or exact time.
-  Match the measured positive growth against the tested base for each metric
-  above its effective ceiling. The entry applies only to the landing that
-  adds it. Preserve previous entries as evidence. An independent reviewer
-  verifies the signature, scope and measured delta. Specs signed from the
-  cutoff onward follow the ordinary size rule.
 - If a PR exists, address both human and bot review threads before landing.
   Check for unresolved threads through GitHub. A PR labelled `owner-merge`
   waits for the owner. Never use `just land` or GitHub to bypass an owner hold.
