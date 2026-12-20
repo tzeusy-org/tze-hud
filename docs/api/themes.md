@@ -144,13 +144,17 @@ restart (or live from the control panel). Keep config
 overrides for values specific to one deployment. The visual design
 belongs in a theme.
 
-Each built-in theme's `state.hover.opacity` is the highest value at which one
+Each built-in theme's `state.hover.opacity` is a value at which one
 `color.on_surface` hover layer keeps every text role at 4.5:1 or more, in
 linear light (the renderer's blend space), on every opaque surface it hovers:
 the intended highest card and the control panel's cards, panel and caution
-tiles. Tonal Glass uses `0.034` (limit: `color.on_surface.variant` on
-`color.surface.container.highest`), Classic `0.025` (limit: `color.primary` on
-`color.surface.container`) and Blueprint `0.01`. The control panel draws the
+tiles. Tonal Glass uses `0.034` and Classic `0.025`, each the highest such
+value (limits: `color.on_surface.variant` on
+`color.surface.container.highest`, and `color.primary` on
+`color.surface.container`). Blueprint uses `0.04` with gray5 `#C5CBD3` as
+`color.on_surface.variant`: hovered muted text on
+`color.surface.container.highest` holds 4.84:1 and the hover step is a
+visible 1.36:1 (its limit is about `0.05`). The control panel draws the
 token as is, with no floor or boost, and exactly one hover layer under any
 pixel: a hovered part (Reset, a Choice arrow, a stepper button) tints itself
 and its row keeps only its focus ring. Blueprint's `color.primary` is its
