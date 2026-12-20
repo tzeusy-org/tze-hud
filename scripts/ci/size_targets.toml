@@ -312,6 +312,61 @@ target = "ui_and_shell"
 rust = 166
 rust_test = 210
 
+[[allowances]]
+feature = "baseline-811a1f35"
+approval = "Owner approved separate baseline reconciliation in chat 2026-12-20 for pre-existing deficits through 811a1f35 only"
+target = "core"
+rust_test = 11773
+
+[[allowances]]
+feature = "baseline-811a1f35"
+approval = "Owner approved separate baseline reconciliation in chat 2026-12-20 for pre-existing deficits through 811a1f35 only"
+target = "render"
+rust = 65
+rust_test = 491
+
+[[allowances]]
+feature = "baseline-811a1f35"
+approval = "Owner approved separate baseline reconciliation in chat 2026-12-20 for pre-existing deficits through 811a1f35 only"
+target = "ui_and_shell"
+rust = 11
+rust_test = 121
+
+[[allowances]]
+feature = "baseline-811a1f35"
+approval = "Owner approved separate baseline reconciliation in chat 2026-12-20 for pre-existing deficits through 811a1f35 only"
+target = "api"
+rust = 316
+rust_test = 789
+
+[[allowances]]
+feature = "hud-z2b6l.2"
+approval = "hud-z2b6l.2 Spec #2 owner-signed in chat 2026-12-20. Owner approved exact permanent allowances in chat 2026-12-20 against 811a1f35, using four existing core Rust lines and leaving zero spare headroom"
+target = "core"
+rust = 770
+rust_test = 127
+
+[[allowances]]
+feature = "hud-z2b6l.2"
+approval = "hud-z2b6l.2 Spec #2 owner-signed in chat 2026-12-20. Owner approved exact permanent allowances in chat 2026-12-20 against 811a1f35, using four existing core Rust lines and leaving zero spare headroom"
+target = "render"
+rust = 350
+rust_test = 162
+
+[[allowances]]
+feature = "hud-z2b6l.2"
+approval = "hud-z2b6l.2 Spec #2 owner-signed in chat 2026-12-20. Owner approved exact permanent allowances in chat 2026-12-20 against 811a1f35, using four existing core Rust lines and leaving zero spare headroom"
+target = "ui_and_shell"
+rust = 141
+rust_test = 110
+
+[[allowances]]
+feature = "hud-z2b6l.2"
+approval = "hud-z2b6l.2 Spec #2 owner-signed in chat 2026-12-20. Owner approved exact permanent allowances in chat 2026-12-20 against 811a1f35, using four existing core Rust lines and leaving zero spare headroom"
+target = "api"
+rust = 894
+rust_test = 301
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section
