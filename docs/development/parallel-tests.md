@@ -299,6 +299,61 @@ integration and 11.2 for calibration. The longest sampled individual link
 was 1.5 seconds. These single runs show where to investigate further.
 The complete warm gate still exceeds the 60-second advisory target.
 
+### Aligning workspace and integration feature graphs
+
+Profiling the sequential workspace-then-integration build in `target-tests/workspace`
+showed three dev-only feature mismatches causing `-p integration --tests` to recompile
+20 already-built crates (12 external crates plus 8 workspace libraries through
+`tze_hud_runtime`, ~20.7s vs ~6.2s for `integration::it` alone):
+
+1. `getrandom` (`std` enabled transitively by workspace `proptest` dev-deps, absent in
+   `integration`): enabling `features = ["std"]` on workspace `getrandom` adds zero
+   dependencies and unifies `getrandom`, `ahash` and `winit` across workspace,
+   integration, calibration and Clippy.
+2. `tze_hud_resource` (`test-support` enabled by workspace dev-deps, omitted in
+   `tests/integration/Cargo.toml` `[dev-dependencies]`).
+3. `tracing-core` (no-op `default = ["std", "valuable?/std"]` alias pulled in by
+   `tracing-subscriber` in workspace and calibration, absent in `integration`, forcing
+   recompiles of `tracing`, `h2`, `tower`, `axum`, `hyper`, `tonic` and 7 workspace
+   libraries): pinning `tracing-subscriber` in `tests/integration/Cargo.toml`
+   `[dev-dependencies]` (ignored in `[package.metadata.cargo-machete]`) aligns the hash
+   while keeping `workspace`, `integration` and standalone `calibration` as separate
+   feature-graph invocations and leaving shipped production graphs untouched.
+
+Paired warm gate runs on the same 20-CPU host (baseline `1a0bd7ba` first, aligned
+graph second; all three dep-caches warm, 0.000s CPU/GPU admission waits, 3,810 passed,
+0 failed/skipped/ignored across all 8 suites):
+
+| Warm edit | `build-tests` s | Phase 1 s | Total s | Scratch MiB | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `windowed/mod.rs` | 83.9 / 66.0 | 83.9 / 70.3 | 158.9 / 148.5 | 9,189 / 9,021 | 9,097 / 8,162 |
+| `tze_hud_scene/src/lib.rs` | 86.5 / 69.6 | 86.5 / 75.3 | 165.4 / 152.1 | 9,241 / 9,028 | 7,727 / 7,725 |
+| `operator/status.rs` | 86.7 / 68.4 | 86.7 / 73.1 | 163.8 / 147.4 | 9,241 / 9,004 | 8,377 / 9,359 |
+
+Across the three pairs, `build-tests` dropped by 16.9–18.3 seconds (mean 17.7s,
+-20.7%), total gate time dropped by 10.4–16.4 seconds (mean 13.4s), and peak scratch
+dropped by 168–237 MiB (the `tests` dep-cache also shrank from 1.9 to 1.8 GiB). A cold
+audit (`tools/gate --no-reuse`) passed all 3,810 cases in 225.2 seconds overall
+(phase 1 `build-tests` 159.7s, phase 3 tests 63.1s, peak scratch 8,356 MiB, peak RSS
+9,997 MiB, CPU wait 0.001s, GPU wait 0.000s).
+
+Three other candidates were measured and rejected on the full critical path:
+
+- **Starting all four Phase 1 builds concurrently with parallel dep-cache restores:**
+  4-way contention slowed `build-tests` back to 70.1–75.2s, raised peak scratch to
+  9,427–9,969 MiB and peak RSS to 8,750–9,574 MiB, and parallel restores regressed
+  warm page-cache restores (7.1–8.4s vs 4.6–5.9s serial).
+- **Raising `codegen-units` under `CARGO_INCREMENTAL=0`:** on `tze_hud_runtime` lib
+  tests, `cgu=16` took 18.94s, `cgu=64` took 18.42s (-0.5s), and `cgu=256` regressed
+  to 21.00s because most of the compile is single-threaded frontend work.
+- **Extracting `event_loop_harness::tests` to an external `[[test]]` binary:** 69 of
+  74 tests (11,982 of 12,153 lines) inspect private `WinitApp` methods and crate
+  internals; moving them would require exposing dozens of private symbols.
+
+With `build-tests` now at 66.0–69.6s, Phase 1 is bounded by the serialized
+`cargo-clippy-windows-gnu` (33.1–37.3s) plus `build-calibration` (37.2–38.8s) chain
+(70.3–75.3s).
+
 Run `just test-affected --print-only` to check the plan after moving fixtures.
 The planner includes explicit non-Cargo inputs. Keep its mappings and tests
 together. The [full gate](../engineering/tooling-spec.md) remains the
