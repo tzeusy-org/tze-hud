@@ -103,6 +103,7 @@ impl Drop for FramePacingTimerGuard {
 }
 
 mod answer_focus;
+pub mod callout_anchor;
 mod config;
 mod displays;
 mod dock_param_hover;
@@ -1764,6 +1765,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 // telemetry.  Plain u64 — accessed only on this thread; no atomics
                 // needed on the success path.
                 let mut scene_lock_miss_count: u64 = 0;
+                let mut callout_anchor_tracker = callout_anchor::CalloutAnchorTracker::platform();
                 let mut frame_work = frame_work::WindowedFrameWork::new(
                     compositor_wake.clone(),
                     frame_ready_tx.clone(),
@@ -2009,6 +2011,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                     // too long when a session handler or MCP handler holds the
                     // scene lock momentarily.
                     if let Ok(mut scene) = compositor_scene.try_lock() {
+                        callout_anchor_tracker.drain_into(&mut scene);
                         let applied_degradation_level = degradation_controller.level();
                         // The runtime turn owns sweep/prime/composer/gate order;
                         // this adapter retains windowed build and lock-free submit.
@@ -2038,6 +2041,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                                 )
                             },
                         );
+                        callout_anchor_tracker.sync(&scene);
                         continue_at_cadence |= plan.cadence;
 
                         if !plan.full {
@@ -2405,10 +2409,15 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
         self.sync_displays(event_loop);
         #[cfg(target_os = "windows")]
         {
-            let wake = self.state.wake.clone();
+            let wake_main = self.state.wake.clone();
+            let wake_comp = self.state.wake.clone();
             displays::spawn_display_change_watcher(
                 Arc::clone(&self.state.displays_dirty),
-                move || wake.notify_main(crate::idle_efficiency::RuntimeWakeupSource::Resize),
+                move || wake_main.notify_main(crate::idle_efficiency::RuntimeWakeupSource::Resize),
+                move || {
+                    wake_comp
+                        .notify_compositor(crate::idle_efficiency::RuntimeWakeupSource::SceneChange)
+                },
             );
         }
 
@@ -3259,6 +3268,7 @@ impl WindowedRuntime {
                 let mcp_config = McpServerConfig {
                     startup: startup_diagnostics.clone(),
                     text_fit: Some(Arc::clone(&text_fit) as Arc<dyn tze_hud_scene::TextFit>),
+                    foreground_resolver: callout_anchor::platform_foreground_resolver(),
                     appearance: Some(Arc::clone(&appearance)),
                     publication_defaults: live.publication_defaults.clone(),
                     widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(

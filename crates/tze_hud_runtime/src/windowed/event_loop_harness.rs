@@ -402,6 +402,7 @@ impl HeadlessEventLoopHarness {
         let mcp_config = crate::mcp::McpServerConfig {
             startup: None,
             text_fit: Some(Arc::clone(&state.text_fit) as Arc<dyn tze_hud_scene::TextFit>),
+            foreground_resolver: None,
             appearance: None,
             publication_defaults: state.live.publication_defaults.clone(),
             widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(

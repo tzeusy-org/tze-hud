@@ -386,17 +386,19 @@ class CandidatePacketTests(unittest.TestCase):
                     with mock.patch("sys.argv", args), mock.patch("sys.stdout"):
                         self.assertEqual(checker.main(), exit_code)
                     actual = json.loads(report_path.read_text(encoding="utf-8"))
-                    self.assertEqual(actual["status"], expected if exit_code == 0 else "failed")
+                    # Synthetic th-hud-publish sits at the 1000-token ceiling
+                    # (+1 over baseline 999 -> warning, exit 0).
+                    self.assertEqual(actual["status"], "warning" if exit_code == 0 else "failed")
                     self.assertEqual(actual["client_layer"], {
                         "skill_body_ceiling": 1000, **measurement["client_layer"]
                     })
                     self.assertEqual(
                         actual["session_flows"]["one_question_session"]["model_visible"]["tokens"],
-                        1000 + 657 + 244 + 77,
+                        1000 + 693 + 263 + 77,
                     )
                     self.assertEqual(
                         actual["session_flows"]["twenty_turn_portal_session"]["model_visible"]["tokens"],
-                        900 + 657 + 244 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
+                        900 + 693 + 263 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
                     )
 
             # A body at the ceiling passes (above); one token over fails, as
@@ -434,8 +436,8 @@ class CandidatePacketTests(unittest.TestCase):
             measurement = copy.deepcopy(self.candidate)
             measurement["client_layer"] = {
                 "skill_bodies": {
-                    "th-hud-publish": {"bytes": 3450, "tokens": 972},
-                    "hud-projection": {"bytes": 3742, "tokens": 985},
+                    "th-hud-publish": {"bytes": 3584, "tokens": 999},
+                    "hud-projection": {"bytes": 3327, "tokens": 904},
                 },
                 "model_turns": {
                     name: 0 if name == "tools_list" else len(flow["operations"])
@@ -464,13 +466,13 @@ class CandidatePacketTests(unittest.TestCase):
         self.assertEqual(report["warnings"], [])
         self.assertEqual(
             report["session_flows"]["one_question_session"]["model_visible"],
-            {"bytes": 7429, "tokens": 1950},
+            {"bytes": 7712, "tokens": 2032},
         )
         self.assertEqual(
             report["session_flows"]["one_question_session"]["budget"], 2050
         )
         self.assertEqual(
-            report["session_flows"]["one_question_session"]["headroom_tokens"], 100
+            report["session_flows"]["one_question_session"]["headroom_tokens"], 18
         )
         self.assertEqual(
             report["session_flows"]["one_question_session"]["post_cheaper_ask_target"],
@@ -478,14 +480,14 @@ class CandidatePacketTests(unittest.TestCase):
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["model_visible"],
-            {"bytes": 11962, "tokens": 3188},
+            {"bytes": 11696, "tokens": 3162},
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["budget"], 3346
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["headroom_tokens"],
-            158,
+            184,
         )
 
         # Budget violation fails closed on either session flow.

@@ -170,6 +170,9 @@ pub struct SceneGraph {
     #[serde(skip, default)]
     pub registered_resources: HashMap<ResourceId, u32>,
 
+    /// Ephemeral click-through spatial callouts (`callout:overlay`).
+    #[serde(skip, default)]
+    pub(crate) callouts: crate::callout::CalloutStore,
     /// Transient per-frame state owned by the runtime and compositor layers.
     ///
     /// Groups all render-scratch and input-feedback fields that must not pollute
@@ -310,6 +313,7 @@ impl SceneGraph {
             notification_waits: HashMap::new(),
             pending_input_wakes: Vec::new(),
             registered_resources: HashMap::new(),
+            callouts: crate::callout::CalloutStore::default(),
             overlay: RuntimeOverlayState::default(),
         }
     }

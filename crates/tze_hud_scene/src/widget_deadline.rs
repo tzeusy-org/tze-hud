@@ -114,6 +114,7 @@ impl SceneGraph {
             return;
         }
         self.drain_expired_widget_publications();
+        self.sweep_callouts();
         self.overlay.widget_ttls_paused_at_wall_us = Some(self.now_wall_us());
     }
 
@@ -128,6 +129,7 @@ impl SceneGraph {
                 .expires_at_wall_us
                 .map(|at| at.saturating_add(elapsed));
         }
+        self.resume_callout_ttls(elapsed);
     }
 }
 

@@ -37,4 +37,5 @@ pub use error::McpError;
 pub use server::{CallerContext, McpConfig, McpServer, PortalHandle};
 pub use types::{McpRequest, McpResponse, McpResult};
 
+mod callout;
 mod publish_wait;

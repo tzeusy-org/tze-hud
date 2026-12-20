@@ -19,6 +19,8 @@ pub struct AgentHoldings {
     pub zones: usize,
     /// Widgets showing the agent's parameters.
     pub widgets: usize,
+    /// Active or scheduled spatial callouts (`callout:overlay`).
+    pub callouts: usize,
     /// Tiles under the agent's live leases.
     pub tiles: usize,
 }
@@ -79,10 +81,22 @@ impl SceneGraph {
             .scheduled_publications
             .iter()
             .map(|s| &s.publisher.namespace);
+        let callouts = self
+            .callouts
+            .active
+            .iter()
+            .map(|c| &c.publisher_namespace)
+            .chain(
+                self.callouts
+                    .scheduled
+                    .iter()
+                    .map(|c| &c.publisher_namespace),
+            );
         leases
             .chain(zones)
             .chain(widgets)
             .chain(scheduled)
+            .chain(callouts)
             .cloned()
             .collect()
     }
@@ -126,6 +140,18 @@ impl SceneGraph {
                 }
             }
         }
+        let callouts = self
+            .callouts
+            .active
+            .iter()
+            .filter(|c| owns(&c.publisher_namespace))
+            .count()
+            + self
+                .callouts
+                .scheduled
+                .iter()
+                .filter(|c| owns(&c.publisher_namespace))
+                .count();
         let leases = self.lease_ids_where(&owns);
         let tiles = self
             .tiles
@@ -135,6 +161,7 @@ impl SceneGraph {
         AgentHoldings {
             zones: zones.len(),
             widgets: widgets.len(),
+            callouts,
             tiles,
         }
     }
@@ -184,6 +211,7 @@ impl SceneGraph {
             .collect();
 
         self.remove_publications(|ns, _, _| owns(ns));
+        self.clear_callouts_where(&owns);
         self.prune_publication_orphans();
         self.version += 1;
         AgentReclaim { cleared, expiries }
@@ -306,6 +334,7 @@ mod tests {
         let held = AgentHoldings {
             zones: 4,
             widgets: 1,
+            callouts: 0,
             tiles: 3,
         };
         assert_eq!(scene.agent_holdings("agent"), held);

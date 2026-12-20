@@ -490,6 +490,7 @@ impl SceneGraph {
                     && !scheduled.waits_for_owner_return(owner_away)
             })
             .map(|s| s.present_at_wall_us)
+            .chain(self.next_scheduled_callout_wall_us())
             .min()
     }
 }

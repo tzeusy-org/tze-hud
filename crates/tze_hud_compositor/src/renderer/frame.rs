@@ -43,6 +43,8 @@ struct TargetView<'a> {
     vertices: Cow<'a, [RectVertex]>,
     textured_cmds: Cow<'a, [TexturedDrawCmd]>,
     vector_primitives: Cow<'a, VectorPrimitiveBatches>,
+    callout_vectors: Cow<'a, VectorPrimitiveBatches>,
+    callout_label_rr: Cow<'a, [RoundedRectDrawCmd]>,
     rr_background: Cow<'a, [RoundedRectDrawCmd]>,
     text_background: Cow<'a, [TextItem]>,
     tile_rr: Cow<'a, [Vec<RoundedRectDrawCmd>]>,
@@ -1166,6 +1168,8 @@ impl Compositor {
         // same build onto the same target (e.g. live-surface ticks or retries).
         let geometry = EncodeSourceRefs {
             rr_background: &tv.rr_background,
+            callout_vectors: &tv.callout_vectors,
+            callout_label_rr: &tv.callout_label_rr,
             text_background: &tv.text_background,
             tile_rr: &tv.tile_rr,
             tile_text: &tv.tile_text,
@@ -1335,6 +1339,8 @@ impl Compositor {
                 vertices: Cow::Borrowed(&build.vertices),
                 textured_cmds: Cow::Borrowed(&build.textured_cmds),
                 vector_primitives: Cow::Borrowed(&build.vector_primitives),
+                callout_vectors: Cow::Borrowed(&build.encode_sources.callout_vectors),
+                callout_label_rr: Cow::Borrowed(&build.encode_sources.callout_label_rr),
                 rr_background: Cow::Borrowed(&build.encode_sources.rr_background),
                 text_background: Cow::Borrowed(&build.encode_sources.text_background),
                 tile_rr: Cow::Borrowed(&build.encode_sources.tile_rr),
@@ -1449,6 +1455,12 @@ impl Compositor {
             } else {
                 Cow::Owned(build.vector_primitives.translated(dx, dy))
             },
+            callout_vectors: if build.encode_sources.callout_vectors.is_empty() {
+                Cow::Borrowed(&build.encode_sources.callout_vectors)
+            } else {
+                Cow::Owned(build.encode_sources.callout_vectors.translated(dx, dy))
+            },
+            callout_label_rr: Cow::Owned(shift_rr(&build.encode_sources.callout_label_rr)),
             rr_background: Cow::Owned(shift_rr(&build.encode_sources.rr_background)),
             text_background: Cow::Owned(text_background),
             tile_rr: Cow::Owned(tile_rr),
@@ -1624,6 +1636,9 @@ impl Compositor {
             }
         };
         hash_rr_list(&mut hasher, tv.rr_background.as_ref());
+        tv.callout_vectors
+            .hash_visible(tv.width as f32, tv.height as f32, &mut hasher);
+        hash_rr_list(&mut hasher, tv.callout_label_rr.as_ref());
         for list in [
             tv.rr_content.as_ref(),
             tv.rr_post.as_ref(),

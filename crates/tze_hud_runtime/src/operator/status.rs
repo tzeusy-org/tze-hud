@@ -494,7 +494,7 @@ impl StatusSource {
                 live.iter()
                     .map(|s| {
                         let h = scene.scope_holdings(&s.namespace);
-                        h.zones + h.widgets
+                        h.zones + h.widgets + h.callouts
                     })
                     .collect()
             }

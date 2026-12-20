@@ -384,6 +384,11 @@ row and an idle row cannot accept a line. See
 
 Every surface an agent can reach enforces ceilings so one agent cannot exhaust memory, GPU, or screen.
 
+Ephemeral spatial callouts (`callout:overlay`) enforce mandatory finite TTL (`1..=30000` ms), caps
+(6 per session, 12 global), click-through background layering, safe-mode TTL freeze, owner hide,
+and on-demand window-hook arming (`0 -> 1` arm, `1 -> 0` disarm, hidden while target HWND is
+occluded or minimized).
+
 gRPC session admission enforces separate resident and guest pools, refusing full pools with a
 recovery hint. MCP bounds scoped sessions per agent, releasing the least recently called idle scope
 first, or else the least recently called scope overall. Zone admission honors configured

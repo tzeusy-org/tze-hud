@@ -31,8 +31,8 @@ const NOTIFICATION: &str = "zone:notification-area";
 const SUBTITLE: &str = "zone:subtitle";
 
 // docs/api.md "Token budgets" (model-visible tokens). Discover is the
-// production.toml scene: 6 zones, 2 widget instances, 2 dock surfaces (<=250 tokens).
-const DISCOVER_BUDGET: usize = 250;
+// production.toml scene: 6 zones, 2 widget instances, 2 dock surfaces, 1 callout surface (<=270 tokens; owner-approved 2026-12-20T16:02:01Z).
+const DISCOVER_BUDGET: usize = 270;
 // Existing live-state allowance stays 40 tokens over the measured unheld
 // scene (formerly 210+40=250, now 245+40=285). Only the new countdown
 // row adds 35; no required holding/portal state is omitted to fit fresh discovery.
@@ -700,7 +700,7 @@ async fn poc_widget_discovery_and_errors_are_self_sufficient() {
     );
     assert_eq!(
         (old_discovery.model_tokens, old_discovery.model_bytes),
-        (245, 882)
+        (264, 933)
     );
     drop(previous);
     let mut poc = Poc::boot().await;

@@ -312,6 +312,77 @@ target = "ui_and_shell"
 rust = 166
 rust_test = 210
 
+[[allowances]]
+feature = "baseline-047ad1d1"
+approval = "Owner approved baseline reconciliation and hud-z2b6l.5 allowances in chat 2026-12-20T16:02:01Z for pre-existing growth through 047ad1d1"
+target = "core"
+rust_test = 11773
+
+[[allowances]]
+feature = "baseline-047ad1d1"
+approval = "Owner approved baseline reconciliation and hud-z2b6l.5 allowances in chat 2026-12-20T16:02:01Z for pre-existing growth through 047ad1d1"
+target = "config"
+rust_test = 246
+
+[[allowances]]
+feature = "baseline-047ad1d1"
+approval = "Owner approved baseline reconciliation and hud-z2b6l.5 allowances in chat 2026-12-20T16:02:01Z for pre-existing growth through 047ad1d1"
+target = "render"
+rust_test = 418
+
+[[allowances]]
+feature = "baseline-047ad1d1"
+approval = "Owner approved baseline reconciliation and hud-z2b6l.5 allowances in chat 2026-12-20T16:02:01Z for pre-existing growth through 047ad1d1"
+target = "api"
+rust = 293
+rust_test = 779
+
+[[allowances]]
+feature = "baseline-047ad1d1"
+approval = "Owner approved baseline reconciliation and hud-z2b6l.5 allowances in chat 2026-12-20T16:02:01Z for pre-existing growth through 047ad1d1"
+target = "tools"
+rust = 2709
+
+[[allowances]]
+feature = "hud-z2b6l.5"
+approval = "hud-z2b6l.5 Spec #5 (Ephemeral Window-Anchored Callouts) owner-approved in chat 2026-12-20T16:02:01Z (measured against 047ad1d1, zero spare headroom)"
+target = "core"
+rust = 929
+rust_test = 375
+
+[[allowances]]
+feature = "hud-z2b6l.5"
+approval = "hud-z2b6l.5 Spec #5 (Ephemeral Window-Anchored Callouts) owner-approved in chat 2026-12-20T16:02:01Z (measured against 047ad1d1, zero spare headroom)"
+target = "config"
+rust_test = 2
+
+[[allowances]]
+feature = "hud-z2b6l.5"
+approval = "hud-z2b6l.5 Spec #5 (Ephemeral Window-Anchored Callouts) owner-approved in chat 2026-12-20T16:02:01Z (measured against 047ad1d1, zero spare headroom)"
+target = "render"
+rust = 442
+rust_test = 234
+
+[[allowances]]
+feature = "hud-z2b6l.5"
+approval = "hud-z2b6l.5 Spec #5 (Ephemeral Window-Anchored Callouts) owner-approved in chat 2026-12-20T16:02:01Z (measured against 047ad1d1, zero spare headroom)"
+target = "ui_and_shell"
+rust = 591
+rust_test = 119
+
+[[allowances]]
+feature = "hud-z2b6l.5"
+approval = "hud-z2b6l.5 Spec #5 (Ephemeral Window-Anchored Callouts) owner-approved in chat 2026-12-20T16:02:01Z (measured against 047ad1d1, zero spare headroom)"
+target = "api"
+rust = 260
+rust_test = 290
+
+[[allowances]]
+feature = "hud-z2b6l.5"
+approval = "hud-z2b6l.5 Spec #5 (Ephemeral Window-Anchored Callouts) owner-approved in chat 2026-12-20T16:02:01Z (measured against 047ad1d1, zero spare headroom)"
+target = "tools"
+rust = 2
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

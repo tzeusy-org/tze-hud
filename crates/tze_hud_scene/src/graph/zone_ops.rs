@@ -1899,7 +1899,10 @@ impl SceneGraph {
     /// Independently leased content and newer replacement origins survive.
     /// Returns whether retained publications changed.
     pub fn clear_publications_for_origin(&mut self, origin: SceneId) -> bool {
-        if !self.remove_publications(|_, lease, source| lease.is_none() && source == Some(origin)) {
+        let removed_pubs =
+            self.remove_publications(|_, lease, source| lease.is_none() && source == Some(origin));
+        let removed_callouts = self.clear_callouts_for_origin(origin) > 0;
+        if !removed_pubs && !removed_callouts {
             return false;
         }
         self.publication_orphans.remove(&origin);
@@ -2117,7 +2120,11 @@ impl SceneGraph {
             .filter(|_| !self.widget_time_paused())
             .filter_map(|record| self.widget_expiry(record))
             .min();
-        zone_expiry.into_iter().chain(widget_expiry).min()
+        zone_expiry
+            .into_iter()
+            .chain(widget_expiry)
+            .chain(self.next_callout_expiry_wall_us())
+            .min()
     }
 
     // ─── Widget publication expiry ───────────────────────────────────────

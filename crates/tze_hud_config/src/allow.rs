@@ -6,6 +6,7 @@
 //! - `zone:<name>` or `zone:*` — publish to (and clear) a zone.
 //! - `widget:<name>` or `widget:*` — publish to (and clear) a widget instance.
 //! - `portal` — session-portal projection tools.
+//! - `callout` — ephemeral screen/window callouts (`callout:overlay`).
 //! - `admin` — operator endpoints (`/admin/*`). Opt-in: `*` does not grant it.
 //! - `*` — everything else.
 //!
@@ -16,7 +17,7 @@
 /// Validate one allow entry. Returns a hint for an unknown entry.
 pub(crate) fn validate_allow_entry(entry: &str) -> Result<(), String> {
     match entry {
-        "*" | "portal" | "admin" => Ok(()),
+        "*" | "portal" | "callout" | "admin" => Ok(()),
         _ => {
             if let Some(name) = entry
                 .strip_prefix("zone:")
@@ -31,7 +32,7 @@ pub(crate) fn validate_allow_entry(entry: &str) -> Result<(), String> {
             }
             Err(format!(
                 "unknown allow entry {entry:?}; valid entries: \"zone:<name|*>\", \
-                 \"widget:<name|*>\", \"portal\", \"admin\", \"*\""
+                 \"widget:<name|*>\", \"portal\", \"callout\", \"admin\", \"*\""
             ))
         }
     }
@@ -51,6 +52,7 @@ pub(crate) fn allow_to_permissions(allow: &[String]) -> Vec<String> {
         match entry.as_str() {
             "*" => push("*"),
             "portal" => push("resident_mcp"),
+            "callout" => push("publish_callout"),
             "admin" => push(tze_hud_scene::config::OPERATOR_ADMIN),
             other => {
                 if let Some(zone) = other.strip_prefix("zone:") {
@@ -73,11 +75,18 @@ pub enum Grant {
     Zones,
     Widgets,
     Portal,
+    Callout,
     Admin,
 }
 
 impl Grant {
-    pub const ALL: [Grant; 4] = [Grant::Zones, Grant::Widgets, Grant::Portal, Grant::Admin];
+    pub const ALL: [Grant; 5] = [
+        Grant::Zones,
+        Grant::Widgets,
+        Grant::Portal,
+        Grant::Callout,
+        Grant::Admin,
+    ];
 
     /// The allow entry that grants the whole class.
     fn entry(self) -> &'static str {
@@ -85,6 +94,7 @@ impl Grant {
             Grant::Zones => "zone:*",
             Grant::Widgets => "widget:*",
             Grant::Portal => "portal",
+            Grant::Callout => "callout",
             Grant::Admin => "admin",
         }
     }
@@ -135,6 +145,7 @@ mod tests {
         for e in [
             "*",
             "portal",
+            "callout",
             "admin",
             "zone:subtitle",
             "zone:*",
@@ -179,12 +190,13 @@ mod tests {
         assert!(!Grant::Admin.granted(&v(&["*"])), "* never grants admin");
 
         let no_zones = with_grant(&star, Grant::Zones, false);
-        assert_eq!(no_zones, v(&["widget:*", "portal", "admin"]));
+        assert_eq!(no_zones, v(&["widget:*", "portal", "callout", "admin"]));
         assert!(!Grant::Zones.granted(&no_zones));
         assert!(Grant::Widgets.granted(&no_zones));
+        assert!(Grant::Callout.granted(&no_zones));
         assert_eq!(
             with_grant(&no_zones, Grant::Zones, true),
-            v(&["widget:*", "portal", "admin", "zone:*"])
+            v(&["widget:*", "portal", "callout", "admin", "zone:*"])
         );
 
         let narrow = v(&["zone:subtitle", "widget:gauge"]);

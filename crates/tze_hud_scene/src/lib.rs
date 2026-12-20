@@ -7,6 +7,7 @@
 //! All types are constructable, mutable, queryable, serializable,
 //! and assertable without any GPU context.
 
+pub mod callout;
 pub mod clock;
 pub mod dock;
 pub mod element_store;
@@ -32,6 +33,13 @@ pub mod widget_deadline;
 pub mod config;
 pub mod lease;
 
+pub use callout::{
+    CALLOUT_ARRIVE_US, CALLOUT_PERMISSION, CALLOUT_SURFACE, CalloutAnchor, CalloutError,
+    CalloutPayload, CalloutRadius, CalloutReceipt, CalloutRecord, CalloutShape, CalloutStore,
+    CalloutTargetSpec, CalloutTone, DEFAULT_CALLOUT_TTL_MS, ForegroundWindowAnchor,
+    ForegroundWindowResolver, MAX_CALLOUT_DELAY_MS, MAX_CALLOUT_KEY_BYTES, MAX_CALLOUT_LABEL_BYTES,
+    MAX_CALLOUT_TTL_MS, MAX_CALLOUTS_GLOBAL, MAX_CALLOUTS_PER_SESSION, ScheduledCallout,
+};
 pub use clock::{Clock, SystemClock, TestClock};
 pub use element_store::{ElementStore, ElementStoreEntry, ElementType};
 // TOML serialization and file persistence for `ElementStore` live in

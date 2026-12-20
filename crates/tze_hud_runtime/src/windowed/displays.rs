@@ -1837,7 +1837,14 @@ impl super::WinitApp {
     /// Shared by real window publication and the GPU-free event-loop harness;
     /// `specs` is the already accepted overlay plan, never fresh OS discovery.
     pub(super) fn publish_displays_for(&mut self, primary: &MonitorSpec, specs: &[MonitorSpec]) {
-        let layout = display_layout(primary, specs, &self.state.zone_targets);
+        let keys: HashMap<String, String> = self
+            .state
+            .display_keys
+            .iter()
+            .map(|m| (m.key.key.clone(), m.name.clone()))
+            .collect();
+        let layout =
+            display_layout(primary, specs, &self.state.zone_targets).with_display_keys(keys);
         *self
             .state
             .placement_layout
@@ -2203,7 +2210,11 @@ fn power_event_wakes_displays(event: PowerEvent) -> bool {
 /// Starts once per process, even across window-mode changes. Clean shutdown
 /// destroys the shared shell window and releases every native registration.
 #[cfg(target_os = "windows")]
-pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn() + Send + 'static) {
+pub(super) fn spawn_display_change_watcher(
+    dirty: DisplaysDirty,
+    wake: impl Fn() + Send + 'static,
+    wake_compositor: impl Fn() + Send + 'static,
+) {
     use super::shell_presence::native::{self, Host};
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -2247,7 +2258,7 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
 
     struct Watch {
         dirty: DisplaysDirty,
-        wake: Box<dyn Fn() + Send>,
+        wake: std::rc::Rc<dyn Fn()>,
         presence: Option<Host>,
         session: bool,
     }
@@ -2268,7 +2279,11 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
         {
             return result;
         }
+        if super::callout_anchor::win::handle_watcher_message(msg, wparam) {
+            return LRESULT(0);
+        }
         if msg == WM_DESTROY {
+            super::callout_anchor::win::unregister_watcher();
             if watch.is_some_and(|w| w.session) {
                 // SAFETY: hwnd is still live during WM_DESTROY.
                 let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
@@ -2375,7 +2390,13 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
                 .inspect_err(|e| tracing::warn!(%e, "session unlock notifications unavailable"))
                 .is_ok();
-            let watch = Box::new(Watch { dirty, wake: Box::new(wake), presence, session });
+            super::callout_anchor::win::register_watcher(hwnd, Box::new(wake_compositor));
+            let watch = Box::new(Watch {
+                dirty,
+                wake: std::rc::Rc::new(wake),
+                presence,
+                session,
+            });
             // SAFETY: the owned box outlives every DispatchMessage, including
             // native menu reentry. It is dropped after message-loop teardown.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*watch as *const Watch) as isize) };
@@ -2392,6 +2413,7 @@ pub(super) fn spawn_display_change_watcher(dirty: DisplaysDirty, wake: impl Fn()
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                 unsafe { DispatchMessageW(&msg) };
             }
+            super::callout_anchor::win::unregister_watcher();
             if let Some(presence) = &watch.presence {
                 presence.stop();
             }

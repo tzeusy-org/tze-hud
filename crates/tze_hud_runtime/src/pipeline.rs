@@ -592,6 +592,7 @@ pub(crate) fn sweep_timed_scene_state(
     }
     scene.drain_expired_zone_publications();
     scene.drain_expired_widget_publications();
+    scene.sweep_callouts();
     scene.expire_leases()
 }
 

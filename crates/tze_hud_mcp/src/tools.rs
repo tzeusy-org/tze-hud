@@ -59,7 +59,7 @@ pub fn tool_err(code: &'static str, hint: impl Into<String>) -> McpError {
     }
 }
 
-fn invalid(hint: impl Into<String>) -> McpError {
+pub(crate) fn invalid(hint: impl Into<String>) -> McpError {
     tool_err("INVALID_ARGUMENT", hint)
 }
 
@@ -268,6 +268,8 @@ pub struct ToolCtx<'a> {
     pub publication_defaults: &'a tze_hud_scene::PublicationDefaults,
     /// Admission-time text measurement behind `clipped`; `None` reports none.
     pub text_fit: Option<&'a dyn tze_hud_scene::TextFit>,
+    /// Foreground-window resolver for `callout:overlay` admission.
+    pub foreground_resolver: Option<&'a dyn tze_hud_scene::ForegroundWindowResolver>,
 }
 
 /// The one error every mutating verb returns while the human has paused agents.
@@ -281,7 +283,7 @@ fn safe_mode_active() -> McpError {
 /// Refuse a call whose session ended while it was in flight. Checked under
 /// the scene or hub lock, after release marked the scope, so released
 /// content can never be re-added.
-fn check_scope_live(ctx: &ToolCtx<'_>) -> McpResult<()> {
+pub(crate) fn check_scope_live(ctx: &ToolCtx<'_>) -> McpResult<()> {
     if ctx.scope.is_some_and(crate::scopes::Scope::is_released) {
         return Err(invalid("this MCP session ended; reconnect"));
     }
@@ -289,7 +291,7 @@ fn check_scope_live(ctx: &ToolCtx<'_>) -> McpResult<()> {
 }
 
 /// Refuse a mutating verb during safe mode (all surfaces, including portals).
-fn check_not_safe_mode(ctx: &ToolCtx<'_>) -> McpResult<()> {
+pub(crate) fn check_not_safe_mode(ctx: &ToolCtx<'_>) -> McpResult<()> {
     if ctx.safe_mode.load(Ordering::Acquire) {
         return Err(safe_mode_active());
     }
@@ -309,13 +311,17 @@ pub enum Surface {
     Zone(String),
     Widget(String),
     Dock(String),
+    Callout,
     Portal(String),
 }
 
 impl Surface {
     pub fn parse(s: &str) -> McpResult<Self> {
-        let bad =
-            || invalid("surface is zone:<name>, widget:<name>, or portal:<id>; call hud_surfaces");
+        let bad = || {
+            invalid(
+                "surface is zone:<name>, widget:<name>, dock:<type>, callout:overlay, or portal:<id>; call hud_surfaces",
+            )
+        };
         let (kind, name) = s.split_once(':').ok_or_else(bad)?;
         if name.is_empty() {
             return Err(bad());
@@ -324,6 +330,8 @@ impl Surface {
             "zone" => Ok(Self::Zone(name.into())),
             "widget" => Ok(Self::Widget(name.into())),
             "dock" => Ok(Self::Dock(name.into())),
+            "callout" if name == "overlay" => Ok(Self::Callout),
+            "callout" => Err(invalid("unknown callout surface; use callout:overlay")),
             "portal" => Ok(Self::Portal(name.into())),
             _ => Err(bad()),
         }
@@ -335,6 +343,7 @@ impl Surface {
             Self::Zone(n) => (format!("publish_zone:{n}"), format!("zone:{n}")),
             Self::Widget(n) => (format!("publish_widget:{n}"), format!("widget:{n}")),
             Self::Dock(_) => (DOCK_PERMISSION.into(), "widget:*".into()),
+            Self::Callout => (tze_hud_scene::CALLOUT_PERMISSION.into(), "callout".into()),
             Self::Portal(_) => ("resident_mcp".into(), "portal".into()),
         }
     }
@@ -586,6 +595,20 @@ pub async fn hud_surfaces(ctx: &ToolCtx<'_>) -> McpResult<Value> {
                 surfaces.push(entry);
             }
         }
+        if ctx.agent.allows(tze_hud_scene::CALLOUT_PERMISSION) {
+            let mut o = Map::new();
+            o.insert("s".into(), json!(tze_hud_scene::CALLOUT_SURFACE));
+            o.insert("max".into(), json!(tze_hud_scene::MAX_CALLOUTS_PER_SESSION));
+            o.insert(
+                "max_ttl_ms".into(),
+                json!(tze_hud_scene::MAX_CALLOUT_TTL_MS),
+            );
+            if let Some(ms) = scene.callout_holding_expires_in_ms(ns) {
+                o.insert("held".into(), json!(true));
+                o.insert("expires_in_ms".into(), json!(ms));
+            }
+            surfaces.push(Value::Object(o));
+        }
     }
     if portals_enabled(ctx) {
         // Absent service stays undiscoverable; a present failed Hub refuses.
@@ -655,6 +678,9 @@ pub(crate) async fn hud_publish<'a>(
             .await
             .map(PublishReply::plain),
         Surface::Dock(kind) => publish_dock(ctx, &kind, p).await.map(PublishReply::plain),
+        Surface::Callout => crate::callout::publish_callout(ctx, p)
+            .await
+            .map(PublishReply::plain),
         Surface::Portal(pid) => publish_portal(ctx, &pid, p, project, started).await,
     }
 }
@@ -664,11 +690,15 @@ pub(crate) async fn hud_publish<'a>(
 /// A session (`scoped`) may name its zone cards with `display_name`.
 fn check_fields(surface: &Surface, p: &PublishParams, scoped: bool) -> McpResult<()> {
     let zone = matches!(surface, Surface::Zone(_));
+    let callout = matches!(surface, Surface::Callout);
     let portal = matches!(surface, Surface::Portal(_));
     let fields = [
         ("wait_ms", !(zone || portal) && p.wait_ms.is_some()),
-        ("content", !zone && !portal && p.content.is_some()),
-        ("params", (zone || portal) && p.params.is_some()),
+        (
+            "content",
+            !(zone || portal || callout) && p.content.is_some(),
+        ),
+        ("params", (zone || portal || callout) && p.params.is_some()),
         ("delay_ms", portal && p.delay_ms.is_some()),
         ("status", !portal && p.status.is_some()),
         ("expects_reply", !portal && p.expects_reply.is_some()),
@@ -693,7 +723,7 @@ fn check_fields(surface: &Surface, p: &PublishParams, scoped: bool) -> McpResult
 
 /// Check the current lease without renewing or granting one. Hold must refuse
 /// a suspended lease before changing content, even if the pause atomic is stale.
-fn existing_lease(ctx: &ToolCtx<'_>, scene: &SceneGraph) -> McpResult<Option<SceneId>> {
+pub(crate) fn existing_lease(ctx: &ToolCtx<'_>, scene: &SceneGraph) -> McpResult<Option<SceneId>> {
     let existing = ctx.state.lease(ctx.owner);
     if existing
         .and_then(|id| scene.leases.get(&id))
@@ -706,7 +736,7 @@ fn existing_lease(ctx: &ToolCtx<'_>, scene: &SceneGraph) -> McpResult<Option<Sce
 
 /// The agent's MCP lease: reuse (and renew) it while active, else grant one.
 /// A Suspended lease means safe mode: never grant around it.
-fn ensure_lease(ctx: &ToolCtx<'_>, scene: &mut SceneGraph) -> McpResult<SceneId> {
+pub(crate) fn ensure_lease(ctx: &ToolCtx<'_>, scene: &mut SceneGraph) -> McpResult<SceneId> {
     let ns = ctx.owner;
     if let Some(id) = existing_lease(ctx, scene)?
         && scene.lease_is_active(&id)
@@ -732,7 +762,7 @@ fn with_clipped<K: AsRef<str>>(mut reply: Value, clipped: &[(K, usize)]) -> Valu
     reply
 }
 
-fn ok_with_expiry(expires_in_ms: Option<u64>) -> Value {
+pub(crate) fn ok_with_expiry(expires_in_ms: Option<u64>) -> Value {
     match expires_in_ms {
         Some(ms) => json!({ "ok": true, "expires_in_ms": ms }),
         None => json!({ "ok": true }),
@@ -1719,9 +1749,17 @@ pub async fn hud_hold(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
             }
             remaining_ms(dock_expiry(&scene, &kind, &ns), scene.now_wall_us())
         }
+        Surface::Callout => {
+            let ms = scene
+                .hold_callouts(&ns, p.ttl_ms)
+                .map_err(crate::callout::callout_err)?;
+            Some(ms)
+        }
         _ => return Err(not_held(&p.surface)),
     };
     ensure_lease(ctx, &mut scene)?;
+    drop(scene);
+    ctx.render_wake.notify();
     Ok(ok_with_expiry(expiry))
 }
 
@@ -1744,8 +1782,10 @@ pub async fn hud_clear(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
         return Err(invalid(DOCK_KEY_HINT));
     }
     let key = p.key.as_deref().filter(|key| !key.is_empty());
-    if key.is_some() && !matches!(&surface, Surface::Zone(_)) {
-        return Err(invalid("keyed clear requires a notification zone"));
+    if key.is_some() && !matches!(&surface, Surface::Zone(_) | Surface::Callout) {
+        return Err(invalid(
+            "keyed clear requires a notification zone or callout:overlay",
+        ));
     }
     let ns = ctx.owner.to_owned();
     match surface {
@@ -1770,6 +1810,15 @@ pub async fn hud_clear(ctx: &ToolCtx<'_>, args: Value) -> McpResult<Value> {
                 .dock_definition(&kind)
                 .ok_or_else(|| unknown_dock_type(&scene))?;
             scene.clear_dock_widget(&ns, &kind);
+        }
+        Surface::Callout => {
+            {
+                let mut scene = ctx.scene.lock().await;
+                scene
+                    .clear_callouts(&ns, key)
+                    .map_err(crate::callout::callout_err)?;
+            }
+            ctx.render_wake.notify();
         }
         Surface::Portal(pid) => {
             with_portals(ctx, |hub, _| {

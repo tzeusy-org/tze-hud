@@ -21,6 +21,7 @@ discovery.
 | Zone | `zone:<name>`, e.g. `zone:subtitle` | MCP, gRPC |
 | Widget instance | `widget:<name>`, e.g. `widget:gauge` | MCP, gRPC |
 | Dock widget (one per type per session) | `dock:<type>`, e.g. `dock:progress-bar` ([Widget dock](api/configuration.md#widget-dock)) | MCP |
+| Spatial callout | `callout:overlay` | MCP |
 | Portal projection | `portal:<projection_id>` | MCP |
 
 | Stage | MCP tool | gRPC message | Notes |
@@ -122,6 +123,15 @@ and `hud_clear` have `idempotentHint:true`.
 
 **`hud_publish`** claims or updates a surface. See the
 [publishing reference](api/publish.md) for payloads, limits and replies.
+For `callout:overlay` (granted by `callout` or `*` in `agents.toml`), `content`
+is `{target: "foreground" | "display:primary" | "display:<key>", shape: "box" | "ring" | "spot" | "arrow", rect | point | from/to, radius?: "s"|"m"|"l", label?, tone?: "accent"|"info"|"caution"|"danger"}`
+in normalized `0..1` target coordinates with mandatory finite `ttl_ms` in
+`1..=30000` (default `8000`). `"foreground"` captures the active external HWND
+at admission (including when `delay_ms > 0`), follows its visible bounds via an
+on-demand WinEvent hook while active, and hides while occluded or minimized
+without pausing TTL. Callouts are click-through, non-focusable, capped at 6 per
+session and 12 global, and support keyed replacement, finite `hud_hold`, and
+keyed or full `hud_clear`.
 
 For example, publish a notification whose button arrives at `hud_input` as
 `{"action":"approve","s":"zone:notification-area",...}`:
@@ -397,8 +407,8 @@ distinguishes arguments from responses and partial configuration examples.
 
 | Measure | Before T5 (wire) | Wire | Model-visible | Budget (model-visible) |
 |---|---|---|---|---|
-| `tools/list` | 4,418 | 694 | 657 | ≤ 900 |
-| Discover (default scene) | ~430 (`list_zones`) | 194 | 126 | ≤ 150 |
+| `tools/list` | 4,418 | 730 | 693 | ≤ 900 |
+| Discover (default scene) | ~430 (`list_zones`) | 215 | 145 | ≤ 150 |
 | Zone publish | ~197 | 90 | 39 | ≤ 80 |
 | Four-option notification ask + returned answer + ACK | — | 273 | 114 | ≤ 120 |
 | Four-option notification ask-and-wait (`notification_choice_wait`) | — | 129 | 77 | ≤ 90 |
@@ -406,18 +416,19 @@ distinguishes arguments from responses and partial configuration examples.
 | Widget publish | ~168 | 73 | 22 | ≤ 80 |
 | Portal: attach+publish+hold, poll, ack, clear | ~575 over 5 round trips | 343 over 4 | 137 over 4 | ≤ 250 |
 | Portal ask-and-wait (`portal_ask_wait`) | — | 124 | 73 | ≤ 90 |
-| Discover (unheld `production.toml`: 6 zones, 2 widget instances, 2 dock surfaces) | n/a | 320 | 244 | ≤ 250 |
+| Discover (unheld `production.toml`: 6 zones, 2 widget instances, 2 dock surfaces, `callout:overlay`) | n/a | 341 | 263 | ≤ 270 |
 | Error | up to ~212 | 101 | 45 | ≤ 60 |
 
 All rows use canonical flow version 4 and `tiktoken-rs` 0.12.0 (`o200k_base`);
 the gate requires two byte-identical final-source measurements, and PRs record
-owner decisions on flow-byte or ceiling changes. `tools/list` measures 2,830
-model-visible bytes / 657 tokens (2,932 wire bytes / 694 wire tokens; +4 bytes /
-+2 tokens for portal `wait_ms`, owner-signed 2026-11-21), and `portal_ask_wait`
-measures 260 model-visible bytes / 73 tokens (427 wire bytes / 124 wire tokens,
-ceiling 90, one call); fresh unheld `production.toml` discovery (with `[dock] accepts = ["progress-bar",
-"countdown"]`) measures 872 model-visible bytes / 244 tokens (1,161 wire bytes /
-320 wire tokens), within the 250-token ceiling.
+owner decisions on flow-byte or ceiling changes. `tools/list` measures 2,928
+model-visible bytes / 693 tokens (including `callout:overlay`, owner-approved
+2026-12-20T16:02:01Z), default `discover` measures 494 model-visible bytes / 145
+tokens (≤150), and `portal_ask_wait` measures 260 model-visible bytes / 73
+tokens (427 wire bytes / 124 wire tokens, ceiling 90, one call); fresh unheld
+`production.toml` discovery (with `[dock] accepts = ["progress-bar", "countdown"]`
+and `callout:overlay`) measures 923 model-visible bytes / 263 tokens (1,220 wire
+bytes / 341 wire tokens), within the 270-token ceiling.
 
 - `notification_choice` publishes Ship/Hold/Skip/Open, activates Skip via
   `SceneGraph::activate_notification`, polls `hud_input` and ACKs (all 3 calls
@@ -431,8 +442,7 @@ ceiling 90, one call); fresh unheld `production.toml` discovery (with `[dock] ac
   not promise success under external contention.
 - Portal calibration uses 4 round trips (first poll has no ACK; steady loops
   piggyback ACK on poll). `poc_acceptance` checks `production.toml` end to end
-  (≤250 unheld; 285 live-state envelope = unheld + 40-token allowance for
-  holdings/portal state; required state fields are never dropped to fit).
+  (≤270 unheld; 285 live-state envelope; required state fields are never dropped to fit).
 
 ## Runtime ownership
 

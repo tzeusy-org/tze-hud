@@ -54,6 +54,7 @@ owner act.
 | Notice an outcome | **Named zone**, such as a subtitle, status bar or notification |
 | Choose an option or send a short answer | **Notification card** with callback or reply actions in a notification zone |
 | Track a changing value | **SVG widget** with typed parameters, placed by the owner or held in a session's dock row |
+| Point at a region of the active window or display | **Spatial callout** (`callout:overlay`), click-through with a finite TTL and live follow |
 
 The **session roster** is the runtime's view of scoped sessions in the dock.
 It can show who is waiting without a model publishing a status message.
@@ -65,7 +66,10 @@ overflow and marks.
 
 1. **Keep models out of the frame loop.** The runtime owns layout, z-order,
    visibility, rendering and animation. Clients supply intent without screen
-   coordinates or styling. Measure work on changes and while idle.
+   coordinates or styling, with one narrow exception: agents granted `callout`
+   may publish ephemeral, click-through spatial callouts in normalized `0..1`
+   coordinates relative to the foreground window or a display. Measure work on
+   changes and while idle.
 2. **Make token cost an API metric.** Aim for one or two small, deterministic
    calls per stage. Return what the caller needs next. Use the
    [token budgets](api.md#token-budgets) to check the cost.
@@ -76,8 +80,9 @@ overflow and marks.
    coalesced state and droppable events [distinct](invariants.md#2-three-message-classes-kept-distinct).
 4. **Respond locally.** Hover, press, focus and typing never wait for the
    model. Publication alone never activates a window. An explicit owner
-   press can bring a matching session window forward. The HUD never moves,
-   resizes or tracks other windows.
+   press can bring a matching session window forward. The HUD never moves or
+   resizes other windows; read-only on-demand window-bounds observation runs
+   only while a window-anchored callout is active.
 5. **Catch attention and link out for depth.** Keep decisions short. Send
    sustained reading, review and editing to the originating tool. A session
    projects its own output cooperatively, without terminal scraping.

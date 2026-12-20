@@ -334,3 +334,237 @@ async fn cached_replay_reduces_cpu_prep_time_over_fresh_build_and_prepare() {
         replay_cpu_us / 10
     );
 }
+
+#[tokio::test]
+async fn callout_shapes_render_pixels_settle_to_idle_and_hide_when_occluded() {
+    use std::sync::Arc;
+    use tze_hud_scene::{
+        CALLOUT_ARRIVE_US, CalloutAnchor, CalloutPayload, CalloutRadius, CalloutShape,
+        CalloutTargetSpec, CalloutTone, Rect, TestClock,
+    };
+
+    let (w, h) = (320, 240);
+    let Some((mut comp, _surface)) = new_gpu(w, h).await else {
+        return;
+    };
+    let clock = Arc::new(TestClock::new(10_000));
+    let mut scene = SceneGraph::new_with_clock(w as f32, h as f32, clock.clone());
+    let target = FrameTarget::primary(w, h);
+    let prime_build = |c: &mut Compositor, s: &mut SceneGraph| {
+        c.prime_markdown_cache(s);
+        c.prime_truncation_cache(s);
+        c.build_windowed_frame(s, w, h)
+    };
+
+    // Baseline empty frame
+    let empty_build = prime_build(&mut comp, &mut scene);
+    let empty_rgba = cap(&mut comp, &empty_build, &target);
+    let bg = pixel_at(&empty_rgba, w, 160, 120);
+    assert!(!comp.has_inflight_animation(&scene));
+
+    // Publish all four shapes anchored to a window covering (20, 20, 280, 200)
+    let win_rect = Rect::new(20.0, 20.0, 280.0, 200.0);
+    let anchor = CalloutAnchor::Window {
+        hwnd: 7,
+        pid: 100,
+        rect: win_rect,
+        occluded_by_foreground: false,
+        hidden_or_minimized: false,
+    };
+    scene
+        .publish_callout(
+            "a",
+            None,
+            Some("box".into()),
+            CalloutPayload {
+                target: CalloutTargetSpec::Foreground,
+                shape: CalloutShape::Box {
+                    rect: [0.05, 0.05, 0.35, 0.35],
+                },
+                label: Some("Apply".into()),
+                tone: CalloutTone::Accent,
+            },
+            anchor.clone(),
+            10_000,
+            0,
+        )
+        .unwrap();
+    scene
+        .publish_callout(
+            "a",
+            None,
+            Some("spot".into()),
+            CalloutPayload {
+                target: CalloutTargetSpec::Foreground,
+                shape: CalloutShape::Spot {
+                    point: [0.5, 0.5],
+                    radius: CalloutRadius::M,
+                },
+                label: None,
+                tone: CalloutTone::Danger,
+            },
+            anchor.clone(),
+            10_000,
+            0,
+        )
+        .unwrap();
+    scene
+        .publish_callout(
+            "a",
+            None,
+            Some("ring".into()),
+            CalloutPayload {
+                target: CalloutTargetSpec::Foreground,
+                shape: CalloutShape::Ring {
+                    point: [0.8, 0.25],
+                    radius: CalloutRadius::S,
+                },
+                label: None,
+                tone: CalloutTone::Info,
+            },
+            anchor.clone(),
+            10_000,
+            0,
+        )
+        .unwrap();
+    scene
+        .publish_callout(
+            "a",
+            None,
+            Some("arrow".into()),
+            CalloutPayload {
+                target: CalloutTargetSpec::Foreground,
+                shape: CalloutShape::Arrow {
+                    from: Some([0.6, 0.85]),
+                    to: [0.85, 0.85],
+                },
+                label: None,
+                tone: CalloutTone::Caution,
+            },
+            anchor,
+            10_000,
+            0,
+        )
+        .unwrap();
+
+    // During arrive window, animation is in flight
+    let build0 = prime_build(&mut comp, &mut scene);
+    assert!(comp.has_inflight_animation(&scene));
+    // Advance past 350 ms arrive window; build once to settle, then idle must return false
+    clock.advance_us(CALLOUT_ARRIVE_US + 1_000);
+    let settled = prime_build(&mut comp, &mut scene);
+    assert!(!comp.has_inflight_animation(&scene));
+    let settled_rgba = cap(&mut comp, &settled, &target);
+    // Spot center at (20 + 0.5*280, 20 + 0.5*200) = (160, 120) must differ from clear bg
+    assert_ne!(
+        pixel_at(&settled_rgba, w, 160, 120),
+        bg,
+        "spot callout should paint at center"
+    );
+    // Callouts must emit zero hit regions (100% click-through)
+    assert!(scene.overlay.zone_hit_regions.is_empty());
+
+    // Moving the window changes frame signature and shifts pixels
+    let sig_before = comp.display_frame_signature(&settled, &target, None);
+    assert!(scene.apply_callout_window_rect(7, 100, Rect::new(40.0, 20.0, 280.0, 200.0)));
+    let moved = prime_build(&mut comp, &mut scene);
+    let sig_moved = comp.display_frame_signature(&moved, &target, None);
+    assert_ne!(sig_before, sig_moved);
+
+    // Occluding foreground hides callout completely while keeping TTL alive
+    assert!(scene.apply_callout_foreground(Some(99)));
+    let occluded = prime_build(&mut comp, &mut scene);
+    let occ_rgba = cap(&mut comp, &occluded, &target);
+    assert_eq!(pixel_at(&occ_rgba, w, 180, 120), bg);
+    assert_eq!(scene.active_callouts().len(), 4);
+
+    // Owner hide hides display callouts; EDID display key targets negative-origin secondary monitor
+    let secondary_target = FrameTarget {
+        x: -(w as f32),
+        y: 0.0,
+        width: w,
+        height: h,
+        primary: false,
+    };
+    comp.set_display_layout(
+        tze_hud_compositor::DisplayLayout::new(
+            vec![
+                tze_hud_compositor::DisplayRect {
+                    name: "DISPLAY1".into(),
+                    rect: Rect::new(0.0, 0.0, w as f32, h as f32),
+                    primary: true,
+                },
+                tze_hud_compositor::DisplayRect {
+                    name: "DISPLAY2".into(),
+                    rect: Rect::new(-(w as f32), 0.0, w as f32, h as f32),
+                    primary: false,
+                },
+            ],
+            &Default::default(),
+        )
+        .with_display_keys(std::collections::HashMap::from([(
+            "DEL41A2-7XK2N13".into(),
+            "DISPLAY2".into(),
+        )])),
+    );
+    scene.clear_callouts("a", None).unwrap();
+    scene
+        .publish_callout(
+            "a",
+            None,
+            Some("sec".into()),
+            CalloutPayload {
+                target: CalloutTargetSpec::DisplayKey("DEL41A2-7XK2N13".into()),
+                shape: CalloutShape::Spot {
+                    point: [0.5, 0.5],
+                    radius: CalloutRadius::M,
+                },
+                label: None,
+                tone: CalloutTone::Accent,
+            },
+            CalloutAnchor::DisplayKey("DEL41A2-7XK2N13".into()),
+            10_000,
+            0,
+        )
+        .unwrap();
+    // Unmatched display key must NOT bleed onto primary
+    scene
+        .publish_callout(
+            "a",
+            None,
+            Some("missing".into()),
+            CalloutPayload {
+                target: CalloutTargetSpec::DisplayKey("MISSING-999".into()),
+                shape: CalloutShape::Spot {
+                    point: [0.5, 0.5],
+                    radius: CalloutRadius::M,
+                },
+                label: None,
+                tone: CalloutTone::Danger,
+            },
+            CalloutAnchor::DisplayKey("MISSING-999".into()),
+            10_000,
+            0,
+        )
+        .unwrap();
+    clock.advance_us(CALLOUT_ARRIVE_US + 1_000);
+    let multi = prime_build(&mut comp, &mut scene);
+    let prim_rgba = cap(&mut comp, &multi, &target);
+    let sec_rgba = cap(&mut comp, &multi, &secondary_target);
+    assert_eq!(pixel_at(&prim_rgba, w, 160, 120), bg, "primary stays clean");
+    assert_ne!(
+        pixel_at(&sec_rgba, w, 160, 120),
+        bg,
+        "EDID secondary display receives callout"
+    );
+
+    // Owner hide clears pixels
+    scene.set_owner_hidden(tze_hud_scene::graph::SurfaceClasses {
+        zones: true,
+        ..tze_hud_scene::graph::SurfaceClasses::NONE
+    });
+    let hidden = prime_build(&mut comp, &mut scene);
+    let hidden_rgba = cap(&mut comp, &hidden, &secondary_target);
+    assert_eq!(pixel_at(&hidden_rgba, w, 160, 120), bg);
+    let _ = build0;
+}

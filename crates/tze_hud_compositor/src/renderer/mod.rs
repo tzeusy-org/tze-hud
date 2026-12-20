@@ -49,6 +49,7 @@ impl Default for CompositorDegradationPolicy {
 }
 
 pub(crate) mod animation;
+mod callout;
 pub(crate) mod capture;
 mod control_panel;
 pub(crate) mod draw_cmds;
@@ -270,6 +271,9 @@ pub struct Compositor {
     /// hidden content keep their state but schedule no frames
     /// ([`Compositor::next_animation_deadline`]).
     drawn_owner_hidden: tze_hud_scene::graph::SurfaceClasses,
+    /// True after a frame painted a callout inside its finite arrive window, so
+    /// the final settled `t = 1.0` frame always renders once before idling.
+    pub(super) callout_arrive_active: bool,
     /// When true, render all zone boundaries with colored tints even when
     /// zones have no active content. Set from `--debug-zones`,
     /// `TZE_HUD_DEBUG_ZONES=1` or `[runtime] debug_zones`, and live from the
@@ -752,6 +756,8 @@ pub(crate) struct EncodeInputs {
 #[derive(Clone, Copy)]
 pub(crate) struct EncodeSourceRefs<'a> {
     pub(crate) rr_background: &'a [RoundedRectDrawCmd],
+    pub(crate) callout_vectors: &'a crate::vector_primitives::VectorPrimitiveBatches,
+    pub(crate) callout_label_rr: &'a [RoundedRectDrawCmd],
     pub(crate) text_background: &'a [TextItem],
     pub(crate) tile_rr: &'a [Vec<RoundedRectDrawCmd>],
     pub(crate) tile_text: &'a [Vec<TextItem>],
@@ -769,6 +775,8 @@ pub(crate) struct EncodeSourceRefs<'a> {
 /// map and prepare its own view after the scene lock is released.
 pub(crate) struct EncodeSources {
     pub(crate) rr_background: Vec<RoundedRectDrawCmd>,
+    pub(crate) callout_vectors: crate::vector_primitives::VectorPrimitiveBatches,
+    pub(crate) callout_label_rr: Vec<RoundedRectDrawCmd>,
     pub(crate) text_background: Vec<TextItem>,
     pub(crate) tile_rr: Vec<Vec<RoundedRectDrawCmd>>,
     pub(crate) tile_text: Vec<Vec<TextItem>>,
@@ -789,6 +797,8 @@ impl EncodeSources {
     pub(super) fn as_refs(&self) -> EncodeSourceRefs<'_> {
         EncodeSourceRefs {
             rr_background: &self.rr_background,
+            callout_vectors: &self.callout_vectors,
+            callout_label_rr: &self.callout_label_rr,
             text_background: &self.text_background,
             tile_rr: &self.tile_rr,
             tile_text: &self.tile_text,
@@ -1264,6 +1274,7 @@ impl Compositor {
             control_panel_layout_generation: 0,
             closed_notice: None,
             drawn_owner_hidden: Default::default(),
+            callout_arrive_active: false,
             debug_zone_tints: false,
             degradation_level: DegradationLevel::Nominal,
             degradation_policy: CompositorDegradationPolicy::default(),
@@ -1634,6 +1645,7 @@ impl Compositor {
             control_panel_layout_generation: 0,
             closed_notice: None,
             drawn_owner_hidden: Default::default(),
+            callout_arrive_active: false,
             debug_zone_tints: false,
             degradation_level: DegradationLevel::Nominal,
             degradation_policy: CompositorDegradationPolicy::default(),
@@ -2794,7 +2806,7 @@ impl Compositor {
 
         // ── Single-pass partition of all rounded-rect commands ────────────────
         let rr_all = self.collect_all_rounded_rect_cmds(scene, sw, sh);
-        let rr_background = rr_all.background;
+        let mut rr_background = rr_all.background;
         let rr_content = rr_all.content;
         let rr_post = rr_all.chrome;
         let tile_rr = self.collect_per_tile_rounded_rect_cmds(scene);
@@ -2805,7 +2817,7 @@ impl Compositor {
         // rather than reflowing after the composer chrome has been staged.
         let has_text_rasterizer = self.text_rasterizer.is_some();
         let mut reveals = Vec::new();
-        let layered_text = if has_text_rasterizer {
+        let mut layered_text = if has_text_rasterizer {
             self.collect_layered_text_items_with_reveal(scene, sw, sh, Some(&mut reveals))
         } else {
             LayeredTextItems {
@@ -2813,6 +2825,17 @@ impl Compositor {
                 ..Default::default()
             }
         };
+        let mut callout_vectors = crate::vector_primitives::VectorPrimitiveBatches::default();
+        let mut callout_label_rr = Vec::new();
+        self.callout_arrive_active = self.append_callout_draw_cmds(
+            scene,
+            sw,
+            sh,
+            &mut rr_background,
+            &mut callout_label_rr,
+            &mut layered_text.background,
+            &mut callout_vectors,
+        );
         let (card_items, notice_items) = if has_text_rasterizer {
             self.final_chrome_text_items(sw, sh, panel_on_primary)
         } else {
@@ -2837,6 +2860,8 @@ impl Compositor {
             affordance_rects,
             affordance_items,
             rr_background,
+            callout_vectors,
+            callout_label_rr,
             text_background: layered_text.background,
             tile_rr,
             tile_text: layered_text.tiles,
@@ -3145,6 +3170,14 @@ impl Compositor {
             "frame_pass_bg",
         );
         self.encode_rounded_rect_pass(&mut encoder, frame_view, geometry.rr_background, sw, sh);
+        self.encode_vector_primitives_pass(
+            &mut encoder,
+            frame_view,
+            geometry.callout_vectors,
+            sw,
+            sh,
+        );
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, geometry.callout_label_rr, sw, sh);
         signature_current &= self.encode_image_pass(
             &mut encoder,
             frame_view,

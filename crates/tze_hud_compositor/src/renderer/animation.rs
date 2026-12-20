@@ -843,6 +843,10 @@ impl Compositor {
                 normal_animation = self.degradation_policy.level < DegradationLevel::Simplified);
         }
 
+        if self.callout_arrive_active || self.callout_arrive_in_flight(scene) {
+            return true;
+        }
+
         // Zone fade-in / fade-out transitions (subtitles, content/chrome zones).
         // Completed transitions are pruned by `update_zone_animations`, but a
         // just-completed entry may linger for one frame — `!is_complete()` is the

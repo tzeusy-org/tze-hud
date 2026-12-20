@@ -429,6 +429,8 @@ pub struct McpServer {
     /// The renderer's admission-time text measurement; `None` reports no
     /// `clipped` (no renderer, e.g. a bare test server).
     text_fit: Option<Arc<dyn tze_hud_scene::TextFit>>,
+    /// Platform foreground-window resolver for `callout:overlay` admission.
+    foreground_resolver: Option<Arc<dyn tze_hud_scene::ForegroundWindowResolver>>,
 }
 
 type Authenticated = (tze_hud_scene::config::AgentIdentity, Option<[u8; 32]>);
@@ -453,6 +455,7 @@ impl McpServer {
             scopes: Default::default(),
             safe_mode: Arc::new(AtomicBool::new(false)),
             text_fit: None,
+            foreground_resolver: None,
         }
     }
 
@@ -494,6 +497,15 @@ impl McpServer {
     /// publish replies can report `clipped`.
     pub fn with_text_fit(mut self, fit: Arc<dyn tze_hud_scene::TextFit>) -> Self {
         self.text_fit = Some(fit);
+        self
+    }
+
+    /// Bind the platform foreground-window resolver for `callout:overlay`.
+    pub fn with_foreground_resolver(
+        mut self,
+        resolver: Arc<dyn tze_hud_scene::ForegroundWindowResolver>,
+    ) -> Self {
+        self.foreground_resolver = Some(resolver);
         self
     }
 
@@ -702,6 +714,7 @@ impl McpServer {
             widget_transition_ms: self.config.widget_transition_ms,
             publication_defaults: &self.config.publication_defaults,
             text_fit: self.text_fit.as_deref(),
+            foreground_resolver: self.foreground_resolver.as_deref(),
         }
     }
 

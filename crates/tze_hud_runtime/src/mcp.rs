@@ -61,6 +61,8 @@ pub struct McpServerConfig {
     /// The renderer's admission-time text measurement behind `clipped` in
     /// publish replies; `None` reports nothing.
     pub text_fit: Option<Arc<dyn tze_hud_scene::TextFit>>,
+    /// Platform foreground-window resolver for `callout:overlay` admission.
+    pub foreground_resolver: Option<Arc<dyn tze_hud_scene::ForegroundWindowResolver>>,
     /// Implicit widget duration from the same resolved startup theme as the compositor.
     pub widget_transition_ms: u32,
     /// Same live omission default as the production gRPC service.
@@ -243,6 +245,9 @@ async fn start_mcp_http_server_inner(
     }
     if let Some(fit) = config.text_fit.clone() {
         server_builder = server_builder.with_text_fit(fit);
+    }
+    if let Some(resolver) = config.foreground_resolver.clone() {
+        server_builder = server_builder.with_foreground_resolver(resolver);
     }
     let server = Arc::new(server_builder);
     if let (Some(restart), Some(hub)) = (&config.restart, &portals) {
@@ -859,6 +864,7 @@ mod tests {
         McpServerConfig {
             startup: None,
             text_fit: None,
+            foreground_resolver: None,
             appearance: None,
             publication_defaults: Default::default(),
             widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(

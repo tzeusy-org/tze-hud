@@ -49,6 +49,7 @@ impl Verb {
             Verb::Grant(Grant::Zones) => "grant.zones",
             Verb::Grant(Grant::Widgets) => "grant.widgets",
             Verb::Grant(Grant::Portal) => "grant.portal",
+            Verb::Grant(Grant::Callout) => "grant.callout",
             Verb::Grant(Grant::Admin) => "grant.admin",
         }
     }
@@ -98,6 +99,7 @@ fn holdings_phrase(entry: &AgentEntry) -> Option<String> {
         count(entry.portals, "portal", "portals"),
         count(h.zones, "zone", "zones"),
         count(h.widgets, "widget", "widgets"),
+        count(h.callouts, "callout", "callouts"),
     ]
     .into_iter()
     .flatten()
@@ -128,6 +130,7 @@ fn grant_label(grant: Grant) -> &'static str {
         Grant::Zones => "Zones",
         Grant::Widgets => "Widgets",
         Grant::Portal => "Portal",
+        Grant::Callout => "Callouts",
         Grant::Admin => "Admin",
     }
 }
@@ -156,6 +159,7 @@ fn grant_detail(grant: Grant, entry: &AgentEntry, on: bool) -> String {
         Grant::Zones => "Publish to every zone",
         Grant::Widgets => "Drive every widget",
         Grant::Portal => "Project a session portal",
+        Grant::Callout => "Show ephemeral screen callouts",
         Grant::Admin => "HUD status and screenshots · full access",
     }
     .to_owned()
@@ -646,6 +650,7 @@ mod tests {
             holdings: tze_hud_scene::graph::AgentHoldings {
                 zones: 2,
                 widgets: 1,
+                callouts: 0,
                 tiles: 0,
             },
         };
@@ -675,6 +680,7 @@ mod tests {
             holdings: tze_hud_scene::graph::AgentHoldings {
                 zones,
                 widgets,
+                callouts: 0,
                 tiles: 0,
             },
         };

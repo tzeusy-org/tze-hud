@@ -46,6 +46,8 @@ pub struct DisplayLayout {
     displays: Vec<DisplayRect>,
     /// Zone name → normalized display name.
     zone_displays: HashMap<String, String>,
+    /// Uppercase EDID display key (e.g. `DEL41A2-7XK2N13`) → normalized OS display name.
+    display_keys: HashMap<String, String>,
 }
 
 impl DisplayLayout {
@@ -64,16 +66,34 @@ impl DisplayLayout {
         Self {
             displays,
             zone_displays,
+            display_keys: HashMap::new(),
         }
+    }
+
+    /// Attach EDID/display-key aliases (uppercase key → OS display name).
+    pub fn with_display_keys(mut self, keys: HashMap<String, String>) -> Self {
+        self.display_keys = keys
+            .into_iter()
+            .map(|(k, name)| (k.trim().to_ascii_uppercase(), normalize_display_name(&name)))
+            .collect();
+        self
     }
 
     pub fn displays(&self) -> &[DisplayRect] {
         &self.displays
     }
 
-    /// Bounds of the connected display named `name` (primary included).
-    pub fn display_rect(&self, name: &str) -> Option<Rect> {
-        let name = normalize_display_name(name);
+    /// Bounds of the connected display identified by EDID key or OS name.
+    pub fn display_rect(&self, name_or_key: &str) -> Option<Rect> {
+        let upper = name_or_key.trim().to_ascii_uppercase();
+        if let Some(os_name) = self.display_keys.get(&upper) {
+            return self
+                .displays
+                .iter()
+                .find(|d| d.name == *os_name)
+                .map(|d| d.rect);
+        }
+        let name = normalize_display_name(name_or_key);
         self.displays
             .iter()
             .find(|d| d.name == name)
