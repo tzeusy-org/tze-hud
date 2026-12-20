@@ -3106,6 +3106,109 @@ def press_hosted_card_link(run: Run, key: str, label: str, point: tuple[int, int
     return pressed
 
 
+def primary_window_state(status: dict | None) -> dict | None:
+    if not isinstance(status, dict):
+        return None
+    displays = status.get("displays")
+    if not isinstance(displays, list) or not displays:
+        return None
+    primary = next((d for d in displays if isinstance(d, dict) and d.get("primary")),
+                   displays[0] if isinstance(displays[0], dict) else None)
+    state = primary.get("window_state") if isinstance(primary, dict) else None
+    return state if isinstance(state, dict) else None
+
+
+def last_link_before_send_hwnd(run: Run) -> int | None:
+    for entry in reversed(run.timeline):
+        if isinstance(entry, dict) and entry.get("step") == "link click target before SendInput":
+            before = entry.get("click_target_before_send")
+            at_cursor = before.get("at_cursor") if isinstance(before, dict) else None
+            hwnd = at_cursor.get("hwnd") if isinstance(at_cursor, dict) else None
+            if isinstance(hwnd, int) and not isinstance(hwnd, bool):
+                return hwnd
+            return None
+    return None
+
+
+def classify_hosted_link_post_press(run: Run, point: tuple[int, int], *,
+                                    expected_hwnd: int | None = None) -> dict:
+    """Read-only post-press target ownership classification after a missed hosted link launch.
+
+    Samples physical target ownership and HUD window_state without injecting input or
+    retrying the press, distinguishing async browser Z-order theft from a HUD click
+    handling failure while preserving the T13 single-submission invariant.
+    """
+    pid = run.pid
+    window_state = None
+    try:
+        window_state = primary_window_state(run.status())
+    except (RequestFailure, OSError, ValueError):
+        window_state = None
+
+    receipt: dict = {
+        "intended_point": list(point),
+        "owned_hud_pid": pid,
+        "window_state": window_state,
+    }
+    if expected_hwnd is not None:
+        receipt["expected_hwnd"] = expected_hwnd
+
+    below_normal = isinstance(window_state, dict) and window_state.get("below_normal") is True
+    if WIN is None:
+        receipt["post_press_observation_error"] = "RuntimeError: Win32 input helper unavailable"
+        receipt["post_press_classification"] = (
+            "foreign_z_order_theft" if below_normal else "observation_unavailable"
+        )
+        return receipt
+
+    try:
+        observed = WIN.click_target_snapshot()
+        at_point = WIN.window_at(point)
+    except OSError as err:
+        receipt["post_press_observation_error"] = f"{type(err).__name__}: {err}"
+        receipt["post_press_classification"] = (
+            "foreign_z_order_theft" if below_normal else "observation_unavailable"
+        )
+        return receipt
+
+    at_cursor = observed.get("at_cursor")
+    foreground = observed.get("foreground")
+    cursor = observed.get("cursor")
+    receipt["click_target_after_send"] = {**observed, "at_point": at_point}
+
+    foreign_at_point = at_point is not None and at_point.get("pid") != pid
+    foreign_at_cursor = at_cursor is not None and at_cursor.get("pid") != pid
+    foreign_foreground = foreground is not None and foreground.get("pid") != pid
+    cursor_moved = not cursor_at_link(cursor, point)
+    missing_handle = at_point is None or at_cursor is None or foreground is None
+    hwnd_changed = expected_hwnd is not None and any(
+        owner is not None and owner.get("pid") == pid and owner.get("hwnd") != expected_hwnd
+        for owner in (at_point, at_cursor, foreground)
+    )
+
+    point_owner = at_point if foreign_at_point else (at_cursor if foreign_at_cursor else None)
+    point_details = foreign_link_point_details(point_owner, pid).get("point_owner_details") if point_owner else None
+    if point_details:
+        receipt["point_owner_details"] = point_details
+    if foreign_foreground:
+        if foreground == point_owner:
+            if point_details:
+                receipt["foreground_owner_details"] = point_details
+        else:
+            fg_details = foreign_link_point_details(foreground, pid).get("point_owner_details")
+            if fg_details:
+                receipt["foreground_owner_details"] = fg_details
+
+    if foreign_at_point or foreign_at_cursor or foreign_foreground or below_normal:
+        classification = "foreign_z_order_theft"
+    elif cursor_moved or missing_handle or hwnd_changed:
+        classification = "target_changed_after_send"
+    else:
+        classification = "owned_target_unchanged"
+    receipt["post_press_classification"] = classification
+    return receipt
+
+
 def scenario_card_link(run: Run) -> None:
     """R14.2 S4/S5: one real link handoff; same action within 2s is refused, with no input."""
     key = "gesture-card-link"
@@ -3127,8 +3230,30 @@ def scenario_card_link(run: Run) -> None:
         point = run.point(target)
         first = time.monotonic()
         run.click_link(point)
-    run.expect("one accepted link launch", lambda s: s["link_launches"] == before + 1,
-               timeout_s=1.0, interval_s=0.02)
+    try:
+        run.expect("one accepted link launch", lambda s: s["link_launches"] == before + 1,
+                   timeout_s=1.0, interval_s=0.02)
+    except ScenarioFailed as failure:
+        if hosted:
+            try:
+                receipt = classify_hosted_link_post_press(
+                    run, point, expected_hwnd=last_link_before_send_hwnd(run))
+                run.timeline.append({
+                    "t": round(time.monotonic(), 3),
+                    "step": "link click target after failed launch",
+                    **receipt,
+                })
+            except Exception as err:  # noqa: BLE001 - preserve the original scenario failure
+                receipt = {
+                    "intended_point": list(point),
+                    "owned_hud_pid": run.pid,
+                    "post_press_classification": "observation_unavailable",
+                    "post_press_observation_error": f"{type(err).__name__}: {err}",
+                }
+            last = dict(failure.last) if isinstance(failure.last, dict) else {"last": failure.last}
+            last.update(receipt)
+            raise ScenarioFailed(failure.step, last) from None
+        raise
     expect_link_feedback(run)
     if hosted:
         press_hosted_card_link(run, key, label, point, deadline=first + 1.8, press="second press")
@@ -3371,9 +3496,12 @@ def scenario_portal_reading(run: Run) -> None:
     time.sleep(0.7)
     regain_owned_foreground(run, "owned HUD foreground before the link double-click", 1.0)
     run.glide(x, b)
+    run.mark()
     run.click_link((x, b), repeat=2)
     run.expect("a link double-click launches once and selects nothing (R2.1 S3)",
                lambda st: st["link_launches"] == launches + 2 and portal_entry(st, s)["selection_chars"] == 0)
+    run.settle()
+    expect_link_feedback(run)
     if items := run.inputs():
         raise ScenarioFailed("OUTPUT reading creates no hud_input item", {"items": items})
 

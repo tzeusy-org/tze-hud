@@ -462,25 +462,25 @@ value afterward. The link scenarios still hand their URLs to the Windows
 default browser. [Edge first-run policy](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/hidefirstrunexperience)
 
 Each link click checks the physical cursor and records the HWND and PID under
-it and in the foreground immediately before SendInput. These samples describe
-the windows observed before injection. The HUD's launch count and feedback are
-the link activation evidence.
+it and in the foreground before `SendInput`. Because `portal-reading` and
+`card-link` hand real URLs to the Windows default browser, an asynchronously
+mapped browser window can cover the non-topmost fullscreen HUD after that check;
+on a missed `card-link` launch the harness records read-only post-press
+ownership (`click_target_after_send`, `window_state`,
+`post_press_classification`) without retrying input. Launch count and feedback
+remain the link activation evidence.
 
 A manual `windows` dispatch can opt into `mouse_receipt_diagnostics` (default
-false). It runs the same full fullscreen sequence and guards, while the existing
-file logger uses `info,tze_hud_runtime::windowed=debug` in unique owned scratch
-outside the uploaded artifact tree. `gestures/mouse-receipts.json` and the matching timeline field record
-checkout/build identity, executable hash, owned PIDs, clock anchors, capture
-health and inspected source log hashes/counts. Only validated mouse timestamps,
-state, button, secondary and cursor fields are retained in `mouse-receipts.jsonl`,
-bounded to 10,000 records. Raw INFO, panic diagnostics, oversized files and
-unrecognized lines are excluded; the owned scratch is removed after inspection
-once all owned processes exit. Truncation or unrecognized mouse records are partial evidence.
-Capture errors remain evidence limitations and never change gesture verdicts.
-Self-restarts inherit the log directory; lines have no PID, so attribution after
-replacement uses the recorded stable PID intervals (after the predecessor exits
-until the next restart begins). Transition lines and any rotation are explicitly
-partial.
+false), running the fullscreen sequence with `info,tze_hud_runtime::windowed=debug`
+in owned scratch outside the uploaded artifact tree. `gestures/mouse-receipts.json`
+and the timeline record checkout/build identity, executable hash, owned PIDs,
+clock anchors, capture health and log hashes/counts, keeping at most 10,000
+validated mouse records in `mouse-receipts.jsonl` (timestamps, state, button,
+secondary, cursor; scratch removed after owned processes exit). Raw INFO,
+panics, oversized files and unrecognized lines are excluded; truncation,
+unrecognized records, rotation and restart-transition lines are partial
+(post-restart lines attribute by stable PID intervals), and capture errors
+never change verdicts.
 
 `main thread: mouse input` proves the existing Winit callback ran before native
 chrome admission; it does not prove a hit or accepted action. Missing records

@@ -1414,6 +1414,178 @@ class WindowsGuardTests(unittest.TestCase):
                             self.assertEqual(len(losses), 1)
                             self.assertEqual(losses[0]["observed"]["click_target_before_send"]["at_cursor"]["pid"], 9900)
 
+    def test_hosted_card_link_classifies_post_press_failure_without_retrying(self) -> None:
+        hud, browser, process = 0x123456780, 0x123456781, 0xABC0
+        point = (891, 106)
+        base_status = {
+            "pid": 4242, "portals": [], "widgets": [], "frames_presented": 1, "idle_since_ms": 500,
+            "link_launches": 2, "link_feedback": None, "window_activations": 0,
+            "notifications": [{
+                "s": "zone:notification-area", "key": "gesture-card-link", "state": "shown", "guarded": False,
+                "actions": [{"label": "Open test page", "kind": "url",
+                             "rect": {"x": 784, "y": 90, "w": 214, "h": 32}}],
+            }],
+        }
+        cases = (
+            ("foreign_z_order_theft", point, browser, browser, True, "foreign_z_order_theft", True),
+            ("below_normal_only", point, hud, hud, True, "foreign_z_order_theft", False),
+            ("owned_target_unchanged", point, hud, hud, False, "owned_target_unchanged", False),
+            ("target_changed_after_send", (10, 20), hud, hud, False, "target_changed_after_send", False),
+            ("observation_unavailable", point, hud, hud, False, "observation_unavailable", False),
+            ("status_probe_error", point, hud, hud, False, "owned_target_unchanged", False),
+            ("unexpected_diagnostic_error", point, hud, hud, False, "observation_unavailable", False),
+        )
+        for case, post_cursor, post_point_hwnd, post_fg_hwnd, post_below_normal, expected_class, expect_owner in cases:
+            with self.subTest(case=case):
+                native = native_input_boundary()
+                run = g.Run(exe=Path("tze_hud.exe"), out=Path("."), injector="sendinput", owned_pids=[4242])
+                run.smoke = mock.Mock(url="http://127.0.0.1:5555/mcp")
+                run.inj = native.SendInput(run.guard)
+                now = 0.0
+                published = False
+                submitted_buttons = 0
+                expect_timed_out = False
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def status_at():
+                    if case == "status_probe_error" and expect_timed_out:
+                        raise json.JSONDecodeError("malformed status", "{", 1)
+                    below = post_below_normal if submitted_buttons else False
+                    return {
+                        **base_status,
+                        "frames_presented": int(published),
+                        "notifications": base_status["notifications"] if published else [],
+                        "displays": [{"primary": True, "x": 0, "y": 0, "width": 1024, "height": 768,
+                                      "window_state": {
+                            "below_normal": below, "cloaked": False, "iconic": False,
+                            "topmost": False, "visible": True,
+                        }}],
+                    }
+
+                def tool(name, _payload, **_kwargs):
+                    nonlocal published
+                    if name == "hud_publish":
+                        published = True
+                    return False, {}
+
+                def window_pid(handle, output):
+                    if handle not in (hud, browser):
+                        return 0
+                    output._obj.value = 4242 if handle == hud else 9900
+                    return 1
+
+                def bounds(handle, output):
+                    rect = output._obj
+                    rect.left, rect.top, rect.right, rect.bottom = (0, 0, 1024 if handle == hud else 50, 768)
+                    return True
+
+                def cursor_pos(output):
+                    if submitted_buttons and case == "observation_unavailable":
+                        raise OSError("desktop unavailable")
+                    if submitted_buttons and case == "unexpected_diagnostic_error":
+                        raise RuntimeError("unexpected probe failure")
+                    x, y = post_cursor if submitted_buttons else point
+                    output._obj.x, output._obj.y = x, y
+                    return 1
+
+                def window_at(_coords):
+                    return post_point_hwnd if submitted_buttons else hud
+
+                def class_name(handle, buf, _size):
+                    self.assertEqual(handle, browser)
+                    buf.value = "Chrome_WidgetWin_1"
+                    return len(buf.value)
+
+                def image_name(_handle, _flags, buf, length):
+                    buf.value = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+                    length._obj.value = len(buf.value)
+                    return 1
+
+                def send(count, items, _size):
+                    nonlocal submitted_buttons
+                    if not (items[0].mi.dwFlags & native.MOUSE_MOVE):
+                        submitted_buttons += 1
+                    return count
+
+                native.user32.IsWindowVisible.return_value = True
+                native.user32.GetWindowThreadProcessId.side_effect = window_pid
+                native.user32.GetWindowRect.side_effect = bounds
+                native.user32.GetForegroundWindow.side_effect = lambda: post_fg_hwnd if submitted_buttons else hud
+                native.user32.GetCursorPos.side_effect = cursor_pos
+                native.user32.WindowFromPoint.side_effect = window_at
+                native.user32.GetClassNameW.side_effect = class_name
+                native.kernel32.OpenProcess.return_value = process
+                native.kernel32.QueryFullProcessImageNameW.side_effect = image_name
+                native.user32.SendInput.side_effect = send
+                run.smoke.call.side_effect = tool
+                real_wait_until = g.wait_until
+
+                def fake_wait_until(probe, **kwargs):
+                    nonlocal expect_timed_out
+                    try:
+                        return real_wait_until(probe, **kwargs, clock=lambda: now, sleep=sleep)
+                    except AssertionError:
+                        expect_timed_out = True
+                        raise
+
+                with mock.patch.object(g, "WIN", native, create=True), \
+                        mock.patch.object(run, "status", side_effect=status_at), \
+                        mock.patch.object(native, "_windows_of", return_value=[hud]), \
+                        mock.patch.object(native, "screen_size", return_value=(1024, 768)), \
+                        mock.patch.object(native.ctypes, "get_last_error", return_value=0, create=True), \
+                        mock.patch.object(g, "pid_alive", return_value=True), \
+                        mock.patch.dict(g.os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}), \
+                        mock.patch.object(g.time, "monotonic", side_effect=lambda: now), \
+                        mock.patch.object(g.time, "sleep", side_effect=sleep), \
+                        mock.patch.object(g, "wait_until", side_effect=fake_wait_until), \
+                        self.assertRaises(g.ScenarioFailed) as failed:
+                    g.scenario_card_link(run)
+
+                self.assertEqual(failed.exception.step, "one accepted link launch")
+                self.assertEqual(submitted_buttons, 1, "must never submit a second button press")
+                self.assertEqual([call["sent"] for call in run.inj.calls], [2])
+                native.user32.SetForegroundWindow.assert_not_called()
+                native.user32.SetWindowPos.assert_not_called()
+
+                before_entries = [e for e in run.timeline if e.get("step") == "link click target before SendInput"]
+                after_entries = [e for e in run.timeline if e.get("step") == "link click target after failed launch"]
+                self.assertEqual(len(before_entries), 1)
+                self.assertEqual(before_entries[0]["click_target_before_send"]["at_cursor"],
+                                 {"hwnd": hud, "pid": 4242})
+
+                last = failed.exception.last
+                self.assertEqual(last["link_launches"], 2)
+                self.assertEqual(last["post_press_classification"], expected_class)
+                if case == "unexpected_diagnostic_error":
+                    self.assertEqual(len(after_entries), 0)
+                    self.assertIn("unexpected probe failure", last["post_press_observation_error"])
+                    self.assertNotIn("click_target_after_send", last)
+                else:
+                    self.assertEqual(len(after_entries), 1)
+                    self.assertEqual(last["expected_hwnd"], hud)
+                    self.assertEqual(after_entries[0]["post_press_classification"], expected_class)
+                    if case == "status_probe_error":
+                        self.assertIsNone(last["window_state"])
+                    else:
+                        self.assertEqual(last["window_state"]["below_normal"], post_below_normal)
+                    if case == "observation_unavailable":
+                        self.assertIn("desktop unavailable", last["post_press_observation_error"])
+                        self.assertNotIn("click_target_after_send", last)
+                    else:
+                        self.assertEqual(last["click_target_after_send"]["at_point"]["hwnd"], post_point_hwnd)
+                        self.assertEqual(last["click_target_after_send"]["foreground"]["hwnd"], post_fg_hwnd)
+                if expect_owner:
+                    expected_details = {"window_class": "Chrome_WidgetWin_1", "image_basename": "msedge.exe"}
+                    self.assertEqual(last["point_owner_details"], expected_details)
+                    self.assertEqual(last["foreground_owner_details"], expected_details)
+                    native.kernel32.OpenProcess.assert_called_once_with(0x1000, False, 9900)
+                else:
+                    self.assertNotIn("point_owner_details", last)
+                    native.kernel32.OpenProcess.assert_not_called()
+
     def test_a_refused_guard_keeps_earlier_outcomes(self) -> None:
         run = mock.Mock(out=Path("unused"))
         run.clear_publications.return_value = []
