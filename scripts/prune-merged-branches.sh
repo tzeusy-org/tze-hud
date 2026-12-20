@@ -19,7 +19,9 @@
 #   # Actually delete merged branches:
 #   bash scripts/prune-merged-branches.sh --execute
 #
-#   # In CI (non-interactive), --execute is passed by the workflow.
+#   # Local operator-only: hosted GitHub Actions workflows are retired and
+#   # cannot inspect local worktrees. Pass --execute only with explicit owner
+#   # authorization after reviewing --dry-run output.
 #
 # Notes
 # ─────
@@ -57,11 +59,8 @@ git fetch origin --prune --quiet
 # These are protected even if their tip is merged into main, because deleting
 # an active worktree branch confuses git and breaks agent sessions.
 mapfile -t WORKTREE_BRANCHES < <(
-  git worktree list 2>/dev/null \
-    | awk '{print $3}' \
-    | tr -d '[]' \
-    | grep -v '^$' \
-    | grep -v '^(detached)$' \
+  git worktree list --porcelain 2>/dev/null \
+    | awk '/^branch refs\/heads\// { sub(/^branch refs\/heads\//, ""); print }' \
     | sort -u
 )
 

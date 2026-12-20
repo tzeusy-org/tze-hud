@@ -58,3 +58,7 @@ Inside the lock, `tools/land` loops up to 5 attempts:
 ## GitHub Server-Side Branch Protection
 
 GitHub `main` protection must preserve `deletion` and `non_fast_forward` rules while removing `pull_request`, `merge_queue`, and `required_status_checks` rules so `tools/land` can fast-forward push directly to `main`. See [`tooling-spec.md`](tooling-spec.md#github-ruleset-cutover).
+
+## Merged Branch Cleanup
+
+Hosted branch-pruning workflows are retired (hosted CI cannot inspect local worktrees). Preview merged remote `agent/*` branches locally with `bash scripts/prune-merged-branches.sh --dry-run` (default read-only mode), which preserves `--merged origin/main` reachability checks, active local worktree protection (`git worktree list --porcelain`), `agent/*` namespace scoping, and `--force-with-lease` ref leases. Do not enable automated remote deletion or pass `--execute` without explicit owner authorization.
