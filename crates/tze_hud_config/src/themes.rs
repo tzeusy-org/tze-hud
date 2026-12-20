@@ -789,7 +789,6 @@ mod tests {
             ("type.body.m.weight", "500"),
             ("color.notification.outline", "#6E7A91"),
             ("type.notification.title.size", "15"),
-            ("opacity.notification", "0.80"),
             ("type.notification.title.weight", "700"),
             ("color.alert.container", "#4A9EFF"),
             ("color.alert.caution.container", "#FFB800"),
@@ -809,6 +808,9 @@ mod tests {
                 "Classic {role} lost its legacy value"
             );
         }
+        // The legacy card keeps its fills but is opaque, so its text holds
+        // 4.5:1 over any desktop.
+        assert_eq!(classic["opacity.notification"], "1.00");
         // The legacy banner is a flush, square, unoutlined strip with no
         // severity mark.
         for role in [

@@ -240,7 +240,7 @@ text; urgency 3 fills with `color.error.container` under
 `color.notification.error.outline`, with `color.on_notification.error`
 text. Tonal Glass and Blueprint set these roles to their generic surface,
 outline, text, corner, padding and type values; Classic sets its legacy
-card look (black and navy fills at 0.80, a grey hairline, white text,
+card look (opaque black and navy fills, a grey hairline, white text,
 14 dp corners, 9 dp padding, a 15/700 title and a 13.5/400 body). The
 dismiss × fills a square as tall as the title line, `space.s` from the
 text. Actions are `space.xxl` tall with `space.m` label padding,
