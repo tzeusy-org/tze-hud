@@ -295,21 +295,8 @@ mod tests {
         trig_h: Option<f32>,
         aspect: Option<f32>,
     ) -> (SceneGraph, SceneId) {
-        let mut s = SceneGraph::new(1e3, 1e3);
-        let tab = s.create_tab("main", 0).unwrap();
-        let hover = trig_h.map(|h| serde_json::json!({"trigger_rect": {"x_pct": 0.0, "y_pct": 0.0, "width_pct": 1.0, "height_pct": h}, "delay_ms": 0, "visibility_param": "tip", "hidden_value": 0.0, "visible_value": 1.0}));
-        let def = serde_json::from_value(serde_json::json!({"id": "w", "name": "W", "description": "", "layers": [], "max_publishers": 1, "ephemeral": false, "hover_behavior": hover, "parameter_schema": [{"name": "tip", "param_type": "F32", "default_value": {"F32": 0.0}}], "default_geometry_policy": {"Relative": {"x_pct": r[0], "y_pct": r[1], "width_pct": r[2], "height_pct": r[3]}}, "default_rendering_policy": RenderingPolicy::default(), "default_contention_policy": ContentionPolicy::LatestWins})).unwrap();
-        s.widget_registry.register_definition(def);
-        if let Some(a) = aspect {
-            s.widget_registry
-                .natural_aspect_ratios
-                .insert("w".into(), a);
-        }
-        let id = SceneId::new();
-        let mut inst: WidgetInstance = serde_json::from_value(serde_json::json!({"id": id, "widget_type_name": "w", "tab_id": tab, "instance_name": name, "current_params": {}})).unwrap();
-        inst.id = id;
-        s.widget_registry.register_instance(inst);
-        let _ = s.publish_to_widget(name, HashMap::new(), "agent", None, 0, None);
+        let trigger = trig_h.map(|h| ([0., 0., 1., h], 0));
+        let (mut s, id) = crate::widget_hover::tests::widget_scene(name, r, trigger, aspect);
         let wb = bounds(&s, name, id, 1e3, 1e3).unwrap();
         let c = tze_hud_scene::rect_corner_toward(wb, 500.0, 500.0);
         let gb = Rect::new(
@@ -500,6 +487,125 @@ mod tests {
         }
     }
 
+    fn hover_app(scene: SceneGraph) -> WinitApp {
+        let snap = crate::pipeline::HitTestSnapshot::from_scene(&scene);
+        let mut app =
+            make_windowed_keyboard_test_app(scene, FocusManager::new(), InputProcessor::new());
+        app.state.config.window.width = 1000;
+        app.state.config.window.height = 1000;
+        app.state.effective_mode = WindowMode::Overlay;
+        app.state.pipeline.hit_test_snapshot.store(Arc::new(snap));
+        app.refresh_widget_hover_tracking();
+        app
+    }
+
+    #[test]
+    fn standalone_widget_hover_waits_for_scene_availability() {
+        use super::super::{
+            PortalProjectionDrain,
+            wake::waiter::Step::{Delivered, Started},
+        };
+        use crate::widget_hover::next_hover_deadline;
+        let drained = PortalProjectionDrain::Completed {
+            scene_changed: false,
+        };
+        for hold_shared in [false, true] {
+            let (scene, _) = mk_scene("s", [0.7, 0.1, 0.2, 0.2], Some(0.323), None);
+            let publications = scene.widget_registry.active_publishes.clone();
+            let mut app = hover_app(scene);
+            let shared = app.state.shared_state.clone();
+            let scene = shared.blocking_lock().scene.clone();
+            let point = |app: &mut WinitApp, inside: bool| {
+                (app.state.cursor_x, app.state.cursor_y) =
+                    if inside { (750., 120.) } else { (0., 0.) };
+                app.tick_widget_hover_tracking();
+            };
+            // The second move can supersede either a blocked show or a blocked hide.
+            for (inside, cancel) in [(true, true), (true, false), (false, true), (false, false)] {
+                let before = scene.blocking_lock().version;
+                let held_shared = hold_shared.then(|| shared.blocking_lock());
+                let held_scene = (!hold_shared).then(|| scene.blocking_lock());
+                let expect = app.state.wake.observe_waiters();
+                point(&mut app, inside);
+                assert!(app.has_deferred_scene_work(&drained));
+                assert_eq!(next_hover_deadline(&app.state.widget_hover_trackers), None);
+                app.schedule_shared_scene_availability_wake();
+                expect(Started, 1);
+                if cancel {
+                    point(&mut app, !inside);
+                    assert!(!app.has_deferred_scene_work(&drained));
+                }
+                drop((held_shared, held_scene));
+                expect(Delivered, 1);
+                app.refresh_widget_hover_tracking();
+                app.tick_widget_hover_tracking();
+                assert!(!app.has_deferred_scene_work(&drained));
+                let sc = scene.blocking_lock();
+                let status = sc
+                    .widget_registry
+                    .get_occupancy("s", sc.active_tab.unwrap())
+                    .unwrap();
+                assert_eq!(
+                    status.effective_params["tip"],
+                    WidgetParameterValue::F32(if inside != cancel { 1. } else { 0. })
+                );
+                assert_eq!(sc.version, before + u64::from(!cancel));
+                assert_eq!(sc.widget_registry.active_publishes, publications);
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_widget_hover_rechecks_visibility() {
+        use Change::*;
+        #[derive(Debug)]
+        enum Change {
+            Clear,
+            ClearBeforeRefresh,
+            Expire,
+            Hide,
+            Replace,
+        }
+        for change in [Clear, ClearBeforeRefresh, Expire, Hide, Replace] {
+            let (scene, _) = mk_scene("s", [0.7, 0.1, 0.2, 0.2], Some(0.323), None);
+            let mut app = hover_app(scene);
+            let scene = app.state.shared_state.blocking_lock().scene.clone();
+            let mut held = scene.blocking_lock();
+            (app.state.cursor_x, app.state.cursor_y) = (750., 120.);
+            app.tick_widget_hover_tracking();
+            assert!(app.state.widget_hover_trackers["s"].pending());
+            match change {
+                Clear | ClearBeforeRefresh => {
+                    held.clear_widget_for_publisher("s", "agent").unwrap()
+                }
+                Expire => {
+                    held.publish_to_widget("s", HashMap::new(), "agent", None, 0, Some(0))
+                        .unwrap();
+                    assert_eq!(held.drain_expired_widget_publications(), 1);
+                }
+                Hide => assert!(held.set_owner_hidden(tze_hud_scene::graph::SurfaceClasses::ALL)),
+                Replace => held.widget_registry.instances.get_mut("s").unwrap().id = SceneId::new(),
+            }
+            let version = held.version;
+            drop(held);
+            if matches!(change, ClearBeforeRefresh) {
+                app.refresh_widget_hover_tracking();
+                assert!(app.state.widget_hover_trackers.is_empty());
+            }
+            app.tick_widget_hover_tracking();
+            let mut sc = scene.blocking_lock();
+            assert_eq!(sc.version, version, "stale write after {change:?}");
+            if matches!(change, Clear | ClearBeforeRefresh | Expire) {
+                sc.publish_to_widget("s", HashMap::new(), "agent", None, 0, None)
+                    .unwrap();
+                assert_eq!(
+                    sc.widget_registry.instances["s"].current_params["tip"],
+                    WidgetParameterValue::F32(0.)
+                );
+            }
+        }
+    }
+
     /// REQ-widget-handles-004: transparent-tooltip click-through safety, hover
     /// suppression on handles, foreground overlap priority, stale-hover clear,
     /// guaranteed-feedback spin gate, and safe-mode disarm.
@@ -513,16 +619,7 @@ mod tests {
         let tok = tze_hud_input::PortalWindowTokens::default();
         assert!(!spin(&snap, 705.0, 295.0, tok, None) && spin(&snap, 705.0, 295.0, tok, Some(id)));
 
-        let mut app = make_windowed_keyboard_test_app(
-            scene.clone(),
-            FocusManager::new(),
-            InputProcessor::new(),
-        );
-        app.state.config.window.width = 1000;
-        app.state.config.window.height = 1000;
-        app.state.effective_mode = WindowMode::Overlay;
-        app.state.pipeline.hit_test_snapshot.store(Arc::new(snap));
-        app.refresh_widget_hover_tracking();
+        let mut app = hover_app(scene.clone());
         let at = |app: &mut WinitApp, x, y, hover| {
             (app.state.cursor_x, app.state.cursor_y) = (x, y);
             if hover {

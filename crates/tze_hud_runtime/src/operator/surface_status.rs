@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use serde_json::{Value, json};
 use tze_hud_compositor::markdown_node_tail_cursor_color;
 use tze_hud_scene::{
-    NodeData, PortalDocumentLayout, PortalPartKind, Rect, SceneGraph, SceneId, TextMarkdownNode,
-    ZoneInteractionKind,
+    HitResult, NodeData, PortalDocumentLayout, PortalPartKind, Rect, SceneGraph, SceneId,
+    TextMarkdownNode, ZoneInteractionKind,
 };
 
 /// Reads all admin-only UI blocks together; a busy scene yields null geometry blocks.
@@ -151,14 +151,10 @@ fn rect_json(r: Rect) -> Value {
     json!({"x": r.x.round(), "y": r.y.round(), "w": r.width.round(), "h": r.height.round()})
 }
 
-fn display_index(bounds: Rect, displays: &[Rect]) -> Option<usize> {
-    let (x, y) = (
-        bounds.x + bounds.width / 2.0,
-        bounds.y + bounds.height / 2.0,
-    );
+fn display_index(r: Rect, displays: &[Rect]) -> Option<usize> {
     displays
         .iter()
-        .position(|d| x >= d.x && x < d.x + d.width && y >= d.y && y < d.y + d.height)
+        .position(|d| d.contains_point(r.x + r.width / 2., r.y + r.height / 2.))
 }
 
 fn notifications_json(scene: &SceneGraph, displays: &[Rect]) -> Value {
@@ -168,10 +164,8 @@ fn notifications_json(scene: &SceneGraph, displays: &[Rect]) -> Value {
         NotificationRevealField::Body => json!("body"),
         NotificationRevealField::Action(index) => json!(index),
     };
-    let entries: Vec<Value> = scene
-        .overlay
-        .notification_geometry
-        .iter()
+    let overlay = &scene.overlay;
+    overlay.notification_geometry.iter()
         .filter_map(|card| {
             let record = scene
                 .zone_registry
@@ -235,18 +229,12 @@ fn notifications_json(scene: &SceneGraph, displays: &[Rect]) -> Value {
             if let Some(field) = card.reply {
                 entry["reply_field"] = rect_json(field);
             }
-            let sources: Vec<_> = scene
-                .overlay
-                .notification_reveal_regions
-                .iter()
-                .filter(|region| region.target.publication_id == card.publication_id)
-                .map(|region| {
-                    json!({
-                        "field": field(region.target.field),
-                        "rect": rect_json(region.bounds),
-                    })
-                })
-                .collect();
+            let mut sources = Vec::new();
+            for region in &overlay.notification_reveal_regions {
+                if region.target.publication_id == card.publication_id {
+                    sources.push(json!({"field": field(region.target.field), "rect": rect_json(region.bounds)}));
+                }
+            }
             if !sources.is_empty() {
                 entry["reveal_sources"] = json!(sources);
             }
@@ -265,8 +253,7 @@ fn notifications_json(scene: &SceneGraph, displays: &[Rect]) -> Value {
             }
             Some(entry)
         })
-        .collect();
-    json!(entries)
+        .collect()
 }
 
 fn dock_json(scene: &SceneGraph) -> Option<Value> {
@@ -291,51 +278,65 @@ fn dock_json(scene: &SceneGraph) -> Option<Value> {
         "scale": projection.map(|p| p.layout.scale),
     });
     if let Some(roster) = scene.dock_roster_view() {
-        let roster_rows: Vec<Value> = roster
-            .rows
-            .into_iter()
-            .map(|row| {
-                let mut marks = Vec::new();
-                if row.waiting {
-                    marks.push("waiting");
+        let mut roster_rows = Vec::with_capacity(roster.rows.len());
+        let editor = scene.overlay.dock_reply.as_ref();
+        for row in roster.rows {
+            let marks = [
+                row.waiting.then_some("waiting"),
+                row.reported.map(|p| p.state.as_str()),
+            ];
+            let (mut close, mut reply, mut draft) = (None, None, None);
+            for hit in &scene.overlay.zone_hit_regions {
+                use ZoneInteractionKind::{DockCloseSession, DockReply};
+                let turn = hit.publication_id;
+                match &hit.kind {
+                    DockCloseSession { namespace } if *namespace == row.namespace => {
+                        close = Some(hit.bounds)
+                    }
+                    DockReply { send }
+                        if hit.publisher_namespace == row.namespace
+                            && row.drawn
+                            && scene.widgets_shown()
+                            && row.reply_rect == Some(hit.bounds)
+                            && (*send
+                                || scene.overlay.dock_hovered_row.as_ref()
+                                    == Some(&row.namespace))
+                            && scene.dock_reply_target(&row.namespace) == Ok(turn) =>
+                    {
+                        let active = editor.filter(|v| v.publication_id == turn);
+                        let r = hit.bounds;
+                        let center = scene.hit_test(r.x + r.width / 2., r.y + r.height / 2.);
+                        if *send == active.is_some()
+                            && matches!(center, HitResult::ZoneInteraction { interaction_id, .. }
+                                if interaction_id == hit.interaction_id)
+                        {
+                            reply = Some(r);
+                            draft = active.map(|v| v.text.chars().count());
+                        }
+                    }
+                    _ => {}
                 }
-                if let Some(reported) = row.reported {
-                    marks.push(reported.state.as_str());
-                }
-                let close_rect = scene
-                    .overlay
-                    .zone_hit_regions
-                    .iter()
-                    .find(|region| {
-                        matches!(
-                            &region.kind,
-                            ZoneInteractionKind::DockCloseSession { namespace }
-                                if *namespace == row.namespace
-                        )
-                    })
-                    .map(|region| region.bounds);
-                json!({
-                    "agent": row.agent,
-                    "session": row.session,
-                    "section": row.section.as_str(),
-                    "marks": marks,
-                    "unread": row.unread,
-                    "drawn": row.drawn,
-                    "rect": row.caption_rect.map(rect_json),
-                    "row_rect": row.row_rect.map(rect_json),
-                    "close_rect": close_rect.map(rect_json),
-                    "hue": row.hue_index,
-                })
-            })
-            .collect();
-        let (summary_text, summary_rect) = match roster.summary {
-            Some(summary) => (Some(summary.text), Some(rect_json(summary.rect))),
-            None => (None, None),
-        };
+            }
+            roster_rows.push(json!({
+                "agent": row.agent,
+                "session": row.session,
+                "section": row.section.as_str(),
+                "marks": marks.into_iter().flatten().collect::<Vec<_>>(),
+                "unread": row.unread,
+                "drawn": row.drawn,
+                "rect": row.caption_rect.map(rect_json),
+                "row_rect": row.row_rect.map(rect_json),
+                "close_rect": close.map(rect_json),
+                "reply_rect": reply.map(rect_json),
+                "reply_send": draft.is_some(),
+                "reply_draft_chars": draft,
+                "hue": row.hue_index,
+            }));
+        }
         dock["roster"] = json!({
             "expanded": roster.expanded,
-            "summary": summary_text,
-            "summary_rect": summary_rect,
+            "summary": roster.summary.as_ref().map(|s| &s.text),
+            "summary_rect": roster.summary.map(|s| rect_json(s.rect)),
             "rows": roster_rows,
         });
     }
@@ -343,7 +344,7 @@ fn dock_json(scene: &SceneGraph) -> Option<Value> {
 }
 
 fn widgets_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect]) -> Value {
-    let entries: Vec<Value> = scene.overlay.widget_geometry.iter().filter_map(|geometry| {
+    scene.overlay.widget_geometry.iter().filter_map(|geometry| {
         let instance = scene.widget_registry.instances.get(&geometry.instance_name)?;
         let visible = instance.current_params.get("tooltip_visible")
             .is_some_and(|p| matches!(p, tze_hud_scene::WidgetParameterValue::F32(value) if *value >= 0.5));
@@ -370,17 +371,15 @@ fn widgets_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect]) -> Value {
             if let Some(g) = handle(true) { entry["resize_grip"] = g; }
         }
         Some(entry)
-    }).collect();
-    json!(entries)
+    }).collect()
 }
 
 fn offset(base: Rect, local: Rect) -> Rect {
-    Rect::new(
-        base.x + local.x,
-        base.y + local.y,
-        local.width,
-        local.height,
-    )
+    Rect {
+        x: base.x + local.x,
+        y: base.y + local.y,
+        ..local
+    }
 }
 
 /// First and last visual rows of `layout` visible at `scroll_y`, as text. A
@@ -417,13 +416,6 @@ fn current_layout(
         .filter(|l| scene.portal_document_layout_is_current(tile_id, pane, l))
 }
 
-/// Whether `scroll_y` shows the end of `layout`; null until it is measured.
-fn at_tail(layout: Option<&PortalDocumentLayout>, scroll_y: f32) -> Value {
-    layout.map_or(Value::Null, |l| {
-        json!(scroll_y + l.viewport.height >= l.height - 0.5)
-    })
-}
-
 /// Largest exposed piece of a runtime control in the compositor's last-frame
 /// hit regions. A hidden, covered or absent control has no target to report.
 fn visible_control(scene: &SceneGraph, kind: ZoneInteractionKind) -> Option<Rect> {
@@ -436,14 +428,34 @@ fn visible_control(scene: &SceneGraph, kind: ZoneInteractionKind) -> Option<Rect
         .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
 }
 
+/// Drawer chrome replaces the legacy hover button. Only expose a center
+/// that dispatches to this tile's enabled control, even under occlusion.
+fn portal_close(scene: &SceneGraph, tile_id: SceneId) -> Option<Rect> {
+    let tile = scene.tiles.get(&tile_id)?;
+    if !scene.tile_shown(tile) || Some(tile.tab_id) != scene.active_tab {
+        return None;
+    }
+    if let Some(root) = tile.root_node.and_then(|id| scene.nodes.get(&id)) {
+        for &child in &root.children {
+            if let Some(NodeData::HitRegion(hr)) = scene.nodes.get(&child).map(|n| &n.data)
+                && hr.interaction_id == "drawer:close"
+            {
+                let r = offset(tile.bounds, hr.bounds);
+                let hit = scene.hit_test(r.x + r.width / 2., r.y + r.height / 2.);
+                let same = matches!(hit, HitResult::NodeHit { node_id, tile_id: id, .. }
+                    if node_id == child && id == tile_id);
+                return (hr.accepts_pointer && !hr.accepts_composer_input && same).then_some(r);
+            }
+        }
+    }
+    visible_control(scene, ZoneInteractionKind::DismissTile { tile_id })
+}
+
 /// Read the materialized text node, not a reconstructed Hub status string.
 /// Native portals put the title and documents directly under their root.
 fn part_text(scene: &SceneGraph, tile: SceneId, kind: PortalPartKind) -> Option<&TextMarkdownNode> {
-    let part = scene
-        .portal_surface(tile)?
-        .parts
-        .iter()
-        .find(|p| p.kind == kind)?;
+    let surface = scene.portal_surface(tile)?;
+    let part = surface.parts.iter().find(|p| p.kind == kind)?;
     let root = scene.nodes.get(&scene.tiles.get(&tile)?.root_node?)?;
     part.node
         .into_iter()
@@ -464,7 +476,7 @@ fn part_text(scene: &SceneGraph, tile: SceneId, kind: PortalPartKind) -> Option<
 /// `displays` are the overlaid display rects in scene pixels, in
 /// `/admin/status` order.
 pub(crate) fn portals_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect]) -> Value {
-    let mut entries: Vec<(String, Value)> = Vec::new();
+    let mut entries = Vec::new();
     for (&tile_id, tile) in &scene.tiles {
         if scene.overlay.parked_portals.contains(&tile_id) {
             continue;
@@ -481,12 +493,10 @@ pub(crate) fn portals_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect])
                 .map_or(Value::Null, |p| rect_json(offset(b, p.bounds)))
         };
         let composer_node = scene.overlay.tile_composer_nodes.get(&tile_id).copied();
-        let composer = composer_node
-            .and_then(|id| match &scene.nodes.get(&id)?.data {
-                NodeData::HitRegion(region) => Some(rect_json(offset(b, region.bounds))),
-                _ => None,
-            })
-            .unwrap_or(Value::Null);
+        let composer = composer_node.and_then(|id| match &scene.nodes.get(&id)?.data {
+            NodeData::HitRegion(region) => Some(rect_json(offset(b, region.bounds))),
+            _ => None,
+        });
         let hovered = composer_node
             .and_then(|id| scene.hit_region_states.get(&id))
             .is_some_and(|s| s.hovered);
@@ -495,15 +505,13 @@ pub(crate) fn portals_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect])
             Some((t, _)) if t == tile_id => "tile",
             _ => "none",
         };
-        let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
-        let display = displays
-            .iter()
-            .position(|d| cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height);
         let (first, last) = current_layout(scene, tile_id, PortalPartKind::Transcript)
             .map_or((Value::Null, Value::Null), |l| {
                 visible_rows(l, scene.tile_scroll_offset_local(tile_id).1)
             });
         let input_y = scene.portal_input_scroll_offset(tile_id).1;
+        let input_tail = current_layout(scene, tile_id, PortalPartKind::Composer)
+            .map(|l| input_y + l.viewport.height >= l.height - 0.5);
         let reading = ui.reading.get(&tile_id).filter(|r| !r.cursor.is_empty());
         // `text-stream://portal/<agent>/<id>` is addressed as `portal:<id>`;
         // any other identity is reported as it stands.
@@ -513,13 +521,13 @@ pub(crate) fn portals_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect])
             .and_then(|rest| rest.split_once('/'))
             .map_or_else(|| session.clone(), |(_, id)| format!("portal:{id}"));
         entries.push((
-            session.clone(),
+            session,
             json!({
                 "s": s,
                 "state": surface.lifecycle,
                 "header_text": part_text(scene, tile_id, PortalPartKind::Header).map(|t| &t.content),
                 "rect": rect_json(b),
-                "display": display,
+                "display": display_index(b, displays),
                 // Scene-pixel rects; null when the part is not shown.
                 "panes": {
                     "header": part(PortalPartKind::Header),
@@ -527,7 +535,7 @@ pub(crate) fn portals_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect])
                     "output": part(PortalPartKind::Transcript),
                     "composer": composer,
                     "unread_badge": visible_control(scene, ZoneInteractionKind::JumpToLatest { tile_id }).map_or(Value::Null, rect_json),
-                    "close": visible_control(scene, ZoneInteractionKind::DismissTile { tile_id }).map_or(Value::Null, rect_json),
+                    "close": portal_close(scene, tile_id).map(rect_json),
                 },
                 "focus": focus,
                 "hover": if hovered { "composer" } else { "none" },
@@ -544,43 +552,45 @@ pub(crate) fn portals_json(scene: &SceneGraph, ui: &UiMirror, displays: &[Rect])
                         .is_some_and(|t| markdown_node_tail_cursor_color(t).is_some()),
                 },
                 "input": {
-                    "at_tail": at_tail(current_layout(scene, tile_id, PortalPartKind::Composer), input_y),
+                    "at_tail": input_tail,
                     "draft_chars": composer_node.and_then(|n| ui.drafts.get(&n)).copied().unwrap_or(0),
                 },
             }),
         ));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_by_key(|(session, _)| *session);
     Value::Array(entries.into_iter().map(|(_, v)| v).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portal::PortalDriver;
     use tze_hud_portal::hub::{PortalHub, PortalKey, Publish};
+    use tze_hud_scene::TestClock;
 
-    fn portal_scene() -> (
-        SceneGraph,
-        SceneId,
-        crate::portal::PortalDriver,
-        tze_hud_scene::TestClock,
-    ) {
-        let clock = tze_hud_scene::TestClock::from_us(200);
-        let mut driver = crate::portal::PortalDriver::new(tze_hud_mcp::PortalHandle::new(
+    fn test_driver(clock: &TestClock) -> PortalDriver {
+        PortalDriver::new(tze_hud_mcp::PortalHandle::new(
             PortalHub::default(),
             Arc::new(clock.clone()),
-        ));
+        ))
+    }
+
+    fn publish(driver: &PortalDriver, key: &PortalKey, text: &str, now: u64) {
+        let content = Publish {
+            text: Some(text.into()),
+            ..Default::default()
+        };
         driver
             .hub_mut()
-            .publish(
-                &PortalKey::new("agent", "probe"),
-                Publish {
-                    text: Some("hello".into()),
-                    ..Default::default()
-                },
-                100,
-            )
+            .publish(key, content, now)
             .expect("publish accepted");
+    }
+
+    fn portal_scene() -> (SceneGraph, SceneId, PortalDriver, TestClock) {
+        let clock = tze_hud_scene::TestClock::from_us(200);
+        let mut driver = test_driver(&clock);
+        publish(&driver, &PortalKey::new("agent", "probe"), "hello", 100);
         let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, Arc::new(clock.clone()));
         let tab = scene.create_tab("Main", 0).unwrap();
         let mut processor = tze_hud_input::InputProcessor::new();
@@ -651,7 +661,8 @@ mod tests {
     #[test]
     fn reports_dock_capacity_overflow_and_widget_session() {
         use crate::scene_startup::{DockDisplay, run_scene_startup};
-        use tze_hud_scene::dock::DockWidgetSlot;
+        use tze_hud_compositor::renderer::hit_regions::populate_dock_hit_regions;
+        use tze_hud_scene::dock::{DockBlockedReason, DockReportedState as State, DockWidgetSlot};
         use tze_hud_scene::graph::{SurfaceClasses, overlay::WidgetGeometry};
         use tze_hud_scene::scope::scoped_namespace;
 
@@ -669,11 +680,7 @@ instance_id = "dock"
 "#,
         )
         .unwrap();
-        let mut scene = SceneGraph::new_with_clock(
-            1920.0,
-            1080.0,
-            Arc::new(tze_hud_scene::TestClock::new(1_000)),
-        );
+        let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, Arc::new(TestClock::new(1_000)));
         assert_eq!(dock_json(&scene), None);
         let startup = run_scene_startup(&raw, None, &mut scene, Default::default()).unwrap();
         let policy = startup.dock.unwrap();
@@ -747,10 +754,11 @@ instance_id = "dock"
             json!([{"agent": "beta", "session": "review"}, {"agent": "script", "session": null}]);
         let expected = json!({"rows": 4, "capacity": 2, "overflow": overflow, "scale": 1.0});
         assert_eq!(dock_json(&scene), Some(expected.clone()));
-        assert!(scene.set_owner_hidden(SurfaceClasses {
+        let hide_widgets = SurfaceClasses {
             widgets: true,
             ..SurfaceClasses::NONE
-        }));
+        };
+        assert!(scene.set_owner_hidden(hide_widgets));
         assert_eq!(dock_json(&scene), Some(expected.clone()));
         let shared = Arc::new(tokio::sync::Mutex::new(scene));
         let version = shared.try_lock().unwrap().version;
@@ -836,27 +844,75 @@ instance_id = "dock"
         assert!(roster_rows[3]["rect"].is_null());
         // Hovering row 0 reveals close_rect; enabling session_hue exposes hue slot.
         let first_ns = scoped_namespace("claude", "secret-0");
-        assert!(scene.set_dock_hovered_row(Some(first_ns)));
-        tze_hud_compositor::renderer::hit_regions::populate_dock_hit_regions(&mut scene);
-        assert!(scene.set_dock_session_hue(true));
-        let hovered_status = dock_json(&scene).unwrap();
-        assert!(hovered_status["roster"]["rows"][0]["close_rect"].is_object());
-        assert!(hovered_status["roster"]["rows"][1]["close_rect"].is_null());
-        assert_eq!(hovered_status["roster"]["rows"][0]["hue"], 1);
-        // Hook-fed presence appears in dock.roster marks without leaking session ids.
         let second_ns = scoped_namespace("claude", "secret-1");
+        assert!(scene.set_dock_hovered_row(Some(first_ns.clone())));
+        assert!(scene.set_scope_presence(&first_ns, State::Working, 1_000));
+        let first_row = |scene: &SceneGraph| dock_json(scene).unwrap()["roster"]["rows"][0].clone();
+        assert!(scene.set_reply_turn(&first_ns, Some((1, false))));
+        assert!(first_row(&scene)["reply_rect"].is_null());
+        populate_dock_hit_regions(&mut scene);
+        assert!(scene.set_dock_session_hue(true));
+        let hovered = &dock_json(&scene).unwrap()["roster"]["rows"];
+        assert!(hovered[0]["close_rect"].is_object());
+        assert!(hovered[1]["close_rect"].is_null());
+        assert_eq!(hovered[0]["hue"], 1);
+        let rect = scene.dock_roster_view().unwrap().rows[0]
+            .reply_rect
+            .unwrap();
+        assert_eq!(hovered[0]["reply_rect"], rect_json(rect));
+        assert_eq!(hovered[0]["reply_send"], false);
+        assert_eq!(hovered[0]["rect"], roster_rows[0]["rect"]);
+        assert!(hovered[1]["reply_rect"].is_null());
+
+        // Reflow or hover exit invalidates the chip before the next paint.
+        let chip = scene
+            .overlay
+            .zone_hit_regions
+            .iter()
+            .position(|hit| matches!(hit.kind, ZoneInteractionKind::DockReply { .. }))
+            .unwrap();
+        scene.overlay.zone_hit_regions[chip].bounds.y += rect.height;
+        assert!(first_row(&scene)["reply_rect"].is_null());
+        scene.overlay.zone_hit_regions[chip].bounds = rect;
+        let mut cover = scene.overlay.zone_hit_regions[chip].clone();
+        cover.kind = ZoneInteractionKind::DockExpandRoster;
+        cover.interaction_id = "cover".into();
+        scene.overlay.zone_hit_regions.insert(0, cover);
+        assert!(first_row(&scene)["reply_rect"].is_null());
+        scene.overlay.zone_hit_regions.remove(0);
+        scene.set_dock_hovered_row(Some(second_ns.clone()));
+        assert!(first_row(&scene)["reply_rect"].is_null());
+
+        // The active editor keeps its Send chip when hover moves away.
+        scene.overlay.dock_reply = Some(tze_hud_scene::graph::overlay::NotificationReplyView {
+            publication_id: scene.dock_reply_target(&first_ns).unwrap(),
+            text: "私abc".into(),
+            action_index: 0,
+            cursor_byte: 0,
+            selection_anchor: 0,
+            at_capacity: false,
+        });
+        scene.overlay.zone_hit_regions.clear();
+        populate_dock_hit_regions(&mut scene);
+        let active = &dock_json(&scene).unwrap()["roster"]["rows"];
+        assert_eq!(active[0]["reply_send"], true);
+        assert_eq!(active[0]["reply_draft_chars"], 4);
+        assert!(active[1]["reply_draft_chars"].is_null());
+        assert!(!active.to_string().contains("私abc"));
+        assert!(scene.set_owner_hidden(hide_widgets));
+        assert!(first_row(&scene)["reply_rect"].is_null());
+        assert!(scene.set_owner_hidden(SurfaceClasses::NONE));
+        assert_eq!(first_row(&scene)["reply_send"], true);
+        // A changed turn invalidates the retained hit before the next frame.
+        assert!(scene.set_reply_turn(&first_ns, Some((2, false))));
+        assert!(first_row(&scene)["reply_rect"].is_null());
+
         assert!(scene.set_scope_presence(
-            &scoped_namespace("claude", "secret-0"),
-            tze_hud_scene::dock::DockReportedState::Blocked(
-                tze_hud_scene::dock::DockBlockedReason::Permission,
-            ),
-            1_000,
+            &first_ns,
+            State::Blocked(DockBlockedReason::Permission),
+            1_000
         ));
-        assert!(scene.set_scope_presence(
-            &second_ns,
-            tze_hud_scene::dock::DockReportedState::Done,
-            1_000,
-        ));
+        assert!(scene.set_scope_presence(&second_ns, State::Done, 1_000));
         let marked_status = dock_json(&scene).unwrap();
         assert_eq!(
             marked_status["roster"]["rows"][0]["marks"],
@@ -872,10 +928,7 @@ instance_id = "dock"
         use tze_hud_scene::scope::scoped_namespace;
 
         let clock = tze_hud_scene::TestClock::from_us(1_000_000);
-        let mut driver = crate::portal::PortalDriver::new(tze_hud_mcp::PortalHandle::new(
-            PortalHub::default(),
-            Arc::new(clock.clone()),
-        ));
+        let mut driver = test_driver(&clock);
         let mut scene = SceneGraph::new_with_clock(1920.0, 1080.0, Arc::new(clock.clone()));
         let tab = scene.create_tab("Main", 0).unwrap();
         scene.set_dock_projection(
@@ -920,17 +973,7 @@ instance_id = "dock"
             (&slash_key, &["only"][..]),
         ] {
             for (i, line) in lines.iter().enumerate() {
-                driver
-                    .hub_mut()
-                    .publish(
-                        key,
-                        Publish {
-                            text: Some((*line).into()),
-                            ..Default::default()
-                        },
-                        100 + i as u64,
-                    )
-                    .expect("publish accepted");
+                publish(&driver, key, line, 100 + i as u64);
             }
         }
 
@@ -950,10 +993,7 @@ instance_id = "dock"
         crate::windowed::sync_portal_tile_owners(&driver, &mut scene);
         assert_eq!(scene.scope_unread_count(&slash_ns), 1);
 
-        let rows_before = dock_json(&scene).unwrap()["roster"]["rows"]
-            .as_array()
-            .unwrap()
-            .clone();
+        let rows_before = &dock_json(&scene).unwrap()["roster"]["rows"];
         assert_eq!(rows_before[0]["session"], "alpha");
         assert_eq!(rows_before[0]["unread"], 2);
         assert_eq!(rows_before[1]["session"], "beta");
@@ -1002,10 +1042,7 @@ instance_id = "dock"
 
         assert_eq!(scene.scope_unread_count(&normal_ns), 0);
         assert_eq!(scene.scope_unread_count(&slash_ns), 0);
-        let rows_after = dock_json(&scene).unwrap()["roster"]["rows"]
-            .as_array()
-            .unwrap()
-            .clone();
+        let rows_after = &dock_json(&scene).unwrap()["roster"]["rows"];
         assert_eq!(rows_after[0]["unread"], 0);
         assert_eq!(rows_after[1]["unread"], 0);
     }
@@ -1047,30 +1084,21 @@ instance_id = "dock"
             .publish_to_zone(
                 "notification-area",
                 ZoneContent::Notification(NotificationPayload {
-                    progress: None,
                     text: "private body".into(),
-                    title: String::new(),
-                    icon: String::new(),
                     urgency: 2,
-                    ttl_ms: None,
                     actions: vec![
                         NotificationAction {
-                            copy: None,
-                            reply: None,
                             label: "Reply".into(),
                             callback_id: Some("answer".into()),
-                            url: None,
-                            role: None,
+                            ..Default::default()
                         },
                         NotificationAction {
-                            copy: None,
-                            reply: None,
                             label: "Read".into(),
-                            callback_id: None,
                             url: Some("https://example.invalid/?secret=value".into()),
-                            role: None,
+                            ..Default::default()
                         },
                     ],
+                    ..Default::default()
                 }),
                 "agent",
                 Some("card-key".into()),
@@ -1117,23 +1145,20 @@ instance_id = "dock"
                 "{rect}"
             );
         }
-        let action = scene
-            .overlay
-            .zone_hit_regions
-            .iter()
-            .find(|r| matches!(r.kind, ZoneInteractionKind::Action { index: 1 }))
-            .unwrap()
-            .clone();
+        let control = |scene: &SceneGraph, kind| {
+            scene
+                .overlay
+                .zone_hit_regions
+                .iter()
+                .find(|r| r.kind == kind)
+                .unwrap()
+                .clone()
+        };
+        let action = control(&scene, ZoneInteractionKind::Action { index: 1 });
         scene.overlay.notification_focus = Some(action.interaction_id.clone());
         refresh(&mut scene);
         assert_eq!(notifications_json(&scene, &displays)[0]["focus"], 1);
-        let close = scene
-            .overlay
-            .zone_hit_regions
-            .iter()
-            .find(|r| matches!(r.kind, ZoneInteractionKind::Dismiss))
-            .unwrap()
-            .clone();
+        let close = control(&scene, ZoneInteractionKind::Dismiss);
         scene.overlay.notification_focus = Some(close.interaction_id);
         refresh(&mut scene);
         assert_eq!(notifications_json(&scene, &displays)[0]["focus"], "close");
@@ -1251,34 +1276,19 @@ instance_id = "dock"
     #[test]
     fn reports_the_applied_cursor_by_name() {
         use tze_hud_input::PortalCursor as C;
-        let names: Vec<_> = [
-            C::Default,
-            C::Pointer,
-            C::Text,
-            C::Grab,
-            C::Grabbing,
-            C::EwResize,
-            C::NsResize,
-            C::NeswResize,
-            C::NwseResize,
-        ]
-        .into_iter()
-        .map(cursor_name)
-        .collect();
-        assert_eq!(
-            names,
-            [
-                "arrow",
-                "hand",
-                "ibeam",
-                "grab",
-                "grabbing",
-                "ew-resize",
-                "ns-resize",
-                "nesw-resize",
-                "nwse-resize"
-            ]
-        );
+        for (cursor, name) in [
+            (C::Default, "arrow"),
+            (C::Pointer, "hand"),
+            (C::Text, "ibeam"),
+            (C::Grab, "grab"),
+            (C::Grabbing, "grabbing"),
+            (C::EwResize, "ew-resize"),
+            (C::NsResize, "ns-resize"),
+            (C::NeswResize, "nesw-resize"),
+            (C::NwseResize, "nwse-resize"),
+        ] {
+            assert_eq!(cursor_name(cursor), name);
+        }
         assert_eq!(SurfaceSnapshot::default().cursor, None, "before start");
         let scene = Arc::new(tokio::sync::Mutex::new(SceneGraph::new(800.0, 600.0)));
         let ui = Arc::new(StdMutex::new(UiMirror::default()));
@@ -1381,28 +1391,47 @@ instance_id = "dock"
 
         // A layout measured for another tile size is stale: no rows reported.
         let key = (tile_id, PortalPartKind::Transcript);
-        scene
-            .overlay
-            .portal_document_layouts
-            .get_mut(&key)
-            .unwrap()
-            .tile_size
-            .0 += 1.0;
+        let layout = scene.overlay.portal_document_layouts.get_mut(&key).unwrap();
+        layout.tile_size.0 += 1.0;
         assert_eq!(rows(&scene), (Value::Null, Value::Null));
     }
 
     #[test]
     fn unread_badge_is_the_largest_exposed_pill_piece() {
         let (mut scene, tile_id, _, _) = portal_scene();
-        let badge = |scene: &SceneGraph| {
-            portals_json(scene, &UiMirror::default(), &[])[0]["panes"]["unread_badge"].clone()
-        };
-        // No pill region published (at tail, hidden or covered): null.
-        assert_eq!(badge(&scene), Value::Null);
-        assert_eq!(
-            portals_json(&scene, &UiMirror::default(), &[])[0]["panes"]["close"],
-            Value::Null
-        );
+        let panes =
+            |scene: &SceneGraph| portals_json(scene, &UiMirror::default(), &[])[0]["panes"].clone();
+        let tile = &scene.tiles[&tile_id];
+        let root = tile.root_node.unwrap();
+        let (&id, rect) = scene.nodes[&root]
+            .children
+            .iter()
+            .find_map(|c| match &scene.nodes[c].data {
+                NodeData::HitRegion(h) if h.interaction_id == "drawer:close" => Some((c, h.bounds)),
+                _ => None,
+            })
+            .unwrap();
+        let actual = offset(tile.bounds, rect);
+        assert_eq!(panes(&scene)["close"], rect_json(actual));
+        scene
+            .overlay
+            .zone_hit_regions
+            .push(jump_region(tile_id, actual));
+        assert!(panes(&scene)["close"].is_null());
+        scene.overlay.zone_hit_regions.clear();
+        scene.overlay.parked_portals.insert(tile_id);
+        assert_eq!(portals_json(&scene, &UiMirror::default(), &[]), json!([]));
+        scene.overlay.parked_portals.remove(&tile_id);
+        if let NodeData::HitRegion(h) = &mut scene.nodes.get_mut(&id).unwrap().data {
+            h.accepts_pointer = false;
+        }
+        assert!(panes(&scene)["close"].is_null());
+
+        // Without a drawer control, legacy compositor regions still apply.
+        let root = scene.nodes.get_mut(&root).unwrap();
+        root.children.retain(|c| *c != id);
+        assert!(panes(&scene)["unread_badge"].is_null());
+        assert!(panes(&scene)["close"].is_null());
         let other = SceneId::new();
         scene.overlay.zone_hit_regions.extend([
             jump_region(tile_id, Rect::new(10.0, 20.0, 30.0, 24.0)),
@@ -1410,7 +1439,7 @@ instance_id = "dock"
             jump_region(other, Rect::new(0.0, 0.0, 500.0, 500.0)),
         ]);
         assert_eq!(
-            badge(&scene),
+            panes(&scene)["unread_badge"],
             json!({"x": 40.0, "y": 20.0, "w": 66.0, "h": 24.0})
         );
         // A close target is reported only from the compositor's exposed hit
@@ -1421,15 +1450,11 @@ instance_id = "dock"
         foreign.kind = ZoneInteractionKind::DismissTile { tile_id: other };
         foreign.bounds.width = 500.0;
         scene.overlay.zone_hit_regions.extend([close, foreign]);
-        let v = portals_json(&scene, &UiMirror::default(), &[]);
         assert_eq!(
-            v[0]["panes"]["close"],
+            panes(&scene)["close"],
             json!({"x": 80.0, "y": 20.0, "w": 24.0, "h": 24.0})
         );
         scene.overlay.zone_hit_regions.clear();
-        assert_eq!(
-            portals_json(&scene, &UiMirror::default(), &[])[0]["panes"]["close"],
-            Value::Null
-        );
+        assert_eq!(panes(&scene)["close"], Value::Null);
     }
 }

@@ -625,16 +625,12 @@ impl WinitApp {
             return;
         };
 
+        let owner = self.state.focus_manager.current_owner(tab_id);
         if self.state.composer_preedit.is_none()
             && self.state.answer_keyboard.focus.is_none()
             && !raw.modifiers.meta
             && let Some(id) = self.state.portal_projection_driver.active_conversation()
-            && self
-                .state
-                .focus_manager
-                .current_owner(tab_id)
-                .tile_id()
-                .is_none_or(|focused| focused == id)
+            && owner.tile_id().is_none_or(|focused| focused == id)
         {
             use crate::portal::DrawerAction;
             let bare_esc = is_escape_key(&raw.key, &raw.key_code)
@@ -658,15 +654,9 @@ impl WinitApp {
                     _ => None,
                 }
             };
-            let focused_drawer_node = match self.state.focus_manager.current_owner(tab_id) {
-                tze_hud_input::FocusOwner::Node { tile_id, node_id } if *tile_id == id => {
-                    Some(*node_id)
-                }
-                _ => None,
-            };
             let key_for_focused_drawer = action.is_none()
                 && !self.state.input_processor.is_composer_active()
-                && focused_drawer_node.is_some()
+                && owner.node_id().is_some()
                 && !raw.modifiers.alt
                 && !raw.modifiers.ctrl
                 && matches!(
@@ -675,7 +665,7 @@ impl WinitApp {
                 );
             if action.is_some() || key_for_focused_drawer {
                 let mut handled_drawer = false;
-                {
+                'drawer: {
                     let Some(state) =
                         spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
                     else {
@@ -694,6 +684,11 @@ impl WinitApp {
                     if !scene.tile_id_shown(id) || scene.tiles[&id].tab_id != tab_id {
                         return;
                     }
+                    // Tab onto a card keeps the drawer stop underneath it.
+                    // Only Esc closing the open Aa bar precedes that card.
+                    if scene.overlay.notification_focus.is_some() && !bare_esc {
+                        break 'drawer;
+                    }
                     let mut moved_focus = false;
                     let focused_drawer_iid = self.focused_drawer_iid(&scene, tab_id);
                     let tab_nav = focused_drawer_iid
@@ -711,14 +706,10 @@ impl WinitApp {
                             .drawer_action_for_interaction_id(iid)?;
                         match raw.key_code.as_str() {
                             "Enter" | "Space" => Some(mapped),
-                            "ArrowLeft" if iid.starts_with("drawer:tab:") => {
-                                Some(DrawerAction::Previous)
-                            }
-                            "ArrowRight" if iid.starts_with("drawer:tab:") => {
-                                Some(DrawerAction::Next)
-                            }
-                            "Home" if iid.starts_with("drawer:tab:") => Some(DrawerAction::First),
-                            "End" if iid.starts_with("drawer:tab:") => Some(DrawerAction::Last),
+                            "ArrowLeft" if tab_nav => Some(DrawerAction::Previous),
+                            "ArrowRight" if tab_nav => Some(DrawerAction::Next),
+                            "Home" if tab_nav => Some(DrawerAction::First),
+                            "End" if tab_nav => Some(DrawerAction::Last),
                             "ArrowLeft" | "ArrowRight" => {
                                 let rev = raw.key_code == "ArrowLeft";
                                 self.state.input_processor.navigate_focus(
@@ -3098,13 +3089,7 @@ mod tests {
         );
     }
 
-    /// Typing a printable character while a portal control holds focus recovers
-    /// to the composer and inserts the character — a keyboard user is never
-    /// stranded with dead typing.
-    #[test]
-    fn typing_on_focused_portal_control_recovers_to_composer() {
-        use tze_hud_input::RawCharacterEvent;
-
+    fn portal_with_focused_control() -> (WinitApp, SceneId, SceneId) {
         let (mut scene, tab_id, _tile_id, composer_id, control_id) = portal_scene_with_control();
         let mut processor = InputProcessor::new();
         let mut focus_manager = FocusManager::new();
@@ -3117,8 +3102,18 @@ mod tests {
             "test setup: focus must rest on the control"
         );
 
-        let mut app = make_windowed_keyboard_test_app(scene, focus_manager, processor);
+        let app = make_windowed_keyboard_test_app(scene, focus_manager, processor);
+        (app, tab_id, composer_id)
+    }
 
+    /// Typing a printable character while a portal control holds focus recovers
+    /// to the composer and inserts the character — a keyboard user is never
+    /// stranded with dead typing.
+    #[test]
+    fn typing_on_focused_portal_control_recovers_to_composer() {
+        use tze_hud_input::RawCharacterEvent;
+
+        let (mut app, tab_id, composer_id) = portal_with_focused_control();
         app.dispatch_character_event_inner(
             &RawCharacterEvent {
                 character: "h".to_string(),
@@ -3149,29 +3144,9 @@ mod tests {
     /// Escape on a Tab-focused portal control recovers focus to the composer.
     #[test]
     fn escape_on_focused_portal_control_recovers_to_composer() {
-        use tze_hud_input::KeyboardModifiers;
-
-        let (mut scene, tab_id, _tile_id, composer_id, control_id) = portal_scene_with_control();
-        let mut processor = InputProcessor::new();
-        let mut focus_manager = FocusManager::new();
-        focus_manager.add_tab(tab_id);
-        processor.navigate_focus(&mut focus_manager, &mut scene, tab_id, false);
-        processor.navigate_focus(&mut focus_manager, &mut scene, tab_id, false);
-        assert_eq!(
-            focus_manager.current_owner(tab_id).node_id(),
-            Some(control_id)
-        );
-
-        let mut app = make_windowed_keyboard_test_app(scene, focus_manager, processor);
-
+        let (mut app, tab_id, composer_id) = portal_with_focused_control();
         app.dispatch_key_down_event_inner(
-            &RawKeyDownEvent {
-                key_code: "Escape".to_string(),
-                key: "Escape".to_string(),
-                modifiers: KeyboardModifiers::NONE,
-                repeat: false,
-                timestamp_mono_us: tze_hud_scene::MonoUs(1),
-            },
+            &test_key_down("Escape", "Escape", KeyboardModifiers::NONE),
             Some(tab_id),
         );
 
@@ -3238,13 +3213,7 @@ mod tests {
         let mut app = make_windowed_keyboard_test_app(scene, focus_manager, processor);
 
         app.dispatch_key_down_event_inner(
-            &RawKeyDownEvent {
-                key_code: "Escape".to_string(),
-                key: "Escape".to_string(),
-                modifiers: KeyboardModifiers::NONE,
-                repeat: false,
-                timestamp_mono_us: tze_hud_scene::MonoUs(1),
-            },
+            &test_key_down("Escape", "Escape", KeyboardModifiers::NONE),
             Some(tab_id),
         );
 

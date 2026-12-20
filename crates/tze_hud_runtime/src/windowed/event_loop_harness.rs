@@ -1612,6 +1612,7 @@ mod tests {
     mod press_hold;
     mod question_displays;
     mod system_card;
+    use tze_hud_compositor::renderer::PresentedDockHover;
     use tze_hud_input::{KeyboardModifiers, RawCharacterEvent, RawKeyDownEvent, RawKeyUpEvent};
     use tze_hud_scene::MonoUs;
 
@@ -10275,41 +10276,119 @@ mod tests {
         }
     }
 
+    fn press(harness: &mut HeadlessEventLoopHarness, code: &str, key: &str, reverse: bool) {
+        let mut down = key_down(code, key, 1_000);
+        if let PendingKeyboardEvent::KeyDown(raw) = &mut down {
+            raw.modifiers.shift = reverse;
+        }
+        harness.enqueue(down);
+        harness.enqueue(key_up(code, key, 1_100));
+        harness.drain();
+    }
+
+    fn request_answer(harness: &mut HeadlessEventLoopHarness) {
+        harness
+            .app
+            .state
+            .answer_keyboard
+            .requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        harness.drain();
+    }
+
+    fn publish_portal(harness: &mut HeadlessEventLoopHarness, id: &str, ask: bool, now: u64) {
+        use tze_hud_portal::hub::{PortalKey, Publish};
+        let portals = harness.app.state.portal_projection_driver.portal_handle();
+        let output = Publish {
+            text: Some(format!("{id} at {now}")),
+            expects_reply: ask,
+            ..Default::default()
+        };
+        portals
+            .hub
+            .lock()
+            .unwrap()
+            .publish(&PortalKey::new("ops", id), output, now)
+            .unwrap();
+        assert!(harness.tick());
+    }
+
+    fn open_portal(harness: &mut HeadlessEventLoopHarness, id: &str, ask: bool) {
+        let now = harness.app.state.portal_projection_driver.now_wall_us();
+        publish_portal(harness, id, ask, now);
+    }
+
+    fn tab_and_tick(harness: &mut HeadlessEventLoopHarness, reverse: bool) {
+        press(harness, "Tab", "Tab", reverse);
+        assert!(harness.tick());
+    }
+
+    #[test]
+    fn drawer_traversal_recovers_typing_after_reverse_wrap() {
+        let mut harness = HeadlessEventLoopHarness::new();
+        open_portal(&mut harness, "keys", true);
+        tab_and_tick(&mut harness, false);
+        assert!(harness.app.state.input_processor.is_composer_active());
+        tab_and_tick(&mut harness, true);
+        let tab = harness.scene().active_tab.unwrap();
+        let control = harness.app.focused_drawer_iid(&harness.scene(), tab);
+        assert_eq!(control.as_deref(), Some("drawer:close"));
+        harness.type_text("k k");
+        assert!(harness.tick());
+        assert_eq!(harness.composer_draft().as_deref(), Some("k k"));
+    }
+
+    #[test]
+    fn drawer_traversal_activates_focused_card_and_keeps_portal_open() {
+        for (code, key) in [("Enter", "Enter"), ("Space", " ")] {
+            let mut harness = approve_reject_notification_harness();
+            open_portal(&mut harness, "keys", true);
+            let tab = harness.scene().active_tab.unwrap();
+            tab_and_tick(&mut harness, false);
+            assert!(harness.app.state.input_processor.is_composer_active());
+            let tile = harness
+                .app
+                .state
+                .focus_manager
+                .current_owner(tab)
+                .tile_id()
+                .unwrap();
+            for iid in [&format!("tab:{tile}"), "settings", "minimize", "close"] {
+                tab_and_tick(&mut harness, false);
+                assert_eq!(
+                    harness.app.focused_drawer_iid(&harness.scene(), tab),
+                    Some(format!("drawer:{iid}"))
+                );
+                let state = &harness.app.state;
+                let ring = state.focus_ring_owner_state.lock().unwrap().unwrap();
+                assert_eq!(
+                    ring.node_id,
+                    state.focus_manager.current_owner(tab).node_id()
+                );
+            }
+            use tze_hud_scene::ZoneInteractionKind::{Action, Dismiss};
+            for kind in [Dismiss, Action { index: 0 }, Action { index: 1 }] {
+                tab_and_tick(&mut harness, false);
+                let scene = harness.scene();
+                let focused = scene.overlay.notification_focus.as_ref();
+                assert!(
+                    scene.overlay.zone_hit_regions.iter().any(
+                        |region| region.kind == kind && Some(&region.interaction_id) == focused
+                    )
+                );
+            }
+            press(&mut harness, code, key, false);
+            assert!(harness.tick());
+            assert_eq!(take_action_ids(&harness), ["reject"]);
+            assert!(harness.scene().tile_id_shown(tile));
+        }
+    }
+
     /// With no question, the answer chord's real
     /// main-thread handoff puts the caret in the newest waiting portal.
     #[test]
     fn answer_chord_with_no_card_focuses_the_newest_waiting_portal() {
-        use tze_hud_portal::hub::{PortalKey, Publish};
-        fn request_answer(harness: &mut HeadlessEventLoopHarness) {
-            harness
-                .app
-                .state
-                .answer_keyboard
-                .requested
-                .store(true, std::sync::atomic::Ordering::Release);
-            harness.drain();
-        }
-        /// Publish `at` ms after the first publish, on the hub's own clock.
-        fn publish(harness: &mut HeadlessEventLoopHarness, id: &str, ask: bool, at: u64) {
-            static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let portals = harness.app.state.portal_projection_driver.portal_handle();
-            let at_us = BASE.get_or_init(|| portals.clock.now_us()) + at * 1_000;
-            portals
-                .hub
-                .lock()
-                .unwrap()
-                .publish(
-                    &PortalKey::new("ops", id),
-                    Publish {
-                        text: Some(format!("{id} at {at}")),
-                        expects_reply: ask,
-                        ..Default::default()
-                    },
-                    at_us,
-                )
-                .expect("publish accepted");
-            harness.tick();
-        }
+        use tze_hud_portal::hub::PortalKey;
         /// The portal whose composer has keyboard focus, by id.
         fn focused(harness: &HeadlessEventLoopHarness) -> Option<String> {
             let scene = harness.scene();
@@ -10329,6 +10408,10 @@ mod tests {
         }
 
         let mut harness = HeadlessEventLoopHarness::new();
+        let base = harness.app.state.portal_projection_driver.now_wall_us();
+        let publish = |h: &mut HeadlessEventLoopHarness, id: &str, ask, ms: u64| {
+            publish_portal(h, id, ask, base + ms * 1_000);
+        };
         // S4: no card and no waiting portal changes nothing.
         publish(&mut harness, "a", false, 1);
         request_answer(&mut harness);
@@ -10450,35 +10533,7 @@ mod tests {
     #[test]
     fn answer_chord_reopens_a_closed_drawer_on_the_waiting_portal() {
         use crate::portal::DrawerAction;
-        use tze_hud_portal::hub::{PortalKey, Publish};
-        fn request_answer(harness: &mut HeadlessEventLoopHarness) {
-            harness
-                .app
-                .state
-                .answer_keyboard
-                .requested
-                .store(true, std::sync::atomic::Ordering::Release);
-            harness.drain();
-        }
-        fn publish(harness: &mut HeadlessEventLoopHarness, id: &str, ask: bool) {
-            let portals = harness.app.state.portal_projection_driver.portal_handle();
-            let now = portals.clock.now_us();
-            portals
-                .hub
-                .lock()
-                .unwrap()
-                .publish(
-                    &PortalKey::new("ops", id),
-                    Publish {
-                        text: Some(format!("{id} asks: {ask}")),
-                        expects_reply: ask,
-                        ..Default::default()
-                    },
-                    now,
-                )
-                .expect("publish accepted");
-            harness.tick();
-        }
+        use tze_hud_portal::hub::PortalKey;
         fn close_drawer(harness: &mut HeadlessEventLoopHarness) {
             let mut scene = harness.scene();
             harness
@@ -10506,7 +10561,7 @@ mod tests {
 
         let mut harness = HeadlessEventLoopHarness::new();
         // Nothing waiting: the chord leaves a closed drawer closed.
-        publish(&mut harness, "quiet", false);
+        open_portal(&mut harness, "quiet", false);
         close_drawer(&mut harness);
         request_answer(&mut harness);
         let driver = &harness.app.state.portal_projection_driver;
@@ -10514,7 +10569,7 @@ mod tests {
         assert_eq!(focused(&harness), None, "no composer focused");
 
         // A waiting portal behind the closed drawer: shown and focused.
-        publish(&mut harness, "ask", true);
+        open_portal(&mut harness, "ask", true);
         close_drawer(&mut harness);
         let ask = tile(&harness, "ask");
         assert!(
@@ -10539,29 +10594,8 @@ mod tests {
     #[test]
     fn answer_chord_prefers_a_question_card_over_a_waiting_portal() {
         let mut harness = approve_reject_notification_harness();
-        let portals = harness.app.state.portal_projection_driver.portal_handle();
-        portals
-            .hub
-            .lock()
-            .unwrap()
-            .publish(
-                &tze_hud_portal::hub::PortalKey::new("ops", "ask"),
-                tze_hud_portal::hub::Publish {
-                    text: Some("Reply?".into()),
-                    expects_reply: true,
-                    ..Default::default()
-                },
-                portals.clock.now_us(),
-            )
-            .expect("publish accepted");
-        assert!(harness.tick());
-        harness
-            .app
-            .state
-            .answer_keyboard
-            .requested
-            .store(true, std::sync::atomic::Ordering::Release);
-        harness.drain();
+        open_portal(&mut harness, "ask", true);
+        request_answer(&mut harness);
         assert!(harness.app.state.answer_keyboard.focus.is_some());
         assert!(!harness.app.state.input_processor.is_composer_active());
     }
@@ -10663,24 +10697,6 @@ mod tests {
     fn notification_keyboard_cycle_activation_and_return_preserve_portal_editor() {
         use winit::event::Ime;
 
-        fn press(harness: &mut HeadlessEventLoopHarness, code: &str, key: &str, reverse: bool) {
-            let mut down = key_down(code, key, 1_000);
-            if let PendingKeyboardEvent::KeyDown(raw) = &mut down {
-                raw.modifiers.shift = reverse;
-            }
-            harness.enqueue(down);
-            harness.enqueue(key_up(code, key, 1_100));
-            harness.drain();
-        }
-        fn request_answer(harness: &mut HeadlessEventLoopHarness) {
-            harness
-                .app
-                .state
-                .answer_keyboard
-                .requested
-                .store(true, std::sync::atomic::Ordering::Release);
-            harness.drain();
-        }
         fn card_with_editor() -> HeadlessEventLoopHarness {
             let mut harness = approve_reject_notification_harness();
             let (zone, content) = {
@@ -12420,49 +12436,52 @@ mod tests {
 
     /// Scene/publication and Winit callbacks are real; the native presentation
     /// receipt and validated pointer sample are injected, not OS evidence.
-    fn dock_hover_harness() -> (
-        HeadlessEventLoopHarness,
-        Arc<tze_hud_compositor::renderer::DockHoverFrame>,
-        tze_hud_compositor::renderer::PresentedDockHover,
-    ) {
+    fn dock_hover_harness() -> (HeadlessEventLoopHarness, PresentedDockHover) {
         use super::super::dock_param_hover::tests::{fixture, proof, snapshot};
         let (scene, _, frame) = fixture();
         let mut harness = HeadlessEventLoopHarness::new();
-        *harness
-            .app
-            .state
-            .shared_state
-            .blocking_lock()
-            .scene
-            .blocking_lock() = scene;
-        harness.app.state.effective_mode = crate::window::WindowMode::Overlay;
-        harness
-            .app
-            .state
+        *harness.scene() = scene;
+        let state = &mut harness.app.state;
+        state.effective_mode = crate::window::WindowMode::Overlay;
+        state
             .pipeline
             .hit_test_snapshot
             .store(Arc::new(snapshot(&frame)));
-        let presented = proof(&frame);
-        (harness, frame, presented)
+        (harness, proof(&frame))
+    }
+
+    fn observe_dock_hover(
+        harness: &mut HeadlessEventLoopHarness,
+        presented: &PresentedDockHover,
+        target: Option<usize>,
+        at: std::time::Instant,
+    ) {
+        let state = &mut harness.app.state;
+        let hover = &mut state.dock_param_hover;
+        let point = target.map(|index| {
+            let r = presented.frame.runtime_targets[index].bounds;
+            (r.x + 1., r.y + 1.)
+        });
+        hover.remember(target.map(|_| &presented.frame.column), point);
+        let snapshot = state.pipeline.hit_test_snapshot.load();
+        hover.reconcile(&snapshot, Some(presented), at);
+    }
+
+    fn assert_tooltip(harness: &HeadlessEventLoopHarness, name: &str, expected: f32) {
+        let scene = harness.scene();
+        assert_eq!(
+            scene.widget_registry.instances[name].current_params["tooltip_visible"],
+            tze_hud_scene::WidgetParameterValue::F32(expected),
+            "{name}"
+        );
     }
 
     #[test]
     fn dock_runtime_hover_direct_target_switch_escapes_quiet() {
-        use super::super::dock_param_hover::tests::snapshot;
         use super::super::wake::CursorEntryTurn;
-        use tze_hud_scene::WidgetParameterValue as Value;
-        let (mut harness, frame, presented) = dock_hover_harness();
+        let (mut harness, presented) = dock_hover_harness();
         let now = std::time::Instant::now();
-        let point = |index: usize| {
-            let bounds = frame.runtime_targets[index].bounds;
-            (bounds.x + 1.0, bounds.y + 1.0)
-        };
-        let observe = |harness: &mut HeadlessEventLoopHarness, index, at| {
-            let hover = &mut harness.app.state.dock_param_hover;
-            hover.remember(Some(&frame.column), Some(point(index)));
-            hover.reconcile(&snapshot(&frame), Some(&presented), at);
-        };
-        observe(&mut harness, 0, now);
+        observe_dock_hover(&mut harness, &presented, Some(0), now);
         let due = harness.app.state.dock_param_hover.next_due().unwrap();
         let wake = harness.app.state.wake.clone();
         let before = wake.main_work_generation();
@@ -12478,7 +12497,7 @@ mod tests {
         assert!(wake.finish_main_work_after_settle(wake.main_work_checkpoint(), true));
         harness.app.state.dock_param_hover.deadline_changed = false;
         harness.app.state.cursor_entry.signature = Some(harness.app.cursor_entry_signature());
-        observe(&mut harness, 1, due);
+        observe_dock_hover(&mut harness, &presented, Some(1), due);
         assert_eq!(
             harness.app.cursor_entry_turn_after_refresh(false),
             CursorEntryTurn::FullTurn
@@ -12492,39 +12511,22 @@ mod tests {
             harness.app.apply_dock_param_hover(),
             "hide A immediately, B waits its own dwell"
         );
-        let a = &frame.runtime_targets[0];
-        let b = &frame.runtime_targets[1];
-        assert_eq!(
-            harness.scene().widget_registry.instances[&a.instance_name].current_params["tooltip_visible"],
-            Value::F32(0.0)
-        );
-        assert_eq!(
-            harness.scene().widget_registry.instances[&b.instance_name].current_params["tooltip_visible"],
-            Value::F32(0.0)
-        );
+        let a = &presented.frame.runtime_targets[0];
+        let b = &presented.frame.runtime_targets[1];
+        assert_tooltip(&harness, &a.instance_name, 0.0);
+        assert_tooltip(&harness, &b.instance_name, 0.0);
         harness.app.state.dock_param_hover.expire_dwell(b_due);
         assert!(harness.app.apply_dock_param_hover());
-        assert_eq!(
-            harness.scene().widget_registry.instances[&b.instance_name].current_params["tooltip_visible"],
-            Value::F32(1.0)
-        );
+        assert_tooltip(&harness, &b.instance_name, 1.0);
         assert!(!harness.app.cursor_entry_signature().capture);
-        {
-            let mut scene = harness.scene();
-            let mut standalone = scene.widget_registry.instances[&a.instance_name].clone();
-            standalone.id = SceneId::new();
-            standalone.instance_name = "standalone-progress".into();
-            scene.widget_registry.register_instance(standalone);
-        }
+        let name = "standalone-progress";
+        crate::widget_hover::tests::publish_clone(&mut harness.scene(), &a.instance_name, name);
         harness.app.refresh_widget_hover_tracking();
-        assert_eq!(harness.app.state.widget_hover_trackers.len(), 1);
+        let trackers = &harness.app.state.widget_hover_trackers;
+        assert_eq!(trackers.len(), 1);
         assert!(
-            harness
-                .app
-                .state
-                .widget_hover_trackers
-                .contains_key("standalone-progress"),
-            "only ordinary standalone geometry remains on the legacy route"
+            trackers.contains_key(name),
+            "only standalone geometry uses this route"
         );
         harness.app.state.dock_param_hover.deadline_changed = false;
         harness.app.state.cursor_entry.signature = Some(harness.app.cursor_entry_signature());
@@ -12533,37 +12535,18 @@ mod tests {
             CursorEntryTurn::Quiet { next: None }
         );
         // A new authoritative pointer sample at expiry overrides the old target.
-        harness.app.state.dock_param_hover.remember(None, None);
-        harness
-            .app
-            .state
-            .dock_param_hover
-            .reconcile(&snapshot(&frame), Some(&presented), b_due);
+        observe_dock_hover(&mut harness, &presented, None, b_due);
         assert!(harness.app.apply_dock_param_hover());
-        assert_eq!(
-            harness.scene().widget_registry.instances[&b.instance_name].current_params["tooltip_visible"],
-            Value::F32(0.0)
-        );
+        assert_tooltip(&harness, &b.instance_name, 0.0);
         assert!(!harness.app.state.dock_param_hover.has_debt());
     }
 
     #[test]
     fn dock_runtime_hover_debt_waits_for_scene_availability() {
-        use super::super::dock_param_hover::tests::snapshot;
-        use tze_hud_scene::WidgetParameterValue as Value;
         for shared_lock in [false, true] {
-            let (mut harness, frame, presented) = dock_hover_harness();
+            let (mut harness, presented) = dock_hover_harness();
             let now = std::time::Instant::now();
-            let observe = |harness: &mut HeadlessEventLoopHarness, index: usize, at| {
-                let target = &frame.runtime_targets[index];
-                let hover = &mut harness.app.state.dock_param_hover;
-                hover.remember(
-                    Some(&frame.column),
-                    Some((target.bounds.x + 1.0, target.bounds.y + 1.0)),
-                );
-                hover.reconcile(&snapshot(&frame), Some(&presented), at);
-            };
-            observe(&mut harness, 0, now);
+            observe_dock_hover(&mut harness, &presented, Some(0), now);
             let due = harness.app.state.dock_param_hover.next_due().unwrap();
             harness.app.state.dock_param_hover.expire_dwell(due);
             let shared = harness.shared_state();
@@ -12583,28 +12566,17 @@ mod tests {
             release((held_scene, held_shared));
             assert!(harness.app.apply_dock_param_hover());
             assert!(!harness.app.state.dock_param_hover.has_debt());
-            let a = &frame.runtime_targets[0];
-            let b = &frame.runtime_targets[1];
-            assert_eq!(
-                harness.scene().widget_registry.instances[&a.instance_name].current_params["tooltip_visible"],
-                Value::F32(1.0)
-            );
+            let a = &presented.frame.runtime_targets[0];
+            let b = &presented.frame.runtime_targets[1];
+            assert_tooltip(&harness, &a.instance_name, 1.0);
             // Retain an applied hide, but cancel B's not-yet-applied positive
             // when the cursor leaves while both writes are blocked.
             let held = scene.blocking_lock();
-            observe(&mut harness, 1, due);
-            harness
-                .app
-                .state
-                .dock_param_hover
-                .expire_dwell(harness.app.state.dock_param_hover.next_due().unwrap());
+            observe_dock_hover(&mut harness, &presented, Some(1), due);
+            let hover = &mut harness.app.state.dock_param_hover;
+            hover.expire_dwell(hover.next_due().unwrap());
             assert!(!harness.app.apply_dock_param_hover());
-            harness.app.state.dock_param_hover.remember(None, None);
-            harness
-                .app
-                .state
-                .dock_param_hover
-                .reconcile(&snapshot(&frame), Some(&presented), due);
+            observe_dock_hover(&mut harness, &presented, None, due);
             assert!(harness.app.state.dock_param_hover.has_debt());
             let release = observe_main_replay(&mut harness, SCENE_WAIT);
             harness.app.schedule_shared_scene_availability_wake();
@@ -12612,27 +12584,19 @@ mod tests {
             assert!(harness.app.apply_dock_param_hover());
             assert!(!harness.app.state.dock_param_hover.has_debt());
             for target in [a, b] {
-                assert_eq!(
-                    harness.scene().widget_registry.instances[&target.instance_name].current_params
-                        ["tooltip_visible"],
-                    Value::F32(0.0)
-                );
+                assert_tooltip(&harness, &target.instance_name, 0.0);
             }
             // On a later availability turn next_due is already consumed. The
             // final post-present cursor check is still required before commit.
-            observe(&mut harness, 0, due + std::time::Duration::from_secs(1));
+            let later = due + std::time::Duration::from_secs(1);
+            observe_dock_hover(&mut harness, &presented, Some(0), later);
             let next = harness.app.state.dock_param_hover.next_due().unwrap();
             harness.app.state.dock_param_hover.expire_dwell(next);
             let held = scene.blocking_lock();
             assert!(!harness.app.apply_dock_param_hover());
-            assert!(harness.app.state.dock_param_hover.next_due().is_none());
-            assert!(
-                harness
-                    .app
-                    .state
-                    .dock_param_hover
-                    .needs_positive_sample(next)
-            );
+            let hover = &harness.app.state.dock_param_hover;
+            assert!(hover.next_due().is_none());
+            assert!(hover.needs_positive_sample(next));
             let release = observe_main_replay(&mut harness, SCENE_WAIT);
             harness.app.schedule_shared_scene_availability_wake();
             release(held);
@@ -12640,18 +12604,10 @@ mod tests {
             // fresh native read failure also takes; no Windows input is faked.
             harness.app.invalidate_dock_cursor();
             assert!(!harness.app.apply_dock_param_hover());
-            assert!(!harness.app.state.dock_param_hover.has_debt());
-            assert!(
-                !harness
-                    .app
-                    .state
-                    .dock_param_hover
-                    .needs_positive_sample(next)
-            );
-            assert_eq!(
-                harness.scene().widget_registry.instances[&a.instance_name].current_params["tooltip_visible"],
-                Value::F32(0.0)
-            );
+            let hover = &harness.app.state.dock_param_hover;
+            assert!(!hover.has_debt());
+            assert!(!hover.needs_positive_sample(next));
+            assert_tooltip(&harness, &a.instance_name, 0.0);
         }
     }
 

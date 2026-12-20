@@ -183,6 +183,11 @@ def foreign_link_point_details(owner: dict | None, pid: int | None) -> dict:
 # ── Geometry ─────────────────────────────────────────────────────────────────
 
 
+def scene_ready(status: dict) -> bool:
+    """One bounded scene read supplies all three arrays. Null means busy."""
+    return all(isinstance(status.get(key), list) for key in ("portals", "notifications", "widgets"))
+
+
 def portal_entry(status: dict, surface: str) -> dict | None:
     return next((p for p in status.get("portals") or [] if p.get("s") == surface), None)
 
@@ -863,8 +868,13 @@ class Run:
     def status(self) -> dict:
         return json.loads(self.smoke.get("/admin/status?cpu=0")[1])
 
+    def scene(self) -> dict:
+        """Wait for geometry only when using it. Ownership guards read status directly."""
+        status = self.status()
+        return status if scene_ready(status) else self.expect("scene geometry available", scene_ready)
+
     def portal(self, surface: str) -> dict | None:
-        return portal_entry(self.status(), surface)
+        return portal_entry(self.scene(), surface)
 
     def mark(self) -> None:
         """Remember the presented-frame count before an action that will render."""
@@ -884,11 +894,11 @@ class Run:
             nonlocal last
             last = self.status()
             fresh = since is None or (last.get("frames_presented") or 0) > since
-            return fresh and (last.get("idle_since_ms") or 0) >= SETTLED_IDLE_MS, None
+            return fresh and scene_ready(last) and (last.get("idle_since_ms") or 0) >= SETTLED_IDLE_MS, None
         try:
             wait_until(probe, what="HUD settles", timeout_s=timeout_s, interval_s=0.05)
         except AssertionError:
-            raise ScenarioFailed("settle", {k: last.get(k) for k in ("frames_presented", "idle_since_ms", "portals", "notifications", "widgets")}
+            raise ScenarioFailed("settle", {k: last.get(k) for k in ("frames_presented", "idle_since_ms", "portals", "notifications", "widgets", "dock")}
                                  | {"frames_before_action": since}) from None
         status = last
         self._since = None
@@ -903,13 +913,13 @@ class Run:
             nonlocal last
             last = self.status()
             try:
-                return bool(check(last)), last
+                return scene_ready(last) and bool(check(last)), last
             except (KeyError, TypeError, LookupError):
                 return False, last
         try:
             wait_until(probe, what=what, timeout_s=timeout_s, interval_s=interval_s)
         except AssertionError:
-            raise ScenarioFailed(what, {k: last.get(k) for k in ("portals", "notifications", "widgets", "link_launches", "window_activations", "idle_since_ms")}) from None
+            raise ScenarioFailed(what, {k: last.get(k) for k in ("portals", "notifications", "widgets", "dock", "link_launches", "window_activations", "idle_since_ms")}) from None
         self.step(f"ok {what}")
         return last
 
@@ -925,7 +935,7 @@ class Run:
         while True:
             status = self.status()
             try:
-                valid = bool(check(status))
+                valid = scene_ready(status) and bool(check(status))
             except (KeyError, TypeError, LookupError):
                 valid = False
             if not valid:
@@ -946,7 +956,7 @@ class Run:
 
     def point(self, target: str) -> tuple[int, int]:
         self.mark()
-        x, y = resolve_target(self.status(), target)
+        x, y = resolve_target(self.scene(), target)
         self.glide(x, y)
         self.step(f"point {target} {x},{y}")
         return x, y
@@ -1040,7 +1050,7 @@ class Run:
         """
         surface, _, pane = target.partition("/")
         other, hover = ("output", "none") if pane in {"composer", "input"} else ("composer", "composer")
-        x, y = resolve_target(self.status(), f"{surface}/{other}")
+        x, y = resolve_target(self.scene(), f"{surface}/{other}")
         self.glide(x, y)
         self.expect(f"input to {target} handled", on(surface, lambda p: p["hover"] == hover))
 
@@ -1205,7 +1215,7 @@ def scenario_output_anchor(run: Run) -> None:
     run.wheel(f"{s}/output", 2)
     run.expect("scrolled back", on(s, lambda p: p["output"]["at_tail"] is False))
     run.settle()
-    anchor = first_line(portal_entry(run.status(), s))
+    anchor = first_line(run.portal(s))
     if not anchor:
         raise ScenarioFailed("a visible line to anchor on", {"anchor": anchor})
     publish(4)
@@ -1267,25 +1277,26 @@ def scenario_independent_scroll(run: Run) -> None:
 
 
 def scenario_unread(run: Run) -> None:
-    """3. Unread accumulates while scrolled back, clears at the tail, never goes stale."""
+    """3. Backscroll always offers Latest. Only new output shows an unread count."""
     s = "portal:g-unread"
     open_portal(run, s, "u")
+    latest = on(s, lambda p: p["output"]["at_tail"] is False and p["output"]["unread"] == 0
+                and p["panes"]["unread_badge"] is not None)
+    read = on(s, lambda p: p["output"]["at_tail"] and p["output"]["unread"] == 0
+              and p["panes"]["unread_badge"] is None)
+    run.expect("nothing unread at the tail", read)
     run.wheel(f"{s}/output", 3)
-    run.expect("scrolled back, nothing unread",
-               on(s, lambda p: p["output"]["at_tail"] is False and p["output"]["unread"] == 0
-                  and p["panes"]["unread_badge"] is None))
+    run.expect("Latest without unread output", latest)
     run.publish(s, content="\n" + lines("u", LINES, 5))
     run.expect("unread counted and badged",
                on(s, lambda p: p["output"]["unread"] > 0 and p["panes"]["unread_badge"] is not None))
     run.expect_cursor(f"{s}/unread_badge", hand=True)
     run.wheel(f"{s}/output", -60)
-    run.expect("tail clears unread",
-               on(s, lambda p: p["output"]["at_tail"] and p["output"]["unread"] == 0
-                  and p["panes"]["unread_badge"] is None))
+    run.expect("tail clears unread", read)
     run.wheel(f"{s}/output", 3)
-    run.expect("backscroll over read output stays clear",
-               on(s, lambda p: p["output"]["at_tail"] is False and p["output"]["unread"] == 0
-                  and p["panes"]["unread_badge"] is None))
+    run.expect("backscroll over read output stays clear", latest)
+    run.click(f"{s}/unread_badge")
+    run.expect("Latest works without a count", read)
 
 
 def scenario_jump_to_latest(run: Run) -> None:
@@ -1295,7 +1306,8 @@ def scenario_jump_to_latest(run: Run) -> None:
     for n, finish in enumerate(("badge", "wheel")):
         run.wheel(f"{s}/output", 3)
         run.publish(s, content="\n" + lines("j", LINES + 3 * n, 3))
-        run.expect(f"badge shown before {finish}", on(s, lambda p: p["panes"]["unread_badge"] is not None))
+        run.expect(f"unread badge shown before {finish}",
+                   on(s, lambda p: p["output"]["unread"] > 0 and p["panes"]["unread_badge"] is not None))
         run.settle()
         if finish == "badge":
             run.click(f"{s}/unread_badge")
@@ -1312,9 +1324,10 @@ def scenario_badge_opaque(run: Run) -> None:
     open_portal(run, s, "b")
     run.wheel(f"{s}/output", 3)
     run.publish(s, content="\n" + lines("b", LINES, 4))
-    status = run.expect("badge shown", on(s, lambda p: p["panes"]["unread_badge"] is not None))
-    run.settle()
-    badge = portal_entry(run.status(), s)["panes"]["unread_badge"]
+    run.expect("unread badge shown",
+               on(s, lambda p: p["output"]["unread"] > 0 and p["panes"]["unread_badge"] is not None))
+    status = run.settle()
+    badge = portal_entry(status, s)["panes"]["unread_badge"]
     before = run.frame()
     run.wheel(f"{s}/output", 1)
     run.expect("text under the badge moved, badge kept",
@@ -1324,7 +1337,7 @@ def scenario_badge_opaque(run: Run) -> None:
     changed = sum(a != b for a, b in zip(region(before, badge), region(after, badge)))
     if changed:
         raise ScenarioFailed("badge pixels stay identical while text scrolls beneath", {"changed_rows": changed, "badge": badge})
-    output = portal_entry(run.status(), s)["panes"]["output"]
+    output = portal_entry(status, s)["panes"]["output"]
     if region(before, output) == region(after, output):
         raise ScenarioFailed("OUTPUT pixels changed with the scroll (control)", {"output": output})
     run.step("ok badge rows identical across a scroll; OUTPUT rows changed")
@@ -1419,8 +1432,12 @@ def scenario_keyboard(run: Run) -> None:
     run.key("Tab")
     run.expect("Tab focuses the composer", on(s, lambda p: p["focus"] == "composer"))
     run.key("shift+Tab")
-    run.type("k k")  # typing after Shift+Tab proves the key was handled
-    run.expect("Shift+Tab keeps the composer; Space types into the draft",
+    run.expect("Shift+Tab reaches the drawer controls", on(s, lambda p: p["focus"] == "tile"))
+    run.type("k")
+    run.expect("typing returns to the composer with the first character",
+               on(s, lambda p: p["focus"] == "composer" and p["input"]["draft_chars"] == 1))
+    run.type(" k")
+    run.expect("Space types into the draft",
                on(s, lambda p: p["focus"] == "composer" and p["input"]["draft_chars"] == 3))
     run.key("Return")
     items = run.take(1)
@@ -1467,11 +1484,10 @@ def take_card_answer(run: Run, key: str, action: str, *, dismiss: bool = False,
 def scenario_card_click(run: Run) -> None:
     """R14.2 S1: a real action click returns one callback and the card exits."""
     key = "gesture-card-click"
-    open_card(run, key)
+    rect = open_card(run, key)["rect"]
     card = f"zone:notification-area/{key}"
     run.expect_cursor(f"{card}/close", hand=True)
     run.expect_cursor(f"{card}/0", hand=True)
-    rect = notification_entry(run.status(), key, "zone:notification-area")["rect"]
     run.glide(int(rect["x"]) + 6, int(rect["y"]) + 6)  # the card's text corner presses nothing
     run.expect("no hand over card text", lambda st: st.get("cursor") != "hand")
     run.click(f"{card}/0")
@@ -2371,23 +2387,34 @@ def scenario_dock_roster(run: Run) -> None:
             pass
         st = run.expect("roster-b reports working", lambda s: "working" in find_row(s, "roster-b")["marks"])
         run.glide(*mid(find_row(st, "roster-b")["rect"]))
-        run.expect("roster-b hovered", lambda s: find_row(s, "roster-b").get("close_rect"))
+        def reply(st: dict, chars: int | None) -> dict | None:
+            row = find_row(st, "roster-b")
+            if (row and row["reply_send"] == (chars is not None)
+                    and row["reply_draft_chars"] == chars):
+                return row["reply_rect"]
+            return None
+
+        ready = run.expect("roster-b hover offers Reply",
+                           lambda st: find_row(st, "roster-b")["close_rect"] and reply(st, None))
         run.mark()
+        run.glide(*mid(reply(ready, None)))
         run.inj.click()
-        run.settle()
-        run.type("use staging")
-        run.settle()
+        run.expect("Reply opens the empty editor with Send", lambda st: reply(st, 0))
+        text = "use staging"
+        run.type(text)
+        typed = run.expect("Send targets the complete draft", lambda st: reply(st, len(text)))
         run.snapshot("dock-roster.instruction")
+        run.glide(*mid(reply(typed, len(text))))
         run.inj.click()
         run.step("press Send on roster-b")
         response = b.rpc("tools/call", {"name": "hud_input", "_meta": {"tze-hud/turn": 23},
                                         "arguments": {"wait_ms": int(SETTLE_S * 1000)}})
         items = json.loads(response["content"][0]["text"])["items"]
-        if len(items) != 1 or items[0].get("s") != "dock:session" or items[0].get("text") != "use staging":
+        if len(items) != 1 or items[0].get("s") != "dock:session" or items[0].get("text") != text:
             raise ScenarioFailed("roster-b receives the typed instruction", {"count": len(items)})
         b.ok("hud_input", {"ack": [items[0]["id"]]})
 
-        ra_rect = find_row(run.status(), "roster-a")["rect"]
+        ra_rect = find_row(run.scene(), "roster-a")["rect"]
         run.glide(*mid(ra_rect))
         hovered = run.expect(
             "hovering roster-a reveals its trailing close_rect",
@@ -2415,7 +2442,7 @@ def scenario_dock_roster(run: Run) -> None:
         run.step("roster-b DELETE")
         run.expect(
             "roster-b leaves dock.roster within 1 s",
-            lambda s: find_row(s, "roster-b") is None,
+            lambda s: isinstance(s.get("dock"), dict) and find_row(s, "roster-b") is None,
             timeout_s=1.0,
         )
     finally:
@@ -2586,6 +2613,29 @@ def scenario_press_guard(run: Run) -> None:
     take_card_answer(run, key, f"{key}-first")
 
 
+def tab_to_card_action(run: Run, surface: str, key: str, index: int) -> None:
+    """Traverse one drawer and the rendered card in order, starting in the composer."""
+    # These four controls all report tile focus. Check a fresh frame for
+    # each. The Rust event-loop test checks the exact focused node IDs.
+    for stop in ("tab", "Aa", "minimize", "close"):
+        run.key("Tab")
+        status = run.settle()
+        portal = portal_entry(status, surface)
+        card = notification_entry(status, key)
+        if (not portal or portal["focus"] != "tile" or not card
+                or card["focus"] is not None or card.get("reveal")):
+            raise ScenarioFailed(f"Tab visits drawer {stop} before the card", {"portal": portal, "card": card})
+    if any(r["field"] == "body" for r in card.get("reveal_sources", [])):
+        run.key("Tab")
+        run.expect("Tab reveals the clipped body before its controls",
+                   lambda st: notification_entry(st, key)["reveal"]["field"] == "body")
+    controls = ["close", *(["goto"] if card.get("goto") else []), *range(index + 1)]
+    for control in controls:
+        run.key("Tab")
+        run.expect(f"Tab focuses card {key} control {control}",
+                   lambda st: notification_entry(st, key)["focus"] == control)
+
+
 def scenario_card_keyboard(run: Run) -> None:
     """R14.2 S2: composer focus wraps with Tab to action two; Enter answers once."""
     key, surface = "gesture-card-keys", "portal:gesture-card-keys"
@@ -2593,16 +2643,10 @@ def scenario_card_keyboard(run: Run) -> None:
     run.click(f"{surface}/composer")
     run.expect("composer focused before card", on(surface, lambda p: p["focus"] == "composer"))
     open_card(run, key)
-    for _ in range(16):
-        run.key("Tab")
-        status = run.settle()
-        card = notification_entry(status, key)
-        if card and card["focus"] == 1:
-            break
-    else:
-        raise ScenarioFailed("Tab wraps to card action two", run.status())
+    tab_to_card_action(run, surface, key, 1)
     run.key("Return")
     take_card_answer(run, key, f"{key}-second")
+    run.expect("answer keeps the drawer open", lambda st: portal_entry(st, surface) is not None)
 
 
 def scenario_card_dismiss(run: Run) -> None:
@@ -2795,13 +2839,7 @@ def scenario_card_reveal(run: Run) -> None:
     run.glide(1, 1)
     run.expect("leaving closes the body reveal", lambda st: not reveal(st))
 
-    for _ in range(16):
-        run.key("Tab")
-        focused = run.settle()
-        if card(focused).get("focus") == 0:
-            break
-    else:
-        raise ScenarioFailed("Tab reaches the clipped action label", run.status())
+    tab_to_card_action(run, portal, key, 0)
     run.expect("the focused action label reveals", lambda st: reveal(st).get("field") == 0)
     run.snapshot("card-reveal.keyboard")
     run.key("Escape")
@@ -3043,16 +3081,43 @@ def scenario_portal_reading(run: Run) -> None:
                f"[bravo {words}](https://b.example.invalid/)\n"
                f"Line three {words}\nLine four {words}\nLine five {words}")
     run.publish(s, key="reading", content=content, ttl_ms=0)
-    run.expect(f"{s} shows its text", on(s, lambda p: p["output"]["at_tail"]
-                                         and (p["output"]["last_visible_line"] or "").startswith("Line five")))
-    run.settle()
-    out = {k: round(v) for k, v in run.portal(s)["panes"]["output"].items()}
+
+    def reading_layout() -> tuple[dict, tuple[int, int]]:
+        run.settle()
+        shown = run.expect(f"{s} shows its text", on(s, lambda p: p["output"]["at_tail"]
+                           and first_line(p) is not None
+                           and (p["output"]["last_visible_line"] or "").startswith("Line five")))
+        return portal_entry(shown, s), resolve_target(shown, f"{s}/composer")
+
+    portal, composer = reading_layout()
+    # The drawer retains geometry across conversations. Earlier drag and
+    # resize gestures can leave both links above the visible window.
+    if not (first_line(portal) or "").startswith("alpha"):
+        run.click(f"{s}/composer")
+        run.expect("composer focused for viewport adjustment", on(s, lambda p: p["focus"] == "composer"))
+        while not (first_line(portal) or "").startswith("alpha"):
+            height = portal["rect"]["h"]
+            run.key("ctrl+equal")
+            run.expect("grow the reading viewport", on(s, lambda p: p["rect"]["h"] > height))
+            portal, composer = reading_layout()
+        run.key("Escape")
+        run.expect("leave the composer before reading", on(s, lambda p: p["focus"] != "composer"))
+    out = {k: round(v) for k, v in portal["panes"]["output"].items()}
     x = out["x"] + 30
 
     def at(y: int) -> dict:
+        # The scene can report hover before the UI mirror catches up.
+        # Composer has its own I-beam. Only over OUTPUT does the applied
+        # cursor agree with the reading cursor in the same mirror.
+        run.glide(*composer)
+        run.expect("pointer enters composer",
+                   lambda st: st["cursor"] == "ibeam" and (p := portal_entry(st, s))["hover"] == "composer"
+                   and p["cursor"] == "arrow" and p["link_hint"] is None, interval_s=0.01)
         run.glide(x, y)
-        time.sleep(0.06)
-        return run.portal(s)
+        entered = run.expect("pointer returns to output",
+                             lambda st: (p := portal_entry(st, s))["hover"] == "none" and st["cursor"] == p["cursor"],
+                             interval_s=0.01)
+        return portal_entry(entered, s)
 
     # Find each link row from the reported hint alone (no layout guessing).
     rows: dict[str, int] = {}
@@ -3096,17 +3161,6 @@ def scenario_portal_reading(run: Run) -> None:
         text = (WIN.clipboard_text() or "").replace("\r\n", "\n")  # CF_UNICODETEXT is CRLF
         if not ("\nLine four words words words words\n" in text and len(text) == portal_entry(selected, s)["selection_chars"]):
             raise ScenarioFailed("the clipboard holds the three selected lines", {"chars": len(text)})
-    # hud-ohgc9.4 R4.2: the selection holds reading focus, so Home and End scroll
-    # OUTPUT (first and last lines visible) and keep the selection.
-    chars = portal_entry(selected, s)["selection_chars"]
-    run.key("Home")
-    run.expect("Home shows the first OUTPUT line",
-               on(s, lambda p: (p["output"]["first_visible_line"] or "").startswith("alpha")
-                  and p["selection_chars"] == chars))
-    run.key("End")
-    run.expect("End shows the last OUTPUT line",
-               on(s, lambda p: (p["output"]["last_visible_line"] or "").startswith("Line five")
-                  and p["selection_chars"] == chars))
     run.key("Escape")
     run.expect("selection cleared", on(s, lambda p: p["selection_chars"] == 0))
 
@@ -3189,10 +3243,22 @@ def scenario_portal_reading(run: Run) -> None:
     span_st = run.expect("click-wheel-Shift+click selects across off-screen lines (R8.2 S2)",
                          on(s, lambda p: p["selection_chars"] > 300))
     span_chars = portal_entry(span_st, s)["selection_chars"]
+    # R4.2 needs a transcript longer than one viewport. Each key must
+    # actually move the window and preserve the off-screen selection.
+    def at_start(p: dict) -> bool:
+        return ((first_line(p) or "").startswith("alpha") and not p["output"]["at_tail"]
+                and p["selection_chars"] == span_chars)
+
     run.key("Home")
-    run.expect("Home returns to alpha with Shift+click selection kept",
-               on(s, lambda p: (p["output"]["first_visible_line"] or "").startswith("alpha")
+    run.expect("Home returns to alpha with Shift+click selection kept", on(s, at_start))
+    run.key("End")
+    run.expect("End reaches the tail with selection kept",
+               on(s, lambda p: p["output"]["at_tail"]
+                  and (p["output"]["last_visible_line"] or "").startswith("Line 125")
                   and p["selection_chars"] == span_chars))
+    run.key("Home")
+    run.expect("Home returns to alpha for the backwards selection", on(s, at_start))
+    run.settle()
     run.shift_click((x, a))
     run.expect("Shift+click on link extends backwards without opening (R8.2 S3/S4)",
                lambda st: st["link_launches"] == launches
@@ -3248,8 +3314,9 @@ def scenario_widget_hover(run: Run) -> None:
         ("widget:main-gauge", {"level": 0.25, "label": "CPU", "readout": "25/100 (25%)", "severity": "info"}),
     ]:
         run.publish(surface, ttl_ms=0, params=params)
-        run.expect(f"{surface} rendered", lambda s: widget_entry(s, surface) is not None)
-        rect = widget_entry(run.status(), surface)["rect"]
+        ready = run.expect(f"{surface} rendered with its hover target",
+                           lambda s: (widget_entry(s, surface) or {}).get("hover_target"))
+        rect = widget_entry(ready, surface)["rect"]
         # Status has a non-hover caption in its quad. The gauge's trigger is
         # the whole card, so leave its reported box instead of guessing pixels.
         outside = (round(rect["x"] + 1), round(rect["y"] + rect["h"] - 1))
@@ -3266,7 +3333,7 @@ def scenario_widget_hover(run: Run) -> None:
 def shrink(run: Run, s: str, times: int = 4) -> dict:
     run.click(f"{s}/composer")
     run.expect("composer focused", on(s, lambda p: p["focus"] == "composer"))
-    before = portal_entry(run.status(), s)["rect"]
+    before = run.portal(s)["rect"]
     for _ in range(times):
         run.key("ctrl+minus")
     run.expect("Ctrl+- shrinks the portal",
@@ -3282,8 +3349,9 @@ def scenario_drag_alignment(run: Run) -> None:
     open_portal(run, s, "d", count=10, expects_reply=True)
     shrink(run, s)
     run.settle()
-    before = portal_entry(run.status(), s)
-    hx, hy = resolve_target(run.status(), f"{s}/header")
+    status = run.scene()
+    before = portal_entry(status, s)
+    hx, hy = resolve_target(status, f"{s}/header")
     run.drag((hx, hy), (hx + 120, hy + 60))
     # The drag threshold takes the first few pixels; the rest moves the portal.
     run.expect("header drag moves the portal",
@@ -3312,14 +3380,15 @@ def scenario_drag_release(run: Run) -> None:
     open_portal(run, s, "r", count=10, expects_reply=True)
     shrink(run, s)
     run.settle()
-    rect = portal_entry(run.status(), s)["rect"]
-    hx, hy = resolve_target(run.status(), f"{s}/header")
+    status = run.scene()
+    rect = portal_entry(status, s)["rect"]
+    hx, hy = resolve_target(status, f"{s}/header")
     run.drag((hx, hy), (hx + 100, hy + 40), release=False)
     run.expect("follows while held", on(s, lambda p: p["rect"]["x"] - rect["x"] >= 80))
     run.inj.button(False)
     run.step("mouse-up")
     run.settle()
-    dropped = portal_entry(run.status(), s)["rect"]
+    dropped = run.portal(s)["rect"]
     run.inj.move_abs(hx + 300, hy + 140)
     run.step("move after release")
     # A drag still held would carry the portal along; hovering its composer
@@ -3384,8 +3453,9 @@ def scenario_lifecycle(run: Run) -> None:
     open_portal(run, s, "l", count=5, ttl_ms=None)
     active = run.expect("portal initially active", on(s, lambda p: p["state"] == "Active"))
     bright = output_background(run.frame(), portal_entry(active, s))
-    degraded = run.expect("idle alone degrades the portal and shows the stale marker",
-                          on(s, lambda p: p["state"] == "Degraded" and "⊘ disconnected — stream stale" in p["header_text"]),
+    marker = "⊘ disconnected — waiting to reconnect"
+    stale = on(s, lambda p: p["state"] == "Degraded" and marker in p["header_text"])
+    degraded = run.expect("idle alone degrades the portal and shows the stale marker", stale,
                           timeout_s=35, interval_s=0.2)
     elapsed = time.monotonic() - started
     if elapsed < 29:
@@ -3402,14 +3472,14 @@ def scenario_lifecycle(run: Run) -> None:
     if reply.get("reattached"):
         raise ScenarioFailed("idle recovery uses the same live attachment", {"reply": reply})
     recovered = run.expect("same-id publish clears stale and restores Active",
-                           on(s, lambda p: p["state"] == "Active" and "stream stale" not in p["header_text"]
+                           on(s, lambda p: p["state"] == "Active" and "disconnected" not in p["header_text"]
                               and (p["output"]["last_visible_line"] or "").startswith("recovered")))
     run.settle()
     recovered_color = output_background(run.frame(), portal_entry(recovered, s))
     if recovered_color != bright:
         raise ScenarioFailed("recovery restores the OUTPUT background", {"active_rgba": list(bright), "recovered_rgba": list(recovered_color)})
     run.snapshot("lifecycle.recovered")
-    run.expect("a second unrefreshed idle interval degrades again", on(s, lambda p: p["state"] == "Degraded"),
+    run.expect("a second unrefreshed idle interval degrades again", stale,
                timeout_s=35, interval_s=0.2)
     run.expect("continued idle reclaims the portal",
                lambda st: isinstance(st.get("portals"), list) and portal_entry(st, s) is None,
@@ -3427,7 +3497,7 @@ def scenario_dismiss(run: Run) -> None:
     open_portal(run, s, "old", count=5, expects_reply=True)
     run.point(f"{s}/header")
     run.expect("the actual close hit region is exposed", on(s, lambda p: p["panes"]["close"] is not None))
-    run.expect_cursor(f"{s}/close", hand=True)  # beats the header band's open hand
+    run.expect_cursor(f"{s}/close", hand=True)
     run.click(f"{s}/close")
     run.expect("the pointer close removes the portal",
                lambda st: isinstance(st.get("portals"), list) and portal_entry(st, s) is None)
@@ -3553,8 +3623,8 @@ def scoped_restart(run: Run, unscoped: str) -> None:
         inputs = tool("hud_input", {"wait_ms": 0})
         if "restarted" in surfaces or "restarted" in inputs or inputs["items"]:
             raise ScenarioFailed("no loss notice or fabricated answer on restored scope", {})
-        run.expect("recovered drawer is presented", on(f"portal:{key}", lambda p: bool(p["output"])))
-        measured = restart_comparison(before, restart_observation(run.status(), key, widget))
+        shown = run.expect("recovered drawer is presented", on(f"portal:{key}", lambda p: first_line(p) is not None))
+        measured = restart_comparison(before, restart_observation(shown, key, widget))
         if any(measured[k] != "same" for k in ("first line", "portal rect", "keyed question", "widget drawn")):
             raise ScenarioFailed("recovery preserves the original drawings", measured)
         return measured
@@ -3580,7 +3650,7 @@ def scoped_restart(run: Run, unscoped: str) -> None:
             prepare(tool, "g-runtime", dock, {"progress": 0.45, "label": "Fixture"})
             # A default-sized rectangle would also pass after a fresh attach.
             shrink(run, "portal:g-runtime")
-            hx, hy = resolve_target(run.status(), "portal:g-runtime/header")
+            hx, hy = resolve_target(run.scene(), "portal:g-runtime/header")
             run.drag((hx, hy), (hx + 100, hy + 50))
             before = restart_observation(run.settle(), "g-runtime", dock)
             run.glide(1, 1)
@@ -4076,7 +4146,7 @@ def scenario_overlay_pointer(run: Run) -> None:
         run.inj.move_abs(*outside)
         expect_overlay_capture(run, False, "overlay passes pointer through outside portal")
         run.step("ok native overlay is click-through before relative entry")
-        target = resolve_target(run.status(), f"{s}/composer")
+        target = resolve_target(run.scene(), f"{s}/composer")
         deadline = time.monotonic() + SETTLE_S
         while True:
             x, y = WIN.cursor_position()
@@ -5190,7 +5260,7 @@ def run_scenarios(run: Run, names: list[str]) -> list[dict]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--exe", type=Path, required=True, help="the tze_hud binary to own")
+    parser.add_argument("--exe", type=Path, help="the tze_hud binary to own (required to run)")
     parser.add_argument("--injector", choices=("xtest", "sendinput"), default="sendinput" if WINDOWS else "xtest",
                         help="xtest: private Xvfb (Linux); sendinput: Win32 on a CI VM only")
     parser.add_argument("--window-mode", choices=("fullscreen", "overlay"), default="fullscreen")
@@ -5210,6 +5280,8 @@ def main(argv: list[str] | None = None) -> int:
         for name, fn in available.items():
             print(f"{name:20} {(fn.__doc__ or '').strip().splitlines()[0]}")
         return 0
+    if args.exe is None:
+        parser.error("--exe is required to run scenarios")
     named = args.scenarios + (args.required or [])
     dock_scenario = next((name for name in named if name in EXPLICIT_SCENARIOS), None)
     dock_witness = dock_scenario is not None

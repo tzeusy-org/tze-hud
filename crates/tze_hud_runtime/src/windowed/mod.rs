@@ -806,6 +806,11 @@ impl WinitApp {
     /// thread (such as an availability waiter) briefly holds.
     fn has_deferred_scene_work(&self, drain: &PortalProjectionDrain) -> bool {
         self.state.dock_param_hover.has_debt()
+            || self
+                .state
+                .widget_hover_trackers
+                .values()
+                .any(WidgetHoverTracker::pending)
             || drain.is_deferred()
             || !self.state.pending_keyboard_events.is_empty()
             || !self.state.pending_scroll.is_empty()
@@ -845,13 +850,7 @@ impl WinitApp {
         // try_lock — never stalls the event loop; simply skips this frame if the
         // scene lock is momentarily busy.
         self.refresh_active_tab_mirror_opportunistic();
-        // Publish the active tab's current focus owner to the compositor's
-        // chrome-layer ring pass. Per-frame + latest-wins so the ring
-        // tracks Tab/click/Escape focus changes without instrumenting every
-        // transition site; the compositor recomputes bounds from the live scene,
-        // so geometry changes (resize/drag) stay fresh without a focus event.
         self.clear_focus_on_removed_tile();
-        self.push_focus_ring_owner();
         self.push_kept_composer_drafts();
         // Publish the resize-grip hover target: when the pointer sits
         // over the focused portal's bottom-right resize corner, the compositor
@@ -901,6 +900,9 @@ impl WinitApp {
         // content is refreshed.  Uses try_lock on the scene to avoid blocking
         // the main thread (deferred to next about_to_wait if busy).
         let portal_drain = self.drain_portal_projection();
+        // Projection can replace the focused drawer node. Publish its current
+        // identity so the focus ring tracks the same frame that draws it.
+        self.push_focus_ring_owner();
         if matches!(portal_drain, PortalProjectionDrain::Completed { .. }) {
             self.sync_portal_tile_owners();
         }

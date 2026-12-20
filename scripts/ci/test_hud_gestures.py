@@ -1065,7 +1065,7 @@ class WindowsGuardTests(unittest.TestCase):
     def test_card_link_rearms_before_any_input_and_refuses_unstable_targets(self) -> None:
         hud, browser, auxiliary = 0x123456780, 0x123456781, 0x123456782
         point = (891, 106)
-        status = {"pid": 4242, "notifications": [{
+        status = {"pid": 4242, "portals": [], "widgets": [], "notifications": [{
             "s": "zone:notification-area", "key": "gesture-card-link", "state": "shown",
             "actions": [{"label": "Open test page", "kind": "url", "rect": {"x": 784, "y": 90, "w": 214, "h": 32}}],
         }]}
@@ -1629,6 +1629,16 @@ class WindowsGuardTests(unittest.TestCase):
 class RequiredGateTests(unittest.TestCase):
     """hud-ljhku.16: only required scenarios (and harness failures that cost one its PASS) fail the run."""
 
+    def test_only_listing_can_omit_the_executable(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(g, "Run") as run:
+            self.assertEqual(g.main(["--list"]), 0)
+            run.assert_not_called()
+        self.assertIn("widget-hover", [line.split()[0] for line in out.getvalue().splitlines()])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            g.main(["widget-hover"])
+        self.assertEqual(error.exception.code, 2)
+
     def gate(self, required, outcomes, *, refuse=None, mode="fullscreen", refusal=g.Refused, diagnostics=False):
         """`refuse` is how many scenarios finish before the harness refuses."""
         with tempfile.TemporaryDirectory() as directory:
@@ -2041,6 +2051,19 @@ class TargetTests(unittest.TestCase):
 
 
 class CardHelperTests(unittest.TestCase):
+    def test_busy_scene_is_neither_settled_geometry_nor_an_exit(self) -> None:
+        run = g.Run(Path("unused"), Path("unused"))
+        idle = {"frames_presented": 12, "idle_since_ms": 500}
+        busy = dict(idle, portals=None, notifications=None, widgets=None, dock=None)
+        drawn = {**idle, **STATUS}
+        empty = dict(drawn, notifications=[])
+        run.status = mock.Mock(side_effect=[busy, drawn, busy, drawn, empty])
+        with mock.patch.object(g, "wait_until", side_effect=lambda *a, **kw: wait_until(*a, **kw, sleep=lambda _: None)):
+            self.assertIs(run.settle(), drawn)
+            gone = run.expect("card exited", lambda st: g.notification_entry(st, "card") is None)
+        self.assertIs(gone, empty)
+        self.assertEqual(run.status.call_count, 5)
+
     def test_publish_target_keyboard_and_acknowledged_answer_use_observed_state(self) -> None:
         for mode, scenario in [("click", g.scenario_card_click), ("keys", g.scenario_card_keyboard),
                                ("dismiss", g.scenario_card_dismiss)]:
@@ -2054,11 +2077,17 @@ class CardHelperTests(unittest.TestCase):
                 run.status = lambda: status
                 run.settle = lambda: status
                 pending = []
+                # The status mirror reports all four drawer controls as tile
+                # focus. This fixture also has a clipped notification body.
+                stops = [None] * 4 + ["body", "close", 0, 1]
+                remaining = iter(stops)
                 def call(verb, args, **kwargs):
                     if verb == "hud_publish":
                         card = copy.deepcopy(STATUS["notifications"][0])
                         card["key"] = args["key"]
                         card["state"] = "entering"  # valid last-frame phase even after quiescence
+                        if mode == "keys":
+                            card["reveal_sources"] = [{"field": "body"}]
                         status["notifications"] = [card]
                         return False, {}
                     self.assertEqual(verb, "hud_input")
@@ -2076,7 +2105,13 @@ class CardHelperTests(unittest.TestCase):
                 def key(chord):
                     if chord == "Tab":
                         card = status["notifications"][0]
-                        card["focus"] = 0 if card["focus"] is None else 1
+                        status["portals"][0]["focus"] = "tile"
+                        stop = next(remaining)
+                        if stop == "body":
+                            card["reveal"] = {"field": stop}
+                        else:
+                            card.pop("reveal", None)
+                            card["focus"] = stop
                     elif chord == "Return":
                         self.assertEqual(status["notifications"][0]["focus"], 1)
                         answer(lambda key: key + "-second")
@@ -2099,7 +2134,7 @@ class CardHelperTests(unittest.TestCase):
                 self.assertFalse(pending)
                 run.inj.move_abs.assert_called()
                 if mode == "keys":
-                    self.assertEqual(run.inj.key.call_args_list, [mock.call("Tab"), mock.call("Tab"), mock.call("Return")])
+                    self.assertEqual(run.inj.key.call_args_list, [mock.call("Tab")] * len(stops) + [mock.call("Return")])
                 else:
                     self.assertEqual(run.inj.move_abs.call_args.args, (688, 22) if mode == "dismiss" else (475, 105))
         # A failed wait keeps the actual observation for scenario diagnostics.

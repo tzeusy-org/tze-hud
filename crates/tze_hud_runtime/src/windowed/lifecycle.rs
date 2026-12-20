@@ -886,7 +886,7 @@ impl WinitApp {
         (s.notification_reveal.hover, s.notification_reveal.pending) = (None, None);
         s.widget_hover_trackers
             .values_mut()
-            .for_each(|t| t.hover_started_at = None);
+            .for_each(crate::widget_hover::WidgetHoverTracker::suspend);
         if s.panel_input.pressed.is_none() && s.system_card_input.press.is_none() {
             (s.left_button_down, s.press_window) = (false, None);
             end_os_mouse_capture();

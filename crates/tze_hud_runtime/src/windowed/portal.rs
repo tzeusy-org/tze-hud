@@ -1214,13 +1214,23 @@ impl WinitApp {
                     work.height,
                 )
             }));
-        self.state.portal_projection_driver.drain(
-            &mut scene,
-            &mut self.state.input_processor,
-            tab_id,
-        );
+        // Changing composer status rebuilds the drawer with fresh hit nodes.
+        // Keep the focused control by interaction id on the same conversation.
+        let drawer_focus = tab_id.and_then(|tab| {
+            let tile = self.state.focus_manager.current_owner(tab).tile_id()?;
+            Some((tab, tile, self.focused_drawer_iid(&scene, tab)?))
+        });
+        let driver = &mut self.state.portal_projection_driver;
+        driver.drain(&mut scene, &mut self.state.input_processor, tab_id);
         let scene_changed =
             scene.version != scene_version_before || scene.geometry_epoch != geometry_epoch_before;
+        if scene_changed
+            && let Some((tab, tile, iid)) = drawer_focus
+            && driver.active_conversation() == Some(tile)
+            && scene.tile_id_shown(tile)
+        {
+            Self::restore_drawer_focus(&mut self.state.focus_manager, driver, &scene, tab, &iid);
+        }
         // The driver activates a tab when a cooperative portal needs to render
         // and none was active. Keep the lock-free keyboard-dispatch
         // mirror in sync so keyboard routing targets the newly active tab.

@@ -35,7 +35,7 @@ discovery.
 
 MCP `tools/list` has five tools. gRPC supports resident zone/widget sessions.
 
-**Viewer close.** The hover × hides the whole drawer, including its minimized
+**Viewer close.** Choosing × hides the whole drawer, including its minimized
 row. Live attachments keep their drafts and retained history. A fresh output
 append reopens its tab without taking keyboard focus. A status change, hold,
 ACK or replacement of an existing key leaves it closed. Each append counts

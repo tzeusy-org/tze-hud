@@ -25,6 +25,7 @@ inputs to report uncommitted changes.
 | Run all Python suites | `just test-python` |
 | Inspect affected packages and tests | `just test-affected --print-only` |
 | Check edits relative to the merge base with origin/main | `just test-affected --jobs 2` |
+| Check specific window gestures on Linux | `just gesture widget-hover card-keyboard` |
 | Validate the full committed tree | `just gate` |
 
 Repeat `--package` or `--suite` to select their union. Filters are literal
@@ -33,6 +34,13 @@ Multiple substrings use OR. Zero matches across the selection fail. A bare
 filter still discovers every language. Supply a package or suite to avoid that
 work. Affected runs use the same runner offline. Pass a base revision explicitly
 when the checkout has no origin/main.
+
+For window input, list scenarios with `python3 scripts/ci/hud_gestures.py --list`.
+`just gesture` builds the app under the checkout's build lock, then runs
+the requested scenarios together on a private Xvfb display under the GPU lock.
+Leave out the names to run the default set. Check the first failed step in
+`test_results/gestures/<sha>/`. A busy status snapshot has null geometry.
+Wait for the scene to be available before checking that a control disappeared.
 
 Rust suites are `rust-workspace`, `rust-integration` and
 `token-footprint`. The last runs the two measurements and baseline check and

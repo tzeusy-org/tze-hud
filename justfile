@@ -229,8 +229,8 @@ test-python:
 # names the scenarios. Needs Xvfb, xdotool, libxkbcommon-x11-0, libxcb-xkb1 and
 # mesa-vulkan-drivers. Artifacts land in test_results/gestures/<sha>/.
 gesture *scenarios:
-    {{cargo}} build -q --profile release-dev -p tze_hud_app
-    python3 scripts/ci/hud_gestures.py \
+    {{build}} build -q --profile release-dev -p tze_hud_app
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" {{gpu}} python3 scripts/ci/hud_gestures.py \
         --exe "$({{cargo}} metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release-dev/tze_hud" \
         {{scenarios}}
 

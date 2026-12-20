@@ -239,8 +239,7 @@ agents until one is paired.
   one entry per portal: `s` (`portal:<id>`), `state`, `rect`, `display` (index
   into `displays`), `header_text` (the materialized header node), `panes`
   (`header`, `input`, `output`, `composer` hit region, `close` and
-  `unread_badge`, the largest exposed piece of each runtime control as of
-  the last frame; each `{x, y, w, h}` in scene pixels or `null` when not drawn),
+  `unread_badge`, each `{x, y, w, h}` in scene pixels or `null` when unavailable),
   `focus` (`composer`, `tile` or `none`), `hover` (`composer` or `none`),
   `cursor` (`ibeam` over OUTPUT text, `hand` over a link or Copy button,
   otherwise `arrow`, including when the pointer is not over that portal's
@@ -255,6 +254,11 @@ agents until one is paired.
   document is being measured. The composer's draft length is reported,
   whether it is focused or kept unfocused, never its text. It is computed per
   request; an idle HUD does no extra work.
+  `panes.close` reports the enabled drawer button when its center hits that
+  control on the active tile. For a legacy close button it reports the largest
+  exposed hit region from the last frame. `panes.unread_badge` is the largest
+  exposed piece of the jump pill, including **Latest** at zero unread.
+  Read `output.unread` for the count.
   `notifications` and `widgets` share that single bounded scene acquisition:
   both are `null` before the windowed runtime starts or after 100 ms of scene
   contention, otherwise arrays (empty when nothing was drawn). Geometry comes
@@ -286,13 +290,18 @@ agents until one is paired.
   not `"off"`, `dock.roster` adds `{expanded, summary, summary_rect, rows}`
   where `summary` is the collapsed or overflow line (or `null`), `summary_rect`
   is its rect (or `null`), and each entry in `rows` is
-  `{agent, session, section, marks, unread, drawn, rect, row_rect, close_rect, hue}`
+  `{agent, session, section, marks, unread, drawn, rect, row_rect, close_rect, reply_rect, reply_send, reply_draft_chars, hue}`
   (`section` is `"widget"` or `"roster"`, `marks` lists active marks
   (`"waiting"`, `"working"`, `"blocked"`, `"done"`), `rect` is the caption block
   or `null` when undrawn, `row_rect`
   is the hover band or `null`, `close_rect` is the trailing `×` rect while that
   row is hovered else `null`, and `hue` is `1..8` when `session_hue = true`
-  else `null`). Owner hiding does not change `dock` or `dock.roster`.
+  else `null`). Owner hiding preserves roster membership and layout.
+  `reply_rect` gives the painted Reply or Send chip when its center still
+  targets the current turn. It is `null` for hidden, stale or covered controls.
+  `reply_send` is true for Send. Only then does `reply_draft_chars` give the
+  draft length in Unicode scalar values. Otherwise the length is `null`.
+  Status omits draft contents.
   Rects use `{x, y, w, h}` in scene pixels, and `display` indexes `displays`.
   `cursor` (top level) is the pointer shape the runtime last applied:
   `arrow`, `hand`, `ibeam`, `grab`, `grabbing`, `ew-resize`, `ns-resize`,

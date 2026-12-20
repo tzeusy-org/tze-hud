@@ -1,16 +1,14 @@
 use std::time::Instant;
 
 use tze_hud_compositor::LocalComposerState;
-use tze_hud_scene::types::{DragHandleContextMenuState, WidgetParameterValue};
+use tze_hud_scene::types::DragHandleContextMenuState;
 use winit::{event::Ime, window::WindowId};
 
+use super::WinitApp;
 use super::hittest::{combined_overlay_hit_regions, pressable_control_regions};
 use super::input_dispatch::nanoseconds_since_start;
 use super::lifecycle::record_pending_input_latency;
-use super::{HitRegion, WinitApp};
-use crate::widget_hover::{
-    WidgetHoverTracker, build_hover_trackers, hidden_mutations_for_removed, tick_hover_trackers,
-};
+use crate::widget_hover::{WidgetHoverTracker, build_hover_trackers, hide_removed};
 
 /// Default empty-draft placeholder hint used when a composer's owning
 /// `HitRegionNode` has no `composer_placeholder` override configured.
@@ -510,42 +508,23 @@ impl WinitApp {
             )
         };
 
-        let mut next_trackers: Option<std::collections::HashMap<String, WidgetHoverTracker>> = None;
-        let mut dynamic_hit_regions: Option<Vec<HitRegion>> = None;
-        let mut removed_mutations = Vec::new();
-        if let Ok(state) = self.state.shared_state.try_lock() {
-            if let Ok(scene) = state.scene.try_lock() {
-                let next =
-                    build_hover_trackers(&scene, surf_w, surf_h, &self.state.widget_hover_trackers);
-                removed_mutations =
-                    hidden_mutations_for_removed(&self.state.widget_hover_trackers, &next);
-                dynamic_hit_regions = Some(combined_overlay_hit_regions(
-                    &self.state.static_hit_regions,
-                    &scene,
-                ));
-                self.state.pressable_regions = pressable_control_regions(
-                    &scene,
-                    self.state
-                        .safe_mode_atomic
-                        .load(std::sync::atomic::Ordering::Acquire),
-                );
-                next_trackers = Some(next);
-            }
-        }
-        if let Some(next) = next_trackers {
+        if let Ok(state) = self.state.shared_state.try_lock()
+            && let Ok(mut scene) = state.scene.try_lock()
+        {
+            let next =
+                build_hover_trackers(&scene, surf_w, surf_h, &self.state.widget_hover_trackers);
+            hide_removed(&mut self.state.widget_hover_trackers, &next, &mut scene);
             self.state.widget_hover_trackers = next;
-        }
-        self.apply_widget_hover_mutations(removed_mutations);
-
-        // Pointer capture includes explicit static regions plus compositor-managed
-        // zone interaction regions (notification dismiss/action affordances).
-        //
-        // If the scene lock is briefly unavailable, keep the last known dynamic
-        // regions. Dropping to the usually-empty static set makes overlay
-        // hit-testing flicker to passthrough during mutation bursts.
-        if let Some(dynamic_hit_regions) = dynamic_hit_regions {
-            self.state.hit_regions = dynamic_hit_regions;
+            self.state.hit_regions =
+                combined_overlay_hit_regions(&self.state.static_hit_regions, &scene);
+            self.state.pressable_regions = pressable_control_regions(
+                &scene,
+                self.state
+                    .safe_mode_atomic
+                    .load(std::sync::atomic::Ordering::Acquire),
+            );
         } else if self.state.hit_regions.is_empty() {
+            // A busy scene retains the latest dynamic hit regions.
             self.state.hit_regions = self.state.static_hit_regions.clone();
         }
     }
@@ -559,7 +538,7 @@ impl WinitApp {
             self.state
                 .widget_hover_trackers
                 .values_mut()
-                .for_each(|t| t.hover_started_at = None);
+                .for_each(WidgetHoverTracker::suspend);
             return;
         }
         let suppress = self
@@ -584,40 +563,17 @@ impl WinitApp {
         } else {
             (self.state.cursor_x, self.state.cursor_y)
         };
-        let mutations = tick_hover_trackers(
-            &mut self.state.widget_hover_trackers,
-            cx,
-            cy,
-            Instant::now(),
-        );
-        self.apply_widget_hover_mutations(mutations);
-    }
-
-    /// Apply runtime-local hover mutations to widget instance params.
-    fn apply_widget_hover_mutations(
-        &mut self,
-        mutations: Vec<crate::widget_hover::WidgetHoverMutation>,
-    ) {
-        if mutations.is_empty() {
-            return;
+        let now = Instant::now();
+        let trackers = &mut self.state.widget_hover_trackers;
+        for tracker in trackers.values_mut() {
+            tracker.tick(cx, cy, now);
         }
-
-        if let Ok(state) = self.state.shared_state.try_lock() {
-            if let Ok(mut scene) = state.scene.try_lock() {
-                for mutation in mutations {
-                    if let Err(e) = scene.set_widget_param_local(
-                        &mutation.instance_name,
-                        &mutation.param_name,
-                        WidgetParameterValue::F32(mutation.value),
-                    ) {
-                        tracing::debug!(
-                            error = %e,
-                            widget = %mutation.instance_name,
-                            param = %mutation.param_name,
-                            "widget hover: failed to apply local hover mutation"
-                        );
-                    }
-                }
+        if trackers.values().any(WidgetHoverTracker::pending)
+            && let Ok(state) = self.state.shared_state.try_lock()
+            && let Ok(mut scene) = state.scene.try_lock()
+        {
+            for (name, tracker) in trackers {
+                tracker.apply(name, &mut scene);
             }
         }
     }

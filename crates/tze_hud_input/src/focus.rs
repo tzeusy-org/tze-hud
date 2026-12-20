@@ -618,8 +618,16 @@ impl FocusManager {
         // Build lost event before transitioning.
         let lost = build_lost_event(&old_owner, lost_reason, scene);
 
-        // Transition.
-        tree.set_focus(new_owner.clone());
+        // Reprojecting the focused control can replace its node every frame.
+        // Dead IDs cannot serve as fallbacks and would crowd out live owners.
+        if let FocusOwner::Node { tile_id, node_id } = &old_owner
+            && new_owner.is_on_tile(*tile_id)
+            && !scene.nodes.contains_key(node_id)
+        {
+            tree.current = new_owner.clone();
+        } else {
+            tree.set_focus(new_owner.clone());
+        }
 
         // Build gained event.
         let gained = build_gained_event(&new_owner, gained_source, scene);
@@ -965,6 +973,10 @@ mod tests {
         node_id
     }
 
+    fn add_button(scene: &mut SceneGraph, tile: SceneId, id: &str) -> SceneId {
+        add_hit_region(scene, tile, Rect::new(0.0, 0.0, 100.0, 50.0), id, true)
+    }
+
     // ── Escape recovery: clear-to-no-focus then Tab re-enters ──
 
     #[test]
@@ -972,13 +984,7 @@ mod tests {
         // A composer-less tile with one focusable node — the case #988 could
         // strand: no composer to recover into.
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "control",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "control");
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
 
@@ -1030,13 +1036,7 @@ mod tests {
     #[test]
     fn test_single_focus_owner_per_tab() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
 
         let lease_id2 = scene.grant_lease("agent-b", 60_000);
         let tile_id2 = scene
@@ -1048,13 +1048,7 @@ mod tests {
                 2,
             )
             .unwrap();
-        let node_id2 = add_hit_region(
-            &mut scene,
-            tile_id2,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn2",
-            true,
-        );
+        let node_id2 = add_button(&mut scene, tile_id2, "btn2");
 
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
@@ -1085,13 +1079,7 @@ mod tests {
     #[test]
     fn test_click_on_focusable_node_transfers_focus() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
 
@@ -1114,13 +1102,7 @@ mod tests {
         // Make the tile passthrough.
         scene.tiles.get_mut(&tile_id).unwrap().input_mode = InputMode::Passthrough;
 
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
 
@@ -1141,13 +1123,7 @@ mod tests {
     #[test]
     fn test_programmatic_focus_granted_when_no_holder() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
 
@@ -1168,13 +1144,7 @@ mod tests {
     #[test]
     fn test_programmatic_focus_denied_when_another_holds_and_no_steal() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
 
         // Create a second tile owned by agent-b.
         let lease_id2 = scene.grant_lease("agent-b", 60_000);
@@ -1187,13 +1157,7 @@ mod tests {
                 2,
             )
             .unwrap();
-        let node_id2 = add_hit_region(
-            &mut scene,
-            tile_id2,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn2",
-            true,
-        );
+        let node_id2 = add_button(&mut scene, tile_id2, "btn2");
 
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
@@ -1215,13 +1179,7 @@ mod tests {
     #[test]
     fn test_programmatic_focus_invalid_wrong_namespace() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
 
@@ -1241,13 +1199,7 @@ mod tests {
     #[test]
     fn test_focus_fallback_on_tile_destruction() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
 
         // Create a second tile.
         let lease_id2 = scene.grant_lease("agent-b", 60_000);
@@ -1260,13 +1212,7 @@ mod tests {
                 2,
             )
             .unwrap();
-        let node_id2 = add_hit_region(
-            &mut scene,
-            tile_id2,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn2",
-            true,
-        );
+        let node_id2 = add_button(&mut scene, tile_id2, "btn2");
 
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
@@ -1275,6 +1221,14 @@ mod tests {
         fm.on_click(tab_id, tile_id2, Some(node_id2), &scene);
         // Then focus on tile/node.
         fm.on_click(tab_id, tile_id, Some(node_id), &scene);
+
+        // A streaming drawer can replace the focused hit node on every
+        // redraw. Those dead IDs must not evict the previous tile.
+        for _ in 0..16 {
+            let replacement = add_button(&mut scene, tile_id, "btn");
+            fm.focus_node_via_command(tab_id, tile_id, replacement, &scene);
+            assert_eq!(fm.current_owner(tab_id).node_id(), Some(replacement));
+        }
 
         // Destroy tile (focused element).
         let t = fm.on_tile_destroyed(tab_id, tile_id, &scene);
@@ -1302,13 +1256,7 @@ mod tests {
         use tze_hud_scene::graph::SurfaceClasses;
 
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
         let lease_id2 = scene.grant_lease("agent-b", 60_000);
         let tile_id2 = scene
             .create_tile(
@@ -1319,13 +1267,7 @@ mod tests {
                 2,
             )
             .unwrap();
-        let node_id2 = add_hit_region(
-            &mut scene,
-            tile_id2,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn2",
-            true,
-        );
+        let node_id2 = add_button(&mut scene, tile_id2, "btn2");
         // agent-a's tile is a portal; agent-b's is a plain tile.
         scene
             .register_tile_scroll_config(
@@ -1380,13 +1322,7 @@ mod tests {
     #[test]
     fn test_focus_falls_to_none_when_no_history() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
 
         let mut fm = FocusManager::new();
         fm.add_tab(tab_id);
@@ -1403,13 +1339,7 @@ mod tests {
     #[test]
     fn test_agent_cannot_see_other_agents_focus() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
 
         let lease_id2 = scene.grant_lease("agent-b", 60_000);
         let _tile_id2 = scene
@@ -1754,13 +1684,7 @@ mod tests {
     #[test]
     fn test_focus_events_dispatched_on_tab_key() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let _n1 = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "n1",
-            true,
-        );
+        let _n1 = add_button(&mut scene, tile_id, "n1");
 
         let lease_b = scene.grant_lease("b", 60_000);
         let t2 = scene
@@ -1817,13 +1741,7 @@ mod tests {
     #[test]
     fn test_tab_switch_preserves_focus_without_events() {
         let (mut scene, tab_id, tile_id) = setup_scene();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
         let tab_b = scene.create_tab("B", 1).unwrap();
 
         let mut fm = FocusManager::new();
@@ -1938,13 +1856,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
 
         fm.on_click(tab_id, tile_id, Some(node_id), &scene);
 
@@ -1973,13 +1885,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let node_id = add_hit_region(
-            &mut scene,
-            tile_id,
-            Rect::new(0.0, 0.0, 100.0, 50.0),
-            "btn",
-            true,
-        );
+        let node_id = add_button(&mut scene, tile_id, "btn");
         fm.on_click(tab_id, tile_id, Some(node_id), &scene);
 
         fm.remove_tab(tab_id);
