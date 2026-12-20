@@ -858,7 +858,8 @@ mod tests {
     }
     #[test]
     fn compact_reference_isolation_preserves_authored_alpha_and_excludes_border() {
-        let bundle = bundle("tonal-glass", &[]);
+        // Blueprint draws widget tiles translucent (`opacity.surface` < 1).
+        let bundle = bundle("blueprint", &[]);
         let prepared = prepare_bundle(&bundle, &params("Cutover", "error", 24));
         let actual = rasterize_single_svg_layer(&prepared.svg, 160, 52).unwrap();
         let clean = rasterize_single_svg_layer(&backdrop(&prepared.svg), 160, 52).unwrap();
@@ -868,7 +869,11 @@ mod tests {
         assert_eq!(clean.pixels()[interior], actual.pixels()[interior]);
         assert_eq!(
             clean.pixels()[interior].alpha(),
-            (0.92_f32 * 255.0).round() as u8
+            (tze_hud_config::themes::builtin_theme("blueprint").unwrap()["opacity.surface"]
+                .parse::<f32>()
+                .unwrap()
+                * 255.0)
+                .round() as u8
         );
         assert!(clean.pixels()[interior].alpha() < 255);
         for id in ["label", "value", "error"] {

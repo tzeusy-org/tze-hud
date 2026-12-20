@@ -78,6 +78,10 @@ fn token_rgb(key: &str) -> [u8; 3] {
     std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
 }
 
+fn token_number(key: &str) -> f64 {
+    tokens()[key].parse().expect("numeric token")
+}
+
 /// Use the real config builder for owner overrides rather than agent publishes.
 fn configured_instance(
     definition: &tze_hud_scene::WidgetDefinition,
@@ -1304,7 +1308,10 @@ async fn widget_param_update_rasterizes_only_that_instance() {
             assert_eq!(raster_count(&gpu.compositor, "status-matrix"), before + 1);
             gpu.pixels()
         };
-    let tile = (token_rgb("color.surface.container.low"), 0.92);
+    let tile = (
+        token_rgb("color.surface.container.low"),
+        token_number("opacity.surface"),
+    );
     let tooltip_roi = (0, 48, 320, 76);
     let badge_roi = (0, 0, 100, 40);
     let pill_reason = (106, 8, 200, 24);
@@ -1950,7 +1957,10 @@ fn assert_countdown_kpi_and_stepper_contracts(gpu: &mut Gpu) {
     // independently composited over the shipped card and clean frame.
     let readout = widget_region(&zero, 360, (0, 0), (16, 40, 160, 24));
     let actual = readout.iter().max_by_key(|pixel| pixel[0]).unwrap();
-    let tile = (token_rgb("color.surface.container.high"), 0.92);
+    let tile = (
+        token_rgb("color.surface.container.high"),
+        token_number("opacity.surface"),
+    );
     assert!(
         (32..=255).any(|coverage| {
             let expected =

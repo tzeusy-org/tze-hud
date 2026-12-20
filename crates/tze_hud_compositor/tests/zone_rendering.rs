@@ -102,11 +102,12 @@ fn notification_scene() -> SceneGraph {
     scene
 }
 
-// Canonical card tones at opacity.notification (0.92) over clear:
-// color.notification.container, caution.container, error.container.
-const NOTIF_LOW: [u8; 4] = [37, 42, 55, 255];
-const NOTIF_URGENT: [u8; 4] = [73, 58, 30, 255];
-const NOTIF_CRITICAL: [u8; 4] = [90, 31, 34, 255];
+// Canonical card tones at opacity.notification (1.00, opaque, so the clear
+// color does not show): color.notification.container, caution.container,
+// error.container.
+const NOTIF_LOW: [u8; 4] = [34, 40, 51, 255];
+const NOTIF_URGENT: [u8; 4] = [74, 58, 16, 255];
+const NOTIF_CRITICAL: [u8; 4] = [92, 26, 23, 255];
 
 /// Urgency 0-1 share the neutral card tone; 2 and 3 take the caution and
 /// error containers.
@@ -180,19 +181,20 @@ struct AlertThemePixels {
     inset: bool,
 }
 
-// Explicit shipped-palette expectations, composited over CLEAR by llvmpipe.
+// Explicit shipped-palette expectations, composited over CLEAR by llvmpipe:
+// Tonal Glass and Blueprint banners are opaque, Classic's strips are 0.90.
 // Centres are inside each theme's card; Tonal Glass and Blueprint leave a
 // 16 dp outer margin and gap, while Classic retains flush coloured strips.
 const ALERT_THEMES: [AlertThemePixels; 3] = [
     AlertThemePixels {
         name: "tonal-glass",
-        tones: [[34, 59, 101, 255], [73, 58, 30, 255], [90, 31, 34, 255]],
+        tones: [[30, 58, 102, 255], [74, 58, 16, 255], [92, 26, 23, 255]],
         centers_y: [41, 107, 173],
         inset: true,
     },
     AlertThemePixels {
         name: "blueprint",
-        tones: [[27, 74, 142, 255], [117, 69, 23, 255], [140, 42, 47, 255]],
+        tones: [[24, 74, 144, 255], [119, 69, 13, 255], [142, 41, 44, 255]],
         centers_y: [40, 104, 168],
         inset: true,
     },

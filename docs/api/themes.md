@@ -70,7 +70,7 @@ hover target follows the visible pill.
 Online uses `color.success`, away/busy use `color.caution`, and offline uses
 `color.on_surface.variant`. The minimal marker also tells away from busy by
 shape: busy masks a bar out of the dot (1.2 × 0.4 `status.marker.radius`),
-so the translucent pill shows through it. Hover retains the clipped owner label and wrapped
+so the pill shows through it. Hover retains the clipped owner label and wrapped
 reason tooltip; all geometry, paint, type and hover dwell come from tokens.
 Model parameters and their limits are unchanged.
 
@@ -161,15 +161,24 @@ pixel: a hovered part (Reset, a Choice arrow, a stepper button) tints itself
 and its row keeps only its focus ring. Colours the renderer picks for a
 card control's own surface (accent, destructive and error labels, and a
 focus ring set to no offset) must hold their minimum both at rest and under
-that control's hover layer. One exception awaits an owner palette
-decision: Blueprint's filled primary action (white on `#2D72D2`, 4.72:1 at
-rest) drops to 4.15:1 hovered, and no candidate colour holds there in both
-states. Blueprint's `color.primary` is its
+that control's hover layer. Filled primary actions (`color.on_primary.container`
+on `color.primary.container`) hold 4.5:1 at rest and hovered in every
+theme. Blueprint's `color.primary` is its
 dark-theme text shade, blue5 `#8ABBFF`, at 4.5:1 or more on every container
-tier at rest. This does not certify translucent surfaces
-(notification, alert and system cards over a light desktop), pressed layers,
-fades or explicit config overrides; consumers must validate their actual
-composition.
+tier at rest.
+
+Text holds 4.5:1 over any desktop, black to white, at rest and under the
+hover layer wherever one applies, in every built-in theme on these
+surfaces: notification, alert and system cards, and the dock chip, dock
+tooltip and status bar, drawn at `opacity.surface`.
+Tonal Glass and Blueprint draw their cards opaque (`opacity.notification`,
+`opacity.alert` and `opacity.system_card` at 1.00), as does Tonal Glass
+`opacity.surface`, and Classic its notification card. Classic's alert
+banner (0.90) and system card (0.96) and Classic and Blueprint
+`opacity.surface` (0.96) pass while translucent. Contrast is computed in
+linear light, the renderer's blend space. This does not
+certify subtitles, portal colours, pressed layers, fades or explicit config
+overrides; consumers must validate their actual composition.
 
 Theme files accept canonical keys and the 42 existing portal color keys
 documented in `crates/tze_hud_config/src/portal_tokens.rs`, including
@@ -240,7 +249,7 @@ text; urgency 3 fills with `color.error.container` under
 `color.notification.error.outline`, with `color.on_notification.error`
 text. Tonal Glass and Blueprint set these roles to their generic surface,
 outline, text, corner, padding and type values; Classic sets its legacy
-card look (black and navy fills at 0.80, a grey hairline, white text,
+card look (opaque black and navy fills, a grey hairline, white text,
 14 dp corners, 9 dp padding, a 15/700 title and a 13.5/400 body). The
 dismiss × fills a square as tall as the title line, `space.s` from the
 text. Actions are `space.xxl` tall with `space.m` label padding,

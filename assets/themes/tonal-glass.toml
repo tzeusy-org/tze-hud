@@ -15,7 +15,7 @@
 "color.surface.container"         = "#1B2028"
 "color.surface.container.high"    = "#222833"
 "color.surface.container.highest" = "#2A313D"
-"opacity.surface"                 = "0.92"
+"opacity.surface"                 = "1.00"
 "opacity.scrim"                   = "0.72"
 
 # ── Roles ───────────────────────────────────────────────────────────────────
@@ -115,7 +115,7 @@
 "color.on_notification.variant"       = "#A9B1BE"
 "color.on_notification.caution"       = "#FFE7A8"
 "color.on_notification.error"         = "#FFDAD6"
-"opacity.notification"                = "0.92"
+"opacity.notification"                = "1.00"
 "shape.notification"                  = "16"
 "space.notification"                  = "16"
 "type.notification.title.size"        = "16"
@@ -138,7 +138,7 @@
 "color.severity.info"            = "#8AB4FF"   # primary
 "color.severity.warning"         = "#F2C14E"   # caution
 "color.severity.critical"        = "#FF8A80"   # error
-"opacity.alert"                  = "0.92"      # opacity.surface
+"opacity.alert"                  = "1.00"      # opacity.surface
 "shape.alert"                    = "12"        # shape.m
 "space.alert.margin"             = "16"        # space.l
 "space.alert.horizontal"         = "16"        # space.l
@@ -300,7 +300,7 @@
 "space.system_card.group_gap" = "20"
 "space.system_card.row_gap" = "6"
 "size.system_card.metadata_key" = "72"
-"opacity.system_card" = "0.96"
+"opacity.system_card" = "1.00"
 "type.system_card.metadata.size" = "13"
 "type.system_card.metadata.line_height" = "20"
 "type.system_card.metadata.weight" = "400"

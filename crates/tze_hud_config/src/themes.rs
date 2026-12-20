@@ -589,6 +589,140 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Text on the notification, alert and system cards and on the
+    /// `opacity.surface` fills (dock chip, dock tooltip, status bar) holds
+    /// 4.5:1 over any desktop, at rest and under one `state.hover.opacity`
+    /// layer of `color.on_surface`, in every built-in theme. Each surface is
+    /// composited at its opacity token in linear light; composite luminance
+    /// is linear in the desktop's, so the worst desktop is the point of the
+    /// black-to-white span nearest the text. Filled pills are opaque, so only
+    /// their own fill counts. Accent labels the renderer picks (secondary
+    /// action, destructive) on neutral cards and info banners are the accent
+    /// where it holds on the opaque fill at rest and hovered, else the title
+    /// role. System card caution warnings are not under a hover layer and are
+    /// checked at rest.
+    #[test]
+    fn card_text_holds_contrast_over_any_desktop() {
+        let mut failures = Vec::new();
+        for name in builtin_theme_names() {
+            let t = resolve_config_tokens(&tokens(&[(THEME_KEY, name)]));
+            let rgb = |key: &str| opaque_rgb(&t[key]).map(linearize);
+            let lum = |key: &str| luminance(rgb(key));
+            let hover = t["state.hover.opacity"].parse::<f64>().unwrap();
+            let layer = lum("color.on_surface");
+            let ratio = |a: f64, b: f64| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            // Lower of rest and hovered contrast of `text` on an opaque `fill`.
+            let steady = |text: &str, fill: &str| {
+                let (tl, fl) = (lum(text), lum(fill));
+                ratio(tl, fl).min(ratio(tl, fl * (1.0 - hover) + layer * hover))
+            };
+            let picked = |accent: &'static str, fill: &str, title: &'static str| {
+                if steady(accent, fill) >= 4.5 {
+                    accent
+                } else {
+                    title
+                }
+            };
+            let neutral = |fill: &'static str| {
+                (
+                    fill,
+                    Some("opacity.notification"),
+                    vec![
+                        "color.on_surface",
+                        "color.on_notification.variant",
+                        picked("color.primary", fill, "color.on_surface"),
+                        picked("color.error", fill, "color.on_surface"),
+                    ],
+                )
+            };
+            let surfaces: Vec<(&str, Option<&str>, Vec<&str>)> = vec![
+                neutral("color.notification.container.low"),
+                neutral("color.notification.container"),
+                (
+                    "color.caution.container",
+                    Some("opacity.notification"),
+                    vec!["color.on_notification.caution"],
+                ),
+                (
+                    "color.error.container",
+                    Some("opacity.notification"),
+                    vec!["color.on_notification.error"],
+                ),
+                (
+                    "color.primary.container",
+                    None,
+                    vec!["color.on_primary.container"],
+                ),
+                (
+                    "color.alert.container",
+                    Some("opacity.alert"),
+                    vec![
+                        "color.on_alert",
+                        "color.on_alert.variant",
+                        picked("color.primary", "color.alert.container", "color.on_alert"),
+                        picked("color.error", "color.alert.container", "color.on_alert"),
+                    ],
+                ),
+                (
+                    "color.alert.caution.container",
+                    Some("opacity.alert"),
+                    vec!["color.on_alert", "color.on_alert.variant"],
+                ),
+                (
+                    "color.alert.error.container",
+                    Some("opacity.alert"),
+                    vec!["color.on_alert.error"],
+                ),
+                (
+                    "color.surface.container.highest",
+                    Some("opacity.system_card"),
+                    vec![
+                        "color.on_surface",
+                        "color.on_surface.variant",
+                        "color.caution",
+                    ],
+                ),
+                (
+                    "color.error.container",
+                    None,
+                    vec!["color.on_error.container"],
+                ),
+                (
+                    "color.surface.container.low",
+                    Some("opacity.surface"),
+                    vec!["color.on_surface", "color.on_surface.variant"],
+                ),
+                (
+                    "color.surface.container.high",
+                    Some("opacity.surface"),
+                    vec!["color.on_surface"],
+                ),
+            ];
+            for (fill, opacity, texts) in surfaces {
+                let alpha = opacity.map_or(1.0, |k| t[k].parse::<f64>().unwrap());
+                let fl = lum(fill);
+                for text in texts {
+                    let tl = lum(text);
+                    // System card warnings sit outside its hoverable controls.
+                    let rest_only = text == "color.caution";
+                    for h in [0.0, hover].into_iter().take(if rest_only { 1 } else { 2 }) {
+                        // Composite luminance over a black and a white desktop.
+                        let at = |desktop: f64| {
+                            (fl * alpha + desktop * (1.0 - alpha)) * (1.0 - h) + layer * h
+                        };
+                        let cr = ratio(tl, tl.clamp(at(0.0), at(1.0)));
+                        if cr < 4.5 {
+                            failures.push(format!(
+                                "{name}: {text} on {fill} at {opacity:?}, hover {h}: {cr:.2}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// Blueprint's accent is its dark-theme text shade (blue5), so resting
     /// accent text (links, readouts, keywords) clears 4.5:1 on every container
     /// tier and `color.on_primary` clears it on the accent. Hovered accent
@@ -789,7 +923,6 @@ mod tests {
             ("type.body.m.weight", "500"),
             ("color.notification.outline", "#6E7A91"),
             ("type.notification.title.size", "15"),
-            ("opacity.notification", "0.80"),
             ("type.notification.title.weight", "700"),
             ("color.alert.container", "#4A9EFF"),
             ("color.alert.caution.container", "#FFB800"),
@@ -809,6 +942,9 @@ mod tests {
                 "Classic {role} lost its legacy value"
             );
         }
+        // The legacy card keeps its fills but is opaque, so its text holds
+        // 4.5:1 over any desktop.
+        assert_eq!(classic["opacity.notification"], "1.00");
         // The legacy banner is a flush, square, unoutlined strip with no
         // severity mark.
         for role in [

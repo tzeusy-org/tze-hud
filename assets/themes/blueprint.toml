@@ -8,7 +8,7 @@
 #
 # Character: denser and squarer than Tonal Glass. Neutral dark-gray surfaces,
 # Blueprint's intent colours (blue primary, green success, orange warning,
-# red danger) in their dark-theme text shades, near-opaque panels.
+# red danger) in their dark-theme text shades, opaque cards, near-opaque (0.96) surfaces.
 
 # ── Surfaces: black, then dark-gray1..4 ─────────────────────────────────────
 "color.surface"                   = "#111418"   # black
@@ -26,7 +26,7 @@
 "color.outline.variant"           = "#404854"   # dark-gray5
 "color.primary"                   = "#8ABBFF"   # blue5 (dark intent text)
 "color.on_primary"                = "#0B1B36"
-"color.primary.container"         = "#2D72D2"   # blue3 (primary button fill)
+"color.primary.container"         = "#215DB0"   # blue2 (primary button fill; white holds 4.5:1 hovered)
 "color.on_primary.container"      = "#FFFFFF"
 "color.success"                   = "#72CA9B"   # green5
 "color.caution"                   = "#FBB360"   # orange5
@@ -117,7 +117,7 @@
 "color.on_notification.variant"       = "#C5CBD3"
 "color.on_notification.caution"       = "#F6F7F9"
 "color.on_notification.error"         = "#F6F7F9"
-"opacity.notification"                = "0.96"
+"opacity.notification"                = "1.00"
 "shape.notification"                  = "4"
 "space.notification"                  = "16"
 "type.notification.title.size"        = "16"
@@ -140,7 +140,7 @@
 "color.severity.info"            = "#8ABBFF"   # primary
 "color.severity.warning"         = "#FBB360"   # caution
 "color.severity.critical"        = "#FA999C"   # error
-"opacity.alert"                  = "0.96"      # opacity.surface
+"opacity.alert"                  = "1.00"      # opaque: text holds 4.5:1 over any desktop
 "shape.alert"                    = "4"         # shape.m
 "space.alert.margin"             = "16"        # space.l
 "space.alert.horizontal"         = "16"        # space.l
@@ -301,7 +301,7 @@
 "space.system_card.group_gap" = "20"
 "space.system_card.row_gap" = "6"
 "size.system_card.metadata_key" = "72"
-"opacity.system_card" = "0.96"
+"opacity.system_card" = "1.00"
 "type.system_card.metadata.size" = "13"
 "type.system_card.metadata.line_height" = "20"
 "type.system_card.metadata.weight" = "400"

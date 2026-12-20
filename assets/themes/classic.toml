@@ -89,9 +89,9 @@
 "type.readout.line_height" = "20"
 "type.readout.weight" = "500"
 
-# Notification card roles: the legacy Classic card look (black/navy fills
-# at 0.80, grey hairline, white text, 14 dp corners, 9 dp padding, 15/700
-# title and 13.5/400 body).
+# Notification card roles: the legacy Classic card look (black/navy fills,
+# opaque so text holds 4.5:1 over any desktop, grey hairline, white text,
+# 14 dp corners, 9 dp padding, 15/700 title and 13.5/400 body).
 "color.notification.container.low" = "#000000"
 "color.notification.container" = "#0C1426"
 "color.notification.outline" = "#6E7A91"
@@ -100,7 +100,7 @@
 "color.on_notification.variant" = "#F5F7FA"
 "color.on_notification.caution" = "#F5F7FA"
 "color.on_notification.error" = "#F5F7FA"
-"opacity.notification" = "0.80"
+"opacity.notification" = "1.00"
 "shape.notification" = "14"
 "space.notification" = "9"
 "type.notification.title.size" = "15"
