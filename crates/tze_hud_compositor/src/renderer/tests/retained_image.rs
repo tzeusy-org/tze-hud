@@ -619,7 +619,7 @@ async fn live_pip_replays_only_on_its_display_with_contain_clip_and_target_alpha
         .capture_windowed_display(&build, &target, Some("RIGHT"), format)
         .unwrap()
         .rgba;
-    assert_eq!(pixel_at(&image, 128, 0, 0)[0], 0, "pip corner is clipped");
+    assert_eq!(pixel_at(&image, 128, 0, 0), [63, 63, 89, 255]);
     assert_pixel_color(
         &image,
         128,
