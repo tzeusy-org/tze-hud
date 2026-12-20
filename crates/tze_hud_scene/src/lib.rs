@@ -7,6 +7,7 @@
 //! All types are constructable, mutable, queryable, serializable,
 //! and assertable without any GPU context.
 
+pub mod blocks;
 pub mod callout;
 pub mod clock;
 pub mod dock;
@@ -34,6 +35,7 @@ pub mod widget_v2;
 pub mod config;
 pub mod lease;
 
+pub use blocks::*;
 pub use callout::{
     CALLOUT_ARRIVE_US, CALLOUT_PERMISSION, CALLOUT_SURFACE, CalloutAnchor, CalloutError,
     CalloutPayload, CalloutRadius, CalloutReceipt, CalloutRecord, CalloutShape, CalloutStore,

@@ -46,6 +46,7 @@ fn card(text: &str, actions: Vec<NotificationAction>) -> ZoneContent {
         ttl_ms: None,
         title: String::new(),
         actions,
+        blocks: Vec::new(),
     })
 }
 

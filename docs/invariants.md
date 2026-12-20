@@ -409,11 +409,17 @@ release reservations on failed completion or abort while backpressure keeps hear
 Resident raster first grants validate bytes, type, and dimensions under current pairing authority
 with storage and CPU admission; equal validated images share one retained pixel allocation and CPU
 charge. Immediate and scheduled image admission require that pairing's grant and the zone's
-static-image allowlist, rechecking authority at due apply and draw encoding; unpair/re-pair revokes
-only that incarnation so old operations cannot affect its replacement. Typed/wire snapshots retain
-hashes, not raster authority; GPU textures follow budget/degradation policy in the configured
-layer, isolated from generic tile, icon, and MCP lookup. Internal scene tiles keep structural
-guards (1024 tiles/tab, 64 nodes/tile).
+allowlist (static images or block-card `image` blocks on `zone:notification-area` and `zone:pip`),
+rechecking authority at due apply and draw encoding; MCP `hud_publish` may perform a read-only
+pairing-incarnation-verified `RasterLookup` against rasters uploaded via a same-pairing gRPC
+`ResourceUpload*` helper (never accepting inline base64 or MCP uploads). Unpair/re-pair revokes
+only that incarnation so old operations cannot affect its replacement, purging resident textures
+and finishing armed notification waits. Typed/wire snapshots retain hashes, not raster authority
+(restored unanswered block questions render a themed placeholder until replaced); GPU textures
+follow budget/degradation policy in the configured layer, isolated from generic tile and icon
+caches. Declarative block cards enforce hard caps (`<= 8` blocks, `<= 4,096` deterministic
+measured bytes, `<= 1` image block, `<= 16` image-local `0..1` vector annotations, token-only
+tones). Internal scene tiles keep structural guards (1024 tiles/tab, 64 nodes/tile).
 
 **Anchor:** [`runtime_wide_texture_cap_is_shared_across_agents`](../crates/tze_hud_resource/tests/store_behavior.rs)
 

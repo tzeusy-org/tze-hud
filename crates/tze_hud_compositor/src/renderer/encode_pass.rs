@@ -199,7 +199,11 @@ impl super::Compositor {
             occlusion_query_set: None,
         });
 
-        image_pass.set_pipeline(&self.texture_rect_pipeline);
+        image_pass.set_pipeline(if self.overlay_mode {
+            &self.texture_rect_overlay_pipeline
+        } else {
+            &self.texture_rect_pipeline
+        });
 
         for cmd in cmds.iter().filter(selected) {
             let cache = match &cmd.source {

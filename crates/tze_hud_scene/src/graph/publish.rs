@@ -115,6 +115,12 @@ impl SceneGraph {
         publication: &Publication,
         notification_id: Option<SceneId>,
     ) -> Result<(), ValidationError> {
+        if let Publication::Zone { content, .. } = publication
+            && content.image_resource_id().is_some()
+            && publisher.resident_raster.is_none()
+        {
+            return Err(Self::raster_unavailable());
+        }
         publisher
             .with_authorized(|| {
                 if let Some(source) = &publisher.resident_raster {
@@ -158,17 +164,42 @@ impl SceneGraph {
     /// its existing lifetime. Never call while holding a pairing guard.
     pub fn drain_revoked_resident_rasters(&mut self) -> usize {
         let mut removed = 0;
+        let mut closed_waits = Vec::new();
         for records in self.zone_registry.active_publishes.values_mut() {
             let before = records.len();
             records.retain(|record| {
-                record
+                let keep = record
                     .resident_raster
                     .as_ref()
-                    .is_none_or(|source| source.is_authorized())
+                    .is_none_or(|source| source.is_authorized());
+                if !keep {
+                    closed_waits.push(record.publication_id);
+                }
+                keep
             });
             removed += before - records.len();
         }
+        let before_sched = self.scheduled_publications.len();
+        self.scheduled_publications.retain(|scheduled| {
+            let keep = scheduled
+                .publisher
+                .resident_raster
+                .as_ref()
+                .is_none_or(|source| source.is_authorized());
+            if !keep && let Some(notif_id) = scheduled.notification_publication {
+                closed_waits.push(notif_id);
+            }
+            keep
+        });
+        removed += before_sched - self.scheduled_publications.len();
         if removed > 0 {
+            for id in closed_waits {
+                self.finish_notification_wait(
+                    id,
+                    super::NotificationOutcome::Gone(super::NotificationGone::Cleared),
+                );
+            }
+            self.prune_publication_orphans();
             self.version += 1;
         }
         removed
@@ -184,35 +215,42 @@ impl SceneGraph {
         }
     }
 
-    pub(crate) fn validate_resident_raster(
+    pub(crate) fn validate_resident_raster_for_zone(
         &self,
-        publication: &Publication,
+        zone_name: &str,
+        content: &ZoneContent,
         source: &crate::types::ResidentRasterSource,
     ) -> Result<(), ValidationError> {
-        let Publication::Zone {
-            zone_name,
-            content: ZoneContent::StaticImage(id),
-            ..
-        } = publication
-        else {
+        let Some(id) = content.image_resource_id() else {
             return Err(Self::raster_unavailable());
         };
-        if *id != source.resource_id() {
+        if id != source.resource_id() {
             return Err(Self::raster_unavailable());
         }
         let zone = self
             .zone_registry
             .get_by_name(zone_name)
             .ok_or_else(Self::raster_unavailable)?;
-        if !zone
-            .accepted_media_types
-            .contains(&crate::types::ZoneMediaType::StaticImage)
-        {
+        if !Self::zone_accepts_content(zone, content) {
             return Err(ValidationError::ZoneMediaTypeMismatch {
-                zone: zone_name.clone(),
+                zone: zone_name.to_string(),
             });
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_resident_raster(
+        &self,
+        publication: &Publication,
+        source: &crate::types::ResidentRasterSource,
+    ) -> Result<(), ValidationError> {
+        let Publication::Zone {
+            zone_name, content, ..
+        } = publication
+        else {
+            return Err(Self::raster_unavailable());
+        };
+        self.validate_resident_raster_for_zone(zone_name, content, source)
     }
 
     /// The lease a publication names must exist and be active.

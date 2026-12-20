@@ -1016,6 +1016,7 @@ async fn drag_visual_feedback_applied_during_active_drag() {
                                 role: None,
                             })
                             .collect(),
+                        blocks: Vec::new(),
                     }),
                     "feedback-owner",
                     None,
@@ -1375,6 +1376,7 @@ fn zone_hit_regions_and_slot_pitch_scale_with_px_scale() {
                         ttl_ms: None,
                         title: String::new(),
                         actions,
+                        blocks: Vec::new(),
                     }),
                     "agent-a",
                     None,

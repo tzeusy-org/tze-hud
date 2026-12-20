@@ -66,10 +66,12 @@ overflow and marks.
 
 1. **Keep models out of the frame loop.** The runtime owns layout, z-order,
    visibility, rendering and animation. Clients supply intent without screen
-   coordinates or styling, with one narrow exception: agents granted `callout`
-   may publish ephemeral, click-through spatial callouts in normalized `0..1`
-   coordinates relative to the foreground window or a display. Measure work on
-   changes and while idle.
+   coordinates or styling, with two narrow normalized `0..1` exceptions: agents
+   granted `callout` may publish ephemeral, click-through spatial callouts in
+   normalized `0..1` coordinates relative to the foreground window or a display,
+   and `image` blocks in declarative block cards may attach normalized `0..1`
+   vector annotations (`box`, `ring`, `spot`, `arrow`) relative to the rendered
+   image rectangle. Measure work on changes and while idle.
 2. **Make token cost an API metric.** Aim for one or two small, deterministic
    calls per stage. Return what the caller needs next. Use the
    [token budgets](api.md#token-budgets) to check the cost.

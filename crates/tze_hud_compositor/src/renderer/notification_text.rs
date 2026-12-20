@@ -66,21 +66,42 @@ pub(super) fn notification_text_layout<'a>(
         .into_iter()
         .collect();
     let top = style.padding_v + style.caption_height(caption);
-    bands.extend(if payload.title.is_empty() {
-        // A lone line is the message: the body role on a card, the title
-        // role on an alert banner.
-        vec![band("body", &payload.text, top, style.lone)]
+    if !payload.blocks.is_empty() {
+        match (!payload.title.is_empty(), !payload.text.is_empty()) {
+            (true, true) => {
+                bands.push(band("title", &payload.title, top, style.title));
+                bands.push(band(
+                    "body",
+                    &payload.text,
+                    top + style.title.line_height,
+                    style.body,
+                ));
+            }
+            (true, false) => {
+                bands.push(band("title", &payload.title, top, style.title));
+            }
+            (false, true) => {
+                bands.push(band("body", &payload.text, top, style.lone));
+            }
+            (false, false) => {}
+        }
     } else {
-        vec![
-            band("title", &payload.title, top, style.title),
-            band(
-                "body",
-                &payload.text,
-                top + style.title.line_height,
-                style.body,
-            ),
-        ]
-    });
+        bands.extend(if payload.title.is_empty() {
+            // A lone line is the message: the body role on a card, the title
+            // role on an alert banner.
+            vec![band("body", &payload.text, top, style.lone)]
+        } else {
+            vec![
+                band("title", &payload.title, top, style.title),
+                band(
+                    "body",
+                    &payload.text,
+                    top + style.title.line_height,
+                    style.body,
+                ),
+            ]
+        });
+    }
     NotificationTextLayout {
         x: left,
         width,

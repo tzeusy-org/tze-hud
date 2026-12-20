@@ -58,6 +58,7 @@ fn card(text: &str, actions: &[&str]) -> ZoneContent {
                 ..Default::default()
             })
             .collect(),
+        blocks: Vec::new(),
     })
 }
 

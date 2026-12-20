@@ -66,7 +66,9 @@ impl TextFitMeasurer {
 
     /// The token map the compositor now draws with.
     pub fn set_tokens(&self, tokens: HashMap<String, String>) {
-        self.state().tokens = Some(tokens);
+        let mut state = self.state();
+        state.tokens = Some(tokens);
+        state.cards.borrow_mut().invalidate();
     }
 
     /// The display layout zones resolve against.
@@ -97,7 +99,8 @@ impl tze_hud_scene::TextFit for TextFitMeasurer {
         zone: &str,
         payload: &NotificationPayload,
         display: Option<&str>,
-    ) -> Vec<(&'static str, usize)> {
+        image_size: Option<(u32, u32)>,
+    ) -> Vec<(String, usize)> {
         let state = self.state();
         let Some(tokens) = &state.tokens else {
             return Vec::new();
@@ -152,13 +155,14 @@ impl tze_hud_scene::TextFit for TextFitMeasurer {
         let usable_h =
             (super::stack_display_bottom_in(&state.layout, &stack, scene.display_area.height) - zy)
                 .max(1.0);
+        let display_h = scene.display_area.height.max(zh);
         let slots = Compositor::zone_slot_layout_with_tokens(
             &zone_tokens,
             scene,
             zone,
             &stack.publishes,
             policy,
-            (zw, zh, usable_h),
+            (zw, zh, usable_h, display_h),
             &state.cards,
         );
         let Some((_, card)) = slots
@@ -201,8 +205,36 @@ impl tze_hud_scene::TextFit for TextFitMeasurer {
                 fonts,
             );
             if result.was_truncated {
-                clipped.push((band.field, result.drawn_chars(band.text)));
+                clipped.push((band.field.to_owned(), result.drawn_chars(band.text)));
             }
+        }
+        if !payload.blocks.is_empty() {
+            let style =
+                super::notification_style::NotificationStyle::for_zone(zone, &zone_tokens, policy);
+            let (_, _, content_w, max_blocks_h, first_right_inset) =
+                super::block_layout::notification_blocks_origin_and_budget(
+                    &style,
+                    payload,
+                    None,
+                    card.width,
+                    agent_icon,
+                    actions.reserve(),
+                    usable_h,
+                    display_h,
+                );
+            let block_style = super::block_layout::BlockCardStyle::resolve(&zone_tokens);
+            let block_layout = super::block_layout::compute_block_layout(
+                None,
+                &payload.blocks,
+                content_w,
+                max_blocks_h,
+                &block_style,
+                image_size,
+                Some(tze_hud_scene::blocks::DEFAULT_NOTIFICATION_IMAGE_MAX_HEIGHT_DP),
+                first_right_inset,
+                fonts,
+            );
+            clipped.extend(block_layout.clipped);
         }
         let style =
             super::notification_style::NotificationStyle::for_zone(zone, &zone_tokens, policy);
@@ -248,11 +280,54 @@ impl tze_hud_scene::TextFit for TextFitMeasurer {
             })
             .min();
         if let Some(count) = cut_label {
-            clipped.push(("actions", count));
+            clipped.push(("actions".to_owned(), count));
         }
         // Drop this probe's cached action layout.
         cards.retain(scene);
         clipped
+    }
+
+    fn block_card(
+        &self,
+        scene: &SceneGraph,
+        zone: &str,
+        payload: &tze_hud_scene::BlockCardPayload,
+        image_size: Option<(u32, u32)>,
+    ) -> Vec<(String, usize)> {
+        let state = self.state();
+        let Some(tokens) = &state.tokens else {
+            return Vec::new();
+        };
+        let Some((zone_name, zone_def)) = scene.zone_registry.zones.get_key_value(zone) else {
+            return Vec::new();
+        };
+        let stack = ZoneStack {
+            name: zone_name,
+            publishes: std::borrow::Cow::Borrowed(&[]),
+            display: ZoneStack::placed_display(
+                &state.layout,
+                ZoneStack::zone_display(&state.layout, zone),
+                None,
+            ),
+        };
+        let zone_tokens = tze_hud_config::tokens::for_zone(tokens, &stack.token_key());
+        let (_, _, zw, zh) = super::stack_geometry_in(
+            &state.layout,
+            &stack,
+            &scene.effective_zone_geometry(zone_def),
+            scene.display_area.width,
+            scene.display_area.height,
+        );
+        let mut cards = state.cards.borrow_mut();
+        let fonts = cards.fallback_fonts(&zone_tokens);
+        super::block_layout::measure_pip_block_card(
+            &zone_tokens,
+            payload,
+            zw,
+            zh,
+            image_size,
+            fonts,
+        )
     }
 
     fn widget(
@@ -488,8 +563,8 @@ mod tests {
         }
     }
 
-    fn reported(clipped: &[(&'static str, usize)], field: &str) -> Option<usize> {
-        clipped.iter().find(|(f, _)| *f == field).map(|(_, n)| *n)
+    fn reported(clipped: &[(String, usize)], field: &str) -> Option<usize> {
+        clipped.iter().find(|(f, _)| f == field).map(|(_, n)| *n)
     }
 
     #[test]
@@ -515,11 +590,11 @@ mod tests {
         ));
         let title = "The nightly migration is ready for review across every shard";
         let card = card(title, "", &["Review", "Later"]);
-        let primary_fit = fit.notification(&scene, ZONE, &card, None);
-        let placed = || fit.notification(&scene, ZONE, &card, Some("display2"));
+        let primary_fit = fit.notification(&scene, ZONE, &card, None, None);
+        let placed = || fit.notification(&scene, ZONE, &card, Some("display2"), None);
         let display_width_fit = placed();
         let title_count =
-            |fit: &[(&'static str, usize)]| reported(fit, "title").unwrap_or(title.chars().count());
+            |fit: &[(String, usize)]| reported(fit, "title").unwrap_or(title.chars().count());
         assert!(title_count(&display_width_fit) < title_count(&primary_fit));
 
         let mut tokens = fit.state().tokens.clone().unwrap();
@@ -528,7 +603,10 @@ mod tests {
         fit.set_tokens(tokens);
         let scaled_fit = placed();
         assert!(title_count(&scaled_fit) < title_count(&display_width_fit));
-        assert_eq!(fit.notification(&scene, ZONE, &card, None), primary_fit);
+        assert_eq!(
+            fit.notification(&scene, ZONE, &card, None, None),
+            primary_fit
+        );
 
         fit.set_display_layout(DisplayLayout::new(vec![primary], &assignments));
         assert_eq!(placed(), primary_fit);
@@ -547,7 +625,7 @@ mod tests {
         let title = "Nightly migration report for every production shard and region";
         let body = "The nightly migration finished but three shards reported checksum \
             drift that needs a manual look before tomorrow's deploy window opens";
-        let clipped = fit.notification(&scene, ZONE, &card(title, body, &[]), None);
+        let clipped = fit.notification(&scene, ZONE, &card(title, body, &[]), None, None);
         let t = reported(&clipped, "title").expect("title cut");
         let b = reported(&clipped, "body").expect("body cut");
         assert!(t > 0 && t < title.chars().count(), "{clipped:?}");
@@ -556,6 +634,7 @@ mod tests {
             &scene,
             ZONE,
             &card(char_prefix(title, t), char_prefix(body, b), &[]),
+            None,
             None,
         );
         assert!(again.is_empty(), "{t}/{b}: {again:?}");
@@ -571,9 +650,9 @@ mod tests {
         let longer =
             "Roll back every region, then page the on-call engineer for a full incident review";
         let labels = [long, "Hold", longer];
-        let clipped = fit.notification(&scene, ZONE, &card("", "Deploy?", &labels), None);
+        let clipped = fit.notification(&scene, ZONE, &card("", "Deploy?", &labels), None, None);
         let n = reported(&clipped, "actions").expect("labels cut");
-        assert_eq!(clipped, [("actions", n)]);
+        assert_eq!(clipped, [("actions".to_owned(), n)]);
         // Each cut label alone reports its own count; the reply carries the
         // smaller one.
         let alone = |label: &str| {
@@ -583,6 +662,7 @@ mod tests {
                     ZONE,
                     &card("", "Deploy?", &[label, "Hold", "Ok"]),
                     None,
+                    None,
                 ),
                 "actions",
             )
@@ -591,7 +671,7 @@ mod tests {
         assert!(a > 0 && b > 0);
         assert_eq!(n, a.min(b), "smallest: {n} vs {a}/{b}");
         let shortened: Vec<&str> = labels.iter().map(|l| char_prefix(l, n)).collect();
-        let again = fit.notification(&scene, ZONE, &card("", "Deploy?", &shortened), None);
+        let again = fit.notification(&scene, ZONE, &card("", "Deploy?", &shortened), None, None);
         assert!(again.is_empty(), "{n}: {again:?}");
     }
 
@@ -605,18 +685,26 @@ mod tests {
             ZONE,
             &card("", "Retry?", &["Retry\nwith detail", "No"]),
             None,
+            None,
         );
-        assert_eq!(clipped, [("actions", 5)]);
+        assert_eq!(clipped, [("actions".to_owned(), 5)]);
 
         let line = "Deploy the release to every production region and every staging region";
         let label = format!("{line}\nthen page");
-        let clipped = fit.notification(&scene, ZONE, &card("", "Deploy?", &[&label, "No"]), None);
+        let clipped = fit.notification(
+            &scene,
+            ZONE,
+            &card("", "Deploy?", &[&label, "No"]),
+            None,
+            None,
+        );
         let n = reported(&clipped, "actions").expect("cut");
         assert!(n > 0 && n < line.chars().count(), "{clipped:?}");
         let again = fit.notification(
             &scene,
             ZONE,
             &card("", "Deploy?", &[char_prefix(line, n), "No"]),
+            None,
             None,
         );
         assert!(again.is_empty(), "{n}: {again:?}");
@@ -659,12 +747,13 @@ mod tests {
         ] {
             for k in 1..=30 {
                 let first = format!("{}\nmore", "i".repeat(k));
-                let clipped = fit.notification(&scene, ZONE, &payload(&first, link), None);
+                let clipped = fit.notification(&scene, ZONE, &payload(&first, link), None, None);
                 let n = reported(&clipped, "actions").expect("line break cuts");
                 let again = fit.notification(
                     &scene,
                     ZONE,
                     &payload(char_prefix(&first, n), char_prefix(link, n)),
+                    None,
                     None,
                 );
                 assert!(again.is_empty(), "{link} k={k} n={n}: {again:?}");
@@ -680,6 +769,7 @@ mod tests {
             &scene,
             ZONE,
             &card("Build", "All tests passed.", &["Open", "Ok"]),
+            None,
             None,
         );
         assert!(clipped.is_empty(), "{clipped:?}");

@@ -130,6 +130,7 @@ pub(crate) fn publish_notification(
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             publisher,
             None,

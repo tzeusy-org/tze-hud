@@ -97,6 +97,12 @@ impl SceneGraph {
         publisher: Publisher,
         publication: Publication,
     ) -> Result<SceneId, ValidationError> {
+        if let Publication::Zone { content, .. } = &publication
+            && content.image_resource_id().is_some()
+            && publisher.resident_raster.is_none()
+        {
+            return Err(Self::raster_unavailable());
+        }
         let rejected = Self::resident_unavailable(&publisher);
         publisher
             .with_authorized(|| {
@@ -104,6 +110,32 @@ impl SceneGraph {
                     self.validate_resident_raster(&publication, source)?;
                 }
                 Ok(self.schedule_publication(at, publisher.clone(), publication))
+            })
+            .unwrap_or(Err(rejected))
+    }
+
+    /// Admit a scheduled notification (preserving `notification_publication` for
+    /// `wait_ms`) after atomically verifying any attached `ResidentRasterSource`.
+    pub fn schedule_resident_notification(
+        &mut self,
+        at: u64,
+        publisher: Publisher,
+        publication: Publication,
+        notification_id: SceneId,
+    ) -> Result<SceneId, ValidationError> {
+        if let Publication::Zone { content, .. } = &publication
+            && content.image_resource_id().is_some()
+            && publisher.resident_raster.is_none()
+        {
+            return Err(Self::raster_unavailable());
+        }
+        let rejected = Self::resident_unavailable(&publisher);
+        publisher
+            .with_authorized(|| {
+                if let Some(source) = &publisher.resident_raster {
+                    self.validate_resident_raster(&publication, source)?;
+                }
+                Ok(self.schedule_notification(at, publisher.clone(), publication, notification_id))
             })
             .unwrap_or(Err(rejected))
     }

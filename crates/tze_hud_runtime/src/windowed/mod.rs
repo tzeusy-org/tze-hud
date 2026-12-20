@@ -3125,16 +3125,20 @@ impl WindowedRuntime {
             ))
         });
         let resident_limits = runtime_context.resident_store_limits();
+        let resource_store = tze_hud_resource::ResourceStore::new_with_resident_ledger(
+            tze_hud_resource::ResourceStoreConfig {
+                max_total_texture_bytes: resident_limits.resource_bytes,
+                ..tze_hud_resource::ResourceStoreConfig::default()
+            },
+            runtime_context.resident_ledger.clone(),
+        );
+        let mcp_raster_lookup: Arc<dyn tze_hud_scene::RasterLookup> = Arc::new(
+            crate::mcp::ResourceStoreRasterLookup::new(resource_store.clone()),
+        );
         let shared_state = Arc::new(Mutex::new(SharedState {
             scene: Arc::clone(&shared_scene),
             sessions,
-            resource_store: tze_hud_resource::ResourceStore::new_with_resident_ledger(
-                tze_hud_resource::ResourceStoreConfig {
-                    max_total_texture_bytes: resident_limits.resource_bytes,
-                    ..tze_hud_resource::ResourceStoreConfig::default()
-                },
-                runtime_context.resident_ledger.clone(),
-            ),
+            resource_store,
             runtime_widget_store: runtime_widget_store.clone(),
             element_store: startup_element_store,
             element_store_file: Some(tze_hud_protocol::session::ElementStoreFile {
@@ -3289,6 +3293,7 @@ impl WindowedRuntime {
                     startup: startup_diagnostics.clone(),
                     text_fit: Some(Arc::clone(&text_fit) as Arc<dyn tze_hud_scene::TextFit>),
                     foreground_resolver: callout_anchor::platform_foreground_resolver(),
+                    raster_lookup: Some(Arc::clone(&mcp_raster_lookup)),
                     appearance: Some(Arc::clone(&appearance)),
                     publication_defaults: live.publication_defaults.clone(),
                     widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(

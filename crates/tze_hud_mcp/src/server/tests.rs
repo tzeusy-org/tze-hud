@@ -5915,7 +5915,8 @@ impl tze_hud_scene::TextFit for MarkerFit {
         _: &str,
         payload: &tze_hud_scene::types::NotificationPayload,
         display: Option<&str>,
-    ) -> Vec<(&'static str, usize)> {
+        _image_size: Option<(u32, u32)>,
+    ) -> Vec<(String, usize)> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.notification_displays
             .lock()
@@ -5929,14 +5930,60 @@ impl tze_hud_scene::TextFit for MarkerFit {
             .iter()
             .filter_map(|a| marker_count(&a.label))
             .min();
-        [
+        let mut out: Vec<(String, usize)> = [
             ("title", marker_count(&payload.title)),
             ("body", marker_count(&payload.text)),
             ("actions", actions),
         ]
         .into_iter()
-        .filter_map(|(name, count)| count.map(|c| (name, c)))
-        .collect()
+        .filter_map(|(name, count)| count.map(|c| (name.to_owned(), c)))
+        .collect();
+        for (i, block) in payload.blocks.iter().enumerate() {
+            match block {
+                tze_hud_scene::CardBlock::Text { text, .. } => {
+                    if let Some(c) = marker_count(text) {
+                        out.push((format!("blocks[{i}].text"), c));
+                    }
+                }
+                tze_hud_scene::CardBlock::Image(img) => {
+                    if let Some(cap) = img.caption.as_deref().and_then(marker_count) {
+                        out.push((format!("blocks[{i}].caption"), cap));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn block_card(
+        &self,
+        _: &SceneGraph,
+        _: &str,
+        payload: &tze_hud_scene::BlockCardPayload,
+        _image_size: Option<(u32, u32)>,
+    ) -> Vec<(String, usize)> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut out = Vec::new();
+        if let Some(c) = payload.title.as_deref().and_then(marker_count) {
+            out.push(("title".to_owned(), c));
+        }
+        for (i, block) in payload.blocks.iter().enumerate() {
+            match block {
+                tze_hud_scene::CardBlock::Text { text, .. } => {
+                    if let Some(c) = marker_count(text) {
+                        out.push((format!("blocks[{i}].text"), c));
+                    }
+                }
+                tze_hud_scene::CardBlock::Image(img) => {
+                    if let Some(cap) = img.caption.as_deref().and_then(marker_count) {
+                        out.push((format!("blocks[{i}].caption"), cap));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     fn widget(
@@ -7270,6 +7317,230 @@ async fn mcp_widget_v2_discovery_validation_and_dock_hint_cap() {
         "dock_param_error hint exceeded 60 bytes ({}): {hint:?}",
         hint.len()
     );
+}
+
+#[derive(Debug)]
+struct TestRasterLookup {
+    id: tze_hud_scene::ResourceId,
+    width: u32,
+    height: u32,
+    pixels: Arc<[u8]>,
+}
+
+impl tze_hud_scene::RasterLookup for TestRasterLookup {
+    fn lookup_validated_raster(
+        &self,
+        id: &tze_hud_scene::ResourceId,
+        auth: tze_hud_scene::config::agents::PairingAuthorization,
+    ) -> Option<tze_hud_scene::ResidentRasterSource> {
+        (*id == self.id).then(|| {
+            tze_hud_scene::ResidentRasterSource::new(
+                *id,
+                self.width,
+                self.height,
+                Arc::clone(&self.pixels),
+                auth,
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn block_cards_mcp_discovery_admission_raster_lookup_and_errors() {
+    let dir = AgentDirectory::unrestricted(TEST_PSK).shared();
+    let img_id = tze_hud_scene::ResourceId::of(b"mcp-block-img");
+    let auth = dir.load().resolve(TEST_PSK, "").unwrap().authorization;
+    auth.with_live_grants(|g| g.insert(*img_id.as_bytes()));
+    let lookup = Arc::new(TestRasterLookup {
+        id: img_id,
+        width: 16,
+        height: 9,
+        pixels: Arc::from(vec![200u8; 16 * 9 * 4]),
+    });
+
+    let mut scene = SceneGraph::new(1920.0, 1080.0);
+    scene.zone_registry = tze_hud_scene::types::ZoneRegistry::with_defaults();
+    let fit = Arc::new(MarkerFit::default());
+    let server = McpServer::new(scene)
+        .with_config(McpConfig::with_agents(dir))
+        .with_text_fit(Arc::clone(&fit) as Arc<dyn tze_hud_scene::TextFit>)
+        .with_raster_lookup(lookup);
+
+    // 1. hud_surfaces honestly advertises solid_color|block_card on zone:pip.
+    let surfaces = call(&server, "hud_surfaces", json!({})).await;
+    let pip = surfaces["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["s"] == "zone:pip")
+        .expect("zone:pip advertised");
+    assert_eq!(pip["accepts"], json!("solid_color|block_card"));
+
+    // 2. zone:pip infers block_card when `blocks` is present, and supports all 5 kinds + annotations.
+    let ok_pip = call(
+        &server,
+        "hud_publish",
+        json!({
+            "surface": "zone:pip",
+            "content": {
+                "title": "Monitor",
+                "blocks": [
+                    {"t": "text", "text": "Healthy", "tone": "ok"},
+                    {"t": "kv", "rows": [{"k": "region", "v": "us-east", "tone": "primary"}]},
+                    {"t": "sparkline", "values": [1.0, 2.5, 2.0], "label": "p99", "unit": "ms", "tone": "primary"},
+                    {"t": "bar", "label": "pool", "segments": [{"value": 80, "tone": "ok", "label": "used"}, {"value": 20, "tone": "muted"}]},
+                    {
+                        "t": "image",
+                        "resource_id": img_id.to_hex(),
+                        "caption": "Frame",
+                        "annotations": [
+                            {"shape": "box", "rect": [0.1, 0.1, 0.4, 0.4], "label": "roi", "tone": "warn"},
+                            {"shape": "ring", "point": [0.5, 0.5], "r": 0.1, "tone": "primary"},
+                            {"shape": "spot", "point": [0.8, 0.2], "tone": "error"},
+                            {"shape": "arrow", "from": [0.2, 0.8], "to": [0.7, 0.3], "label": "spike", "tone": "ok"}
+                        ]
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ok_pip["ok"], json!(true));
+    assert!(ok_pip.get("clipped").is_none());
+
+    // 3. zone:notification-area accepts blocks-only notification + actions + clipped receipts.
+    let clipped_notif = call(
+        &server,
+        "hud_publish",
+        json!({
+            "surface": "zone:notification-area",
+            "content": {
+                "blocks": [
+                    {"t": "text", "text": "abcLONGtail"},
+                    {"t": "image", "resource_id": img_id.to_hex(), "caption": "capLONGtail"}
+                ],
+                "actions": [{"label": "Ack", "callback_id": "cb1"}]
+            },
+            "key": "k-block-1"
+        }),
+    )
+    .await;
+    assert_eq!(clipped_notif["clipped"]["blocks[0].text"], json!(3));
+    assert_eq!(clipped_notif["clipped"]["blocks[1].caption"], json!(3));
+
+    // 4. Delayed notification with authorized image block schedules cleanly.
+    let delayed_ok = call(
+        &server,
+        "hud_publish",
+        json!({
+            "surface": "zone:notification-area",
+            "delay_ms": 5000,
+            "content": {
+                "blocks": [{"t": "image", "resource_id": img_id.to_hex()}]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(delayed_ok["ok"], json!(true));
+
+    // 5. Cut types, unknown keys, wait_ms on pip, and unknown/unauthorized raster return INVALID_ARGUMENT.
+    let unknown_hex = tze_hud_scene::ResourceId::of(b"unknown-raster").to_hex();
+    for (surface, content, wait_ms) in [
+        (
+            "zone:pip",
+            json!({"blocks": [{"t": "diff", "text": "x"}]}),
+            None,
+        ),
+        (
+            "zone:pip",
+            json!({"blocks": [{"t": "checklist", "items": []}]}),
+            None,
+        ),
+        (
+            "zone:pip",
+            json!({"blocks": [{"t": "h", "text": "x"}]}),
+            None,
+        ),
+        (
+            "zone:pip",
+            json!({"blocks": [{"t": "text", "text": "ok"}], "controls": []}),
+            None,
+        ),
+        (
+            "zone:pip",
+            json!({"blocks": [{"t": "text", "text": "ok"}]}),
+            Some(1000),
+        ),
+        (
+            "zone:pip",
+            json!({"blocks": [{"t": "image", "resource_id": unknown_hex}]}),
+            None,
+        ),
+    ] {
+        let mut args = json!({"surface": surface, "content": content});
+        if let Some(w) = wait_ms {
+            args["wait_ms"] = json!(w);
+        }
+        let err = call_err(&server, "hud_publish", args).await;
+        assert_eq!(err["code"], json!("INVALID_ARGUMENT"), "got {err}");
+    }
+
+    // 6. Cap overflows (> 8 blocks, > 1 image) and blocks on alert-banner return CONTENT_REJECTED.
+    let nine_blocks: Vec<Value> = (0..9)
+        .map(|i| json!({"t": "text", "text": format!("b{i}")}))
+        .collect();
+    for (surface, content, delay_ms) in [
+        ("zone:pip", json!({"blocks": nine_blocks}), None),
+        (
+            "zone:pip",
+            json!({"blocks": [
+                {"t": "image", "resource_id": img_id.to_hex()},
+                {"t": "image", "resource_id": img_id.to_hex()}
+            ]}),
+            None,
+        ),
+        (
+            "zone:alert-banner",
+            json!({"title": "Alert", "blocks": [{"t": "text", "text": "nope"}]}),
+            None,
+        ),
+        (
+            "zone:alert-banner",
+            json!({"title": "Alert", "blocks": [{"t": "text", "text": "nope"}]}),
+            Some(2000),
+        ),
+        (
+            "zone:alert-banner",
+            json!({"type": "block_card", "blocks": [{"t": "text", "text": "nope"}]}),
+            None,
+        ),
+        (
+            "zone:alert-banner",
+            json!({"type": "block_card", "blocks": [{"t": "text", "text": "nope"}]}),
+            Some(2000),
+        ),
+    ] {
+        let mut args = json!({"surface": surface, "content": content});
+        if let Some(d) = delay_ms {
+            args["delay_ms"] = json!(d);
+        }
+        let err = call_err(&server, "hud_publish", args).await;
+        assert_eq!(err["code"], json!("CONTENT_REJECTED"), "got {err}");
+    }
+
+    // 7. Revoking pairing raster grant fails closed on subsequent MCP image publish (immediate & delayed).
+    auth.with_live_grants(|g| g.clear());
+    for delay_ms in [None, Some(2000)] {
+        let mut args = json!({
+            "surface": "zone:pip",
+            "content": {"blocks": [{"t": "image", "resource_id": img_id.to_hex()}]}
+        });
+        if let Some(d) = delay_ms {
+            args["delay_ms"] = json!(d);
+        }
+        let err = call_err(&server, "hud_publish", args).await;
+        assert_eq!(err["code"], json!("INVALID_ARGUMENT"), "got {err}");
+    }
 }
 
 mod scopes;

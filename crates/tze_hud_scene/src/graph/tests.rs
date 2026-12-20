@@ -986,6 +986,7 @@ fn test_zone_publish_media_type_mismatch() {
             ttl_ms: None,
             title: String::new(),
             actions: Vec::new(),
+            blocks: Vec::new(),
         }),
         "agent",
         None,
@@ -1012,6 +1013,7 @@ fn test_contention_stack() {
             ttl_ms: None,
             title: String::new(),
             actions: Vec::new(),
+            blocks: Vec::new(),
         })
     };
 
@@ -1242,6 +1244,7 @@ fn publish_notification(scene: &mut SceneGraph, urgency: u32, expires_at: Option
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "test-agent",
             None,
@@ -1555,6 +1558,7 @@ fn test_contention_zone_max_publishers_rejected() {
             ttl_ms: None,
             title: String::new(),
             actions: Vec::new(),
+            blocks: Vec::new(),
         })
     };
 
@@ -1678,6 +1682,7 @@ fn test_contention_zone_stack_max_depth_zero_discards_all() {
             ttl_ms: None,
             title: String::new(),
             actions: Vec::new(),
+            blocks: Vec::new(),
         })
     };
 
@@ -1937,6 +1942,7 @@ fn test_notification_expiry_follows_held_flag() {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             merge_key: None,
             expires_at_wall_us: None,

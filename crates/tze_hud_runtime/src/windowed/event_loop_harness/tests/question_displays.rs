@@ -61,6 +61,7 @@ fn two_displays() -> (HeadlessEventLoopHarness, SceneId, SceneId) {
                         url: None,
                         role: None,
                     }],
+                    blocks: Vec::new(),
                 }),
                 "notif-agent",
                 Some("deploy".into()),

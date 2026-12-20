@@ -1010,3 +1010,279 @@ async fn grpc_keyed_notification_reschedules_pending_same_key() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn block_cards_grpc_admission_zone_rejection_and_raster_authorization() {
+    use crate::proto::{
+        BlockCardPayloadProto, BlockToneProto, CardBlockProto, ImageBlockProto,
+        NotificationPayload, TextBlockProto, ZoneContent, card_block_proto, zone_content,
+    };
+    let (mut client, server, state) =
+        setup_test_with_state_and_render_wake(Default::default()).await;
+    let scene = state.lock().await.scene.clone();
+    scene.lock().await.zone_registry = tze_hud_scene::types::ZoneRegistry::with_defaults();
+    let (tx, _, mut stream) = handshake(&mut client, "block-grpc", "test-key").await;
+
+    let text_block = || CardBlockProto {
+        block: Some(card_block_proto::Block::Text(TextBlockProto {
+            text: "Build status".into(),
+            tone: BlockToneProto::BlockToneOk as i32,
+            max_lines: Some(2),
+        })),
+    };
+
+    let mut seq = 2u64;
+
+    // 1. Immediate & delayed BlockCard on zone:pip and Notification.blocks on zone:notification-area succeed.
+    for delay in [0u64, 15_000_000] {
+        let pip_res = request(
+            &tx,
+            &mut stream,
+            seq,
+            ClientPayload::Publish(Publish {
+                surface: "zone:pip".into(),
+                content: Some(ZoneContent {
+                    payload: Some(zone_content::Payload::BlockCard(BlockCardPayloadProto {
+                        title: Some("PIP".into()),
+                        blocks: vec![text_block()],
+                    })),
+                }),
+                present_at_us: if delay == 0 { 0 } else { now_wall_us() + delay },
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            pip_res.ok,
+            "pip BlockCard delay={delay} failed: {pip_res:?}"
+        );
+        seq += 1;
+
+        let notif_res = request(
+            &tx,
+            &mut stream,
+            seq,
+            ClientPayload::Publish(Publish {
+                surface: "zone:notification-area".into(),
+                key: format!("blk-{delay}"),
+                content: Some(ZoneContent {
+                    payload: Some(zone_content::Payload::Notification(NotificationPayload {
+                        blocks: vec![text_block()],
+                        ..Default::default()
+                    })),
+                }),
+                present_at_us: if delay == 0 { 0 } else { now_wall_us() + delay },
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            notif_res.ok,
+            "notification-area blocks delay={delay} failed: {notif_res:?}"
+        );
+        seq += 1;
+    }
+
+    // 2. Immediate & delayed CONTENT_REJECTED on zone:alert-banner for both Notification.blocks and BlockCard.
+    for delay in [0u64, 15_000_000] {
+        let before = {
+            let s = scene.lock().await;
+            (s.version, s.scheduled_publications.len())
+        };
+        let banner_blocks = request(
+            &tx,
+            &mut stream,
+            seq,
+            ClientPayload::Publish(Publish {
+                surface: "zone:alert-banner".into(),
+                content: Some(ZoneContent {
+                    payload: Some(zone_content::Payload::Notification(NotificationPayload {
+                        title: "Banner".into(),
+                        blocks: vec![text_block()],
+                        ..Default::default()
+                    })),
+                }),
+                present_at_us: if delay == 0 { 0 } else { now_wall_us() + delay },
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(
+            (banner_blocks.ok, banner_blocks.code.as_str()),
+            (false, "CONTENT_REJECTED"),
+            "alert-banner Notification.blocks delay={delay} must be CONTENT_REJECTED: {banner_blocks:?}"
+        );
+        seq += 1;
+
+        let banner_card = request(
+            &tx,
+            &mut stream,
+            seq,
+            ClientPayload::Publish(Publish {
+                surface: "zone:alert-banner".into(),
+                content: Some(ZoneContent {
+                    payload: Some(zone_content::Payload::BlockCard(BlockCardPayloadProto {
+                        title: Some("No".into()),
+                        blocks: vec![text_block()],
+                    })),
+                }),
+                present_at_us: if delay == 0 { 0 } else { now_wall_us() + delay },
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(
+            (banner_card.ok, banner_card.code.as_str()),
+            (false, "CONTENT_REJECTED"),
+            "alert-banner BlockCard delay={delay} must be CONTENT_REJECTED: {banner_card:?}"
+        );
+        seq += 1;
+
+        let after = {
+            let s = scene.lock().await;
+            (s.version, s.scheduled_publications.len())
+        };
+        assert_eq!(
+            after, before,
+            "rejected publishes must neither mutate scene nor schedule"
+        );
+    }
+
+    // 3. Unknown/unauthorized raster fails closed with INVALID_ARGUMENT on immediate & delayed gRPC publishes.
+    let unknown_id = tze_hud_scene::ResourceId::of(b"grpc-unknown-raster");
+    let img_block = |id_bytes: Vec<u8>| CardBlockProto {
+        block: Some(card_block_proto::Block::Image(ImageBlockProto {
+            resource_id: id_bytes,
+            aspect_ratio: None,
+            max_height_dp: None,
+            caption: Some("Shot".into()),
+            annotations: vec![],
+        })),
+    };
+    for delay in [0u64, 15_000_000] {
+        let rej = request(
+            &tx,
+            &mut stream,
+            seq,
+            ClientPayload::Publish(Publish {
+                surface: "zone:pip".into(),
+                content: Some(ZoneContent {
+                    payload: Some(zone_content::Payload::BlockCard(BlockCardPayloadProto {
+                        title: None,
+                        blocks: vec![img_block(unknown_id.as_bytes().to_vec())],
+                    })),
+                }),
+                present_at_us: if delay == 0 { 0 } else { now_wall_us() + delay },
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(
+            (rej.ok, rej.code.as_str()),
+            (false, "INVALID_ARGUMENT"),
+            "unauthorized raster delay={delay} must fail closed: {rej:?}"
+        );
+        seq += 1;
+    }
+
+    // 4. Upload a real 1x1 PNG via ResourceUploadStart and publish immediate & delayed image block cards.
+    let png = super::resource_upload::tiny_png_1x1_rgba();
+    let hash = blake3::hash(&png).as_bytes().to_vec();
+    tx.send(ClientMessage {
+        sequence: seq,
+        timestamp_wall_us: now_wall_us(),
+        payload: Some(ClientPayload::ResourceUploadStart(ResourceUploadStart {
+            expected_hash: hash,
+            resource_type: 2, // IMAGE_PNG
+            total_size_bytes: png.len() as u64,
+            metadata: Some(ResourceMetadata::default()),
+            inline_data: png,
+        })),
+    })
+    .await
+    .unwrap();
+    seq += 1;
+
+    let uploaded_bytes = match next_server_msg(&mut stream).await.payload {
+        Some(ServerPayload::ResourceStored(stored)) => stored.resource_id.unwrap().bytes,
+        other => panic!("expected ResourceStored, got {other:?}"),
+    };
+
+    for delay in [0u64, 15_000_000] {
+        let ok_pip_img = request(
+            &tx,
+            &mut stream,
+            seq,
+            ClientPayload::Publish(Publish {
+                surface: "zone:pip".into(),
+                content: Some(ZoneContent {
+                    payload: Some(zone_content::Payload::BlockCard(BlockCardPayloadProto {
+                        title: Some("Frame".into()),
+                        blocks: vec![img_block(uploaded_bytes.clone())],
+                    })),
+                }),
+                present_at_us: if delay == 0 { 0 } else { now_wall_us() + delay },
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            ok_pip_img.ok,
+            "authorized gRPC pip image delay={delay} failed: {ok_pip_img:?}"
+        );
+        seq += 1;
+
+        let ok_notif_img = request(
+            &tx,
+            &mut stream,
+            seq,
+            ClientPayload::Publish(Publish {
+                surface: "zone:notification-area".into(),
+                key: format!("img-{delay}"),
+                content: Some(ZoneContent {
+                    payload: Some(zone_content::Payload::Notification(NotificationPayload {
+                        blocks: vec![img_block(uploaded_bytes.clone())],
+                        ..Default::default()
+                    })),
+                }),
+                present_at_us: if delay == 0 { 0 } else { now_wall_us() + delay },
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            ok_notif_img.ok,
+            "authorized gRPC notif image delay={delay} failed: {ok_notif_img:?}"
+        );
+        seq += 1;
+    }
+
+    {
+        let s = scene.lock().await;
+        let pip_rec = s.zone_registry.active_for_zone("pip").last().unwrap();
+        assert!(
+            pip_rec.resident_raster.is_some(),
+            "active pip image block card must hold ResidentRasterSource"
+        );
+        let notif_rec = s
+            .zone_registry
+            .active_for_zone("notification-area")
+            .iter()
+            .find(|r| r.merge_key.as_deref() == Some("img-0"))
+            .unwrap();
+        assert!(
+            notif_rec.resident_raster.is_some(),
+            "active notification image block card must hold ResidentRasterSource"
+        );
+        assert!(
+            s.scheduled_publications
+                .iter()
+                .filter(|p| p.publisher.resident_raster.is_some())
+                .count()
+                >= 2,
+            "delayed image block cards must schedule with ResidentRasterSource"
+        );
+    }
+
+    server.abort();
+}

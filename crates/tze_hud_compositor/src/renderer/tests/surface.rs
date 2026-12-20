@@ -484,6 +484,7 @@ async fn build_windowed_frame_decoupled_from_surface_then_presents() {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "test",
             None,
@@ -997,6 +998,7 @@ fn zone_assigned_to_secondary_display_renders_there(compositor: &mut Compositor)
                         ttl_ms: None,
                         title: String::new(),
                         actions: Vec::new(),
+                        blocks: Vec::new(),
                     }),
                     "agent-a",
                     None,
@@ -1114,6 +1116,7 @@ async fn placed_questions_draw_in_a_stack_on_their_display() {
                 })
                 .into_iter()
                 .collect(),
+            blocks: Vec::new(),
         })
     };
     let publish = |scene: &mut SceneGraph, text: &str, question: bool| {

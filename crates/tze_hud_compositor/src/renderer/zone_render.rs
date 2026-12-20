@@ -216,6 +216,8 @@ impl Compositor {
                         // Renders only when: icon is a valid hex ResourceId AND the
                         // texture is cached.  Falls back to text-only (no icon) otherwise.
                         if let ZoneContent::Notification(payload) = &record.content {
+                            let agent_icon = super::icon::parse_notification_icon(&payload.icon)
+                                .is_some_and(|id| self.image_texture_cache.contains_key(&id));
                             if let Some(icon_id) =
                                 super::icon::parse_notification_icon(&payload.icon)
                             {
@@ -242,6 +244,62 @@ impl Compositor {
                                         tint: [1.0, 1.0, 1.0, combined_opacity],
                                     });
                                 }
+                            }
+                            if !payload.blocks.is_empty()
+                                && let Some(img_id) = record.content.image_resource_id()
+                            {
+                                let style =
+                                    NotificationStyle::for_zone(zone_name, zone_tokens, policy);
+                                let usable_h = (super::stack_display_bottom_in(
+                                    &self.display_layout,
+                                    &stack,
+                                    sh,
+                                ) - y)
+                                    .max(1.0);
+                                let actions = self.notification_layouts.borrow_mut().resolve(
+                                    zone_tokens,
+                                    zone_name,
+                                    record,
+                                    policy,
+                                    w,
+                                );
+                                let (x_off, y_off, content_w, max_blocks_h, first_right_inset) =
+                                    super::block_layout::notification_blocks_origin_and_budget(
+                                        &style,
+                                        payload,
+                                        record.caption.as_deref(),
+                                        w,
+                                        agent_icon,
+                                        actions.reserve(),
+                                        usable_h,
+                                        sh,
+                                    );
+                                let img_size = super::block_layout::record_image_size(record);
+                                let block_layout =
+                                    self.notification_layouts.borrow_mut().resolve_blocks(
+                                        zone_tokens,
+                                        zone_name,
+                                        record.publication_id,
+                                        None,
+                                        &payload.blocks,
+                                        content_w,
+                                        max_blocks_h,
+                                        img_size,
+                                        Some(
+                                            tze_hud_scene::blocks::DEFAULT_NOTIFICATION_IMAGE_MAX_HEIGHT_DP,
+                                        ),
+                                        first_right_inset,
+                                    );
+                                super::block_layout::emit_block_images(
+                                    &block_layout,
+                                    x + x_off,
+                                    slot_y + y_off,
+                                    combined_opacity,
+                                    record,
+                                    zone_def.layer_attachment,
+                                    self.resident_image_texture_cache.contains_key(&img_id),
+                                    textured_cmds,
+                                );
                             }
                         }
                     }
@@ -298,6 +356,42 @@ impl Compositor {
                                 .tone(n.urgency)
                                 .fill
                         }),
+                        ZoneContent::BlockCard(payload) => {
+                            if let Some(img_id) = payload.image_resource_id() {
+                                let style =
+                                    super::block_layout::BlockCardStyle::resolve(zone_tokens);
+                                let (ix, iy, iw, ih) =
+                                    super::block_layout::pip_block_card_inner_box(
+                                        Rect::new(x, y, w, h),
+                                        &style,
+                                    );
+                                let img_size = super::block_layout::record_image_size(latest);
+                                let block_layout =
+                                    self.notification_layouts.borrow_mut().resolve_blocks(
+                                        zone_tokens,
+                                        zone_name,
+                                        latest.publication_id,
+                                        payload.title.as_deref(),
+                                        &payload.blocks,
+                                        iw,
+                                        ih,
+                                        img_size,
+                                        None,
+                                        0.0,
+                                    );
+                                super::block_layout::emit_block_images(
+                                    &block_layout,
+                                    ix,
+                                    iy,
+                                    anim_opacity.clamp(0.0, ceiling),
+                                    latest,
+                                    zone_def.layer_attachment,
+                                    self.resident_image_texture_cache.contains_key(&img_id),
+                                    textured_cmds,
+                                );
+                            }
+                            None
+                        }
                         _ => policy.backdrop,
                     };
 
@@ -590,7 +684,7 @@ impl Compositor {
             stack.name,
             &stack.publishes,
             policy,
-            (w, h, usable_h),
+            (w, h, usable_h, sh),
             &self.notification_layouts,
         )
     }
@@ -605,13 +699,14 @@ impl Compositor {
         zh: f32,
         zw: f32,
     ) -> super::ZoneSlotLayout {
+        let display_h = scene.display_area.height.max(zh);
         Self::zone_slot_layout_with_tokens(
             self.zone_tokens(zone_name),
             scene,
             zone_name,
             publishes,
             policy,
-            (zw, zh, scene.display_area.height.max(zh)),
+            (zw, zh, display_h, display_h),
             &self.notification_layouts,
         )
     }
@@ -643,11 +738,12 @@ impl Compositor {
         zone_name: &str,
         publishes: &[ZonePublishRecord],
         policy: &RenderingPolicy,
-        size: (f32, f32, f32),
+        size: (f32, f32, f32, f32),
         layouts: &std::cell::RefCell<super::notification_layout::NotificationLayoutCache>,
     ) -> super::ZoneSlotLayout {
-        let (zw, zh, usable_zone_h) = size;
+        let (zw, zh, usable_zone_h, display_h) = size;
         let usable_zone_h = usable_zone_h.max(1.0);
+        let display_h = display_h.max(1.0);
         let ordered_indices = Self::stack_order(scene, zone_name, publishes);
         let ordered_refs: Vec<&ZonePublishRecord> =
             ordered_indices.iter().map(|&i| &publishes[i]).collect();
@@ -666,10 +762,43 @@ impl Compositor {
                     let actions = layouts
                         .borrow_mut()
                         .resolve(token_map, zone_name, record, policy, card_w);
-                    let base_card_h = style.text_block_height(!n.title.is_empty())
-                        + style.caption_height(record.caption.as_deref())
-                        + style.progress_reserve(n)
-                        + actions.reserve();
+                    let base_card_h = if n.blocks.is_empty() {
+                        style.text_block_height(!n.title.is_empty())
+                            + style.caption_height(record.caption.as_deref())
+                            + style.progress_reserve(n)
+                            + actions.reserve()
+                    } else {
+                        let agent_icon = super::icon::parse_notification_icon(&n.icon)
+                            .is_some_and(|id| scene.registered_resources.contains_key(&id));
+                        let (_, y_off, content_w, max_blocks_h, first_right_inset) =
+                            super::block_layout::notification_blocks_origin_and_budget(
+                                &style,
+                                n,
+                                record.caption.as_deref(),
+                                card_w,
+                                agent_icon,
+                                actions.reserve(),
+                                usable_zone_h,
+                                display_h,
+                            );
+                        let img_size = super::block_layout::record_image_size(record);
+                        let block_layout = layouts.borrow_mut().resolve_blocks(
+                            token_map,
+                            zone_name,
+                            record.publication_id,
+                            None,
+                            &n.blocks,
+                            content_w,
+                            max_blocks_h,
+                            img_size,
+                            Some(tze_hud_scene::blocks::DEFAULT_NOTIFICATION_IMAGE_MAX_HEIGHT_DP),
+                            first_right_inset,
+                        );
+                        let max_card_h = usable_zone_h.min((0.55 * display_h).max(1.0)).max(1.0);
+                        (y_off + block_layout.total_height + actions.reserve() + style.padding_v)
+                            .max(style.padding_v * 2.0 + style.dismiss_size)
+                            .min(max_card_h)
+                    };
                     if let Some(reply) = scene.overlay.notification_reply.as_ref().filter(|r| {
                         r.publication_id == record.publication_id
                             && r.action_index < actions.heights.len()

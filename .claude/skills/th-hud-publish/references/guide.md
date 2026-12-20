@@ -59,6 +59,7 @@ unreachable or rejects the call, continue in chat and report the limitation once
 | Short typed answer | `{"body":"Which database?","actions":[{"label":"Other…","reply":"session-a:db:other"}]}` as `content` |
 | `status_bar` | `{"entries":{"session-a":"testing"}}` as `content`, with a work `key` |
 | `solid_color` | `{"r":0.05,"g":0.1,"b":0.2,"a":1.0}` as `content` |
+| `block_card` | `{"title":"Build","blocks":[{"t":"kv","rows":[{"k":"env","v":"prod","tone":"ok"}]}]}` as `content` (also allowed as `blocks` on `zone:notification-area`; see [block cards](block-cards.md)) |
 | Widget `params` declaration | `{"progress":0.5,"label":"Tests"}` as `params`, using discovered names/types |
 | Countdown `deadline<=24h` | `{"ends_in_ms":300000,"label":"Tests","severity":"info"}`; relative integer ms, starts at presentation |
 

@@ -431,6 +431,8 @@ pub struct McpServer {
     text_fit: Option<Arc<dyn tze_hud_scene::TextFit>>,
     /// Platform foreground-window resolver for `callout:overlay` admission.
     foreground_resolver: Option<Arc<dyn tze_hud_scene::ForegroundWindowResolver>>,
+    /// Read-only pairing-verified raster lookup for `image` blocks.
+    raster_lookup: Option<Arc<dyn tze_hud_scene::RasterLookup>>,
 }
 
 type Authenticated = (tze_hud_scene::config::AgentIdentity, Option<[u8; 32]>);
@@ -456,6 +458,7 @@ impl McpServer {
             safe_mode: Arc::new(AtomicBool::new(false)),
             text_fit: None,
             foreground_resolver: None,
+            raster_lookup: None,
         }
     }
 
@@ -506,6 +509,12 @@ impl McpServer {
         resolver: Arc<dyn tze_hud_scene::ForegroundWindowResolver>,
     ) -> Self {
         self.foreground_resolver = Some(resolver);
+        self
+    }
+
+    /// Bind the read-only pairing-verified raster lookup for `image` blocks.
+    pub fn with_raster_lookup(mut self, lookup: Arc<dyn tze_hud_scene::RasterLookup>) -> Self {
+        self.raster_lookup = Some(lookup);
         self
     }
 
@@ -715,6 +724,7 @@ impl McpServer {
             publication_defaults: &self.config.publication_defaults,
             text_fit: self.text_fit.as_deref(),
             foreground_resolver: self.foreground_resolver.as_deref(),
+            raster_lookup: self.raster_lookup.as_deref(),
         }
     }
 

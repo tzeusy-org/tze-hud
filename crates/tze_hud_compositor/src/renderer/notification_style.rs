@@ -515,9 +515,18 @@ impl NotificationStyle {
     ) -> Option<[(Rect, Rgba); 2]> {
         let fraction = payload.progress?;
         let width = card.width - 2.0 * self.padding_h;
-        let y = self.caption_height(caption) + self.text_block_height(!payload.title.is_empty())
-            - self.padding_v
-            + self.progress_gap;
+        let header_h = if payload.blocks.is_empty() {
+            self.text_block_height(!payload.title.is_empty()) - self.padding_v
+        } else {
+            let text_h = match (!payload.title.is_empty(), !payload.text.is_empty()) {
+                (true, true) => self.title.line_height + self.body.line_height,
+                (true, false) => self.title.line_height,
+                (false, true) => self.lone.line_height,
+                (false, false) => 0.0,
+            };
+            self.padding_v + text_h
+        };
+        let y = self.caption_height(caption) + header_h + self.progress_gap;
         if width <= 0.0 || self.progress_height <= 0.0 || y + self.progress_height > card.height {
             return None;
         }

@@ -227,6 +227,7 @@ fn zone_fixture(
 
 mod action_roles;
 mod alert_banner;
+mod block_cards;
 mod composer;
 mod control_panel;
 mod focus_chrome;

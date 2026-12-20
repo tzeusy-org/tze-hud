@@ -394,11 +394,11 @@ class CandidatePacketTests(unittest.TestCase):
                     })
                     self.assertEqual(
                         actual["session_flows"]["one_question_session"]["model_visible"]["tokens"],
-                        1000 + 693 + 263 + 77,
+                        1000 + 699 + 266 + 77,
                     )
                     self.assertEqual(
                         actual["session_flows"]["twenty_turn_portal_session"]["model_visible"]["tokens"],
-                        900 + 693 + 263 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
+                        900 + 699 + 266 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
                     )
 
             # A body at the ceiling passes (above); one token over fails, as
@@ -466,13 +466,13 @@ class CandidatePacketTests(unittest.TestCase):
         self.assertEqual(report["warnings"], [])
         self.assertEqual(
             report["session_flows"]["one_question_session"]["model_visible"],
-            {"bytes": 7712, "tokens": 2032},
+            {"bytes": 7741, "tokens": 2041},
         )
         self.assertEqual(
             report["session_flows"]["one_question_session"]["budget"], 2050
         )
         self.assertEqual(
-            report["session_flows"]["one_question_session"]["headroom_tokens"], 18
+            report["session_flows"]["one_question_session"]["headroom_tokens"], 9
         )
         self.assertEqual(
             report["session_flows"]["one_question_session"]["post_cheaper_ask_target"],
@@ -480,14 +480,14 @@ class CandidatePacketTests(unittest.TestCase):
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["model_visible"],
-            {"bytes": 11696, "tokens": 3162},
+            {"bytes": 11725, "tokens": 3171},
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["budget"], 3346
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["headroom_tokens"],
-            184,
+            175,
         )
 
         # Budget violation fails closed on either session flow.

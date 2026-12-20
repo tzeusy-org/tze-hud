@@ -69,6 +69,7 @@ fn setup_single_notification_scene() -> (SceneGraph, u64, &'static str) {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "agent-a",
             None,
@@ -240,6 +241,7 @@ fn dismiss_notification_leaves_other_publications_untouched() {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "agent-a",
             None,
@@ -259,6 +261,7 @@ fn dismiss_notification_leaves_other_publications_untouched() {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "agent-b",
             None,
@@ -492,6 +495,7 @@ fn notification_payload_with_actions_serializes() {
                 role: None,
             },
         ],
+        blocks: Vec::new(),
     };
 
     let json = serde_json::to_string(&payload).expect("serialization must succeed");

@@ -50,6 +50,45 @@ impl ScopeCloseHandle {
 
 // ─── MCP lifecycle ────────────────────────────────────────────────────────────
 
+/// Read-only `RasterLookup` adapter backed by the shared `ResourceStore`.
+/// Uses `ResourceStore`'s lock-free sharded dedup index so MCP calls never
+/// contend on `SharedState` or invert the `SceneGraph` -> `PairingState` lock order.
+#[derive(Clone)]
+pub(crate) struct ResourceStoreRasterLookup {
+    store: tze_hud_resource::ResourceStore,
+}
+
+impl std::fmt::Debug for ResourceStoreRasterLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceStoreRasterLookup")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResourceStoreRasterLookup {
+    pub(crate) fn new(store: tze_hud_resource::ResourceStore) -> Self {
+        Self { store }
+    }
+}
+
+impl tze_hud_scene::RasterLookup for ResourceStoreRasterLookup {
+    fn lookup_validated_raster(
+        &self,
+        id: &tze_hud_scene::ResourceId,
+        auth: tze_hud_scene::config::agents::PairingAuthorization,
+    ) -> Option<tze_hud_scene::ResidentRasterSource> {
+        let stored_id = tze_hud_resource::ResourceId::from_bytes(*id.as_bytes());
+        let raster = self.store.validated_raster(&stored_id)?;
+        Some(tze_hud_scene::ResidentRasterSource::new(
+            *id,
+            raster.width,
+            raster.height,
+            Arc::clone(&raster.pixels),
+            auth,
+        ))
+    }
+}
+
 /// Configuration for the runtime MCP HTTP server.
 ///
 /// Analogous to [`crate::windowed::WindowedConfig`] but scoped to MCP.
@@ -63,6 +102,8 @@ pub struct McpServerConfig {
     pub text_fit: Option<Arc<dyn tze_hud_scene::TextFit>>,
     /// Platform foreground-window resolver for `callout:overlay` admission.
     pub foreground_resolver: Option<Arc<dyn tze_hud_scene::ForegroundWindowResolver>>,
+    /// Read-only pairing-verified raster lookup for `image` blocks.
+    pub raster_lookup: Option<Arc<dyn tze_hud_scene::RasterLookup>>,
     /// Implicit widget duration from the same resolved startup theme as the compositor.
     pub widget_transition_ms: u32,
     /// Same live omission default as the production gRPC service.
@@ -248,6 +289,9 @@ async fn start_mcp_http_server_inner(
     }
     if let Some(resolver) = config.foreground_resolver.clone() {
         server_builder = server_builder.with_foreground_resolver(resolver);
+    }
+    if let Some(lookup) = config.raster_lookup.clone() {
+        server_builder = server_builder.with_raster_lookup(lookup);
     }
     let server = Arc::new(server_builder);
     if let (Some(restart), Some(hub)) = (&config.restart, &portals) {
@@ -869,6 +913,7 @@ mod tests {
             startup: None,
             text_fit: None,
             foreground_resolver: None,
+            raster_lookup: None,
             appearance: None,
             publication_defaults: Default::default(),
             widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(

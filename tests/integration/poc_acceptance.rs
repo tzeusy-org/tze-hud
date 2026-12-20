@@ -700,7 +700,7 @@ async fn poc_widget_discovery_and_errors_are_self_sufficient() {
     );
     assert_eq!(
         (old_discovery.model_tokens, old_discovery.model_bytes),
-        (264, 933)
+        (267, 944)
     );
     drop(previous);
     let mut poc = Poc::boot().await;

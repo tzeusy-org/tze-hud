@@ -395,6 +395,7 @@ mod tests {
                     ttl_ms: None,
                     actions: vec![],
                     progress: None,
+                    blocks: Vec::new(),
                 }),
                 "agent-a",
                 None,

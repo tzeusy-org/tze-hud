@@ -31,6 +31,111 @@ message NotificationActionProto {
   optional string reply = 5; // Callback ID for a locally typed reply
 }
 
+enum BlockToneProto {
+  BLOCK_TONE_UNSPECIFIED = 0;
+  BLOCK_TONE_NEUTRAL     = 1;
+  BLOCK_TONE_MUTED       = 2;
+  BLOCK_TONE_PRIMARY     = 3;
+  BLOCK_TONE_OK          = 4;
+  BLOCK_TONE_WARN        = 5;
+  BLOCK_TONE_ERROR       = 6;
+}
+
+message BoxAnnotationProto {
+  float x = 1;
+  float y = 2;
+  float w = 3;
+  float h = 4;
+}
+
+message RingAnnotationProto {
+  float x = 1;
+  float y = 2;
+  float r = 3;
+}
+
+message SpotAnnotationProto {
+  float x = 1;
+  float y = 2;
+}
+
+message ArrowAnnotationProto {
+  float x1 = 1;
+  float y1 = 2;
+  float x2 = 3;
+  float y2 = 4;
+}
+
+message ImageAnnotationProto {
+  oneof shape {
+    BoxAnnotationProto   box   = 1;
+    RingAnnotationProto  ring  = 2;
+    SpotAnnotationProto  spot  = 3;
+    ArrowAnnotationProto arrow = 4;
+  }
+  optional string label = 5;
+  BlockToneProto  tone  = 6;
+}
+
+message TextBlockProto {
+  string          text      = 1;
+  BlockToneProto  tone      = 2;
+  optional uint32 max_lines = 3;
+}
+
+message KvRowProto {
+  string         k    = 1;
+  string         v    = 2;
+  BlockToneProto tone = 3;
+}
+
+message KvBlockProto {
+  repeated KvRowProto rows = 1;
+}
+
+message SparklineBlockProto {
+  repeated float  values = 1;
+  optional string label  = 2;
+  optional string unit   = 3;
+  BlockToneProto  tone   = 4;
+  optional float  y_min  = 5;
+  optional float  y_max  = 6;
+}
+
+message BarSegmentProto {
+  float           value = 1;
+  BlockToneProto  tone  = 2;
+  optional string label = 3;
+}
+
+message BarBlockProto {
+  repeated BarSegmentProto segments = 1;
+  optional string          label    = 2;
+}
+
+message ImageBlockProto {
+  bytes                         resource_id   = 1;  // 32-byte BLAKE3 hash
+  optional float                aspect_ratio  = 2;
+  optional float                max_height_dp = 3;
+  optional string               caption       = 4;
+  repeated ImageAnnotationProto annotations   = 5;
+}
+
+message CardBlockProto {
+  oneof block {
+    TextBlockProto      text      = 1;
+    KvBlockProto        kv        = 2;
+    SparklineBlockProto sparkline = 3;
+    BarBlockProto       bar       = 4;
+    ImageBlockProto     image     = 5;
+  }
+}
+
+message BlockCardPayloadProto {
+  optional string         title  = 1;
+  repeated CardBlockProto blocks = 2;
+}
+
 message NotificationPayload {
   string text    = 1;
   string icon    = 2;   // Resource name or empty
@@ -38,6 +143,7 @@ message NotificationPayload {
   string title   = 4;   // Optional: bold title for two-line layout; empty = single-line
   repeated NotificationActionProto actions = 5;  // Optional action buttons (≤4 rendered)
   optional float progress = 6;  // Determinate fraction in 0..=1
+  repeated CardBlockProto blocks = 7;  // Optional constrained semantic blocks (≤8)
 }
 
 message StatusBarPayload {
@@ -53,11 +159,12 @@ message StaticImageRef {
 
 message ZoneContent {
   oneof payload {
-    string              stream_text       = 1;
-    NotificationPayload notification      = 2;
-    StatusBarPayload    status_bar        = 3;
-    Rgba                solid_color       = 4;
-    StaticImageRef      static_image_ref  = 5;  // Content-addressed static image (WM-S2b types.proto delta)
+    string                stream_text      = 1;
+    NotificationPayload   notification     = 2;
+    StatusBarPayload      status_bar       = 3;
+    Rgba                  solid_color      = 4;
+    StaticImageRef        static_image_ref = 5;  // Content-addressed static image (WM-S2b types.proto delta)
+    BlockCardPayloadProto block_card       = 7;  // Constrained declarative block card
   }
   reserved 6;  // video_surface_ref, removed in the 2026-10 scope reset
 }

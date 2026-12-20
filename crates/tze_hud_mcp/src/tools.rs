@@ -270,6 +270,8 @@ pub struct ToolCtx<'a> {
     pub text_fit: Option<&'a dyn tze_hud_scene::TextFit>,
     /// Foreground-window resolver for `callout:overlay` admission.
     pub foreground_resolver: Option<&'a dyn tze_hud_scene::ForegroundWindowResolver>,
+    /// Read-only pairing-verified raster lookup for `image` blocks.
+    pub raster_lookup: Option<&'a dyn tze_hud_scene::RasterLookup>,
 }
 
 /// The one error every mutating verb returns while the human has paused agents.
@@ -426,6 +428,7 @@ fn accepts(types: &[ZoneMediaType]) -> String {
             ZoneMediaType::KeyValuePairs => Some("status_bar"),
             ZoneMediaType::StaticImage => None,
             ZoneMediaType::SolidColor => Some("solid_color"),
+            ZoneMediaType::BlockCard => Some("block_card"),
         })
         .collect::<Vec<_>>()
         .join("|")
@@ -844,9 +847,11 @@ pub fn scene_error(e: &ValidationError) -> McpError {
             "CONTENT_REJECTED",
             format!("widget {widget} is full; retry later"),
         ),
-        // The two MCP-reachable `key` reasons are complete hints already.
+        // The two MCP-reachable `key` reasons and raster-unavailable hints are
+        // complete hints already.
         V::InvalidField { field, reason }
-            if field == "key" && KEY_REASONS.contains(&reason.as_str()) =>
+            if (field == "key" && KEY_REASONS.contains(&reason.as_str()))
+                || field == "resource" =>
         {
             tool_err("INVALID_ARGUMENT", reason.clone())
         }
@@ -880,12 +885,17 @@ fn fallback_hint(code: &str) -> &'static str {
 fn with_inferred_type(content: Value, accepted: &[ZoneMediaType]) -> Value {
     match content {
         Value::Object(mut o) if !o.contains_key("type") => {
-            let ty = match accepted.first() {
-                Some(ZoneMediaType::ShortTextWithIcon) => "notification",
-                Some(ZoneMediaType::KeyValuePairs) => "status_bar",
-                Some(ZoneMediaType::SolidColor) => "solid_color",
-                Some(ZoneMediaType::StaticImage) => "static_image",
-                _ => "stream_text",
+            let ty = if o.contains_key("blocks") && accepted.contains(&ZoneMediaType::BlockCard) {
+                "block_card"
+            } else {
+                match accepted.first() {
+                    Some(ZoneMediaType::ShortTextWithIcon) => "notification",
+                    Some(ZoneMediaType::KeyValuePairs) => "status_bar",
+                    Some(ZoneMediaType::SolidColor) => "solid_color",
+                    Some(ZoneMediaType::StaticImage) => "static_image",
+                    Some(ZoneMediaType::BlockCard) => "block_card",
+                    _ => "stream_text",
+                }
             };
             o.insert("type".into(), json!(ty));
             Value::Object(o)
@@ -943,26 +953,52 @@ async fn publish_zone<'a>(
     if matches!(&content, ZoneContent::Notification(_)) {
         SceneGraph::validate_notification_key(p.key.as_deref()).map_err(|e| scene_error(&e))?;
     }
+    let resident_raster = if let Some(id) = content.image_resource_id() {
+        let Some(source) = ctx.raster_lookup.and_then(|lookup| {
+            lookup.lookup_validated_raster(&id, ctx.agent.authorization.clone())
+        }) else {
+            let error = SceneGraph::raster_unavailable();
+            return Err(scene_error(&error));
+        };
+        Some(Arc::new(source))
+    } else {
+        None
+    };
+    if !SceneGraph::zone_accepts_content(def, &content) {
+        return Err(scene_error(&ValidationError::ZoneMediaTypeMismatch {
+            zone: zone.to_string(),
+        }));
+    }
     // Measured at admission with the renderer's shaper and current tokens.
     // Stream text scrolls and tail-anchors by design, so only cards and
     // status entries report.
     let mut clipped = Vec::new();
-    let mut measure =
-        |scene: &SceneGraph, content: &ZoneContent, key: Option<&str>, display: Option<&str>| {
-            clipped = match (content, ctx.text_fit) {
-                (ZoneContent::Notification(payload), Some(fit)) => fit
-                    .notification(scene, zone, payload, display)
-                    .into_iter()
-                    .map(|(name, drawn)| (name.to_owned(), drawn))
-                    .collect(),
-                (ZoneContent::StatusBar(payload), Some(fit)) => {
-                    fit.status_bar(scene, zone, payload, key)
-                }
-                _ => Vec::new(),
-            };
+    let mut measure = |scene: &SceneGraph,
+                       content: &ZoneContent,
+                       key: Option<&str>,
+                       display: Option<&str>,
+                       image_size: Option<(u32, u32)>| {
+        clipped = match (content, ctx.text_fit) {
+            (ZoneContent::Notification(payload), Some(fit)) => {
+                fit.notification(scene, zone, payload, display, image_size)
+            }
+            (ZoneContent::BlockCard(payload), Some(fit)) => {
+                fit.block_card(scene, zone, payload, image_size)
+            }
+            (ZoneContent::StatusBar(payload), Some(fit)) => {
+                fit.status_bar(scene, zone, payload, key)
+            }
+            _ => Vec::new(),
         };
+    };
     if delay_ms > 0 {
-        measure(&scene, &content, p.key.as_deref(), None);
+        measure(
+            &scene,
+            &content,
+            p.key.as_deref(),
+            None,
+            resident_raster.as_ref().map(|r| r.dimensions()),
+        );
     }
     // Read the owner default exactly once, after resolving the content. Explicit
     // zero remains held; ordinary zone content keeps its historical default.
@@ -1025,10 +1061,11 @@ async fn publish_zone<'a>(
         let now = scene.now_wall_us();
         let present_at = now.saturating_add(delay_ms.saturating_mul(1_000));
         let expires_at = ttl_us.map(|ttl| present_at.saturating_add(ttl));
+        let has_raster = resident_raster.is_some() || content.image_resource_id().is_some();
         let publisher = Publisher {
             namespace: ns.clone(),
             lease_id: Some(lease_id),
-            resident_raster: None,
+            resident_raster,
             resident_authorization: None,
             origin: None,
         };
@@ -1042,7 +1079,17 @@ async fn publish_zone<'a>(
             held: expires_at.is_none(),
             answer_window,
         };
-        let batch_id = if let Some(claim) = &claim {
+        let batch_id = if has_raster {
+            if let Some(claim) = &claim {
+                scene
+                    .schedule_resident_notification(present_at, publisher, publication, claim.id)
+                    .map_err(|error| refused(&mut scene, &error))?
+            } else {
+                scene
+                    .schedule_resident_publication(present_at, publisher, publication)
+                    .map_err(|error| refused(&mut scene, &error))?
+            }
+        } else if let Some(claim) = &claim {
             scene.schedule_notification(present_at, publisher, publication, claim.id)
         } else {
             scene.schedule_publication(present_at, publisher, publication)
@@ -1075,6 +1122,7 @@ async fn publish_zone<'a>(
                 ttl_us,
                 claim.as_ref().map(|claim| claim.id),
                 answer_window,
+                resident_raster,
                 &mut measure,
             )
             .map_err(|error| refused(&mut scene, &error))?
@@ -2180,6 +2228,7 @@ const CONTENT_KEYS: &[(&str, &[&str], &str)] = &[
         "notification",
         &[
             "type", "title", "body", "text", "icon", "urgency", "ttl_ms", "actions", "progress",
+            "blocks",
         ],
         r#"{"title":..,"body":..}"#,
     ),
@@ -2193,6 +2242,11 @@ const CONTENT_KEYS: &[(&str, &[&str], &str)] = &[
         "static_image",
         &["type", "resource_id"],
         r#"{"resource_id":..}"#,
+    ),
+    (
+        "block_card",
+        &["type", "title", "blocks"],
+        r#"{"title":..,"blocks":[..]}"#,
     ),
 ];
 
@@ -2345,6 +2399,24 @@ fn parse_zone_content(content: &Value) -> Result<ZoneContent, McpError> {
                         }
                     };
                     NotificationAction::resolve_label_callbacks(&mut actions).map_err(invalid)?;
+                    let blocks: Vec<tze_hud_scene::CardBlock> = match obj.get("blocks") {
+                        None => Vec::new(),
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, item)| {
+                                serde_json::from_value::<tze_hud_scene::CardBlock>(item.clone())
+                                    .map_err(|e| {
+                                        invalid(format!("notification.blocks[{idx}]: {e}"))
+                                    })
+                            })
+                            .collect::<Result<Vec<_>, McpError>>()?,
+                        Some(_) => {
+                            return Err(invalid(
+                                "notification.blocks must be an array".to_string(),
+                            ));
+                        }
+                    };
                     let n = NotificationPayload {
                         text,
                         icon,
@@ -2353,8 +2425,10 @@ fn parse_zone_content(content: &Value) -> Result<ZoneContent, McpError> {
                         title,
                         progress,
                         actions,
+                        blocks,
                     };
-                    n.validate().map_err(invalid)?;
+                    n.validate_strict()
+                        .map_err(|e| tool_err(e.code(), e.hint()))?;
                     Ok(ZoneContent::Notification(n))
                 }
                 "status_bar" => {
@@ -2418,8 +2492,38 @@ fn parse_zone_content(content: &Value) -> Result<ZoneContent, McpError> {
                     }
                     Ok(ZoneContent::StaticImage(ResourceId::from_bytes(raw)))
                 }
+                "block_card" => {
+                    let title = match obj.get("title") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => {
+                            return Err(invalid("block_card.title must be a string".to_string()));
+                        }
+                    };
+                    let blocks: Vec<tze_hud_scene::CardBlock> = match obj.get("blocks") {
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, item)| {
+                                serde_json::from_value::<tze_hud_scene::CardBlock>(item.clone())
+                                    .map_err(|e| invalid(format!("block_card.blocks[{idx}]: {e}")))
+                            })
+                            .collect::<Result<Vec<_>, McpError>>()?,
+                        _ => {
+                            return Err(invalid(
+                                "block_card content needs a \"blocks\" array (1..=8 blocks)"
+                                    .to_string(),
+                            ));
+                        }
+                    };
+                    let payload = tze_hud_scene::BlockCardPayload { title, blocks };
+                    payload
+                        .validate()
+                        .map_err(|e| tool_err(e.code(), e.hint()))?;
+                    Ok(ZoneContent::BlockCard(payload))
+                }
                 other => Err(invalid(format!(
-                    "unknown content type \"{other}\"; expected one of: stream_text, notification, status_bar, solid_color, static_image"
+                    "unknown content type \"{other}\"; expected one of: stream_text, notification, status_bar, solid_color, static_image, block_card"
                 ))),
             }
         }

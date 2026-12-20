@@ -104,7 +104,9 @@ Regular stacks present unanswered questions first, newest-first per group
 alert banners keep severity order. Portal entries include per-portal
 `pending_input:N` and `unread:N` (omitted at 0; check `unread` before
 re-notifying). `busy:true` appears only when another agent holds a
-single-occupant zone. MCP accepts lists omit `static_image` (gRPC-only). String
+single-occupant zone. MCP accepts lists omit `static_image` (gRPC-only); `zone:pip`
+advertises `solid_color|block_card` (images inside `block_card` or notification `blocks`
+reference rasters uploaded via same-pairing gRPC `ResourceUpload*`). String
 limits show as `string<=N` (else `string`); numeric hints show `number lo..hi`
 (finite f32) or `integer lo..hi` for `f32_integer = true` (`2` and `2.0` match;
 fractions fail with `<widget>.<param> must be an integer in lo..hi` on both
@@ -132,6 +134,20 @@ on-demand WinEvent hook while active, and hides while occluded or minimized
 without pausing TTL. Callouts are click-through, non-focusable, capped at 6 per
 session and 12 global, and support keyed replacement, finite `hud_hold`, and
 keyed or full `hud_clear`.
+
+**Declarative block cards** are supported on `zone:notification-area` (additive
+`blocks` array on notification content, alongside existing `<= 4` `actions`,
+`reply`, `progress`, `wait_ms`, and `key`) and `zone:pip` (`type: "block_card"`
+or inferred from `{"title"?, "blocks": [...]}`). Cards allow `<= 8` blocks,
+`<= 4,096` deterministic measured bytes, `<= 1` `image` block, and `<= 16`
+image-local `0..1` vector annotations (`box`, `ring`, `spot`, `arrow`) across
+five orthogonal block kinds (`text`, `kv`, `sparkline`, `bar`, `image`) using a
+closed six-value token-only `tone` (`neutral | muted | primary | ok | warn | error`).
+Schema/coordinate/unknown-key/unauthorized-raster errors return `INVALID_ARGUMENT`;
+cap overflows (`> 8` blocks, `> 4,096` bytes, `> 1` image) and notification
+`blocks` sent to `zone:alert-banner` return `CONTENT_REJECTED`. Truncated block
+text or overflowed trailing blocks report exact `clipped` keys
+(`"blocks[i].text"`, `"blocks[i].v"`, `"blocks[i].caption"`, `"blocks"`).
 
 For example, publish a notification whose button arrives at `hud_input` as
 `{"action":"approve","s":"zone:notification-area",...}`:
@@ -323,7 +339,10 @@ sequence-valid removed-only envelope on an active stream follows the existing
 is ignored by protobuf.
 
 A successful RGBA8, PNG or JPEG upload grants the current authenticated pairing
-use of that image through `StaticImageRef` in a zone allowing static images.
+use of that image through `StaticImageRef` in a zone allowing static images, and
+through `image` blocks in declarative block cards on `zone:notification-area` and
+`zone:pip` (on both gRPC and same-pairing MCP `hud_publish` via read-only
+pairing-verified `RasterLookup`).
 A first grant requires the matching bytes, type and dimensions even when another
 namespace stored the same hash. PNG/JPEG dimensions may be omitted as zero;
 nonzero dimensions must match the decoded image. Digest-only reuse requires a

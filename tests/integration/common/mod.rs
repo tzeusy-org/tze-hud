@@ -228,6 +228,7 @@ pub(crate) async fn publish_notification_to_zone_via_grpc(
                     urgency,
                     title: String::new(),
                     actions: Vec::new(),
+                    blocks: Vec::new(),
                 },
             )),
         },

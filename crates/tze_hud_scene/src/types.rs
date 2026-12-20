@@ -1696,6 +1696,8 @@ pub enum ZoneMediaType {
     StaticImage,
     /// Solid color fill.
     SolidColor,
+    /// Constrained declarative block card.
+    BlockCard,
 }
 
 /// Design token key for the portal header-band drag-handle height.
@@ -2045,13 +2047,16 @@ pub struct NotificationPayload {
     /// When empty (the default), no action buttons are rendered.
     #[serde(default)]
     pub actions: Vec<NotificationAction>,
+    /// Optional constrained semantic blocks rendered inside the notification card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<crate::blocks::CardBlock>,
 }
 
 impl NotificationPayload {
-    /// No title and no body: it would render as an empty card. Both publish
-    /// planes reject it with `INVALID_ARGUMENT`.
+    /// No title, no body, and no blocks: it would render as an empty card.
+    /// Both publish planes reject it with `INVALID_ARGUMENT`.
     fn is_blank(&self) -> bool {
-        self.title.trim().is_empty() && self.text.trim().is_empty()
+        self.title.trim().is_empty() && self.text.trim().is_empty() && self.blocks.is_empty()
     }
 
     /// The primary action: the first that is not destructive. It is the
@@ -2061,30 +2066,48 @@ impl NotificationPayload {
         self.actions.iter().position(|a| !a.is_destructive())
     }
 
-    /// Validate notification content before either publish plane admits or
-    /// schedules it. The returned hint accompanies `INVALID_ARGUMENT`.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Validate notification content, preserving `INVALID_ARGUMENT` vs
+    /// `CONTENT_REJECTED` error taxonomy for block caps.
+    pub fn validate_strict(&self) -> Result<(), crate::blocks::BlockValidationError> {
         if self.is_blank() {
-            return Err(BLANK_NOTIFICATION_HINT.to_string());
+            return Err(crate::blocks::BlockValidationError::InvalidArgument(
+                BLANK_NOTIFICATION_HINT.to_string(),
+            ));
         }
         if self
             .progress
             .is_some_and(|value| !(0.0..=1.0).contains(&value))
         {
-            return Err(NOTIFICATION_PROGRESS_HINT.into());
+            return Err(crate::blocks::BlockValidationError::InvalidArgument(
+                NOTIFICATION_PROGRESS_HINT.into(),
+            ));
         }
-        validate_notification_action_count(self.actions.len())?;
+        validate_notification_action_count(self.actions.len())
+            .map_err(crate::blocks::BlockValidationError::InvalidArgument)?;
         let mut has_reply = false;
         for action in &self.actions {
-            action.validate()?;
+            action
+                .validate()
+                .map_err(crate::blocks::BlockValidationError::InvalidArgument)?;
             if action.reply.is_some() {
                 if has_reply {
-                    return Err(MULTIPLE_REPLIES_HINT.into());
+                    return Err(crate::blocks::BlockValidationError::InvalidArgument(
+                        MULTIPLE_REPLIES_HINT.into(),
+                    ));
                 }
                 has_reply = true;
             }
         }
+        if !self.blocks.is_empty() {
+            crate::blocks::validate_blocks(&self.blocks, true, 0)?;
+        }
         Ok(())
+    }
+
+    /// Validate notification content before either publish plane admits or
+    /// schedules it. The returned hint accompanies `INVALID_ARGUMENT`.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_strict().map_err(|e| e.hint().to_owned())
     }
 }
 
@@ -2337,6 +2360,20 @@ pub enum ZoneContent {
     SolidColor(Rgba),
     /// Static image reference (v1-mandatory: content-addressed resource).
     StaticImage(ResourceId),
+    /// Constrained declarative block card (used on `zone:pip`).
+    BlockCard(crate::blocks::BlockCardPayload),
+}
+
+impl ZoneContent {
+    /// Resident raster resource referenced by this publication, if any.
+    pub fn image_resource_id(&self) -> Option<ResourceId> {
+        match self {
+            Self::StaticImage(id) => Some(*id),
+            Self::Notification(n) => crate::blocks::blocks_image_resource_id(&n.blocks),
+            Self::BlockCard(c) => c.image_resource_id(),
+            Self::StreamText(_) | Self::StatusBar(_) | Self::SolidColor(_) => None,
+        }
+    }
 }
 
 /// Runtime-only proof linking a resident publication to its retained store
@@ -2370,6 +2407,10 @@ impl ResidentRasterSource {
 
     pub fn resource_id(&self) -> ResourceId {
         self.resource_id
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     /// Authorize one synchronous scene admission with the pairing's grant.
@@ -3485,7 +3526,11 @@ impl ZoneRegistry {
                 width_pct: 0.22,
                 height_pct: 0.26,
             },
-            accepted_media_types: vec![ZoneMediaType::SolidColor, ZoneMediaType::StaticImage],
+            accepted_media_types: vec![
+                ZoneMediaType::SolidColor,
+                ZoneMediaType::StaticImage,
+                ZoneMediaType::BlockCard,
+            ],
             rendering_policy: RenderingPolicy::default(),
             contention_policy: ContentionPolicy::Replace,
             max_publishers: 1,

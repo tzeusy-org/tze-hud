@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use crate::markdown::MarkdownScope;
 use crate::pipeline::{
     ROUNDED_RECT_OVERLAY_SHADER, ROUNDED_RECT_SHADER, RectVertex, RoundedRectDrawCmd,
-    RoundedRectVertex, create_texture_rect_bind_group_layout, create_texture_rect_pipeline,
-    rect_vertices,
+    RoundedRectVertex, create_texture_rect_bind_group_layout, create_texture_rect_overlay_pipeline,
+    create_texture_rect_pipeline, rect_vertices,
 };
 use crate::surface::{CompositorSurface, HeadlessSurface, SurfaceRecoveryOutcome, WindowSurface};
 use crate::text::{TextItem, TextRasterizer};
@@ -49,6 +49,7 @@ impl Default for CompositorDegradationPolicy {
 }
 
 pub(crate) mod animation;
+mod block_layout;
 mod callout;
 pub(crate) mod capture;
 mod control_panel;
@@ -206,6 +207,7 @@ pub struct Compositor {
     clear_pipeline: wgpu::RenderPipeline,
     /// Render pipeline for textured rectangles (static image rendering).
     texture_rect_pipeline: wgpu::RenderPipeline,
+    texture_rect_overlay_pipeline: wgpu::RenderPipeline,
     /// Bind group layout for the texture rect pipeline (shared by all images).
     texture_rect_bind_group_layout: wgpu::BindGroupLayout,
     /// Shared linear-filtering sampler for all image textures (created once).
@@ -762,8 +764,12 @@ pub(crate) struct EncodeSourceRefs<'a> {
     pub(crate) tile_rr: &'a [Vec<RoundedRectDrawCmd>],
     pub(crate) tile_text: &'a [Vec<TextItem>],
     pub(crate) rr_content: &'a [RoundedRectDrawCmd],
+    pub(crate) content_vectors: &'a crate::vector_primitives::VectorPrimitiveBatches,
+    pub(crate) rr_content_overlay: &'a [RoundedRectDrawCmd],
     pub(crate) text_content: &'a [TextItem],
     pub(crate) rr_post: &'a [RoundedRectDrawCmd],
+    pub(crate) chrome_vectors: &'a crate::vector_primitives::VectorPrimitiveBatches,
+    pub(crate) rr_chrome_overlay: &'a [RoundedRectDrawCmd],
     pub(crate) text_chrome: &'a [TextItem],
     pub(crate) affordance_items: &'a [TextItem],
     pub(crate) affordance_rects: &'a [RoundedRectDrawCmd],
@@ -781,8 +787,12 @@ pub(crate) struct EncodeSources {
     pub(crate) tile_rr: Vec<Vec<RoundedRectDrawCmd>>,
     pub(crate) tile_text: Vec<Vec<TextItem>>,
     pub(crate) rr_content: Vec<RoundedRectDrawCmd>,
+    pub(crate) content_vectors: crate::vector_primitives::VectorPrimitiveBatches,
+    pub(crate) rr_content_overlay: Vec<RoundedRectDrawCmd>,
     pub(crate) text_content: Vec<TextItem>,
     pub(crate) rr_post: Vec<RoundedRectDrawCmd>,
+    pub(crate) chrome_vectors: crate::vector_primitives::VectorPrimitiveBatches,
+    pub(crate) rr_chrome_overlay: Vec<RoundedRectDrawCmd>,
     pub(crate) text_chrome: Vec<TextItem>,
     pub(crate) affordance_items: Vec<TextItem>,
     pub(crate) affordance_rects: Vec<RoundedRectDrawCmd>,
@@ -803,8 +813,12 @@ impl EncodeSources {
             tile_rr: &self.tile_rr,
             tile_text: &self.tile_text,
             rr_content: &self.rr_content,
+            content_vectors: &self.content_vectors,
+            rr_content_overlay: &self.rr_content_overlay,
             text_content: &self.text_content,
             rr_post: &self.rr_post,
+            chrome_vectors: &self.chrome_vectors,
+            rr_chrome_overlay: &self.rr_chrome_overlay,
             text_chrome: &self.text_chrome,
             affordance_items: &self.affordance_items,
             affordance_rects: &self.affordance_rects,
@@ -1231,6 +1245,8 @@ impl Compositor {
         let texture_rect_bind_group_layout = create_texture_rect_bind_group_layout(&device);
         let texture_rect_pipeline =
             create_texture_rect_pipeline(&device, &texture_rect_bind_group_layout, format);
+        let texture_rect_overlay_pipeline =
+            create_texture_rect_overlay_pipeline(&device, &texture_rect_bind_group_layout, format);
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image_linear_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1247,6 +1263,7 @@ impl Compositor {
             pipeline,
             clear_pipeline,
             texture_rect_pipeline,
+            texture_rect_overlay_pipeline,
             texture_rect_bind_group_layout,
             image_sampler,
             rounded_rect_pipeline,
@@ -1596,6 +1613,11 @@ impl Compositor {
         let texture_rect_bind_group_layout = create_texture_rect_bind_group_layout(&device);
         let texture_rect_pipeline =
             create_texture_rect_pipeline(&device, &texture_rect_bind_group_layout, surface_format);
+        let texture_rect_overlay_pipeline = create_texture_rect_overlay_pipeline(
+            &device,
+            &texture_rect_bind_group_layout,
+            surface_format,
+        );
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image_linear_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1618,6 +1640,7 @@ impl Compositor {
             pipeline,
             clear_pipeline,
             texture_rect_pipeline,
+            texture_rect_overlay_pipeline,
             texture_rect_bind_group_layout,
             image_sampler,
             rounded_rect_pipeline,
@@ -2004,6 +2027,7 @@ impl Compositor {
             fit.set_tokens(map.clone());
         }
         self.token_map = map;
+        self.notification_layouts.borrow_mut().invalidate();
         // The panel is token-styled: re-lay it out on the next frame.
         self.control_panel_layout = None;
         self.system_card_layout = None;
@@ -2595,16 +2619,16 @@ impl Compositor {
         }
         for publishes in scene.zone_registry.active_publishes.values() {
             for record in publishes {
-                match &record.content {
-                    ZoneContent::StaticImage(resource_id) if record.resident_raster.is_none() => {
-                        referenced.insert(*resource_id);
-                    }
-                    ZoneContent::Notification(payload) if !payload.icon.is_empty() => {
-                        if let Some(resource_id) = parse_notification_icon(&payload.icon) {
-                            referenced.insert(resource_id);
-                        }
-                    }
-                    _ => {}
+                if let Some(resource_id) = record.content.image_resource_id()
+                    && record.resident_raster.is_none()
+                {
+                    referenced.insert(resource_id);
+                }
+                if let ZoneContent::Notification(payload) = &record.content
+                    && !payload.icon.is_empty()
+                    && let Some(resource_id) = parse_notification_icon(&payload.icon)
+                {
+                    referenced.insert(resource_id);
                 }
             }
         }
@@ -2664,51 +2688,38 @@ impl Compositor {
             }
         }
 
-        // Collect from zone publications.
+        // Collect from zone publications (StaticImage, Notification block image,
+        // Notification icon, and BlockCard image).
         for (_, publishes) in scene.shown_zone_publishes() {
             for record in publishes {
-                match &record.content {
-                    ZoneContent::StaticImage(resource_id) => {
-                        if let Some(source) = &record.resident_raster {
-                            if let Some((pixels, width, height)) = source.pixels_if_authorized() {
-                                self.ensure_resident_image_texture(
-                                    *resource_id,
-                                    pixels,
-                                    width,
-                                    height,
-                                );
-                            }
-                            continue;
+                if let Some(resource_id) = record.content.image_resource_id() {
+                    if let Some(source) = &record.resident_raster {
+                        if let Some((pixels, width, height)) = source.pixels_if_authorized() {
+                            self.ensure_resident_image_texture(resource_id, pixels, width, height);
                         }
-                        referenced.insert(*resource_id);
-                        // Use the explicit dimensions stored by `register_image_bytes`.
-                        // This correctly handles non-square images (e.g. 640×360) that
-                        // the old square-root heuristic would mis-detect.
-                        if !self.image_texture_cache.contains_key(resource_id) {
-                            if let Some(&(w, h)) = self.image_dims.get(resource_id) {
-                                if w > 0 && h > 0 {
-                                    self.ensure_image_texture(*resource_id, w, h);
-                                }
-                            }
+                    } else if matches!(record.content, ZoneContent::StaticImage(_)) {
+                        referenced.insert(resource_id);
+                        if !self.image_texture_cache.contains_key(&resource_id)
+                            && let Some(&(w, h)) = self.image_dims.get(&resource_id)
+                            && w > 0
+                            && h > 0
+                        {
+                            self.ensure_image_texture(resource_id, w, h);
                         }
                     }
-                    ZoneContent::Notification(payload) if !payload.icon.is_empty() => {
-                        // Parse the icon field via the shared helper (handles empty string
-                        // and invalid hex with graceful None). Non-parseable icons are
-                        // silently skipped (render notification text-only).
-                        if let Some(resource_id) = parse_notification_icon(&payload.icon) {
-                            referenced.insert(resource_id);
-                            // Use the explicit dimensions stored by `register_image_bytes`.
-                            if !self.image_texture_cache.contains_key(&resource_id) {
-                                if let Some(&(w, h)) = self.image_dims.get(&resource_id) {
-                                    if w > 0 && h > 0 {
-                                        self.ensure_image_texture(resource_id, w, h);
-                                    }
-                                }
-                            }
-                        }
+                }
+                if let ZoneContent::Notification(payload) = &record.content
+                    && !payload.icon.is_empty()
+                    && let Some(resource_id) = parse_notification_icon(&payload.icon)
+                {
+                    referenced.insert(resource_id);
+                    if !self.image_texture_cache.contains_key(&resource_id)
+                        && let Some(&(w, h)) = self.image_dims.get(&resource_id)
+                        && w > 0
+                        && h > 0
+                    {
+                        self.ensure_image_texture(resource_id, w, h);
                     }
-                    _ => {}
                 }
             }
         }
@@ -2807,8 +2818,8 @@ impl Compositor {
         // ── Single-pass partition of all rounded-rect commands ────────────────
         let rr_all = self.collect_all_rounded_rect_cmds(scene, sw, sh);
         let mut rr_background = rr_all.background;
-        let rr_content = rr_all.content;
-        let rr_post = rr_all.chrome;
+        let mut rr_content = rr_all.content;
+        let mut rr_post = rr_all.chrome;
         let tile_rr = self.collect_per_tile_rounded_rect_cmds(scene);
 
         // ── Text pass inputs (Stage 6) ────────────────────────────────────────
@@ -2825,6 +2836,23 @@ impl Compositor {
                 ..Default::default()
             }
         };
+        let mut content_vectors = crate::vector_primitives::VectorPrimitiveBatches::default();
+        let mut rr_content_overlay = Vec::new();
+        let mut chrome_vectors = crate::vector_primitives::VectorPrimitiveBatches::default();
+        let mut rr_chrome_overlay = Vec::new();
+        self.append_block_card_draws(
+            scene,
+            sw,
+            sh,
+            &mut rr_content,
+            &mut content_vectors,
+            &mut rr_content_overlay,
+            &mut layered_text.content,
+            &mut rr_post,
+            &mut chrome_vectors,
+            &mut rr_chrome_overlay,
+            &mut layered_text.chrome,
+        );
         let mut callout_vectors = crate::vector_primitives::VectorPrimitiveBatches::default();
         let mut callout_label_rr = Vec::new();
         self.callout_arrive_active = self.append_callout_draw_cmds(
@@ -2866,8 +2894,12 @@ impl Compositor {
             tile_rr,
             tile_text: layered_text.tiles,
             rr_content,
+            content_vectors,
+            rr_content_overlay,
             text_content: layered_text.content,
             rr_post,
+            chrome_vectors,
+            rr_chrome_overlay,
             text_chrome: layered_text.chrome,
             card_items,
             notice_items,
@@ -3250,6 +3282,20 @@ impl Compositor {
             Some(LayerAttachment::Content),
         );
         self.encode_vector_primitives_pass(&mut encoder, frame_view, vector_primitives, sw, sh);
+        self.encode_vector_primitives_pass(
+            &mut encoder,
+            frame_view,
+            geometry.content_vectors,
+            sw,
+            sh,
+        );
+        self.encode_rounded_rect_pass(
+            &mut encoder,
+            frame_view,
+            geometry.rr_content_overlay,
+            sw,
+            sh,
+        );
         self.encode_prepared_text_pass(
             &mut encoder,
             frame_view,
@@ -3257,7 +3303,7 @@ impl Compositor {
             use_overlay_pipeline,
         );
 
-        // 4. Chrome zones (flat → SDF → resident images → text).
+        // 4. Chrome zones (flat → SDF → resident images → vectors → overlay pills → text).
         self.encode_flat_range(
             &mut encoder,
             frame_view,
@@ -3276,6 +3322,14 @@ impl Compositor {
             sh,
             Some(LayerAttachment::Chrome),
         );
+        self.encode_vector_primitives_pass(
+            &mut encoder,
+            frame_view,
+            geometry.chrome_vectors,
+            sw,
+            sh,
+        );
+        self.encode_rounded_rect_pass(&mut encoder, frame_view, geometry.rr_chrome_overlay, sw, sh);
         self.encode_prepared_text_pass(
             &mut encoder,
             frame_view,

@@ -451,6 +451,7 @@ mod calibration {
             startup: None,
             text_fit: None,
             foreground_resolver: None,
+            raster_lookup: None,
             publication_defaults: Default::default(),
             widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(
                 &Default::default(),

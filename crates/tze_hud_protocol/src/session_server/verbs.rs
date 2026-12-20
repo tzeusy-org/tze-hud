@@ -291,17 +291,22 @@ fn publish_zone(
     zone: &str,
     publish: &Publish,
 ) -> RequestResult {
-    let Some(content) = publish
-        .content
-        .as_ref()
-        .and_then(crate::convert::proto_zone_content_to_scene)
-    else {
+    let Some(raw_content) = publish.content.as_ref() else {
         return fail(seq, "INVALID_ARGUMENT", "zone publish needs content");
     };
+    let content = match crate::convert::proto_zone_content_to_scene(raw_content) {
+        Ok(content) => content,
+        Err(hint) => return fail(seq, "INVALID_ARGUMENT", hint),
+    };
     if let tze_hud_scene::types::ZoneContent::Notification(n) = &content
-        && let Err(hint) = n.validate()
+        && let Err(err) = n.validate_strict()
     {
-        return fail(seq, "INVALID_ARGUMENT", hint);
+        return fail(seq, err.code(), err.hint());
+    }
+    if let tze_hud_scene::types::ZoneContent::BlockCard(c) = &content
+        && let Err(err) = c.validate()
+    {
+        return fail(seq, err.code(), err.hint());
     }
     if matches!(&content, tze_hud_scene::types::ZoneContent::Notification(_))
         && let Err(error) =
@@ -332,24 +337,36 @@ fn publish_zone(
                 )
             })
     });
-    let resident_raster = if let tze_hud_scene::ZoneContent::StaticImage(id) = &content {
+    let resident_raster = if let Some(id) = content.image_resource_id() {
         let stored_id = tze_hud_resource::ResourceId::from_bytes(*id.as_bytes());
         let Some(raster) = resource_store.validated_raster(&stored_id) else {
             let error = tze_hud_scene::SceneGraph::raster_unavailable();
             return fail(seq, validation_error_code(&error), error.to_string());
         };
-        Some(std::sync::Arc::new(
-            tze_hud_scene::ResidentRasterSource::new(
-                *id,
-                raster.width,
-                raster.height,
-                std::sync::Arc::clone(&raster.pixels),
-                session.authorization.clone(),
-            ),
-        ))
+        let source = tze_hud_scene::ResidentRasterSource::new(
+            id,
+            raster.width,
+            raster.height,
+            std::sync::Arc::clone(&raster.pixels),
+            session.authorization.clone(),
+        );
+        if !source.is_authorized() {
+            let error = tze_hud_scene::SceneGraph::raster_unavailable();
+            return fail(seq, validation_error_code(&error), error.to_string());
+        }
+        Some(std::sync::Arc::new(source))
     } else {
         None
     };
+    if let Some(def) = scene.zone_registry.get_by_name(zone)
+        && !tze_hud_scene::graph::SceneGraph::zone_accepts_content(def, &content)
+    {
+        return fail(
+            seq,
+            "CONTENT_REJECTED",
+            format!("zone '{zone}' does not accept this content type"),
+        );
+    }
     let publication = tze_hud_scene::Publication::Zone {
         zone_name: zone.to_string(),
         content,

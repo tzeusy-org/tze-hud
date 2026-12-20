@@ -264,6 +264,182 @@ struct LabelEntry {
     color: Rgba,
 }
 
+/// Emit GPU SDF sparkline geometry (optional vertical area gradient, polyline,
+/// and end dot) into `out`. Range spans are computed in `f64` so extreme finite
+/// `f32` samples never overflow or emit NaN vertices.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_sparkline_sdf(
+    series: &[f32],
+    r: Rect,
+    scale: f32,
+    stroke_width_dp: f32,
+    color: Rgba,
+    y_min: Option<f32>,
+    y_max: Option<f32>,
+    area_fill: bool,
+    fill_top: Rgba,
+    fill_bottom: Rgba,
+    end_dot: bool,
+    clip: Option<RoundedRectClip>,
+    out: &mut VectorPrimitiveBatches,
+) {
+    if series.is_empty() || r.width <= 0.0 || r.height <= 0.0 {
+        return;
+    }
+    let stroke = (stroke_width_dp * scale).max(1.0);
+    let pad = (stroke * 1.25).min(r.height * 0.25);
+    let inner_y0 = r.y + pad;
+    let inner_h = (r.height - pad * 2.0).max(1.0);
+    let inner_x0 = r.x + pad;
+    let inner_w = (r.width - pad * 2.0).max(1.0);
+    let (lo, raw_hi) = match (y_min, y_max) {
+        (Some(a), Some(b)) => (f64::from(a), f64::from(b)),
+        (a, b) => {
+            let s_min = series
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .reduce(f32::min)
+                .unwrap_or(0.0);
+            let s_max = series
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .reduce(f32::max)
+                .unwrap_or(1.0);
+            (f64::from(a.unwrap_or(s_min)), f64::from(b.unwrap_or(s_max)))
+        }
+    };
+    let hi = raw_hi.max(lo);
+    let span = hi - lo;
+    let map_y = |v: f32| -> f32 {
+        if !v.is_finite() || !span.is_finite() || span <= f64::from(f32::EPSILON) {
+            inner_y0 + inner_h * 0.5
+        } else {
+            let t = ((f64::from(v) - lo) / span).clamp(0.0, 1.0) as f32;
+            inner_y0 + (1.0 - t) * inner_h
+        }
+    };
+    if series.len() == 1 {
+        let cy = map_y(series[0]);
+        if end_dot {
+            out.arcs.push(SdfArcDrawCmd {
+                center: [inner_x0 + inner_w * 0.5, cy],
+                radius: stroke * 1.4,
+                thickness: stroke * 1.4,
+                start_angle_rad: 0.0,
+                sweep_angle_rad: std::f32::consts::TAU,
+                round_caps: true,
+                color: color.to_array(),
+                clip,
+            });
+        } else {
+            let cx = inner_x0 + inner_w * 0.5;
+            out.segments.extend(polyline_to_segments(
+                &[[cx - 0.5 * scale, cy], [cx + 0.5 * scale, cy]],
+                stroke,
+                color.to_array(),
+                clip,
+            ));
+        }
+        return;
+    }
+    let denom = (series.len() - 1) as f32;
+    let pts: Vec<[f32; 2]> = series
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| [inner_x0 + (i as f32 / denom) * inner_w, map_y(v)])
+        .collect();
+    if area_fill {
+        out.areas.push(AreaFillDrawCmd {
+            points: pts.clone(),
+            baseline_y: r.y + r.height,
+            top_color: fill_top.to_array(),
+            bottom_color: fill_bottom.to_array(),
+            clip,
+        });
+    }
+    out.segments
+        .extend(polyline_to_segments(&pts, stroke, color.to_array(), clip));
+    if end_dot && let Some(&last) = pts.last() {
+        out.arcs.push(SdfArcDrawCmd {
+            center: last,
+            radius: (stroke * 1.35).max(2.0),
+            thickness: (stroke * 1.35).max(2.0),
+            start_angle_rad: 0.0,
+            sweep_angle_rad: std::f32::consts::TAU,
+            round_caps: true,
+            color: color.to_array(),
+            clip,
+        });
+    }
+}
+
+/// Emit GPU SDF segmented breakdown bar track and proportional rounded segment
+/// rectangles into `out`. Accumulates totals in `f64` for overflow safety.
+/// Returns the laid-out `(original_index, segment_rect)` pairs for optional
+/// label placement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_segmented_bar_rects(
+    segments: &[(f32, Rgba)],
+    r: Rect,
+    radius: f32,
+    gap_px: f32,
+    track: Rgba,
+    clip: Option<RoundedRectClip>,
+    gpu_color: impl Fn(Rgba) -> [f32; 4],
+    out: &mut Vec<RoundedRectDrawCmd>,
+) -> Vec<(usize, Rect)> {
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return Vec::new();
+    }
+    out.push(RoundedRectDrawCmd {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+        radius,
+        color: gpu_color(track),
+        border: None,
+        clip,
+    });
+    let pos: Vec<(usize, f64, Rgba)> = segments
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(v, c))| (v.is_finite() && v > 0.0).then_some((i, f64::from(v), c)))
+        .collect();
+    let total: f64 = pos.iter().map(|(_, v, _)| *v).sum();
+    if total <= 0.0 || !total.is_finite() || pos.is_empty() {
+        return Vec::new();
+    }
+    let n = pos.len();
+    let gap = if n > 1 {
+        gap_px.min(r.width / (2.0 * n as f32))
+    } else {
+        0.0
+    };
+    let avail = (r.width - gap * (n - 1) as f32).max(1.0);
+    let mut placed = Vec::with_capacity(n);
+    let mut x = r.x;
+    for (idx, (orig, v, col)) in pos.into_iter().enumerate() {
+        let w = avail * ((v / total) as f32);
+        let seg_r = radius.min(w * 0.5);
+        out.push(RoundedRectDrawCmd {
+            x,
+            y: r.y,
+            width: w,
+            height: r.height,
+            radius: seg_r,
+            color: gpu_color(col),
+            border: None,
+            clip,
+        });
+        placed.push((orig, Rect::new(x, r.y, w, r.height)));
+        x += w + if idx + 1 < n { gap } else { 0.0 };
+    }
+    placed
+}
+
 /// Compile `[[gpu_layers]]` for one widget instance into rects, vectors, and text.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_gpu_layers(
@@ -356,97 +532,31 @@ fn compile_gpu_layers_inner(
                     continue;
                 }
                 let col = resolve_color(layer.color.as_ref(), params, primary);
-                let stroke = (*stroke_width * scale).max(1.0);
-                let pad = (stroke * 1.25).min(r.height * 0.25);
-                let inner_y0 = r.y + pad;
-                let inner_h = (r.height - pad * 2.0).max(1.0);
-                let inner_x0 = r.x + pad;
-                let inner_w = (r.width - pad * 2.0).max(1.0);
-                let (lo, raw_hi) = match (y_min, y_max) {
-                    (Some(a), Some(b)) => (*a, *b),
-                    (a, b) => {
-                        let s_min = series.iter().copied().reduce(f32::min).unwrap_or(0.0);
-                        let s_max = series.iter().copied().reduce(f32::max).unwrap_or(1.0);
-                        (a.unwrap_or(s_min), b.unwrap_or(s_max))
-                    }
-                };
-                let hi = raw_hi.max(lo);
-                let span = hi - lo;
-                let map_y = |v: f32| {
-                    if span <= f32::EPSILON {
-                        inner_y0 + inner_h * 0.5
-                    } else {
-                        let t = ((v - lo) / span).clamp(0.0, 1.0);
-                        inner_y0 + (1.0 - t) * inner_h
-                    }
-                };
-                if series.len() == 1 {
-                    let cy = map_y(series[0]);
-                    if *end_dot {
-                        out.vectors.arcs.push(SdfArcDrawCmd {
-                            center: [inner_x0 + inner_w * 0.5, cy],
-                            radius: stroke * 1.4,
-                            thickness: stroke * 1.4,
-                            start_angle_rad: 0.0,
-                            sweep_angle_rad: std::f32::consts::TAU,
-                            round_caps: true,
-                            color: col.to_array(),
-                            clip,
-                        });
-                    } else {
-                        let cx = inner_x0 + inner_w * 0.5;
-                        out.vectors.segments.extend(polyline_to_segments(
-                            &[[cx - 0.5 * scale, cy], [cx + 0.5 * scale, cy]],
-                            stroke,
-                            col.to_array(),
-                            clip,
-                        ));
-                    }
-                    continue;
-                }
-                let denom = (series.len() - 1) as f32;
-                let pts: Vec<[f32; 2]> = series
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| [inner_x0 + (i as f32 / denom) * inner_w, map_y(v)])
-                    .collect();
-                if *area_fill {
-                    let top = resolve_color(
-                        fill_top_color.as_ref(),
-                        params,
-                        Rgba::new(col.r, col.g, col.b, (col.a * 0.28).clamp(0.0, 1.0)),
-                    );
-                    let bot = resolve_color(
-                        fill_bottom_color.as_ref(),
-                        params,
-                        Rgba::new(col.r, col.g, col.b, 0.0),
-                    );
-                    out.vectors.areas.push(AreaFillDrawCmd {
-                        points: pts.clone(),
-                        baseline_y: r.y + r.height,
-                        top_color: top.to_array(),
-                        bottom_color: bot.to_array(),
-                        clip,
-                    });
-                }
-                out.vectors.segments.extend(polyline_to_segments(
-                    &pts,
-                    stroke,
-                    col.to_array(),
+                let top = resolve_color(
+                    fill_top_color.as_ref(),
+                    params,
+                    Rgba::new(col.r, col.g, col.b, (col.a * 0.28).clamp(0.0, 1.0)),
+                );
+                let bot = resolve_color(
+                    fill_bottom_color.as_ref(),
+                    params,
+                    Rgba::new(col.r, col.g, col.b, 0.0),
+                );
+                emit_sparkline_sdf(
+                    series,
+                    r,
+                    scale,
+                    *stroke_width,
+                    col,
+                    *y_min,
+                    *y_max,
+                    *area_fill,
+                    top,
+                    bot,
+                    *end_dot,
                     clip,
-                ));
-                if *end_dot && let Some(&last) = pts.last() {
-                    out.vectors.arcs.push(SdfArcDrawCmd {
-                        center: last,
-                        radius: (stroke * 1.35).max(2.0),
-                        thickness: (stroke * 1.35).max(2.0),
-                        start_angle_rad: 0.0,
-                        sweep_angle_rad: std::f32::consts::TAU,
-                        round_caps: true,
-                        color: col.to_array(),
-                        clip,
-                    });
-                }
+                    &mut out.vectors,
+                );
             }
             WidgetGpuLayerKind::Arc {
                 start_angle_deg,
@@ -545,57 +655,34 @@ fn compile_gpu_layers_inner(
                     };
                 match orientation {
                     WidgetBarOrientation::Segmented => {
-                        out.rects.push(RoundedRectDrawCmd {
-                            x: r.x,
-                            y: r.y,
-                            width: r.width,
-                            height: r.height,
-                            radius,
-                            color: gpu_color(track),
-                            border: None,
-                            clip,
-                        });
-                        let pos: Vec<(usize, f64)> = vals
+                        let seg_inputs: Vec<(f32, Rgba)> = vals
                             .iter()
                             .enumerate()
-                            .filter_map(|(i, v)| v.filter(|x| *x > 0.0).map(|x| (i, f64::from(x))))
+                            .map(|(i, v)| (v.unwrap_or(0.0), item_cols[i]))
                             .collect();
-                        let total: f64 = pos.iter().map(|(_, v)| *v).sum();
-                        if total <= 0.0 || !total.is_finite() || pos.is_empty() {
-                            continue;
-                        }
-                        let n = pos.len();
-                        let gap = if n > 1 {
-                            (*gap_dp * scale).min(r.width / (2.0 * n as f32))
-                        } else {
-                            0.0
-                        };
-                        let avail = (r.width - gap * (n - 1) as f32).max(1.0);
-                        let mut x = r.x;
-                        for (idx, (orig, v)) in pos.iter().enumerate() {
-                            let w = avail * ((*v / total) as f32);
-                            let seg_r = radius.min(w * 0.5);
-                            out.rects.push(RoundedRectDrawCmd {
-                                x,
-                                y: r.y,
-                                width: w,
-                                height: r.height,
-                                radius: seg_r,
-                                color: gpu_color(item_cols[*orig]),
-                                border: None,
-                                clip,
-                            });
-                            if *show_labels && !item_labels[*orig].is_empty() {
-                                labels.push(LabelEntry {
-                                    param: layer.param.clone(),
-                                    text: item_labels[*orig].clone(),
-                                    rect: Rect::new(x, r.y, w, r.height),
-                                    role: WidgetTextRole::Label,
-                                    align: WidgetTextAlign::Center,
-                                    color: on_surface,
-                                });
+                        let placed = emit_segmented_bar_rects(
+                            &seg_inputs,
+                            r,
+                            radius,
+                            *gap_dp * scale,
+                            track,
+                            clip,
+                            &gpu_color,
+                            &mut out.rects,
+                        );
+                        if *show_labels {
+                            for (orig, seg_rect) in placed {
+                                if !item_labels[orig].is_empty() {
+                                    labels.push(LabelEntry {
+                                        param: layer.param.clone(),
+                                        text: item_labels[orig].clone(),
+                                        rect: seg_rect,
+                                        role: WidgetTextRole::Label,
+                                        align: WidgetTextAlign::Center,
+                                        color: on_surface,
+                                    });
+                                }
                             }
-                            x += w + if idx + 1 < n { gap } else { 0.0 };
                         }
                     }
                     WidgetBarOrientation::Horizontal | WidgetBarOrientation::Vertical => {

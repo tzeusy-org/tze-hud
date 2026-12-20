@@ -51,8 +51,12 @@ struct TargetView<'a> {
     tile_rr: Cow<'a, [Vec<RoundedRectDrawCmd>]>,
     tile_text: Cow<'a, [Vec<TextItem>]>,
     rr_content: Cow<'a, [RoundedRectDrawCmd]>,
+    content_vectors: Cow<'a, VectorPrimitiveBatches>,
+    rr_content_overlay: Cow<'a, [RoundedRectDrawCmd]>,
     text_content: Cow<'a, [TextItem]>,
     rr_post: Cow<'a, [RoundedRectDrawCmd]>,
+    chrome_vectors: Cow<'a, VectorPrimitiveBatches>,
+    rr_chrome_overlay: Cow<'a, [RoundedRectDrawCmd]>,
     text_chrome: Cow<'a, [TextItem]>,
     affordance_items: Cow<'a, [TextItem]>,
     affordance_rects: Cow<'a, [RoundedRectDrawCmd]>,
@@ -1176,8 +1180,12 @@ impl Compositor {
             tile_rr: &tv.tile_rr,
             tile_text: &tv.tile_text,
             rr_content: &tv.rr_content,
+            content_vectors: &tv.content_vectors,
+            rr_content_overlay: &tv.rr_content_overlay,
             text_content: &tv.text_content,
             rr_post: &tv.rr_post,
+            chrome_vectors: &tv.chrome_vectors,
+            rr_chrome_overlay: &tv.rr_chrome_overlay,
             text_chrome: &tv.text_chrome,
             card_items: &tv.card_items,
             affordance_items: &tv.affordance_items,
@@ -1365,8 +1373,12 @@ impl Compositor {
                 tile_rr: Cow::Borrowed(&build.encode_sources.tile_rr),
                 tile_text: Cow::Borrowed(&build.encode_sources.tile_text),
                 rr_content: Cow::Borrowed(&build.encode_sources.rr_content),
+                content_vectors: Cow::Borrowed(&build.encode_sources.content_vectors),
+                rr_content_overlay: Cow::Borrowed(&build.encode_sources.rr_content_overlay),
                 text_content: Cow::Borrowed(&build.encode_sources.text_content),
                 rr_post,
+                chrome_vectors: Cow::Borrowed(&build.encode_sources.chrome_vectors),
+                rr_chrome_overlay: Cow::Borrowed(&build.encode_sources.rr_chrome_overlay),
                 text_chrome,
                 affordance_items: Cow::Borrowed(&build.encode_sources.affordance_items),
                 affordance_rects: Cow::Borrowed(&build.encode_sources.affordance_rects),
@@ -1486,8 +1498,20 @@ impl Compositor {
             tile_rr: Cow::Owned(tile_rr),
             tile_text: Cow::Owned(tile_text),
             rr_content: Cow::Owned(shift_rr(&build.encode_sources.rr_content)),
+            content_vectors: if build.encode_sources.content_vectors.is_empty() {
+                Cow::Borrowed(&build.encode_sources.content_vectors)
+            } else {
+                Cow::Owned(build.encode_sources.content_vectors.translated(dx, dy))
+            },
+            rr_content_overlay: Cow::Owned(shift_rr(&build.encode_sources.rr_content_overlay)),
             text_content: Cow::Owned(text_content),
             rr_post: Cow::Owned(rr_post),
+            chrome_vectors: if build.encode_sources.chrome_vectors.is_empty() {
+                Cow::Borrowed(&build.encode_sources.chrome_vectors)
+            } else {
+                Cow::Owned(build.encode_sources.chrome_vectors.translated(dx, dy))
+            },
+            rr_chrome_overlay: Cow::Owned(shift_rr(&build.encode_sources.rr_chrome_overlay)),
             text_chrome: Cow::Owned(text_chrome),
             affordance_items: Cow::Owned(shift_text(&build.encode_sources.affordance_items)),
             affordance_rects: Cow::Owned(shift_rr(&build.encode_sources.affordance_rects)),
@@ -1702,7 +1726,9 @@ impl Compositor {
         hash_rr_list(&mut hasher, tv.callout_label_rr.as_ref());
         for list in [
             tv.rr_content.as_ref(),
+            tv.rr_content_overlay.as_ref(),
             tv.rr_post.as_ref(),
+            tv.rr_chrome_overlay.as_ref(),
             tv.affordance_rects.as_ref(),
             tv.drag_highlight_cmds.as_ref(),
             tv.context_menu_cmds.as_ref(),
@@ -1710,6 +1736,8 @@ impl Compositor {
         ] {
             hash_rr_list(&mut hasher, list);
         }
+        tv.content_vectors.hash_visible(w, h, &mut hasher);
+        tv.chrome_vectors.hash_visible(w, h, &mut hasher);
         let hash_text_slice = |hasher: &mut std::collections::hash_map::DefaultHasher,
                                items: &[TextItem]| {
             0xE1u8.hash(hasher);

@@ -531,6 +531,7 @@ async fn test_three_pass_ordering_independent_of_registration_order() {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "agent",
             None,

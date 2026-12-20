@@ -2,7 +2,8 @@ use super::notification_reply::zone_publication_expiry;
 use super::notification_wait::is_unanswered_question;
 use super::*;
 
-type AdmissionMeasure<'a> = dyn FnMut(&SceneGraph, &ZoneContent, Option<&str>, Option<&str>) + 'a;
+type AdmissionMeasure<'a> =
+    dyn FnMut(&SceneGraph, &ZoneContent, Option<&str>, Option<&str>, Option<(u32, u32)>) + 'a;
 
 enum AdmissionTiming<'a> {
     Absolute {
@@ -437,9 +438,7 @@ impl SceneGraph {
                     name: zone_name.to_string(),
                 }
             })?;
-            let accepted = Self::content_media_type(&content)
-                .map(|mt| zone.accepted_media_types.contains(&mt))
-                .unwrap_or(true);
+            let accepted = Self::zone_accepts_content(zone, &content);
             (zone.contention_policy, zone.max_publishers, accepted)
         };
 
@@ -495,9 +494,10 @@ impl SceneGraph {
             AdmissionTiming::Absolute { .. } => effective_expires_at.is_some(),
         };
         if self.owner_away() && answer_window && has_expiry {
+            let image_size = resident_raster.as_ref().map(|r| r.dimensions());
             let (held_now_us, held_expires_at) = match timing {
                 AdmissionTiming::AfterMeasurement { ttl_us, measure } => {
-                    measure(self, &content, merge_key.as_deref(), None);
+                    measure(self, &content, merge_key.as_deref(), None, image_size);
                     let now = self.clock.now_us();
                     (now, ttl_us.map(|ttl| now.saturating_add(ttl)))
                 }
@@ -599,11 +599,13 @@ impl SceneGraph {
             None => None,
         };
         if let AdmissionTiming::AfterMeasurement { ttl_us, measure } = timing {
+            let image_size = record.resident_raster.as_ref().map(|r| r.dimensions());
             measure(
                 self,
                 &record.content,
                 record.merge_key.as_deref(),
                 record.display.as_deref(),
+                image_size,
             );
             // Measurement holds the scene lock. Start the presentation
             // lifetime only after shaping so it can reach a renderer.
@@ -850,24 +852,51 @@ impl SceneGraph {
         ttl_us: Option<u64>,
         publication_id: Option<SceneId>,
         answer_window: bool,
+        resident_raster: Option<std::sync::Arc<ResidentRasterSource>>,
         measure: &'measure mut AdmissionMeasure<'measure>,
     ) -> Result<(u64, Option<u64>), ValidationError> {
         self.check_zone_publish_lease(namespace, lease)?;
-        self.publish_to_zone_with_timing(
-            zone,
-            content,
-            namespace,
-            key,
-            None,
-            Vec::new(),
-            Some(lease),
-            None,
-            publication_id,
-            None,
-            None,
-            answer_window,
-            AdmissionTiming::AfterMeasurement { ttl_us, measure },
-        )
+        if content.image_resource_id().is_some() && resident_raster.is_none() {
+            return Err(Self::raster_unavailable());
+        }
+        if let Some(source) = resident_raster {
+            source
+                .with_authorized(|| {
+                    self.validate_resident_raster_for_zone(zone, &content, &source)?;
+                    self.publish_to_zone_with_timing(
+                        zone,
+                        content,
+                        namespace,
+                        key,
+                        None,
+                        Vec::new(),
+                        Some(lease),
+                        None,
+                        publication_id,
+                        None,
+                        Some(std::sync::Arc::clone(&source)),
+                        answer_window,
+                        AdmissionTiming::AfterMeasurement { ttl_us, measure },
+                    )
+                })
+                .unwrap_or_else(|| Err(Self::raster_unavailable()))
+        } else {
+            self.publish_to_zone_with_timing(
+                zone,
+                content,
+                namespace,
+                key,
+                None,
+                Vec::new(),
+                Some(lease),
+                None,
+                publication_id,
+                None,
+                None,
+                answer_window,
+                AdmissionTiming::AfterMeasurement { ttl_us, measure },
+            )
+        }
     }
 
     pub(crate) fn check_zone_publish_lease(
@@ -2119,14 +2148,29 @@ impl SceneGraph {
         }
     }
 
+    /// Whether `zone` accepts `content`. Rejects non-empty notification
+    /// `blocks` on non-`notification-area` `ShortTextWithIcon` zones such as
+    /// `alert-banner`.
+    pub fn zone_accepts_content(zone: &ZoneDefinition, content: &ZoneContent) -> bool {
+        if matches!(content, ZoneContent::Notification(n) if !n.blocks.is_empty())
+            && zone.name != "notification-area"
+        {
+            return false;
+        }
+        Self::content_media_type(content)
+            .map(|mt| zone.accepted_media_types.contains(&mt))
+            .unwrap_or(true)
+    }
+
     /// Map ZoneContent to its ZoneMediaType, if deterministic.
-    fn content_media_type(content: &ZoneContent) -> Option<ZoneMediaType> {
+    pub(crate) fn content_media_type(content: &ZoneContent) -> Option<ZoneMediaType> {
         match content {
             ZoneContent::StreamText(_) => Some(ZoneMediaType::StreamText),
             ZoneContent::Notification(_) => Some(ZoneMediaType::ShortTextWithIcon),
             ZoneContent::StatusBar(_) => Some(ZoneMediaType::KeyValuePairs),
             ZoneContent::SolidColor(_) => Some(ZoneMediaType::SolidColor),
             ZoneContent::StaticImage(_) => Some(ZoneMediaType::StaticImage),
+            ZoneContent::BlockCard(_) => Some(ZoneMediaType::BlockCard),
         }
     }
 

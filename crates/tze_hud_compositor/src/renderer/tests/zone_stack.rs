@@ -293,6 +293,7 @@ async fn test_stack_slot_clips_at_zone_boundary() {
                     ttl_ms: None,
                     title: String::new(),
                     actions: Vec::new(),
+                    blocks: Vec::new(),
                 }),
                 &format!("agent-{i}"),
                 None,

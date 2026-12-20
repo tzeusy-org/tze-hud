@@ -8,11 +8,11 @@
     "vocab_fingerprint": "sha256:446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
     "counting_policy": "each canonical JSON-RPC body independently; UTF-8 bytes; encode_with_special_tokens; operation and flow totals are integer sums; model_visible counts tool name + arguments + result text only"
   },
-  "fixture_fingerprint": "blake3:7327b9cc56ddd706f2342b53efca47e374698ccece5c400899cfcfa4f891ddc4",
+  "fixture_fingerprint": "blake3:1df36b2d27200ce2ce0b1b4c0a4ca056bda07871d82b717eb679a182a7032d69",
   "flows": {
     "discover": {
       "flow_version": 4,
-      "flow_fingerprint": "blake3:86e79938acae4cf5761d13c6b9cf2eccedec9460095f26178b1983e6bfd06f34",
+      "flow_fingerprint": "blake3:8cc0557bb01ffd2cdfc97d82d60f8b66ce9ffe2017b636aaadd2073686657533",
       "operations": {
         "hud_surfaces": {
           "request": {
@@ -20,26 +20,26 @@
             "tokens": 31
           },
           "response": {
-            "bytes": 635,
-            "tokens": 184
+            "bytes": 646,
+            "tokens": 187
           },
           "total": {
-            "bytes": 729,
-            "tokens": 215
+            "bytes": 740,
+            "tokens": 218
           },
           "model_visible": {
-            "bytes": 494,
-            "tokens": 145
+            "bytes": 505,
+            "tokens": 148
           }
         }
       },
       "total": {
-        "bytes": 729,
-        "tokens": 215
+        "bytes": 740,
+        "tokens": 218
       },
       "model_visible": {
-        "bytes": 494,
-        "tokens": 145
+        "bytes": 505,
+        "tokens": 148
       }
     },
     "error": {
@@ -326,7 +326,7 @@
     },
     "tools_list": {
       "flow_version": 4,
-      "flow_fingerprint": "blake3:fca36e1356fdabc3efd98258e089890004caf65b0ad0dd71c0e66e536cb2a134",
+      "flow_fingerprint": "blake3:a8d462136f9858e6d8594c6bba4050a905517f75cf75387ae15ee1b9849ce94e",
       "operations": {
         "tools/list": {
           "request": {
@@ -334,26 +334,26 @@
             "tokens": 21
           },
           "response": {
-            "bytes": 2972,
-            "tokens": 709
+            "bytes": 2990,
+            "tokens": 715
           },
           "total": {
-            "bytes": 3030,
-            "tokens": 730
+            "bytes": 3048,
+            "tokens": 736
           },
           "model_visible": {
-            "bytes": 2928,
-            "tokens": 693
+            "bytes": 2946,
+            "tokens": 699
           }
         }
       },
       "total": {
-        "bytes": 3030,
-        "tokens": 730
+        "bytes": 3048,
+        "tokens": 736
       },
       "model_visible": {
-        "bytes": 2928,
-        "tokens": 693
+        "bytes": 2946,
+        "tokens": 699
       }
     },
     "widget_publish": {
@@ -466,13 +466,13 @@
   },
   "approval": {
     "status": "owner_approved",
-    "decision_reference": "hud-z2b6l.5 (Platform v2 Step 5, Ephemeral Window-Anchored Callouts): owner approved in chat 2026-12-20T16:02:01Z (2026-12-21 00:02:01 +08:00), granting Grant::Callout under '*', discover 126->145 tokens (<=150), tools/list 657->693 tokens (<=900), and production_discovery 244->263 tokens (ceiling raised 250->270; live-state envelope stays <=285).",
-    "basis": "Two byte-identical calibration measurements on agent/hud-z2b6l.5 update discover (443->494 model-visible bytes / 126->145 tokens <= 150) and tools_list (2,830->2,928 model-visible bytes / 657->693 tokens <= 900) for callout:overlay, plus production_discovery 872->923 model-visible bytes / 244->263 tokens (<=270). All eight other canonical flows, their fingerprints, action-limit error, tokenizer and existing ceilings stay byte-identical."
+    "decision_reference": "hud-z2b6l.4 (Platform v2 Step 4, Constrained Declarative Block Cards): owner approved in chat 2026-12-20T17:27:56Z (2026-12-21 01:27:56 +08:00), approving honest zone:pip discovery (solid_color|block_card, discover 145->148 <= 150, production_discovery 263->266 <= 270) and compact tools/list mention (693->699 <= 900, one_question_session 2032->2041 <= 2050, SKILL.md 999 <= 1000) with zero ceiling increases.",
+    "basis": "Two byte-identical calibration measurements on agent/hud-z2b6l.4 update discover (494->505 model-visible bytes / 145->148 tokens <= 150) and tools_list (2928->2946 model-visible bytes / 693->699 tokens <= 900) for block_card, plus production_discovery 923->934 model-visible bytes / 263->266 tokens (<= 270). All eight other canonical flows, their fingerprints, action-limit error, tokenizer and every ceiling stay unchanged."
   },
   "previous_approval": {
-    "status": "pending_owner_review",
-    "decision_reference": "hud-66nb0.7 R7.3 S2 (owner-signed 2026-11-21, funnel-r4-7-portal-ask-spec = A, packet tze-hud-2026-11-21-funnel): accepts portal_ask_wait (260 model-visible bytes / 73 tokens, ceiling 90; 427 wire bytes / 124 tokens) and tools/list +4 bytes / +2 tokens (2,826->2,830 model-visible bytes / 655->657 tokens; 2,928->2,932 wire bytes / 692->694 tokens), alongside hud-ljhku.10.2 production discovery pending owner acceptance at PR review.",
-    "basis": "Two byte-identical measurements on the hud-66nb0.7 branch add portal_ask_wait (260 model-visible bytes / 73 tokens <= 90 ceiling, 1 call) and update tools/list wait_ms description (+4 bytes / +2 tokens). All eight other canonical flows, their fingerprints, action-limit error, tokenizer and existing ceilings are byte-identical."
+    "status": "owner_approved",
+    "decision_reference": "hud-z2b6l.5 (Platform v2 Step 5, Ephemeral Window-Anchored Callouts): owner approved in chat 2026-12-20T16:02:01Z (2026-12-21 00:02:01 +08:00), granting Grant::Callout under '*', discover 126->145 tokens (<=150), tools/list 657->693 tokens (<=900), and production_discovery 244->263 tokens (ceiling raised 250->270; live-state envelope stays <=285).",
+    "basis": "Two byte-identical calibration measurements on agent/hud-z2b6l.5 update discover (443->494 model-visible bytes / 126->145 tokens <= 150) and tools_list (2,830->2,928 model-visible bytes / 657->693 tokens <= 900) for callout:overlay, plus production_discovery 872->923 model-visible bytes / 244->263 tokens (<=270). All eight other canonical flows, their fingerprints, action-limit error, tokenizer and existing ceilings stay byte-identical."
   },
   "production_discovery": {
     "old": {
@@ -487,28 +487,28 @@
     },
     "new": {
       "model_visible": {
-        "bytes": 923,
-        "tokens": 263
+        "bytes": 934,
+        "tokens": 266
       },
       "total": {
-        "bytes": 1220,
-        "tokens": 341
+        "bytes": 1231,
+        "tokens": 344
       }
     },
     "budget": 270,
-    "scope": "Fresh unheld app/tze_hud_app/config/production.toml with [dock] accepts = [\"progress-bar\", \"countdown\"] and callout:overlay granted by default via Grant::Callout under '*'.",
+    "scope": "Fresh unheld app/tze_hud_app/config/production.toml with [dock] accepts = [\"progress-bar\", \"countdown\"], callout:overlay granted by default via Grant::Callout under '*', and zone:pip advertising solid_color|block_card.",
     "live_fixture_envelope": {
       "old": 285,
       "new": 285,
-      "basis": "Fresh production discovery moves 244->263 tokens (<=270 ceiling, owner-approved 2026-12-20T16:02:01Z); live-state poc_portal_abandoned_is_reclaimed continues to pass within the existing 285-token envelope."
+      "basis": "Fresh production discovery moves 263->266 tokens (<=270 ceiling, owner-approved 2026-12-20T17:27:56Z); live-state poc_portal_abandoned_is_reclaimed continues to pass within the existing 285-token envelope."
     }
   },
   "session_flows": {
     "basis": "Whole-session model-visible o200k token sums composed from calibration skill_bodies, canonical flows, and production_discovery; canonical flow fingerprints and per-call budgets are unchanged.",
     "one_question_session": {
       "model_visible": {
-        "bytes": 7712,
-        "tokens": 2032
+        "bytes": 7741,
+        "tokens": 2041
       },
       "components": {
         "skill_body": "client_layer.skill_bodies.th-hud-publish",
@@ -517,12 +517,12 @@
         "ask_answer": "flows.notification_choice_wait.model_visible"
       },
       "post_cheaper_ask_target": 1750,
-      "notes": "Measured on production.toml discovery (999 + 693 + 263 + 77 = 2032 model-visible tokens)."
+      "notes": "Measured on production.toml discovery (999 + 699 + 266 + 77 = 2041 model-visible tokens)."
     },
     "twenty_turn_portal_session": {
       "model_visible": {
-        "bytes": 11696,
-        "tokens": 3162
+        "bytes": 11725,
+        "tokens": 3171
       },
       "components": {
         "skill_body": "client_layer.skill_bodies.hud-projection",
@@ -533,7 +533,7 @@
         "portal_reply_acks": "2 * flows.portal.operations.3_input_ack.model_visible",
         "portal_clear": "1 * flows.portal.operations.4_clear.model_visible"
       },
-      "notes": "Measured on production.toml discovery plus 20 portal turns (3162 model-visible tokens)."
+      "notes": "Measured on production.toml discovery plus 20 portal turns (3171 model-visible tokens)."
     }
   }
 }

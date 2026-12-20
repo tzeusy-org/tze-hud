@@ -570,6 +570,7 @@ async fn test_two_line_notification_title_produces_two_text_items() {
                         "notification-area",
                         published,
                         None,
+                        None,
                     );
                     let reported =
                         |field: &str| clipped.iter().find(|(f, _)| *f == field).map(|(_, n)| *n);
@@ -1901,6 +1902,7 @@ async fn test_long_session_caption_ellipsizes_and_moves_the_card_by_one_line() {
                         callback_id: Some("go".to_owned()),
                         ..Default::default()
                     }],
+                    blocks: Vec::new(),
                 }),
                 &session,
                 None,

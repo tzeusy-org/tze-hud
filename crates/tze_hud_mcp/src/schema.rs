@@ -40,7 +40,7 @@ pub fn tools_list_result() -> Value {
         {
             "name": "hud_publish",
             "description": "Zone: publish text or a structured object; notification is \
-                {title?,body,urgency?:0-3,progress?:0..1,actions?:[{label,callback_id?|url|copy|reply,role?:destructive}]}. One reply callback per card; answers include text. Widget/dock: typed params from hud_surfaces. \
+                {title?,body,urgency?:0-3,progress?:0..1,blocks?:[{t,...}],actions?:[{label,callback_id?|url|copy|reply,role?:destructive}]}. One reply callback per card; answers include text. Widget/dock: typed params from hud_surfaces. \
                 Callout: {target,shape,rect|point|from/to,label?,tone?}, ttl_ms 1..30000. \
                 Portal: choose portal:<id>; first publish attaches, even without content. \
                 Send only new output text: content appends; same key replaces the newest matching output. \

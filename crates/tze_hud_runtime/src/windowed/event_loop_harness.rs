@@ -365,10 +365,15 @@ impl HeadlessEventLoopHarness {
                 (std::collections::HashMap::new(), None)
             }
         };
-        let scene_handle = {
+        let (scene_handle, raster_lookup) = {
             let shared = state.shared_state.lock().await;
             *shared.scene.lock().await = scene;
-            Arc::clone(&shared.scene)
+            (
+                Arc::clone(&shared.scene),
+                Arc::new(crate::mcp::ResourceStoreRasterLookup::new(
+                    shared.resource_store.clone(),
+                )) as Arc<dyn tze_hud_scene::RasterLookup>,
+            )
         };
 
         let portals = tze_hud_mcp::PortalHandle::new(
@@ -403,6 +408,7 @@ impl HeadlessEventLoopHarness {
             startup: None,
             text_fit: Some(Arc::clone(&state.text_fit) as Arc<dyn tze_hud_scene::TextFit>),
             foreground_resolver: None,
+            raster_lookup: Some(raster_lookup),
             appearance: None,
             publication_defaults: state.live.publication_defaults.clone(),
             widget_transition_ms: tze_hud_config::tokens::resolve_motion_duration_ms(
@@ -4954,6 +4960,7 @@ mod tests {
                             action("wait", "Wait"),
                             action("details", "Details"),
                         ],
+                        blocks: Vec::new(),
                     }),
                     "notif-agent",
                     None,
@@ -9230,6 +9237,7 @@ mod tests {
                             url: None,
                             role: None,
                         }],
+                        blocks: Vec::new(),
                     }),
                     "notif-agent",
                     None,
@@ -9291,6 +9299,7 @@ mod tests {
                         ttl_ms: None,
                         title: "Target".into(),
                         actions: Vec::new(),
+                        blocks: Vec::new(),
                     }),
                     "notif-agent",
                     None,
@@ -9316,6 +9325,7 @@ mod tests {
                             url: None,
                             role: None,
                         }],
+                        blocks: Vec::new(),
                     }),
                     "control-agent",
                     None,

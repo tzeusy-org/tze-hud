@@ -164,6 +164,13 @@ type ReplyLayoutKey = (String, u32, u32, u32, FontFamily, u16);
 #[derive(Default)]
 pub(super) struct NotificationLayoutCache {
     entries: HashMap<(String, SceneId), (LayoutInputs, NotificationActionLayout, bool)>,
+    block_entries: HashMap<
+        (String, SceneId),
+        (
+            super::block_layout::BlockLayoutKey,
+            super::block_layout::CachedBlockLayout,
+        ),
+    >,
     config: Option<crate::fonts::FontConfig>,
     fonts: Option<glyphon::FontSystem>,
     /// Cached wrapped reply layouts (up to 2 slots: displayed text + raw draft);
@@ -191,6 +198,7 @@ impl NotificationLayoutCache {
         let config = crate::fonts::FontConfig::from_token_map(tokens).normalized();
         if self.config.as_ref() != Some(&config) {
             self.entries.clear();
+            self.block_entries.clear();
             self.fonts = None;
             self.reply_layouts.clear();
             self.config = Some(config.clone());
@@ -242,6 +250,60 @@ impl NotificationLayoutCache {
         self.reply_layouts.push((key, layout, from_actual));
         &self.reply_layouts.last().expect("reply layout primed").1
     }
+    /// Resolve (or reuse cached) block-card layout for `(zone, publication_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_blocks(
+        &mut self,
+        tokens: &HashMap<String, String>,
+        zone: &str,
+        publication_id: SceneId,
+        title: Option<&str>,
+        blocks: &[tze_hud_scene::blocks::CardBlock],
+        content_w: f32,
+        max_content_h: f32,
+        image_size: Option<(u32, u32)>,
+        default_image_max_h_dp: Option<f32>,
+        first_block_right_inset: f32,
+    ) -> super::block_layout::CachedBlockLayout {
+        self.sync_config(tokens);
+        let style = super::block_layout::BlockCardStyle::resolve(tokens);
+        let input_key = super::block_layout::BlockLayoutKey::new(
+            title,
+            blocks,
+            content_w,
+            max_content_h,
+            &style,
+            image_size,
+            default_image_max_h_dp,
+            first_block_right_inset,
+        );
+        let cache_key = (zone.to_owned(), publication_id);
+        if let Some((cached_key, cached)) = self.block_entries.get(&cache_key)
+            && *cached_key == input_key
+        {
+            return cached.clone();
+        }
+        self.shapes += 1;
+        let fonts = self.fallback_fonts(tokens);
+        let layout = super::block_layout::compute_block_layout(
+            title,
+            blocks,
+            content_w,
+            max_content_h,
+            &style,
+            image_size,
+            default_image_max_h_dp,
+            first_block_right_inset,
+            fonts,
+        );
+        if self.block_entries.len() >= 64 && !self.block_entries.contains_key(&cache_key) {
+            self.block_entries.clear();
+        }
+        self.block_entries
+            .insert(cache_key, (input_key, layout.clone()));
+        layout
+    }
+
     pub(super) fn resolve(
         &mut self,
         tokens: &HashMap<String, String>,
@@ -403,6 +465,7 @@ impl NotificationLayoutCache {
     /// Forget every layout (a font change alters label widths).
     pub(super) fn invalidate(&mut self) {
         self.entries.clear();
+        self.block_entries.clear();
         self.reply_layouts.clear();
     }
     pub(super) fn retain(&mut self, scene: &tze_hud_scene::graph::SceneGraph) {
@@ -419,6 +482,13 @@ impl NotificationLayoutCache {
             self.reply_layouts.clear();
         }
         self.entries.retain(|(zone, id), _| {
+            scene
+                .zone_registry
+                .active_for_zone(zone)
+                .iter()
+                .any(|record| record.publication_id == *id)
+        });
+        self.block_entries.retain(|(zone, id), _| {
             scene
                 .zone_registry
                 .active_for_zone(zone)

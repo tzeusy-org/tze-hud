@@ -1072,6 +1072,7 @@ async fn check_notification_action_row(margin: Option<f32>) {
         ttl_ms: None,
         title: title.to_owned(),
         actions: labels.iter().map(|l| action(l)).collect(),
+        blocks: Vec::new(),
     };
 
     let mut scene = SceneGraph::new(1280.0, 720.0);
@@ -1328,6 +1329,7 @@ async fn notification_action_button_is_visible_and_hover_brightens_it() {
                     url: None,
                     role: None,
                 }],
+                blocks: Vec::new(),
             }),
             "test",
             None,
@@ -1681,6 +1683,7 @@ fn bordered_notification_scene(radius: Option<f32>) -> SceneGraph {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "test",
             None,
@@ -2441,6 +2444,7 @@ async fn test_backdrop_opacity_overrides_color_alpha() {
             ttl_ms: None,
             title: String::new(),
             actions: Vec::new(),
+            blocks: Vec::new(),
         }),
     );
 

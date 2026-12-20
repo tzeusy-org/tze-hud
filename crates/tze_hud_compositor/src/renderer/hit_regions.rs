@@ -497,7 +497,7 @@ fn populate_notification_hit_regions_in(
             zone_name,
             publishes,
             policy,
-            (zw, zh, usable_h),
+            (zw, zh, usable_h, sh),
             layouts,
         );
 

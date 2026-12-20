@@ -282,6 +282,7 @@ fn countdown_notification_scene_on(mut scene: SceneGraph) -> SceneGraph {
                 ttl_ms: None,
                 title: String::new(),
                 actions: Vec::new(),
+                blocks: Vec::new(),
             }),
             "agent-a",
             None,
