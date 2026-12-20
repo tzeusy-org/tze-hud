@@ -241,6 +241,8 @@ pub struct Compositor {
     glyphon_prepare_count: u64,
     /// Clock used for the last frame's animation opacity and admin phase.
     last_animation_frame_at: Option<std::time::Instant>,
+    #[cfg(any(test, feature = "dev-mode"))]
+    animation_clock: Option<(std::time::Instant, u64, Arc<dyn tze_hud_scene::Clock>)>,
     /// Opt-in work counts for the most recent completed headless frame.
     #[cfg(any(test, feature = "dev-mode"))]
     work_observation: work_observation::WorkObservation,
@@ -1249,6 +1251,8 @@ impl Compositor {
             glyphon_prepare_count: 0,
             last_animation_frame_at: None,
             #[cfg(any(test, feature = "dev-mode"))]
+            animation_clock: None,
+            #[cfg(any(test, feature = "dev-mode"))]
             work_observation: work_observation::WorkObservation::default(),
             overlay_mode: false,
             safe_mode_overlay: false,
@@ -1616,6 +1620,8 @@ impl Compositor {
             prepared_encode_cache: None,
             glyphon_prepare_count: 0,
             last_animation_frame_at: None,
+            #[cfg(any(test, feature = "dev-mode"))]
+            animation_clock: None,
             #[cfg(any(test, feature = "dev-mode"))]
             work_observation: work_observation::WorkObservation::default(),
             overlay_mode: false,
@@ -2016,7 +2022,7 @@ impl Compositor {
         if new_draft {
             // Reset the blink phase so the caret is solid right after typing or
             // moving the caret (standard editor behavior).
-            self.composer_caret_blink_start = std::time::Instant::now();
+            self.composer_caret_blink_start = self.animation_now();
         }
         // Latest-wins read of the focus-ring owner: a plain overwrite,
         // so a momentary lock contention simply keeps the prior owner this frame.
@@ -2081,6 +2087,13 @@ impl Compositor {
             .chain(kept)
     }
 
+    fn composer_caret_visible(&self) -> bool {
+        let elapsed = self
+            .animation_now()
+            .saturating_duration_since(self.composer_caret_blink_start);
+        image_cache::caret_visible_at(elapsed, self.composer_caret_blink)
+    }
+
     /// Drain the local composer echo slot and report whether the idle render
     /// gate must render this frame on the composer's behalf.
     ///
@@ -2096,7 +2109,7 @@ impl Compositor {
     ///    would only ever be drained inside `render_frame`, which the gate may
     ///    skip (chicken-and-egg).
     /// 2. **Caret blink.** While a composer is focused the caret toggles off the
-    ///    wall clock ([`caret_visible_at`]). The gate is dirty only when the
+    ///    animation clock ([`caret_visible_at`]). The gate is dirty only when the
     ///    phase differs from the last one it reported, so an idle focused
     ///    composer renders once per toggle (see
     ///    [`Compositor::next_animation_deadline`], which schedules the wake), not
@@ -2120,12 +2133,7 @@ impl Compositor {
         // The caret only changes pixels when its phase flips; between toggles an
         // idle focused composer costs nothing (`next_animation_deadline` wakes us
         // at the next toggle).
-        let caret_visible = is_active.then(|| {
-            image_cache::caret_visible_at(
-                self.composer_caret_blink_start.elapsed(),
-                self.composer_caret_blink,
-            )
-        });
+        let caret_visible = is_active.then(|| self.composer_caret_visible());
         let caret_toggled = caret_visible != self.composer_caret_rendered_phase;
         self.composer_caret_rendered_phase = caret_visible;
         // `draft_applied` → pending echo / caret move.

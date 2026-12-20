@@ -33,8 +33,8 @@ fn local_composer_state_handle_slot_semantics() {
 
 #[tokio::test]
 async fn composer_echo_caret_and_kept_draft_share_the_input_strip() {
-    use std::time::Instant;
     let (mut compositor, _) = require_gpu!(make_text_compositor(320, 200).await);
+    let clock = animation_clock(&mut compositor);
     let (scene, tile_id, hit_id) = composer_scene(
         (320.0, 200.0),
         Rect::new(20.0, 30.0, 200.0, 120.0),
@@ -165,7 +165,7 @@ async fn composer_echo_caret_and_kept_draft_share_the_input_strip() {
     );
     assert!(scrolled.bounds_width > scrolled.clip_bounds_width);
 
-    let hidden_phase = || Instant::now() - (CARET_BLINK_HALF_PERIOD + CARET_BLINK_HALF_PERIOD / 2);
+    let blink = || clock.advance_us(CARET_BLINK_HALF_PERIOD.as_micros() as u64);
     let caret = |c: &Compositor| {
         let mut vertices = Vec::new();
         c.append_composer_caret_vertices(&scene, &mut vertices, 320.0, 200.0);
@@ -173,16 +173,15 @@ async fn composer_echo_caret_and_kept_draft_share_the_input_strip() {
     };
     compositor.local_composer = Some(composer_draft(hit_id, "", 0));
     compositor.prime_composer_scroll_offset(&scene);
-    compositor.composer_caret_blink_start = Instant::now();
     let quad = caret(&compositor);
     assert_eq!(quad.len(), 6);
     let bounds = rect_vertex_bounds(&quad, 320.0, 200.0);
     assert!((bounds.x - 38.0).abs() < 0.1 && (bounds.y - strip_top - 6.0).abs() < 0.1);
-    compositor.composer_caret_blink_start = hidden_phase();
+    blink();
     assert!(caret(&compositor).is_empty(), "blinking caret hides");
     compositor.local_composer = Some(composer_draft(hit_id, "hello world", 5));
-    for started in [Instant::now(), hidden_phase()] {
-        compositor.composer_caret_blink_start = started;
+    for _ in 0..2 {
+        blink();
         assert_eq!(item(&compositor).text.as_ref(), "hello world");
     }
     let mut steady_tokens = compositor.token_map.clone();
@@ -191,7 +190,6 @@ async fn composer_echo_caret_and_kept_draft_share_the_input_strip() {
         "0".into(),
     );
     compositor.set_token_map(steady_tokens);
-    compositor.composer_caret_blink_start = hidden_phase();
     assert_eq!(caret(&compositor).len(), 6, "steady caret stays drawn");
 
     compositor
@@ -875,6 +873,7 @@ fn assert_default_composer_resize(compositor: &mut Compositor) {
 #[tokio::test]
 async fn trailing_newlines_grow_composer_and_advance_caret_immediately() {
     let (mut compositor, _surface) = require_gpu!(make_text_compositor(400, 300).await);
+    animation_clock(&mut compositor);
     let bounds = Rect::new(20.0, 20.0, 320.0, 220.0);
     let hit = composer_hit_region(Rect::new(0.0, 0.0, bounds.width, bounds.height));
     let composer_id = hit.id;
@@ -886,7 +885,6 @@ async fn trailing_newlines_grow_composer_and_advance_caret_immediately() {
 
     let mut measure = |text: &str, cursor_byte: usize| {
         compositor.local_composer = Some(composer_draft(composer_id, text, cursor_byte));
-        compositor.composer_caret_blink_start = std::time::Instant::now();
         compositor.prime_composer_scroll_offset(&scene);
         let layout = compositor.composer_layout;
         let visual = compositor

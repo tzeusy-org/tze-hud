@@ -7,6 +7,12 @@ use image_cache::{
 };
 use tze_hud_scene::graph::SceneGraph;
 
+fn animation_clock(compositor: &mut Compositor) -> Arc<tze_hud_scene::TestClock> {
+    let clock = Arc::new(tze_hud_scene::TestClock::new(0));
+    compositor.enable_windowed_animations(clock.clone());
+    clock
+}
+
 fn empty_portal_view(id: &str, name: &str) -> tze_hud_portal::PortalView {
     use tze_hud_portal::{ComposerStatus, PortalView, ProjectedPortalPresentation};
     PortalView {

@@ -213,7 +213,7 @@ impl super::Compositor {
         mut reveal: Option<&mut Vec<super::notification_reveal::RevealCandidate>>,
     ) {
         use tze_hud_scene::graph::overlay::NotificationRevealField;
-        let now = std::time::Instant::now();
+        let now = self.animation_now();
         // ── Zone StreamText, Notification, and StatusBar content ─────────────
         for stack in self.zone_stacks(scene) {
             let _tokens = self.tokens_for_stack(&stack);

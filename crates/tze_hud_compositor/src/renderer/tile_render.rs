@@ -28,7 +28,7 @@ use crate::text::TextItem;
 
 use super::draw_cmds::{TexturedDrawCmd, compute_fit_mode};
 use super::image_cache::{
-    ComposerLayout, caret_visible_at, composer_region_fit_lines, composer_scroll_offset,
+    ComposerLayout, composer_region_fit_lines, composer_scroll_offset,
     composer_vertical_line_offset, composer_visible_line_count,
 };
 use super::token_colors::{
@@ -604,12 +604,7 @@ impl Compositor {
             return;
         };
         let has_selection = cs.selection_anchor != cs.cursor_byte;
-        if !has_selection
-            && !caret_visible_at(
-                self.composer_caret_blink_start.elapsed(),
-                self.composer_caret_blink,
-            )
-        {
+        if !has_selection && !self.composer_caret_visible() {
             return;
         }
 

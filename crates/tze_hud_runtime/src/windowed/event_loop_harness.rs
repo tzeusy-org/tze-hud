@@ -97,8 +97,9 @@ impl WindowedRuntimeState {
 
         let (frame_ready_tx, frame_ready_rx) = crate::channels::frame_ready_channel();
 
+        let wake = super::wake::WindowedWake::disconnected();
         WindowedRuntimeState {
-            wake: super::wake::WindowedWake::disconnected(),
+            wake: wake.clone(),
             scheduled_main_deadline: None,
             cursor_entry: super::wake::CursorEntryState::default(),
             config: super::WindowedConfig::default(),
@@ -171,7 +172,10 @@ impl WindowedRuntimeState {
             press_window: None,
             zone_press: None,
             press_guard: Default::default(),
-            notification_link_opener: Default::default(),
+            notification_link_opener: crate::shell::link::LinkOpener {
+                wake: Some(wake.main_work_notifier()),
+                ..Default::default()
+            },
             link_feedback: None,
             notification_clipboard: Default::default(),
             copy_feedback: None,
@@ -322,7 +326,8 @@ impl HeadlessEventLoopHarness {
         agents_path: Option<std::path::PathBuf>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let runtime_context = super::build_runtime_context(&cfg);
-        let mut state = WindowedRuntimeState::new_headless();
+        let mut harness = Self::new();
+        let state = &mut harness.app.state;
 
         let mut scene = SceneGraph::new_with_clock(
             cfg.window.width as f32,
@@ -475,8 +480,6 @@ impl HeadlessEventLoopHarness {
             .with_dock_policy(dock_policy),
         );
         state.appearance = Some(Arc::clone(&appearance));
-        let clipboard: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-        let effects: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let deps = crate::shell::control_panel::ControlPanelDeps {
             clipboard: Default::default(),
             display_probe: Arc::new(crate::question_placement::Win32Probe),
@@ -492,7 +495,7 @@ impl HeadlessEventLoopHarness {
             ),
             // Windows' registrar, as a record: every rebind takes.
             chords: {
-                let effects = Arc::clone(&effects);
+                let effects = Arc::clone(&harness.effects);
                 crate::shell::control_panel::chords::ChordControl::new(
                     runtime_context.chords,
                     Some(Arc::new(move |role, hotkey| {
@@ -506,7 +509,7 @@ impl HeadlessEventLoopHarness {
             },
             pairing: pairing.clone(),
             connect: pairing.clone().map(|pairing| {
-                let clipboard = Arc::clone(&clipboard);
+                let clipboard = Arc::clone(&harness.clipboard);
                 crate::shell::control_panel::ConnectControl {
                     pairing,
                     store: Arc::clone(&store),
@@ -533,7 +536,7 @@ impl HeadlessEventLoopHarness {
                 &cfg,
                 Arc::clone(&state.live),
                 pairing.as_ref().map(|p| p.firewall()),
-                Arc::clone(&effects),
+                Arc::clone(&harness.effects),
             )),
             appearance: Some(appearance),
             render_wake,
@@ -560,39 +563,60 @@ impl HeadlessEventLoopHarness {
         state.resize_affordance_px.set(None);
         state.runtime_context = runtime_context;
         state.config = cfg;
-        Ok(HeadlessEventLoopHarness {
-            app: WinitApp { state },
-            frame_turn: crate::pipeline::FrameTurnState::default(),
-            offscreen: None,
-            last_turn_submitted: false,
-            next_frame_wall_us: None,
-            offscreen_work: (0, 0),
-            offscreen_tokens_seen: 0,
-            mcp_addr: Some(mcp_addr),
-            grpc_addr: Some(grpc_addr),
-            clipboard,
-            effects,
-            pairing,
-            display_fixture: None,
+        harness.mcp_addr = Some(mcp_addr);
+        harness.grpc_addr = Some(grpc_addr);
+        harness.pairing = pairing;
+        Ok(harness)
+    }
+
+    /// Inspect the real scene from either a sync test or an entered runtime.
+    /// Drop the outer lock before waiting on the inner one. The fast path
+    /// needs no channel or executor. A contended lock must be releasable
+    /// independently of this thread (never by a sibling on current-thread Tokio).
+    fn scene_within(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<tokio::sync::OwnedMutexGuard<SceneGraph>> {
+        let shared = &self.app.state.shared_state;
+        if let Ok(state) = shared.try_lock()
+            && let Ok(scene) = Arc::clone(&state.scene).try_lock_owned()
+        {
+            return Some(scene);
+        }
+
+        Self::wait_for_lock(timeout, async {
+            let scene = Arc::clone(&shared.lock().await.scene);
+            scene.lock_owned().await
         })
     }
 
-    /// The shared scene, locked. Session and MCP tasks on the network runtime
-    /// hold it briefly, so this waits them out (the test thread holds nothing
-    /// else, so it cannot deadlock).
-    fn scene(&self) -> tokio::sync::OwnedMutexGuard<SceneGraph> {
-        let deadline = std::time::Instant::now() + SCENE_WAIT;
-        loop {
-            if let Ok(state) = self.app.state.shared_state.try_lock() {
-                let scene = Arc::clone(&state.scene);
-                drop(state);
-                if let Ok(guard) = scene.try_lock_owned() {
-                    return guard;
-                }
+    // blocking_lock panics inside Tokio. Park this synchronous caller
+    // on the mutex future's own wake, independent of Tokio's task budget.
+    fn wait_for_lock<F: Future>(timeout: std::time::Duration, lock: F) -> Option<F::Output> {
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::Instant;
+
+        struct Ready(std::sync::mpsc::SyncSender<()>);
+        impl Wake for Ready {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.try_send(());
             }
-            assert!(std::time::Instant::now() < deadline, "{BUSY}");
-            std::thread::yield_now();
         }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let waker = Waker::from(Arc::new(Ready(tx)));
+        let mut acquire = std::pin::pin!(tokio::task::unconstrained(lock));
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Poll::Ready(scene) = acquire.as_mut().poll(&mut Context::from_waker(&waker)) {
+                return Some(scene);
+            }
+            rx.recv_timeout(deadline.checked_duration_since(Instant::now())?)
+                .ok()?;
+        }
+    }
+
+    fn scene(&self) -> tokio::sync::OwnedMutexGuard<SceneGraph> {
+        self.scene_within(SCENE_WAIT).expect(BUSY)
     }
 
     /// The MCP endpoint `with_network` bound.
@@ -655,14 +679,9 @@ impl HeadlessEventLoopHarness {
 
     /// Press one of the HUD's global chords.
     pub fn press_chord(&self, role: tze_hud_scene::config::ChordRole) {
-        let panel = self
-            .app
-            .state
-            .control_panel
-            .as_ref()
-            .expect("harness was built without with_network");
         assert!(
-            panel.send(crate::shell::control_panel::PanelEvent::Chord(role)),
+            self.control_panel()
+                .send(crate::shell::control_panel::PanelEvent::Chord(role)),
             "control panel task is running"
         );
     }
@@ -911,16 +930,10 @@ impl HeadlessEventLoopHarness {
 
     /// Open gRPC sessions for `agent`.
     pub async fn agent_sessions(&self, agent: &str) -> usize {
-        self.app
-            .state
-            .shared_state
-            .lock()
-            .await
-            .sessions
-            .connected(agent)
+        let state = self.app.state.shared_state.lock().await;
+        state.sessions.connected(agent)
     }
 
-    /// Whether the control panel is open.
     /// Whether a pairing code is open (booted with an agents file).
     pub fn pairing_open(&self) -> bool {
         self.pairing
@@ -928,6 +941,7 @@ impl HeadlessEventLoopHarness {
             .is_some_and(|pairing| pairing.is_open())
     }
 
+    /// Whether the control panel is open.
     pub fn control_panel_open(&self) -> bool {
         self.app
             .state
@@ -993,6 +1007,13 @@ impl HeadlessEventLoopHarness {
             self.app.state.pending_widget_svgs.drain(..),
         );
         compositor.set_token_map(self.app.state.global_tokens.clone());
+        self.bind_windowed_state(&mut compositor);
+        self.offscreen_tokens_seen = self.app.state.tokens_seen;
+        self.offscreen = Some((compositor, runtime.surface));
+        Ok(())
+    }
+
+    fn bind_windowed_state(&self, compositor: &mut tze_hud_compositor::Compositor) {
         compositor.local_composer_state = Arc::clone(&self.app.state.local_composer_state);
         compositor.focus_ring_owner_state = Arc::clone(&self.app.state.focus_ring_owner_state);
         compositor.kept_composer_drafts_state =
@@ -1003,9 +1024,6 @@ impl HeadlessEventLoopHarness {
         compositor.composer_visual_layout = Arc::clone(&self.app.state.composer_visual_layout);
         compositor.notification_reply_visual_layout =
             Arc::clone(&self.app.state.notification_reply_visual_layout);
-        self.offscreen_tokens_seen = self.app.state.tokens_seen;
-        self.offscreen = Some((compositor, runtime.surface));
-        Ok(())
     }
 
     /// Real full-frame backend entries and successful local queue submissions.
@@ -1190,28 +1208,21 @@ impl HeadlessEventLoopHarness {
     /// Type `text` into the open control panel, key by key, through the
     /// window's panel key routing (the panel takes keys before agents do).
     pub fn panel_type(&mut self, text: &str) {
-        use winit::keyboard::{Key, NamedKey, NativeKeyCode, PhysicalKey};
-        let physical = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        use winit::keyboard::{Key, NamedKey};
         for ch in text.chars() {
             let logical = if ch == ' ' {
                 Key::Named(NamedKey::Space)
             } else {
                 Key::Character(ch.to_string().into())
             };
-            assert!(
-                self.app
-                    .panel_key_input(None, physical, &logical, None, true),
-                "the panel is open"
-            );
-            self.app
-                .panel_key_input(None, physical, &logical, None, false);
+            self.panel_key(logical);
         }
     }
 
     /// Press a named key (`Enter`, `Escape`, `Backspace`, `ArrowDown`...) on
     /// the open control panel.
     pub fn panel_press(&mut self, key: &str) {
-        use winit::keyboard::{Key, NamedKey, NativeKeyCode, PhysicalKey};
+        use winit::keyboard::{Key, NamedKey};
         let named = match key {
             "Enter" => NamedKey::Enter,
             "Escape" => NamedKey::Escape,
@@ -1224,8 +1235,12 @@ impl HeadlessEventLoopHarness {
             "Tab" => NamedKey::Tab,
             other => panic!("panel_press: unsupported key {other}"),
         };
+        self.panel_key(Key::Named(named));
+    }
+
+    fn panel_key(&mut self, logical: winit::keyboard::Key) {
+        use winit::keyboard::{NativeKeyCode, PhysicalKey};
         let physical = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
-        let logical = Key::Named(named);
         assert!(
             self.app
                 .panel_key_input(None, physical, &logical, None, true),
@@ -1266,22 +1281,9 @@ impl HeadlessEventLoopHarness {
     /// Read the scene for a geometry lookup. Runtime tasks (an availability
     /// waiter, a session handler) may hold the lock for a moment; wait that
     /// out instead of reporting a target missing.
-    fn with_scene<T>(
-        &self,
-        read: impl FnOnce(&tze_hud_scene::graph::SceneGraph) -> T,
-    ) -> Option<T> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if let Ok(state) = self.app.state.shared_state.try_lock()
-                && let Ok(scene) = state.scene.try_lock()
-            {
-                return Some(read(&scene));
-            }
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::yield_now();
-        }
+    fn with_scene<T>(&self, read: impl FnOnce(&SceneGraph) -> T) -> Option<T> {
+        self.scene_within(std::time::Duration::from_secs(2))
+            .map(|scene| read(&scene))
     }
 
     /// Display-space center of the first composer input region on screen
@@ -1405,7 +1407,6 @@ impl HeadlessEventLoopHarness {
     }
 
     /// Build a harness around an inert-but-real `WinitApp`.
-    #[cfg(test)]
     pub(crate) fn new() -> Self {
         HeadlessEventLoopHarness {
             app: WinitApp {
@@ -1602,7 +1603,9 @@ impl Drop for HeadlessEventLoopHarness {
 
 #[cfg(test)]
 mod tests {
+    use super::super::wake::waiter::Step::{Delivered, Started};
     use super::*;
+    use crate::shell::control_panel::test_progress::wait_within as wait_for_panel;
 
     mod hold;
     mod press_guard;
@@ -1611,6 +1614,32 @@ mod tests {
     mod system_card;
     use tze_hud_input::{KeyboardModifiers, RawCharacterEvent, RawKeyDownEvent, RawKeyUpEvent};
     use tze_hud_scene::MonoUs;
+
+    #[tokio::test]
+    async fn scene_query_handles_both_busy_locks_and_a_wake_before_parking() {
+        use std::time::Duration;
+        let harness = HeadlessEventLoopHarness::new();
+        let shared = harness.shared_state();
+        let state = shared.lock().await;
+        assert!(harness.scene_within(Duration::ZERO).is_none());
+        let scene = Arc::clone(&state.scene);
+        drop(state);
+        let mut held = Some(scene.lock().await);
+        assert!(harness.scene_within(Duration::ZERO).is_none());
+
+        // Deliver the real mutex wake between Pending and recv_timeout.
+        let mut lock = std::pin::pin!(scene.lock());
+        let mut polls = 0;
+        let request = std::future::poll_fn(|cx| {
+            polls += 1;
+            let result = lock.as_mut().poll(cx);
+            assert_eq!(result.is_pending(), held.is_some());
+            drop(held.take());
+            result
+        });
+        assert!(HeadlessEventLoopHarness::wait_for_lock(Duration::from_secs(1), request).is_some());
+        assert_eq!(polls, 2);
+    }
 
     #[tokio::test]
     async fn network_startup_rejects_dock_types_that_cannot_fit() {
@@ -2257,6 +2286,7 @@ mod tests {
             let events = HeadlessEventLoopHarness::with_network(cfg, clock)
                 .await
                 .unwrap();
+            events.bind_windowed_state(&mut compositor);
             let frames = super::super::frame_work::WindowedFrameWork::new(
                 events.app.state.wake.clone(),
                 events.app.state.frame_ready_tx.as_ref().unwrap().clone(),
@@ -2270,13 +2300,29 @@ mod tests {
             }
         }
 
-        /// Fades run on the wall clock; pace turns like frames until idle.
+        fn portals(&self) -> tze_hud_mcp::PortalHandle {
+            self.events
+                .app
+                .state
+                .portal_projection_driver
+                .portal_handle()
+        }
+
+        fn surface_probe(&self) -> crate::operator::surface_status::SurfaceProbe {
+            let state = &self.events.app.state;
+            crate::operator::surface_status::probe(
+                Arc::clone(&state.shared_state.try_lock().unwrap().scene),
+                Arc::clone(&state.surface_ui),
+                Arc::clone(&state.notification_link_opener.launches),
+            )
+        }
+
+        /// Advance the scene and windowed compositor together at 16 ms per turn.
         fn settle(&mut self, clock: &tze_hud_scene::clock::TestClock) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = clock.now_millis() + 10_000;
             while self.turn(true) {
-                assert!(std::time::Instant::now() < deadline, "portal never settled");
+                assert!(clock.now_millis() < deadline, "portal never settled");
                 clock.advance(16);
-                std::thread::sleep(std::time::Duration::from_millis(16));
             }
         }
 
@@ -2367,12 +2413,10 @@ mod tests {
             .unwrap()
             .shared();
         let mut runtime = CaptureRenderHarness::boot(cfg, clock.clone()).await;
-        let portals = runtime
-            .events
-            .app
-            .state
-            .portal_projection_driver
-            .portal_handle();
+        runtime.compositor.enable_windowed_animations(clock.clone());
+        let counters = runtime.events.app.state.wake.counters().clone();
+        counters.clock.set(clock.clone()).unwrap();
+        let portals = runtime.portals();
         let key = PortalKey::new("ops", "probe");
         let publish = |lines: usize| {
             let text: Vec<String> = (0..lines).map(|i| format!("Line{i:02} output")).collect();
@@ -2390,20 +2434,7 @@ mod tests {
                 )
                 .expect("publish accepted");
         };
-        let probe = crate::operator::surface_status::probe(
-            Arc::clone(
-                &runtime
-                    .events
-                    .app
-                    .state
-                    .shared_state
-                    .try_lock()
-                    .unwrap()
-                    .scene,
-            ),
-            Arc::clone(&runtime.events.app.state.surface_ui),
-            Arc::clone(&runtime.events.app.state.notification_link_opener.launches),
-        );
+        let probe = runtime.surface_probe();
         let portal = || probe.read().portals[0].clone();
 
         publish(40);
@@ -2423,22 +2454,18 @@ mod tests {
         assert_eq!(at_tail["input"]["at_tail"], true, "measured, empty INPUT");
 
         // Idle with content: no redraw, so the idle clock is never restarted.
-        let counters = runtime.events.app.state.wake.counters().clone();
-        let (idle, presents) = (counters.idle_since_ms(), counters.snapshot().presents);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        for _ in 0..3 {
+        let presents = counters.snapshot().presents;
+        let idle = counters.idle_since_ms();
+        for elapsed in [50, 100, 150] {
             clock.advance(50);
             assert!(!runtime.turn(true), "an idle HUD renders nothing");
+            assert_eq!(counters.idle_since_ms(), idle + elapsed);
             let snapshot = probe.read();
             assert_eq!(snapshot.notifications, serde_json::json!([]));
             assert_eq!(snapshot.widgets, serde_json::json!([]));
             assert_eq!(snapshot.link_launches, 0);
         }
         assert_eq!(counters.snapshot().presents, presents);
-        assert!(
-            counters.idle_since_ms() > idle,
-            "idle_since_ms keeps growing"
-        );
 
         // Wheel up over OUTPUT through the production scroll path.
         let output = &at_tail["panes"]["output"];
@@ -2446,17 +2473,51 @@ mod tests {
             (r[axis].as_f64().unwrap() + r[len].as_f64().unwrap() / 2.0) as f32
         };
         let scroll_back = |runtime: &mut CaptureRenderHarness| {
+            let tile = *runtime.events.scene().tiles.keys().next().unwrap();
+            let initial = runtime
+                .events
+                .scene()
+                .effective_tile_scroll_offset_local(tile)
+                .1;
             runtime.events.app.state.cursor_x = center(output, "x", "w");
             runtime.events.app.state.cursor_y = center(output, "y", "h");
             runtime
                 .events
                 .app
                 .enqueue_scroll_event(0.0, -400.0, tze_hud_input::WheelStep::Pixels);
+            assert!(runtime.turn(true), "the wheel must request a frame");
+            let target = runtime.events.scene().tile_scroll_offset_local(tile).1;
+            let intermediate = runtime
+                .events
+                .scene()
+                .effective_tile_scroll_offset_local(tile)
+                .1;
+            assert!(
+                target < intermediate && intermediate < initial,
+                "drawn offset {intermediate} must move from {initial} toward {target}"
+            );
+            clock.advance(16);
             runtime.settle(&clock);
+            assert_eq!(
+                runtime
+                    .events
+                    .scene()
+                    .effective_tile_scroll_offset_local(tile)
+                    .1,
+                target
+            );
             portal()
         };
         let scrolled = scroll_back(&mut runtime);
-        assert!(counters.idle_since_ms() < 1_000, "the scroll presented");
+        assert!(
+            counters.snapshot().presents > presents,
+            "the scroll presented"
+        );
+        assert_eq!(
+            counters.idle_since_ms(),
+            16,
+            "the idle turn follows the last scroll presentation by one frame"
+        );
         assert_eq!(scrolled["output"]["at_tail"], false);
         let first = scrolled["output"]["first_visible_line"].clone();
         assert_ne!(first, at_tail["output"]["first_visible_line"]);
@@ -2548,7 +2609,7 @@ mod tests {
         assert_eq!(typed["focus"], "composer");
         assert_eq!(typed["input"]["draft_chars"], 3);
         assert_eq!(typed["output"]["first_visible_line"], first);
-        assert!(body["idle_since_ms"].as_u64().is_some());
+        assert_eq!(body["idle_since_ms"], counters.idle_since_ms());
     }
 
     /// Escape and reading keys on real portals, through the production pointer, key and
@@ -2571,12 +2632,8 @@ mod tests {
         cfg.window.width = 800;
         cfg.window.height = 600;
         let mut runtime = CaptureRenderHarness::boot(cfg, clock.clone()).await;
-        let portals = runtime
-            .events
-            .app
-            .state
-            .portal_projection_driver
-            .portal_handle();
+        runtime.compositor.enable_windowed_animations(clock.clone());
+        let portals = runtime.portals();
         let (a, b) = (PortalKey::new("ops", "a"), PortalKey::new("ops", "b"));
         let publish = |key: &PortalKey, lines: usize| {
             let text: Vec<String> = (0..lines).map(|i| format!("Line{i:02} output")).collect();
@@ -2591,20 +2648,7 @@ mod tests {
             )
             .expect("publish accepted");
         };
-        let probe = crate::operator::surface_status::probe(
-            Arc::clone(
-                &runtime
-                    .events
-                    .app
-                    .state
-                    .shared_state
-                    .try_lock()
-                    .unwrap()
-                    .scene,
-            ),
-            Arc::clone(&runtime.events.app.state.surface_ui),
-            Arc::clone(&runtime.events.app.state.notification_link_opener.launches),
-        );
+        let probe = runtime.surface_probe();
         let portal = |s: &str| {
             let all = probe.read().portals;
             all.as_array()
@@ -2687,7 +2731,17 @@ mod tests {
         // S1: one more Esc leaves; the draft is kept, drawn and reported, and
         // nothing reaches hud_input.
         runtime.events.press_named_key("Escape");
+        let drafts = runtime.events.app.state.kept_composer_drafts_state.clone();
+        assert!(runtime.events.tick());
+        assert_eq!(
+            drafts.lock().unwrap().as_deref(),
+            Some([(composer_a, "half".to_string())].as_slice())
+        );
         runtime.settle(&clock);
+        assert!(
+            drafts.lock().unwrap().is_none(),
+            "the compositor consumed the draft"
+        );
         assert_eq!(snapshot(&runtime), None, "focus left the composer");
         let left = portal("portal:a");
         assert_eq!(
@@ -2778,8 +2832,10 @@ mod tests {
             output["x"].as_f64().unwrap() as f32 + 24.0,
             centre(&output).1,
         );
+        tokio::time::pause();
         runtime.events.click(ox, oy);
         runtime.events.click(ox, oy);
+        tokio::time::resume();
         let selection = runtime
             .events
             .app
@@ -2914,12 +2970,7 @@ mod tests {
             sink.lock().unwrap().push(url);
             Ok(())
         }));
-        let portals = runtime
-            .events
-            .app
-            .state
-            .portal_projection_driver
-            .portal_handle();
+        let portals = runtime.portals();
         let key = PortalKey::new("ops", "read");
         let text = "Docs [alpha](https://alpha.example/a) and [beta](https://beta.example/b) or [gamma](https://gamma.example/c)\n\n\
                     Bare https://delta.example/d here and [plain](http://insecure.example)\n\n\
@@ -3339,12 +3390,7 @@ mod tests {
         cfg.window.height = 600;
         let mut runtime = CaptureRenderHarness::boot(cfg, Arc::new(TestClock::new(1_000))).await;
         runtime.events.app.state.notification_link_opener.worker = Some(Arc::new(|_| Ok(())));
-        let portals = runtime
-            .events
-            .app
-            .state
-            .portal_projection_driver
-            .portal_handle();
+        let portals = runtime.portals();
         let key = PortalKey::new("ops", "select");
         let mut lines = vec!["Alpha [link](https://edge.example/x) beta gamma".to_string()];
         for i in 1..60 {
@@ -4116,16 +4162,15 @@ mod tests {
         assert!(runtime.events.app.state.deferred_present && runtime.pending_texture);
         assert_eq!(wake.counters().snapshot(), pending_counters);
         // A second window remains encoding; it must not block this completion.
+        let ready = wake.observe_main_within(std::time::Duration::from_secs(1));
         drop(encoding);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while wake.take_main_source() != crate::idle_efficiency::RuntimeWakeupSource::FrameReady {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "encoding completion must wake main"
-            );
-            std::thread::yield_now();
-        }
+        ready("encoding completion must wake main");
+        assert_eq!(
+            wake.take_main_source(),
+            crate::idle_efficiency::RuntimeWakeupSource::FrameReady
+        );
         drop(other_encoding);
+        ready("the other window must also notify on completion");
         assert_eq!(
             wake.compositor().checkpoint(),
             compositor_before + 1,
@@ -4226,12 +4271,13 @@ mod tests {
         assert!(runtime.events.app.state.deferred_present);
         wake.notify_main(crate::idle_efficiency::RuntimeWakeupSource::OperatorCapture);
         wake.take_main_source();
+        let ready = wake.observe_main_within(std::time::Duration::from_secs(1));
         drop(encoding);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while wake.take_main_source() != crate::idle_efficiency::RuntimeWakeupSource::FrameReady {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        ready("encoding completion must wake main");
+        assert_eq!(
+            wake.take_main_source(),
+            crate::idle_efficiency::RuntimeWakeupSource::FrameReady
+        );
         runtime
             .events
             .app
@@ -4653,12 +4699,7 @@ mod tests {
             .expect("MCP publication has an explicit lease");
         let shared = runtime.events.shared_state();
         let chrome = Arc::clone(&runtime.events.app.state.chrome_state);
-        let portals = runtime
-            .events
-            .app
-            .state
-            .portal_projection_driver
-            .portal_handle();
+        let portals = runtime.portals();
         assert!(
             crate::shell::safe_mode::enter_safe_mode(&shared, &chrome, Some(&portals))
                 .await
@@ -4916,7 +4957,6 @@ mod tests {
     /// leaves the alert banner and notification stack exactly where they were.
     #[tokio::test]
     async fn safe_mode_round_trip_keeps_banner_and_card_geometry() {
-        use std::time::{Duration, Instant};
         use tze_hud_scene::{NotificationPayload, ZoneContent};
         let clock = Arc::new(tze_hud_scene::TestClock::new(1_000));
         let mut harness = HeadlessEventLoopHarness::with_network(Default::default(), clock)
@@ -4950,12 +4990,10 @@ mod tests {
         assert!(before.iter().any(|(z, _)| z == "notification-area"));
         for expected in [true, false] {
             harness.press_safe_mode_hotkey();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while harness.safe_mode_active() != expected || harness.control_panel_open() != expected
-            {
-                assert!(Instant::now() < deadline, "pause chord timed out");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            wait_for_panel(harness.control_panel(), 2, "safe mode and panel", || {
+                harness.safe_mode_active() == expected && harness.control_panel_open() == expected
+            })
+            .await;
             assert!(harness.tick());
         }
         assert_eq!(geometry(&harness), before);
@@ -5066,6 +5104,7 @@ mod tests {
                 assert!(harness.tick());
                 let shared = harness.shared_state();
                 let held = shared.blocking_lock();
+                let release = observe_main_replay(&mut harness, SCENE_WAIT);
                 (harness.app.state.cursor_x, harness.app.state.cursor_y) = approve;
                 for down in [true, false] {
                     harness
@@ -5083,18 +5122,11 @@ mod tests {
                 assert_eq!(harness.app.state.pending_pointer_buttons.len(), 4);
                 assert!(!harness.tick());
                 assert_eq!(harness.app.state.pending_pointer_buttons.len(), 4);
-                drop(held);
-                let deadline = std::time::Instant::now() + SCENE_WAIT;
-                // A settled tick has replayed every retained edge: input
-                // still queued behind a transient lock miss counts as unsettled.
-                while !harness.tick() {
-                    let pending = harness.app.state.pending_pointer_buttons.len();
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "retained notification delivery stalled: {pending} edges"
-                    );
-                    std::thread::yield_now();
-                }
+                release(held);
+                assert!(
+                    harness.tick(),
+                    "retained pointer input must settle on the release wake"
+                );
                 assert!(harness.app.state.pending_pointer_buttons.is_empty());
                 let actions = take_action_ids(&harness);
                 if actions != ["reject"] {
@@ -5345,6 +5377,7 @@ mod tests {
                     harness.app.cancel_chrome_feedback();
                     let shared = harness.shared_state();
                     let held = shared.blocking_lock();
+                    let release = observe_main_replay(&mut harness, SCENE_WAIT);
                     for down in [true, false] {
                         harness
                             .app
@@ -5353,12 +5386,11 @@ mod tests {
                     assert!(!harness.app.state.pending_pointer_buttons.is_empty());
                     assert!(!harness.tick());
                     assert!(!native.healthy(), "busy feedback cleanup stays fail-closed");
-                    drop(held);
-                    let deadline = std::time::Instant::now() + SCENE_WAIT;
-                    while !harness.tick() {
-                        assert!(std::time::Instant::now() < deadline);
-                        std::thread::yield_now();
-                    }
+                    release(held);
+                    assert!(
+                        harness.tick(),
+                        "retained pointer input must settle on the release wake"
+                    );
                     assert!(harness.app.state.pending_pointer_buttons.is_empty());
                     assert!(
                         take_action_ids(&harness).is_empty(),
@@ -5790,6 +5822,8 @@ mod tests {
                 });
                 let shared = harness.shared_state();
                 let held = held_terminal.then(|| shared.blocking_lock());
+                let terminal = held_terminal
+                    .then(|| harness.app.state.wake.observe_waiters_within(SCENE_WAIT));
                 if held_terminal {
                     harness.app.state.cursor_y += 43.2;
                     harness.app.enqueue_pointer_event(PointerEventKind::Up);
@@ -5828,10 +5862,12 @@ mod tests {
                     cancellations_not_disarmed.push((native_loss, held_terminal));
                     continue;
                 }
-                if held_terminal {
+                if let Some(expect) = terminal {
                     assert!(harness.app.settle_scene_work().is_deferred());
+                    expect(Started, 1);
+                    drop(held);
+                    expect(Delivered, 1);
                 }
-                drop(held);
                 // Force the later prune borrow to miss after the terminal chrome
                 // cleanup succeeds. The unfinished reconciliation must retain
                 // the existing scene-availability continuation.
@@ -5852,19 +5888,18 @@ mod tests {
                         .chrome_feedback_cancel_pending
                 );
                 let held = shared.blocking_lock();
+                let replay = held_terminal.then(|| observe_main_replay(&mut harness, SCENE_WAIT));
                 assert!(
                     harness.app.prune_portal_resize_states().is_deferred(),
                     "a missed prune borrow must retain the cancellation continuation"
                 );
-                if held_terminal {
+                if let Some(release) = replay {
                     harness.schedule_shared_scene_availability_wake();
+                    release(held);
+                } else {
+                    drop(held);
                 }
-                drop(held);
-                let deadline = std::time::Instant::now() + SCENE_WAIT;
-                while !harness.tick() {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
+                assert!(harness.tick(), "terminal drag cleanup never settled");
                 assert!(!harness.scene().is_drag_active(id));
                 assert!(
                     harness.scene().is_drag_active(tile_id),
@@ -6389,8 +6424,6 @@ mod tests {
 
     #[test]
     fn reveal_wheel_replays_after_contention_without_retargeting() {
-        use std::time::Instant;
-
         use tze_hud_scene::graph::overlay::{
             NotificationRevealField, NotificationRevealPanel, NotificationRevealRequest,
             NotificationRevealTarget,
@@ -6428,28 +6461,13 @@ mod tests {
             &winit::event::MouseScrollDelta::LineDelta(0.0, -1.0),
             crate::os_prefs::WheelLines::Fixed,
         );
-        let wake = harness.app.state.wake.clone();
-        let wait_for_completion = |before| {
-            let deadline = Instant::now() + SCENE_WAIT;
-            while wake.main_work_generation() == before {
-                assert!(
-                    Instant::now() < deadline,
-                    "scene availability worker did not complete for the retained wheel"
-                );
-                std::thread::yield_now();
-            }
-        };
         let held = scene_handle.blocking_lock();
-        let before = wake.main_work_generation();
+        let release = observe_main_replay(&mut harness, SCENE_WAIT);
         harness.app.enqueue_scroll_event(dx, dy, step);
         assert_eq!(held.overlay.notification_reveal.unwrap().scroll, 0.0);
         assert!(!harness.app.drain_retained_pointer_input());
         assert_eq!(harness.app.state.pending_pointer_buttons.len(), 1);
-        assert_eq!(wake.main_work_generation(), before);
-        drop(held);
-        // The availability worker also acquires the scene; releasing our guard
-        // does not promise that an immediate try-lock can beat that worker.
-        wait_for_completion(before);
+        release(held);
         assert!(harness.app.drain_retained_pointer_input());
         assert!(harness.app.state.pending_pointer_buttons.is_empty());
         assert!(harness.app.state.pending_scroll.is_empty());
@@ -6459,7 +6477,7 @@ mod tests {
         );
 
         let mut held = scene_handle.blocking_lock();
-        let before = wake.main_work_generation();
+        let release = observe_main_replay(&mut harness, SCENE_WAIT);
         harness.app.enqueue_scroll_event(dx, dy, step);
         let target = NotificationRevealTarget {
             field: NotificationRevealField::Action(0),
@@ -6472,9 +6490,7 @@ mod tests {
         });
         assert!(!harness.app.drain_retained_pointer_input());
         assert_eq!(harness.app.state.pending_pointer_buttons.len(), 1);
-        assert_eq!(wake.main_work_generation(), before);
-        drop(held);
-        wait_for_completion(before);
+        release(held);
         assert!(harness.app.drain_retained_pointer_input());
         assert!(harness.app.state.pending_pointer_buttons.is_empty());
         assert!(harness.app.state.pending_scroll.is_empty());
@@ -6902,15 +6918,7 @@ mod tests {
         let panel = fixture.panel.clone();
         harness.app.state.control_panel = Some(panel.clone());
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while !panel.is_open() {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("panel opens");
-        });
+        runtime.block_on(wait_for_panel(&panel, 2, "panel opens", || panel.is_open()));
         harness.app.sync_panel_focus();
         assert!(panel.is_open());
         assert!(harness.app.state.notification_reply.active.is_none());
@@ -7350,17 +7358,13 @@ mod tests {
         harness: &mut HeadlessEventLoopHarness,
         predicate: impl Fn(&SceneGraph) -> bool,
     ) {
-        let deadline = std::time::Instant::now() + SCENE_WAIT;
+        let wake = harness.app.state.wake.observe_main_within(SCENE_WAIT);
         loop {
             harness.tick();
             if predicate(&harness.scene()) {
                 return;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "Go to never reached the expected state"
-            );
-            std::thread::yield_now();
+            wake("Go to never reached the expected state");
         }
     }
 
@@ -7667,11 +7671,13 @@ mod tests {
         let replacement = publish_go_to_card(&mut harness, "first", "first-token");
         assert_ne!(replacement, a);
         release_tx.send(()).unwrap();
-        let end = std::time::Instant::now() + SCENE_WAIT;
-        while harness.app.state.window_go_to.press_pending_for_test() {
+        let wake = harness.app.state.wake.observe_main_within(SCENE_WAIT);
+        loop {
             harness.tick();
-            assert!(std::time::Instant::now() < end);
-            std::thread::yield_now();
+            if !harness.app.state.window_go_to.press_pending_for_test() {
+                break;
+            }
+            wake("lookup for the replaced card must finish");
         }
         assert_eq!(harness.app.state.window_go_to.activations, 0);
         assert!(!harness.scene().overlay.notification_go_to.contains_key(&a));
@@ -7843,6 +7849,7 @@ mod tests {
 
         let scene_handle = Arc::clone(&harness.app.state.shared_state.blocking_lock().scene);
         let held = scene_handle.blocking_lock();
+        let release = observe_main_replay(&mut harness, SCENE_WAIT);
         (harness.app.state.cursor_x, harness.app.state.cursor_y) = point;
         let window = winit::window::WindowId::dummy();
         let native = ChromeCaptureTestScope::new(window);
@@ -7855,15 +7862,9 @@ mod tests {
         }
         assert_eq!(harness.app.state.pending_pointer_buttons.len(), 2);
         foreground.store(31, SeqCst);
-        drop(held);
-        let deadline = std::time::Instant::now() + SCENE_WAIT;
-        while !harness.tick() || !harness.app.state.pending_pointer_buttons.is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "retained pointer did not settle"
-            );
-            std::thread::yield_now();
-        }
+        release(held);
+        assert!(harness.tick());
+        assert!(harness.app.state.pending_pointer_buttons.is_empty());
         let state = &harness.scene().overlay.notification_go_to[&card];
         assert_eq!(state.attempted_at_mono_us, None);
         assert_eq!(state.cue, None);
@@ -8033,7 +8034,7 @@ mod tests {
         harness: &mut HeadlessEventLoopHarness,
         state: tze_hud_scene::LinkFeedbackState,
     ) -> (tze_hud_scene::LinkFeedbackTarget, Option<&'static str>) {
-        let deadline = std::time::Instant::now() + SCENE_WAIT;
+        let wake = harness.app.state.wake.observe_main_within(SCENE_WAIT);
         loop {
             harness.tick();
             if let Some((target, shown)) = harness.scene().overlay.link_feedback.clone()
@@ -8042,11 +8043,7 @@ mod tests {
                 let admin = harness.app.state.surface_ui.lock().unwrap().link_feedback;
                 return (target, admin);
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "link never showed {state:?}"
-            );
-            std::thread::yield_now();
+            wake("link worker never reported the expected state");
         }
     }
 
@@ -8479,7 +8476,6 @@ mod tests {
         {
             use crate::shell::control_panel::PanelEvent;
             use crate::windowed::native::ChromeCaptureTestScope;
-            use std::time::{Duration, Instant};
             use tze_hud_scene::config::ChordRole;
             use winit::event::MouseButton;
 
@@ -8495,11 +8491,9 @@ mod tests {
                 .insert("motion.exit.ms".into(), "120".into());
             harness.app.state.control_panel = Some(panel.clone());
             assert!(panel.send(PanelEvent::Chord(ChordRole::Panel)));
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while panel.current_model().is_none() {
-                assert!(Instant::now() < deadline, "panel opened");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            runtime.block_on(wait_for_panel(&panel, 2, "panel opens", || {
+                panel.current_model().is_some()
+            }));
             let geometry = tze_hud_compositor::estimate_control_panel_geometry(
                 &Default::default(),
                 &panel.current_model().unwrap(),
@@ -8530,11 +8524,9 @@ mod tests {
                 "panel creates no callback"
             );
             assert!(panel.send(PanelEvent::Chord(ChordRole::Panel)));
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while panel.is_open() {
-                assert!(Instant::now() < deadline, "panel closed");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            runtime.block_on(wait_for_panel(&panel, 2, "panel closes", || {
+                !panel.is_open()
+            }));
             // Match the owner sequence: change exit motion live, then press a
             // generated notification button. This is still the same publication.
             harness
@@ -10002,20 +9994,25 @@ mod tests {
                 // Neither contention point may block the event loop or force cleanup.
                 let shared_guard = (!busy_scene).then(|| shared_handle.blocking_lock());
                 let scene_guard = busy_scene.then(|| scene_handle.blocking_lock());
+                let expect = harness.app.state.wake.observe_waiters_within(SCENE_WAIT);
                 let main_before = harness.app.state.wake.main_work_generation();
                 let compositor_before = harness.app.state.wake.compositor().checkpoint();
                 assert!(!harness.tick());
                 assert_retained_focus(&harness);
+                expect(Started, 1);
                 drop(scene_guard);
                 drop(shared_guard);
-                // As in the real loop, retry after the availability wakes. The
-                // waiters briefly acquire the released lock themselves.
-                while if busy_scene {
-                    harness.app.state.wake.compositor().checkpoint() == compositor_before
+                expect(Delivered, 1);
+                if busy_scene {
+                    assert_eq!(
+                        harness.app.state.wake.compositor().checkpoint(),
+                        compositor_before + 1
+                    );
                 } else {
-                    harness.app.state.wake.main_work_generation() == main_before
-                } {
-                    std::thread::yield_now();
+                    assert_eq!(
+                        harness.app.state.wake.main_work_generation(),
+                        main_before + 1
+                    );
                 }
                 for _ in 0..3 {
                     assert!(harness.tick());
@@ -10580,13 +10577,7 @@ mod tests {
             runtime.block_on(async { super::super::panel_input::panel_task_tests::fixture() });
         let panel = fixture.panel.clone();
         let wait = |what: &str, done: &dyn Fn() -> bool| {
-            for _ in 0..400 {
-                if done() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            panic!("{what}");
+            runtime.block_on(wait_for_panel(&panel, 2, what, done));
         };
         let tray = |harness: &mut HeadlessEventLoopHarness, command| {
             let requested = Arc::clone(&harness.app.state.answer_keyboard.tray_requested);
@@ -10957,15 +10948,12 @@ mod tests {
                 runtime.block_on(async { super::super::panel_input::panel_task_tests::fixture() });
             let panel = fixture.panel.clone();
             let wait_open = |open| {
-                runtime.block_on(async {
-                    for _ in 0..200 {
-                        if panel.is_open() == open {
-                            return;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                    panic!("panel did not reach open={open}");
-                })
+                runtime.block_on(wait_for_panel(
+                    &panel,
+                    1,
+                    "answer chord panel state",
+                    || panel.is_open() == open,
+                ))
             };
             use crate::shell::control_panel::PanelEvent;
             use tze_hud_scene::config::ChordRole;
@@ -11860,14 +11848,31 @@ mod tests {
         );
     }
 
+    /// Record before dispatch and keep the lock through waiter admission.
+    /// The single main wake must arrive after release, before input replay.
+    fn observe_main_replay<T>(
+        harness: &mut HeadlessEventLoopHarness,
+        timeout: std::time::Duration,
+    ) -> impl FnOnce(T) + use<T> {
+        let wake = &mut harness.app.state.wake;
+        let expect = wake.observe_waiters_within(timeout);
+        let wake = wake.clone();
+        let before = wake.main_work_generation();
+        move |guard| {
+            expect(Started, 1);
+            assert_eq!(wake.main_work_generation(), before);
+            drop(guard);
+            expect(Delivered, 1);
+            assert_eq!(wake.main_work_generation(), before + 1);
+        }
+    }
+
     /// A busy scene lock never loses pointer input: the Move and
     /// the wheel delta that arrive while an agent holds the scene both take
     /// effect once it frees, through the one coalesced availability wake and
     /// no periodic retry while held.
     #[test]
     fn held_scene_lock_retains_pointer_move_and_wheel_until_release() {
-        use std::time::{Duration, Instant};
-
         let mut harness = HeadlessEventLoopHarness::new();
         let (tile_id, node_id) = install_button(&mut harness, false);
         {
@@ -11885,6 +11890,7 @@ mod tests {
         let scene_handle = Arc::clone(&harness.app.state.shared_state.blocking_lock().scene);
         let held = scene_handle.blocking_lock();
         let main_work_before = harness.app.state.wake.main_work_generation();
+        let expect = harness.app.state.wake.observe_waiters();
 
         // y = 12 hits the button (local 10..58) both before and after the
         // 40 px scroll, whichever order the retained input applies in.
@@ -11898,7 +11904,7 @@ mod tests {
             .app
             .enqueue_scroll_event(0.0, 20.0, tze_hud_input::WheelStep::Pixels);
         harness.app.settle_scene_work();
-        std::thread::sleep(Duration::from_millis(20));
+        expect(Started, 1);
         assert_eq!(
             harness.app.state.wake.main_work_generation(),
             main_work_before,
@@ -11914,23 +11920,14 @@ mod tests {
                 compositor_before
             );
         }
+        expect(Started, 1);
         drop(held);
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while harness.app.state.wake.main_work_generation() == main_work_before {
-            assert!(
-                Instant::now() < deadline,
-                "releasing the scene lock must wake the main loop to retry"
-            );
-            std::thread::yield_now();
-        }
-        while harness.app.state.wake.compositor().checkpoint() == compositor_before {
-            assert!(
-                Instant::now() < deadline,
-                "frame turn resumes on availability, never a polling cadence"
-            );
-            std::thread::yield_now();
-        }
+        expect(Delivered, 2);
+        assert_eq!(
+            harness.app.state.wake.main_work_generation(),
+            main_work_before + 1
+        );
         assert_eq!(
             harness.app.state.wake.compositor().checkpoint(),
             compositor_before + 1,
@@ -11955,13 +11952,11 @@ mod tests {
     /// can neither evict the click nor overtake it.
     #[test]
     fn held_scene_lock_wheel_burst_waits_behind_click_without_evicting_it() {
-        use std::time::{Duration, Instant};
-
         let mut harness = HeadlessEventLoopHarness::new();
         let (_tile_id, _node_id) = install_button(&mut harness, false);
         let scene_handle = Arc::clone(&harness.app.state.shared_state.blocking_lock().scene);
         let held = scene_handle.blocking_lock();
-        let main_work_before = harness.app.state.wake.main_work_generation();
+        let release = observe_main_replay(&mut harness, std::time::Duration::from_secs(1));
         harness.app.state.cursor_x = 50.0;
         harness.app.state.cursor_y = 30.0;
         harness.app.enqueue_pointer_event(PointerEventKind::Down);
@@ -11988,13 +11983,7 @@ mod tests {
             harness.app.state.pending_scroll.is_empty(),
             "wheel behind the click does not join the scroll ahead of it"
         );
-        drop(held);
-
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while harness.app.state.wake.main_work_generation() == main_work_before {
-            assert!(Instant::now() < deadline, "release must wake the replay");
-            std::thread::yield_now();
-        }
+        release(held);
         harness.app.settle_scene_work();
         assert!(harness.app.state.pending_pointer_buttons.is_empty());
         assert!(harness.app.state.pending_scroll.is_empty());
@@ -12006,14 +11995,12 @@ mod tests {
     /// though the pointer has since left, and the release ends the press.
     #[test]
     fn held_scene_lock_retains_click_and_replays_it_in_order() {
-        use std::time::{Duration, Instant};
-
         let mut harness = HeadlessEventLoopHarness::new();
         let (_tile_id, node_id) = install_button(&mut harness, false);
 
         let scene_handle = Arc::clone(&harness.app.state.shared_state.blocking_lock().scene);
         let held = scene_handle.blocking_lock();
-        let main_work_before = harness.app.state.wake.main_work_generation();
+        let release = observe_main_replay(&mut harness, std::time::Duration::from_secs(1));
 
         // Press and release on the button (local 10..170 x 10..58)...
         harness.app.state.cursor_x = 50.0;
@@ -12052,16 +12039,7 @@ mod tests {
             ],
             "a busy lock retains each press and release at its own position"
         );
-        drop(held);
-
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while harness.app.state.wake.main_work_generation() == main_work_before {
-            assert!(
-                Instant::now() < deadline,
-                "releasing the scene lock must wake the main loop to replay"
-            );
-            std::thread::yield_now();
-        }
+        release(held);
         harness.app.settle_scene_work();
 
         assert!(harness.app.state.pending_pointer_buttons.is_empty());
@@ -12144,24 +12122,14 @@ mod tests {
 
         let scene_handle = Arc::clone(&harness.app.state.shared_state.blocking_lock().scene);
         let held = scene_handle.blocking_lock();
-        let main_work_before = harness.app.state.wake.main_work_generation();
+        let release = observe_main_replay(&mut harness, std::time::Duration::from_secs(1));
         harness
             .app
             .enqueue_scroll_event(0.0, 60.0, tze_hud_input::WheelStep::Pixels);
         harness
             .app
             .enqueue_scroll_event(0.0, -3.0, tze_hud_input::WheelStep::Pixels);
-        drop(held);
-        // Retry on the release-driven wake, as the event loop does: until it
-        // fires, the availability waiter may itself hold the scene briefly.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while harness.app.state.wake.main_work_generation() == main_work_before {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "releasing the scene lock must wake the main loop to retry"
-            );
-            std::thread::yield_now();
-        }
+        release(held);
         harness.app.settle_scene_work();
         assert!(harness.app.state.pending_scroll.is_empty());
 
@@ -12386,8 +12354,6 @@ mod tests {
     /// forward progress and owns exactly one compositor notification.
     #[test]
     fn held_scene_lock_retries_real_keyboard_drain_only_after_availability() {
-        use std::time::{Duration, Instant};
-
         let mut harness = HeadlessEventLoopHarness::new();
         harness.focus_composer();
         harness.enqueue(character("x", 1_000));
@@ -12398,6 +12364,7 @@ mod tests {
             .expect("shared_state must be free before inducing contention");
         let compositor_before = harness.app.state.wake.compositor().checkpoint();
         let main_work_before = harness.app.state.wake.main_work_generation();
+        let expect = harness.app.state.wake.observe_waiters();
 
         // This is the genuine dispatch path: it preserves the event at the
         // front because the delivery context cannot acquire shared_state.
@@ -12412,7 +12379,7 @@ mod tests {
         // held the waiter cannot complete, and no frame-cadence retry may be
         // emitted in its place.
         harness.schedule_shared_scene_availability_wake();
-        std::thread::sleep(Duration::from_millis(20));
+        expect(Started, 1);
         assert_eq!(
             harness.app.state.wake.compositor().checkpoint(),
             compositor_before,
@@ -12426,14 +12393,11 @@ mod tests {
 
         drop(guard);
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while harness.app.state.wake.main_work_generation() == main_work_before {
-            assert!(
-                Instant::now() < deadline,
-                "availability release must schedule forward progress"
-            );
-            std::thread::yield_now();
-        }
+        expect(Delivered, 1);
+        assert_eq!(
+            harness.app.state.wake.main_work_generation(),
+            main_work_before + 1
+        );
 
         // In a real winit turn the queued wake enters about_to_wait, retries
         // the drain, and only then acknowledges the producer generation.
@@ -12599,17 +12563,6 @@ mod tests {
                 );
                 hover.reconcile(&snapshot(&frame), Some(&presented), at);
             };
-            let wake = harness.app.state.wake.clone();
-            let wait = |before| {
-                let end = std::time::Instant::now() + SCENE_WAIT;
-                while wake.main_work_generation() == before {
-                    assert!(
-                        std::time::Instant::now() < end,
-                        "dock availability completion missing"
-                    );
-                    std::thread::yield_now();
-                }
-            };
             observe(&mut harness, 0, now);
             let due = harness.app.state.dock_param_hover.next_due().unwrap();
             harness.app.state.dock_param_hover.expire_dwell(due);
@@ -12617,7 +12570,7 @@ mod tests {
             let scene = shared.blocking_lock().scene.clone();
             let held_shared = shared_lock.then(|| shared.blocking_lock());
             let held_scene = (!shared_lock).then(|| scene.blocking_lock());
-            let before = wake.main_work_generation();
+            let release = observe_main_replay(&mut harness, SCENE_WAIT);
             assert!(!harness.app.apply_dock_param_hover());
             assert!(harness.app.state.dock_param_hover.has_debt());
             assert!(harness.app.has_deferred_scene_work(
@@ -12627,10 +12580,7 @@ mod tests {
             ));
             assert!(harness.app.state.dock_param_hover.next_due().is_none());
             harness.app.schedule_shared_scene_availability_wake();
-            assert_eq!(wake.main_work_generation(), before);
-            drop(held_scene);
-            drop(held_shared);
-            wait(before);
+            release((held_scene, held_shared));
             assert!(harness.app.apply_dock_param_hover());
             assert!(!harness.app.state.dock_param_hover.has_debt());
             let a = &frame.runtime_targets[0];
@@ -12656,10 +12606,9 @@ mod tests {
                 .dock_param_hover
                 .reconcile(&snapshot(&frame), Some(&presented), due);
             assert!(harness.app.state.dock_param_hover.has_debt());
-            let before = wake.main_work_generation();
+            let release = observe_main_replay(&mut harness, SCENE_WAIT);
             harness.app.schedule_shared_scene_availability_wake();
-            drop(held);
-            wait(before);
+            release(held);
             assert!(harness.app.apply_dock_param_hover());
             assert!(!harness.app.state.dock_param_hover.has_debt());
             for target in [a, b] {
@@ -12684,10 +12633,9 @@ mod tests {
                     .dock_param_hover
                     .needs_positive_sample(next)
             );
-            let before = wake.main_work_generation();
+            let release = observe_main_replay(&mut harness, SCENE_WAIT);
             harness.app.schedule_shared_scene_availability_wake();
-            drop(held);
-            wait(before);
+            release(held);
             // This uses the incumbent invalid-point observation path that a
             // fresh native read failure also takes; no Windows input is faked.
             harness.app.invalidate_dock_cursor();
@@ -13440,22 +13388,31 @@ mod tests {
         harness.move_pointer(close_cx, close_cy);
         harness.tick();
         harness.click(close_cx, close_cy);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                harness.tick();
-                let view = harness.scene().dock_roster_view().unwrap();
-                if view
-                    .rows
-                    .iter()
-                    .all(|r| r.session.as_deref() != Some("alpha"))
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        // Scope cleanup wakes the renderer after removing the session. Leave
+        // the current-thread executor free to run that task during the wait.
+        use std::time::{Duration, Instant};
+        let deadline = super::super::wake::Deadline::new(
+            Instant::now() + Duration::from_secs(2),
+            crate::idle_efficiency::RuntimeWakeupSource::SceneChange,
+        );
+        loop {
+            harness.tick();
+            let wake = harness.app.state.wake.compositor().clone();
+            let checkpoint = wake.checkpoint();
+            let view = harness.scene().dock_roster_view().unwrap();
+            if view
+                .rows
+                .iter()
+                .all(|r| r.session.as_deref() != Some("alpha"))
+            {
+                break;
             }
-        })
-        .await
-        .expect("pressing × closes alpha");
+            assert!(Instant::now() < deadline.at, "pressing × closes alpha");
+            let event = tokio::task::spawn_blocking(move || wake.wait(checkpoint, Some(deadline)))
+                .await
+                .unwrap();
+            assert!(!event.timed_out, "scope cleanup wakes the compositor");
+        }
         harness
             .app
             .state

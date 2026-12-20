@@ -54,6 +54,14 @@ pub(super) fn spin_acquire<T>(
     mutex: &Mutex<T>,
     budget: std::time::Duration,
 ) -> Option<tokio::sync::MutexGuard<'_, T>> {
+    spin_acquire_with_elapsed(mutex, budget, |start| start.elapsed())
+}
+
+fn spin_acquire_with_elapsed<T>(
+    mutex: &Mutex<T>,
+    budget: Duration,
+    mut elapsed: impl FnMut(Instant) -> Duration,
+) -> Option<tokio::sync::MutexGuard<'_, T>> {
     if let Ok(guard) = mutex.try_lock() {
         return Some(guard);
     }
@@ -63,7 +71,7 @@ pub(super) fn spin_acquire<T>(
         if let Ok(guard) = mutex.try_lock() {
             return Some(guard);
         }
-        if start.elapsed() >= budget {
+        if elapsed(start) >= budget {
             return None;
         }
     }
@@ -3082,46 +3090,34 @@ mod tests {
             assert_eq!(*g, 7);
         }
 
-        // Holder releases after a brief hold → spin_acquire waits it out.
-        let m2 = Arc::clone(&m);
-        let (acquired_tx, acquired_rx) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let g = m2.try_lock().expect("holder takes the free lock");
-            acquired_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(10));
-            drop(g);
+        // Another thread releases only after a real failed retry. At one
+        // nanosecond under budget the next attempt must still be allowed.
+        let budget = Duration::from_millis(10);
+        std::thread::scope(|scope| {
+            let held = m.try_lock().unwrap();
+            let (release, wait) = mpsc::channel();
+            let mut holder = Some(scope.spawn(move || {
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                drop(held);
+            }));
+            let guard = spin_acquire_with_elapsed(&m, budget, |_| {
+                release.send(()).unwrap();
+                holder.take().unwrap().join().unwrap();
+                budget - Duration::from_nanos(1)
+            });
+            assert!(holder.is_none(), "must observe contention");
+            assert_eq!(*guard.unwrap(), 7);
         });
-        acquired_rx.recv().unwrap(); // ensure the holder owns the lock first
-        assert!(
-            spin_acquire(&m, Duration::from_secs(2)).is_some(),
-            "spin_acquire must wait out a brief holder and acquire within budget"
-        );
-        holder.join().unwrap();
 
-        // Holder outlasts the budget → spin_acquire gives up promptly.
-        let m3 = Arc::clone(&m);
-        let (held_tx, held_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let g = m3.try_lock().expect("holder takes the free lock");
-            held_tx.send(()).unwrap();
-            release_rx.recv().unwrap(); // hold until the assertion completes
-            drop(g);
+        // At the exact boundary, fail on an extra retry without timing the host.
+        let _held = m.try_lock().unwrap();
+        let mut samples = [budget].into_iter();
+        let guard = spin_acquire_with_elapsed(&m, budget, |_| {
+            samples.next().expect("retry past the lock budget")
         });
-        held_rx.recv().unwrap();
-        let start = Instant::now();
-        let guard = spin_acquire(&m, Duration::from_millis(10));
-        let elapsed = start.elapsed();
-        assert!(
-            guard.is_none(),
-            "spin_acquire must return None once the budget elapses"
-        );
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "spin_acquire must return promptly after the budget, not hard-block"
-        );
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
+        assert!(guard.is_none());
+        assert_eq!(samples.len(), 0);
+        assert!(spin_acquire(&m, Duration::ZERO).is_none());
     }
 
     use super::super::portal::PortalProjectionDrain;
@@ -3213,7 +3209,7 @@ mod tests {
     /// already-due portal deadline.
     #[test]
     fn held_scene_lock_retries_portal_drain_only_after_availability() {
-        use std::time::{Duration, Instant};
+        use super::super::wake::waiter::Step::{Delivered, Started};
 
         let mut app = make_windowed_app_with_pending_portal_publish("proj-availability-wake");
         let shared_state = Arc::clone(&app.state.shared_state);
@@ -3226,6 +3222,7 @@ mod tests {
         let compositor_before = app.state.wake.compositor().checkpoint();
         let main_work_before = app.state.wake.main_work_generation();
 
+        let expect = app.state.wake.observe_waiters();
         let drain = app.drain_portal_projection();
         assert_eq!(drain, PortalProjectionDrain::Deferred);
         assert_eq!(
@@ -3234,7 +3231,7 @@ mod tests {
             "deferred Scene availability consumes neither due nor dirty/unread state"
         );
         app.schedule_shared_scene_availability_wake();
-        std::thread::sleep(Duration::from_millis(20));
+        expect(Started, 1);
         assert_eq!(
             app.state.wake.main_work_generation(),
             main_work_before,
@@ -3248,14 +3245,8 @@ mod tests {
 
         drop(guard);
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while app.state.wake.main_work_generation() == main_work_before {
-            assert!(
-                Instant::now() < deadline,
-                "availability release must schedule the deferred portal drain"
-            );
-            std::thread::yield_now();
-        }
+        expect(Delivered, 1);
+        assert_eq!(app.state.wake.main_work_generation(), main_work_before + 1);
 
         let drain = app.drain_portal_projection();
         assert_eq!(

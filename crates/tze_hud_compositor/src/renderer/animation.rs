@@ -19,6 +19,25 @@ use super::draw_cmds::{
 };
 
 impl Compositor {
+    /// Drive windowed fades and scroll smoothing in a headless fixture.
+    /// Install before the first frame. Other compositors keep their own clocks.
+    #[cfg(any(test, feature = "dev-mode"))]
+    pub fn enable_windowed_animations(&mut self, clock: Arc<dyn tze_hud_scene::Clock>) {
+        let now = std::time::Instant::now();
+        self.composer_caret_blink_start = now;
+        self.animation_clock = Some((now, clock.monotonic_us(), clock));
+        self.scroll_smoothing_enabled = true;
+    }
+
+    pub(super) fn animation_now(&self) -> std::time::Instant {
+        #[cfg(any(test, feature = "dev-mode"))]
+        if let Some((origin, start, clock)) = &self.animation_clock {
+            let elapsed = clock.monotonic_us().saturating_sub(*start);
+            return *origin + std::time::Duration::from_micros(elapsed);
+        }
+        std::time::Instant::now()
+    }
+
     /// Update zone animation states before each frame.
     ///
     /// Starts fade-in animations for newly-published zones and fade-out
@@ -31,7 +50,7 @@ impl Compositor {
     /// Prunes completed transitions.
     #[cfg(test)]
     pub(crate) fn update_zone_animations(&mut self, scene: &SceneGraph) {
-        self.update_zone_animations_at(scene, std::time::Instant::now());
+        self.update_zone_animations_at(scene, self.animation_now());
     }
 
     pub(crate) fn update_zone_animations_at(
@@ -68,22 +87,12 @@ impl Compositor {
                 if let Some(zone_def) = scene.zone_registry.zones.get(zone_name) {
                     if let Some(ms) = zone_def.rendering_policy.transition_in_ms {
                         if ms > 0 {
-                            let mut new_state =
-                                if let Some(existing) = self.zone_animation_states.get(zone_name) {
-                                    if existing.target_opacity == 0.0 {
-                                        // Interrupt active fade-out: begin fade-in from
-                                        // current opacity so there is no blank frame.
-                                        ZoneAnimationState::fade_in_from_at(
-                                            ms,
-                                            existing.current_opacity_at(now),
-                                            now,
-                                        )
-                                    } else {
-                                        ZoneAnimationState::fade_in_at(ms, now)
-                                    }
-                                } else {
-                                    ZoneAnimationState::fade_in_at(ms, now)
-                                };
+                            let from = self
+                                .zone_animation_states
+                                .get(zone_name)
+                                .filter(|state| state.target_opacity == 0.0)
+                                .map_or(0.0, |state| state.current_opacity_at(now));
+                            let mut new_state = ZoneAnimationState::fade_in_from_at(ms, from, now);
                             new_state.easing = self.zone_motion.enter;
                             if tracing::enabled!(target: "tze_hud_delay_diagnostic", tracing::Level::DEBUG)
                             {
@@ -127,16 +136,9 @@ impl Compositor {
             }
         }
 
-        // Detect zone unregistration: zones that were previously tracked but
-        // are now absent from active_publishes (zone was removed from registry).
-        // Since zone_def is gone, no fade-out animation is possible; we simply
-        // prune any in-flight animation state for that zone immediately.
+        // Unregistered zones cannot fade out. Prune those and completed fades.
         self.zone_animation_states
-            .retain(|zone_name, _| current_active.contains_key(zone_name));
-
-        // Prune completed transitions (reached target opacity).
-        self.zone_animation_states
-            .retain(|_, state| !state.is_complete_at(now));
+            .retain(|zone, state| current_active.contains_key(zone) && !state.is_complete_at(now));
 
         self.prev_active_zones = current_active;
     }
@@ -161,7 +163,7 @@ impl Compositor {
     /// Must be called once per frame alongside `update_zone_animations`.
     #[cfg(test)]
     pub(crate) fn update_portal_tile_animations(&mut self, scene: &SceneGraph) {
-        self.update_portal_tile_animations_at(scene, std::time::Instant::now());
+        self.update_portal_tile_animations_at(scene, self.animation_now());
     }
 
     pub(crate) fn update_portal_tile_animations_at(
@@ -171,19 +173,19 @@ impl Compositor {
     ) {
         // Resolve transition durations from design tokens (— no literals).
         use tze_hud_scene::portal_defaults;
-        let default_ms = |v: &str| portal_defaults::number(v) as u32;
-        let transition_in_ms: u32 = self
-            .token_map
-            .get("portal.transition.in_ms")
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| default_ms(portal_defaults::TRANSITION_IN_MS));
-        let transition_out_ms: u32 = self
-            .token_map
-            .get("portal.transition.out_ms")
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| default_ms(portal_defaults::TRANSITION_OUT_MS));
+        let duration = |name: &str, default| {
+            self.token_map
+                .get(name)
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| portal_defaults::number(default) as u32)
+        };
+        let transition_in_ms =
+            duration("portal.transition.in_ms", portal_defaults::TRANSITION_IN_MS);
+        let transition_out_ms = duration(
+            "portal.transition.out_ms",
+            portal_defaults::TRANSITION_OUT_MS,
+        );
 
         // Build current content state for all scrollable tiles.
         let current: HashMap<SceneId, bool> = scene
@@ -200,43 +202,32 @@ impl Compositor {
                 .copied()
                 .unwrap_or(false);
 
-            if has_content && !had_content {
+            if has_content && !had_content && transition_in_ms > 0 {
                 // Seed interrupted fade-ins from the eased opacity so there is no visual jump.
-                if transition_in_ms > 0 {
-                    let new_state =
-                        if let Some(existing) = self.portal_tile_anim_states.get(&tile_id) {
-                            if existing.target_opacity == 0.0 {
-                                ZoneAnimationState::fade_in_from_at(
-                                    transition_in_ms,
-                                    self.portal_tile_anim_opacity_at(tile_id, now),
-                                    now,
-                                )
-                            } else {
-                                ZoneAnimationState::fade_in_at(transition_in_ms, now)
-                            }
-                        } else {
-                            ZoneAnimationState::fade_in_at(transition_in_ms, now)
-                        };
-                    self.portal_tile_anim_states.insert(tile_id, new_state);
-                }
-            } else if !has_content && had_content {
-                // Tile just lost content — start fade-out.
-                if transition_out_ms > 0 {
-                    self.portal_tile_anim_states.insert(
-                        tile_id,
-                        ZoneAnimationState::fade_out_at(transition_out_ms, now),
-                    );
-                }
+                let interrupted = self
+                    .portal_tile_anim_states
+                    .get(&tile_id)
+                    .is_some_and(|state| state.target_opacity == 0.0);
+                let state = if interrupted {
+                    ZoneAnimationState::fade_in_from_at(
+                        transition_in_ms,
+                        self.portal_tile_anim_opacity_at(tile_id, now),
+                        now,
+                    )
+                } else {
+                    ZoneAnimationState::fade_in_at(transition_in_ms, now)
+                };
+                self.portal_tile_anim_states.insert(tile_id, state);
+            } else if !has_content && had_content && transition_out_ms > 0 {
+                self.portal_tile_anim_states.insert(
+                    tile_id,
+                    ZoneAnimationState::fade_out_at(transition_out_ms, now),
+                );
             }
         }
 
-        // Prune animation states for tiles that are no longer scrollable.
         self.portal_tile_anim_states
-            .retain(|tile_id, _| current.contains_key(tile_id));
-
-        // Prune completed transitions.
-        self.portal_tile_anim_states
-            .retain(|_, state| !state.is_complete_at(now));
+            .retain(|tile, state| current.contains_key(tile) && !state.is_complete_at(now));
 
         self.prev_portal_tile_has_content = current;
     }
@@ -244,7 +235,7 @@ impl Compositor {
     /// Current eased portal-tile animation opacity (`1.0` when idle).
     #[inline]
     pub(crate) fn portal_tile_anim_opacity(&self, tile_id: SceneId) -> f32 {
-        self.portal_tile_anim_opacity_at(tile_id, std::time::Instant::now())
+        self.portal_tile_anim_opacity_at(tile_id, self.animation_now())
     }
 
     #[inline]
@@ -264,7 +255,7 @@ impl Compositor {
 
     /// Update per-zone monotonic word-by-word reveal state (snaps under reduced motion / Simplified).
     pub(crate) fn update_stream_reveals(&mut self, scene: &SceneGraph) {
-        self.update_stream_reveals_at(scene, std::time::Instant::now());
+        self.update_stream_reveals_at(scene, self.animation_now());
     }
 
     pub(crate) fn update_stream_reveals_at(&mut self, scene: &SceneGraph, now: std::time::Instant) {
@@ -439,7 +430,7 @@ impl Compositor {
     /// Call order per frame: `update_zone_animations` → `update_publication_animations`
     /// → `prune_faded_publications(scene)` → render.
     pub fn update_publication_animations(&mut self, scene: &SceneGraph) {
-        self.update_publication_animations_at(scene, std::time::Instant::now());
+        self.update_publication_animations_at(scene, self.animation_now());
     }
 
     pub(crate) fn update_publication_animations_at(
@@ -535,7 +526,7 @@ impl Compositor {
     /// Returns 1.0 if no animation state is found (publication is fully visible).
     #[cfg(test)]
     pub(crate) fn pub_opacity(&self, zone_name: &str, record: &ZonePublishRecord) -> f32 {
-        self.pub_opacity_at(zone_name, record, std::time::Instant::now())
+        self.pub_opacity_at(zone_name, record, self.animation_now())
     }
 
     pub(crate) fn pub_opacity_at(
@@ -565,7 +556,7 @@ impl Compositor {
     /// Intended call site: runtime frame loop, between scene commit and render,
     /// alongside `SceneGraph::drain_expired_zone_publications`.
     pub fn prune_faded_publications(&mut self, scene: &mut SceneGraph) {
-        self.prune_faded_publications_at(scene, std::time::Instant::now());
+        self.prune_faded_publications_at(scene, self.animation_now());
     }
 
     pub(crate) fn prune_faded_publications_at(
@@ -615,7 +606,7 @@ impl Compositor {
     /// content appends — animate. User scroll stays authoritative:
     /// only the visual catch-up is eased, never the target.
     pub(crate) fn update_scroll_smoothing(&mut self, scene: &SceneGraph) {
-        self.update_scroll_smoothing_at(scene, std::time::Instant::now());
+        self.update_scroll_smoothing_at(scene, self.animation_now());
     }
 
     pub(crate) fn update_scroll_smoothing_at(
@@ -710,7 +701,7 @@ impl Compositor {
     /// The windowed loop folds this into its wake deadline so countdowns and a
     /// blinking caret cost one wake per transition, not a frame per vsync.
     pub fn next_animation_deadline(&self) -> Option<std::time::Instant> {
-        self.next_animation_deadline_at(std::time::Instant::now())
+        self.next_animation_deadline_at(self.animation_now())
     }
 
     pub(crate) fn next_animation_deadline_at(
@@ -817,7 +808,7 @@ impl Compositor {
     /// (via the version check), which populates these maps; from then on this
     /// predicate sustains the animation until it completes and self-prunes.
     pub fn has_inflight_animation(&self, scene: &SceneGraph) -> bool {
-        self.has_inflight_animation_at(scene, std::time::Instant::now())
+        self.has_inflight_animation_at(scene, self.animation_now())
     }
 
     pub(crate) fn has_inflight_animation_at(

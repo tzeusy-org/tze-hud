@@ -154,6 +154,7 @@ fn caret_test_draft() -> LocalComposerState {
 #[tokio::test]
 async fn caret_blink_wakes_at_toggle_not_every_frame() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(320, 200).await);
+    let clock = animation_clock(&mut compositor);
     assert_eq!(
         compositor.next_animation_deadline(),
         None,
@@ -177,9 +178,7 @@ async fn caret_blink_wakes_at_toggle_not_every_frame() {
         Some(start + CARET_BLINK_HALF_PERIOD)
     );
     // Past the toggle the following boundary is one half-period later.
-    compositor.composer_caret_blink_start = std::time::Instant::now()
-        .checked_sub(CARET_BLINK_HALF_PERIOD)
-        .expect("test clock must have enough uptime to rewind one half-period");
+    clock.advance_us(CARET_BLINK_HALF_PERIOD.as_micros() as u64);
     assert_eq!(
         compositor.next_animation_deadline(),
         Some(compositor.composer_caret_blink_start + CARET_BLINK_HALF_PERIOD * 2)
@@ -193,6 +192,7 @@ async fn caret_blink_wakes_at_toggle_not_every_frame() {
 #[tokio::test]
 async fn steady_caret_draws_with_no_caret_wake() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(320, 200).await);
+    let clock = animation_clock(&mut compositor);
     *compositor.local_composer_state.lock().unwrap() = Some(Some(caret_test_draft()));
     assert!(compositor.drain_local_composer_and_needs_render());
     assert!(compositor.next_animation_deadline().is_some(), "blinking");
@@ -207,9 +207,7 @@ async fn steady_caret_draws_with_no_caret_wake() {
     );
     // Whatever phase the blinking caret was in, the steady caret is shown:
     // at most one frame to draw it, then nothing.
-    compositor.composer_caret_blink_start = std::time::Instant::now()
-        .checked_sub(CARET_BLINK_HALF_PERIOD)
-        .expect("test clock must have enough uptime to rewind one half-period");
+    clock.advance_us(CARET_BLINK_HALF_PERIOD.as_micros() as u64);
     compositor.drain_local_composer_and_needs_render();
     assert_eq!(
         compositor.composer_caret_rendered_phase,
@@ -227,6 +225,7 @@ async fn steady_caret_draws_with_no_caret_wake() {
 #[tokio::test]
 async fn windows_blink_time_sets_the_caret_wake() {
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(320, 200).await);
+    let clock = animation_clock(&mut compositor);
     compositor.set_token_map(HashMap::from([(
         tze_hud_config::tokens::CARET_BLINK_MS_KEY.to_owned(),
         "250".to_owned(),
@@ -237,9 +236,9 @@ async fn windows_blink_time_sets_the_caret_wake() {
     let half = std::time::Duration::from_millis(250);
     assert_eq!(compositor.next_animation_deadline(), Some(start + half));
     assert_eq!(compositor.composer_caret_rendered_phase, Some(true));
-    compositor.composer_caret_blink_start = std::time::Instant::now()
-        .checked_sub(half)
-        .expect("test clock must have enough uptime to rewind one half-period");
+    clock.advance_us(249_999);
+    assert!(!compositor.drain_local_composer_and_needs_render());
+    clock.advance_us(1);
     assert!(compositor.drain_local_composer_and_needs_render(), "toggle");
     assert_eq!(compositor.composer_caret_rendered_phase, Some(false));
     // A keystroke resets the phase: solid again.
@@ -588,6 +587,7 @@ async fn idle_render_gate_renders_for_composer_echo_and_caret_blink() {
     use tze_hud_scene::types::SceneId;
 
     let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(320, 200).await);
+    let clock = animation_clock(&mut compositor);
 
     // ── 1. No composer focused, nothing pending → gate must skip. ──
     assert!(
@@ -596,20 +596,7 @@ async fn idle_render_gate_renders_for_composer_echo_and_caret_blink() {
     );
 
     // ── 2. A keystroke writes the slot → pending echo MUST render. ──
-    let node_id = SceneId::new();
-    {
-        let mut guard = compositor.local_composer_state.lock().unwrap();
-        *guard = Some(Some(LocalComposerState {
-            text: "hi".to_owned(),
-            cursor_byte: 2,
-            selection_anchor: 2,
-            at_capacity: false,
-            node_id,
-            placeholder: None,
-            preedit: None,
-            preedit_range: None,
-        }));
-    }
+    *compositor.local_composer_state.lock().unwrap() = Some(Some(caret_test_draft()));
     assert!(
         compositor.drain_local_composer_and_needs_render(),
         "a pending local-composer echo MUST mark the frame dirty so it renders promptly"
@@ -628,10 +615,8 @@ async fn idle_render_gate_renders_for_composer_echo_and_caret_blink() {
         !compositor.drain_local_composer_and_needs_render(),
         "between blink toggles an idle focused composer MUST NOT render"
     );
-    // Rewind one half-period: the phase flips solid -> hidden exactly once.
-    compositor.composer_caret_blink_start = std::time::Instant::now()
-        .checked_sub(CARET_BLINK_HALF_PERIOD)
-        .expect("test clock must have enough uptime to rewind one half-period");
+    // Advance one half-period: the phase flips solid -> hidden exactly once.
+    clock.advance_us(CARET_BLINK_HALF_PERIOD.as_micros() as u64);
     assert!(
         compositor.drain_local_composer_and_needs_render(),
         "a caret phase toggle MUST render one frame"

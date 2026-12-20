@@ -87,6 +87,26 @@ Linux hook tests create a private directory per shard under `/tmp`. This keeps
 socket names short and prevents a setgid worker directory from changing the
 permissions the adapter checks. The large Cargo targets stay on disk.
 
+## Keep runtime tests independent of host load
+
+- For a panel action, subscribe to the panel's test progress before checking
+  the resulting model or effect. Use `test_progress::wait_within` when a
+  fixture has a specific hang limit.
+- For the window loop, subscribe to `observe_main_within` before inspecting
+  pending work. For scene contention, observe the actual availability worker
+  before dispatch, release the held guard, then check the delivered generation.
+  Keep the timeout as a hang guard. An elapsed timeout never proves success.
+- In a headless test of windowed scroll or caret motion, call
+  `Compositor::enable_windowed_animations` before the first frame and pass
+  the same `TestClock` used by the scene. Advance it between frames. Inspect
+  `effective_tile_scroll_offset_local` for the displayed position during a
+  scroll and compare it with the target once the animation settles. Ordinary
+  headless rendering still snaps to the target. The clock override is per
+  compositor and available only in test and dev-mode builds.
+- Input repeat and multi-click windows use Tokio time. Pause it before
+  injecting a sequence and advance it explicitly across the boundary.
+  Advancing the scene clock alone leaves Tokio time unchanged.
+
 ## Local fleet measurements
 
 On 2026-12-20, a Linux host with 20 available CPUs, 23 GiB RAM and mold ran

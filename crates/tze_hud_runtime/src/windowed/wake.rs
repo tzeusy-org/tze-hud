@@ -127,6 +127,8 @@ pub(super) fn deadline_from_wall_us_at(
 struct WakeState {
     generation: u64,
     source: RuntimeWakeupSource,
+    #[cfg(test)]
+    parking: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Default for WakeState {
@@ -134,6 +136,8 @@ impl Default for WakeState {
         Self {
             generation: 0,
             source: RuntimeWakeupSource::SceneChange,
+            #[cfg(test)]
+            parking: None,
         }
     }
 }
@@ -152,34 +156,33 @@ pub(super) struct WakeObservation {
 }
 
 impl CompositorWake {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WakeState> {
+        self.inner.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Snapshot before inspecting work. Pass this value to `wait` after the
     /// inspection so a notification during that interval cannot be missed.
     pub(super) fn checkpoint(&self) -> u64 {
-        self.inner
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
+        self.lock().generation
     }
 
     pub(super) fn notify(&self, source: RuntimeWakeupSource) {
-        let (state_lock, ready) = &*self.inner;
-        let mut state = state_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock();
         state.generation = state.generation.wrapping_add(1);
         state.source = source;
         drop(state);
-        ready.notify_one();
+        self.inner.1.notify_one();
     }
 
     pub(super) fn wait(&self, checkpoint: u64, deadline: Option<Deadline>) -> WakeObservation {
-        let (state_lock, ready) = &*self.inner;
-        let mut state = state_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ready = &self.inner.1;
+        let mut state = self.lock();
 
         while state.generation == checkpoint {
+            #[cfg(test)]
+            if let Some(parking) = state.parking.take() {
+                parking.send(()).unwrap();
+            }
             let Some(deadline) = deadline else {
                 state = ready
                     .wait(state)
@@ -187,25 +190,21 @@ impl CompositorWake {
                 continue;
             };
 
+            let expired = || WakeObservation {
+                generation: checkpoint,
+                source: deadline.source,
+                timed_out: true,
+            };
             let now = Instant::now();
             if now >= deadline.at {
-                return WakeObservation {
-                    generation: state.generation,
-                    source: deadline.source,
-                    timed_out: true,
-                };
+                return expired();
             }
-            let timeout = deadline.at.saturating_duration_since(now);
             let (next, result) = ready
-                .wait_timeout(state, timeout)
+                .wait_timeout(state, deadline.at - now)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
             if result.timed_out() && state.generation == checkpoint {
-                return WakeObservation {
-                    generation: state.generation,
-                    source: deadline.source,
-                    timed_out: true,
-                };
+                return expired();
             }
         }
 
@@ -237,6 +236,8 @@ struct MainWorkState {
 struct MainEventState {
     source: RuntimeWakeupSource,
     proxy_event_pending: bool,
+    #[cfg(test)]
+    observed: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl Default for MainEventState {
@@ -244,6 +245,8 @@ impl Default for MainEventState {
         Self {
             source: RuntimeWakeupSource::SceneChange,
             proxy_event_pending: false,
+            #[cfg(test)]
+            observed: None,
         }
     }
 }
@@ -268,6 +271,8 @@ pub(super) struct WindowedWake {
     main_availability_waiting: Arc<AtomicBool>,
     /// Coalesces a lock-availability waiter for a compositor `try_lock` miss.
     compositor_availability_waiting: Arc<AtomicBool>,
+    #[cfg(test)]
+    waiter_events: Option<std::sync::mpsc::Sender<waiter::Step>>,
     compositor: CompositorWake,
     counters: Arc<IdleEfficiencyCounters>,
     #[cfg(target_os = "windows")]
@@ -276,23 +281,19 @@ pub(super) struct WindowedWake {
 
 impl WindowedWake {
     pub(super) fn new(proxy: EventLoopProxy<RuntimeWakeEvent>) -> Self {
-        Self {
-            proxy: Some(proxy),
-            main_event: Arc::new(Mutex::new(MainEventState::default())),
-            main_work: Arc::new(Mutex::new(MainWorkState::default())),
-            main_availability_waiting: Arc::new(AtomicBool::new(false)),
-            compositor_availability_waiting: Arc::new(AtomicBool::new(false)),
-            compositor: CompositorWake::default(),
-            counters: Arc::new(IdleEfficiencyCounters::default()),
-            #[cfg(target_os = "windows")]
-            shell_changes: Arc::new(tokio::sync::Notify::new()),
-        }
+        Self::with_proxy(Some(proxy))
     }
 
     #[cfg(any(test, feature = "test-harness"))]
     pub(super) fn disconnected() -> Self {
+        Self::with_proxy(None)
+    }
+
+    fn with_proxy(proxy: Option<EventLoopProxy<RuntimeWakeEvent>>) -> Self {
         Self {
-            proxy: None,
+            proxy,
+            #[cfg(test)]
+            waiter_events: None,
             main_event: Arc::new(Mutex::new(MainEventState::default())),
             main_work: Arc::new(Mutex::new(MainWorkState::default())),
             main_availability_waiting: Arc::new(AtomicBool::new(false)),
@@ -337,11 +338,12 @@ impl WindowedWake {
         self.notify_main(source);
     }
 
+    fn lock_main_work(&self) -> std::sync::MutexGuard<'_, MainWorkState> {
+        self.main_work.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     pub(super) fn mark_main_work_pending(&self, source: RuntimeWakeupSource) -> MainWorkCheckpoint {
-        let mut main_work = self
-            .main_work
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut main_work = self.lock_main_work();
         main_work.generation = main_work.generation.wrapping_add(1);
         main_work.source = source;
         MainWorkCheckpoint {
@@ -354,10 +356,7 @@ impl WindowedWake {
     /// acknowledge. Work arriving after this checkpoint remains unacknowledged
     /// for the following drain instead of being erased by this one.
     pub(super) fn main_work_checkpoint(&self) -> MainWorkCheckpoint {
-        let main_work = self
-            .main_work
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let main_work = self.lock_main_work();
         MainWorkCheckpoint {
             generation: main_work.generation,
             source: main_work.source,
@@ -367,42 +366,26 @@ impl WindowedWake {
     /// True while a producer generation has not been published to the
     /// compositor yet.
     pub(super) fn has_unfinished_main_work(&self) -> bool {
-        let main_work = self
-            .main_work
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let main_work = self.lock_main_work();
         main_work.generation > main_work.finished_generation
     }
 
     #[cfg(test)]
     pub(super) fn main_work_generation(&self) -> u64 {
-        self.main_work
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
+        self.main_work_checkpoint().generation
     }
 
     /// Publish work created by the main thread after it drained an async
     /// producer or serviced a main-owned deadline.
     pub(super) fn finish_main_work(&self, checkpoint: MainWorkCheckpoint) -> bool {
-        let should_notify = {
-            let mut main_work = self
-                .main_work
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if checkpoint.generation > main_work.finished_generation {
-                main_work.finished_generation = checkpoint.generation;
-                true
-            } else {
-                false
-            }
-        };
-        if should_notify {
-            self.compositor.notify(checkpoint.source);
-            true
-        } else {
-            false
+        let mut work = self.lock_main_work();
+        if checkpoint.generation <= work.finished_generation {
+            return false;
         }
+        work.finished_generation = checkpoint.generation;
+        drop(work);
+        self.compositor.notify(checkpoint.source);
+        true
     }
 
     /// Finish a main-thread settle pass without racing two wake sources for the
@@ -438,11 +421,7 @@ impl WindowedWake {
         &self,
         wait_until_available: impl FnOnce() + Send + 'static,
     ) {
-        self.schedule_after_availability(
-            Arc::clone(&self.main_availability_waiting),
-            AvailabilityWakeTarget::Main,
-            wait_until_available,
-        );
+        self.schedule_after_availability(AvailabilityWakeTarget::Main, wait_until_available);
     }
 
     /// Arrange one compositor wake after its `SceneGraph::try_lock` miss can
@@ -452,28 +431,29 @@ impl WindowedWake {
         &self,
         wait_until_available: impl FnOnce() + Send + 'static,
     ) {
-        self.schedule_after_availability(
-            Arc::clone(&self.compositor_availability_waiting),
-            AvailabilityWakeTarget::Compositor,
-            wait_until_available,
-        );
+        self.schedule_after_availability(AvailabilityWakeTarget::Compositor, wait_until_available);
     }
 
     fn schedule_after_availability(
         &self,
-        waiting: Arc<AtomicBool>,
         target: AvailabilityWakeTarget,
         wait_until_available: impl FnOnce() + Send + 'static,
     ) {
+        let waiting = match target {
+            AvailabilityWakeTarget::Main => &self.main_availability_waiting,
+            AvailabilityWakeTarget::Compositor => &self.compositor_availability_waiting,
+        };
         if waiting.swap(true, Ordering::AcqRel) {
             return;
         }
 
         let wake = self.clone();
-        let thread_waiting = Arc::clone(&waiting);
+        let thread_waiting = Arc::clone(waiting);
         let spawn_result = std::thread::Builder::new()
             .name("tze-scene-availability".to_string())
             .spawn(move || {
+                #[cfg(test)]
+                wake.report_waiter(waiter::Step::Started);
                 wait_until_available();
                 // Clear before delivery so a fresh contention observed while
                 // this completion is queued can install its own waiter.
@@ -487,6 +467,8 @@ impl WindowedWake {
                         wake.notify_compositor(RuntimeWakeupSource::SceneChange);
                     }
                 }
+                #[cfg(test)]
+                wake.report_waiter(waiter::Step::Delivered);
             });
         if let Err(error) = spawn_result {
             waiting.store(false, Ordering::Release);
@@ -494,17 +476,24 @@ impl WindowedWake {
         }
     }
 
+    fn lock_main_event(&self) -> std::sync::MutexGuard<'_, MainEventState> {
+        self.main_event
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     fn notify_main_after_source_write(
         &self,
         source: RuntimeWakeupSource,
         after_source_write: impl FnOnce(),
     ) {
-        let mut main_event = self
-            .main_event
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut main_event = self.lock_main_event();
         main_event.source = source;
         after_source_write();
+        #[cfg(test)]
+        if let Some(observed) = &main_event.observed {
+            let _ = observed.try_send(());
+        }
         #[cfg(target_os = "windows")]
         self.shell_changes.notify_one();
         if !main_event.proxy_event_pending {
@@ -516,17 +505,11 @@ impl WindowedWake {
     }
 
     pub(super) fn has_pending_proxy_event(&self) -> bool {
-        self.main_event
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .proxy_event_pending
+        self.lock_main_event().proxy_event_pending
     }
 
     pub(super) fn take_main_source(&self) -> RuntimeWakeupSource {
-        let mut main_event = self
-            .main_event
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut main_event = self.lock_main_event();
         main_event.proxy_event_pending = false;
         main_event.source
     }
@@ -550,8 +533,60 @@ enum AvailabilityWakeTarget {
     Compositor,
 }
 
+/// Observe the real worker without spinning or guessing when it was scheduled.
+#[cfg(test)]
+pub(super) mod waiter {
+    use super::{Duration, Instant, WindowedWake};
+    use std::sync::mpsc;
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Step {
+        Started,
+        Delivered,
+    }
+
+    impl WindowedWake {
+        /// Subscribe before inspecting work. Like winit, keep one pending wake.
+        pub(crate) fn observe_main_within(&self, timeout: Duration) -> impl Fn(&str) + use<> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.lock_main_event().observed = Some(tx);
+            let deadline = Instant::now() + timeout;
+            move |what| {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero() && rx.recv_timeout(left).is_ok(), "{what}");
+            }
+        }
+
+        pub(super) fn report_waiter(&self, step: Step) {
+            if let Some(events) = &self.waiter_events {
+                let _ = events.send(step);
+            }
+        }
+
+        pub(crate) fn observe_waiters(&mut self) -> impl Fn(Step, usize) + use<> {
+            self.observe_waiters_within(Duration::from_secs(1))
+        }
+
+        pub(crate) fn observe_waiters_within(
+            &mut self,
+            timeout: Duration,
+        ) -> impl Fn(Step, usize) + use<> {
+            let (tx, rx) = mpsc::channel();
+            self.waiter_events = Some(tx);
+            move |step, count| {
+                let deadline = Instant::now() + timeout;
+                for _ in 0..count {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert_eq!(rx.recv_timeout(left).as_ref(), Ok(&step));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::waiter::Step::{Delivered, Started};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -678,9 +713,13 @@ mod tests {
     fn notification_during_park_wakes_the_waiter() {
         let wake = CompositorWake::default();
         let checkpoint = wake.checkpoint();
+        // The waiter still owns the mutex at this signal. Only the atomic
+        // release inside the condvar wait lets notify acquire it.
+        let (parking, parked) = std::sync::mpsc::channel();
+        wake.lock().parking = Some(parking);
         let notifier = wake.clone();
         let thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
+            parked.recv_timeout(Duration::from_secs(1)).unwrap();
             notifier.notify(RuntimeWakeupSource::SceneChange);
         });
 
@@ -780,21 +819,21 @@ mod tests {
                 resume_rx.recv().unwrap();
             });
         });
-        source_written_rx.recv().unwrap();
-
-        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
-        let consumer = Arc::clone(&wake);
-        let take_thread = std::thread::spawn(move || {
-            taken_tx.send(consumer.take_main_source()).unwrap();
-        });
-        assert!(
-            taken_rx.recv_timeout(Duration::from_millis(20)).is_err(),
-            "event consumption must remain blocked while source and pending state are updated"
+        source_written_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        let blocked = matches!(
+            wake.main_event.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
         );
         resume_tx.send(()).unwrap();
         notify_thread.join().unwrap();
-        assert_eq!(taken_rx.recv().unwrap(), RuntimeWakeupSource::TtlDeadline);
-        take_thread.join().unwrap();
+        assert!(
+            blocked,
+            "event consumption must remain blocked during the update"
+        );
+        assert!(wake.has_pending_proxy_event());
+        assert_eq!(wake.take_main_source(), RuntimeWakeupSource::TtlDeadline);
         assert!(!wake.has_pending_proxy_event());
     }
 
@@ -881,7 +920,8 @@ mod tests {
 
     #[test]
     fn held_scene_lock_has_no_retry_wake_and_one_main_render_after_release() {
-        let wake = WindowedWake::disconnected();
+        let mut wake = WindowedWake::disconnected();
+        let expect = wake.observe_waiters();
         let lock = Arc::new(Mutex::new(()));
         let guard = lock.lock().expect("test lock must be available");
         let availability_lock = Arc::clone(&lock);
@@ -896,15 +936,15 @@ mod tests {
         });
         // A duplicate contention observation must join the same completion
         // waiter rather than arm another timer or retry wake.
-        let duplicate_lock = Arc::clone(&lock);
-        wake.schedule_main_after_availability(move || {
-            drop(
-                duplicate_lock
-                    .lock()
-                    .expect("coalesced waiter must acquire after release"),
-            );
-        });
+        let (duplicate, callback) = std::sync::mpsc::channel();
+        wake.schedule_main_after_availability(move || duplicate.send(()).unwrap());
+        assert_eq!(
+            callback.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "duplicate callback must be dropped synchronously"
+        );
 
+        expect(Started, 1);
         assert_eq!(
             wake.compositor().checkpoint(),
             compositor_before,
@@ -917,10 +957,7 @@ mod tests {
         );
 
         drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while wake.main_work_checkpoint().generation == 0 && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
+        expect(Delivered, 1);
         let checkpoint = wake.main_work_checkpoint();
         assert_eq!(
             checkpoint.generation, 1,
@@ -939,7 +976,8 @@ mod tests {
 
     #[test]
     fn compositor_lock_miss_waits_for_release_instead_of_frame_cadence() {
-        let wake = WindowedWake::disconnected();
+        let mut wake = WindowedWake::disconnected();
+        let expect = wake.observe_waiters();
         let lock = Arc::new(Mutex::new(()));
         let guard = lock.lock().expect("test lock must be available");
         let availability_lock = Arc::clone(&lock);
@@ -953,6 +991,7 @@ mod tests {
             );
         });
 
+        expect(Started, 1);
         assert_eq!(
             wake.compositor().checkpoint(),
             compositor_before,
@@ -960,10 +999,7 @@ mod tests {
         );
 
         drop(guard);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while wake.compositor().checkpoint() == compositor_before && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
+        expect(Delivered, 1);
         assert_eq!(
             wake.compositor().checkpoint(),
             compositor_before + 1,

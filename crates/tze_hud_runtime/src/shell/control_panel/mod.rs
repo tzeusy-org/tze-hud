@@ -1244,11 +1244,20 @@ pub(crate) mod test_progress {
         }
     }
 
-    /// Observe the event loop even when it deduplicates a model publish.
-    /// Subscribe before checking so simultaneous changes cannot be missed.
     pub(crate) async fn wait(panel: &ControlPanelHandle, what: &str, done: impl Fn() -> bool) {
+        wait_within(panel, 3, what, done).await;
+    }
+
+    /// Subscribe before checking so simultaneous changes cannot be missed.
+    /// The deadline guards hangs. Only a panel event prompts another check.
+    pub(crate) async fn wait_within(
+        panel: &ControlPanelHandle,
+        seconds: u64,
+        what: &str,
+        done: impl Fn() -> bool,
+    ) {
         let mut updates = panel.shared.updates.subscribe();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
             while !done() {
                 updates.changed().await.unwrap();
             }

@@ -75,6 +75,8 @@ pub struct IdleEfficiencyCounters {
     presents: AtomicU64,
     /// Microseconds after process start of the last present (0 = none yet).
     last_present_us: AtomicU64,
+    #[cfg(test)]
+    pub(crate) clock: std::sync::OnceLock<std::sync::Arc<dyn tze_hud_scene::Clock>>,
     excluded_sampler_wakeups: AtomicU64,
     excluded_operating_system_wakeups: AtomicU64,
 }
@@ -96,24 +98,27 @@ impl IdleEfficiencyCounters {
         self.surface_acquisitions.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_present(&self) {
-        self.presents.fetch_add(1, Ordering::Relaxed);
+    fn now_us(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = self.clock.get() {
+            return clock.monotonic_us();
+        }
         let at = crate::operator::status::process_start()
             .elapsed()
             .as_micros();
-        self.last_present_us.store(
-            u64::try_from(at).unwrap_or(u64::MAX).max(1),
-            Ordering::Relaxed,
-        );
+        u64::try_from(at).unwrap_or(u64::MAX)
+    }
+
+    pub fn record_present(&self) {
+        self.presents.fetch_add(1, Ordering::Relaxed);
+        self.last_present_us
+            .store(self.now_us().max(1), Ordering::Relaxed);
     }
 
     /// Milliseconds since the last present, or since process start before the
     /// first one. A value that keeps growing means the HUD has settled.
     pub fn idle_since_ms(&self) -> u64 {
-        let now = crate::operator::status::process_start()
-            .elapsed()
-            .as_micros();
-        self.idle_since_ms_at(u64::try_from(now).unwrap_or(u64::MAX))
+        self.idle_since_ms_at(self.now_us())
     }
 
     /// `idle_since_ms` at `now_us` since process start.

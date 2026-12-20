@@ -315,7 +315,7 @@ impl super::Compositor {
         sw: f32,
         sh: f32,
     ) -> LayerPartitionedRoundedRectCmds {
-        let now = std::time::Instant::now();
+        let now = self.animation_now();
         let mut result = LayerPartitionedRoundedRectCmds {
             background: Vec::new(),
             content: Vec::new(),

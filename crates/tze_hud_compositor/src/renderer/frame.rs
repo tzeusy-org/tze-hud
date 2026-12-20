@@ -438,7 +438,7 @@ impl Compositor {
         usize,
         usize,
     ) {
-        let animation_now = std::time::Instant::now();
+        let animation_now = self.animation_now();
         self.notification_keyboard_active = scene.overlay.notification_focus.is_some();
         self.prime_notification_layouts(scene, sw, sh);
         self.prime_subtitle_layout(scene, sw, sh);
@@ -689,15 +689,6 @@ impl Compositor {
             });
         }
         let tiles_vertex_end = vertices.len();
-
-        // What the owner hid this frame: its animations schedule no frames.
-        self.drawn_owner_hidden = scene.owner_hidden();
-        // Update zone animation states (fade-in/fade-out) before rendering.
-        self.last_animation_frame_at = Some(animation_now);
-        self.update_zone_animations_at(scene, animation_now);
-        // portal transition: advance per-portal-tile fade animations
-        // alongside zone animations.
-        self.update_portal_tile_animations_at(scene, animation_now);
 
         // Update streaming word-by-word reveal state.
         self.update_stream_reveals(scene);

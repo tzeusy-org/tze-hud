@@ -76,7 +76,7 @@ impl Compositor {
             textured_cmds,
             (sw, sh),
             only_layer,
-            std::time::Instant::now(),
+            self.animation_now(),
         );
     }
 
