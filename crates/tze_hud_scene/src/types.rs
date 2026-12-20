@@ -1694,6 +1694,7 @@ pub enum ZoneMediaType {
     KeyValuePairs,
     /// Static image resource.
     StaticImage,
+    LiveSurface,
     /// Solid color fill.
     SolidColor,
 }
@@ -2337,6 +2338,8 @@ pub enum ZoneContent {
     SolidColor(Rgba),
     /// Static image reference (v1-mandatory: content-addressed resource).
     StaticImage(ResourceId),
+    /// Opaque reference to a resident-owned still image stream.
+    LiveSurface(String),
 }
 
 /// Runtime-only proof linking a resident publication to its retained store
@@ -3389,7 +3392,11 @@ impl ZoneRegistry {
                 width_pct: 0.22,
                 height_pct: 0.26,
             },
-            accepted_media_types: vec![ZoneMediaType::SolidColor, ZoneMediaType::StaticImage],
+            accepted_media_types: vec![
+                ZoneMediaType::SolidColor,
+                ZoneMediaType::StaticImage,
+                ZoneMediaType::LiveSurface,
+            ],
             rendering_policy: RenderingPolicy::default(),
             contention_policy: ContentionPolicy::Replace,
             max_publishers: 1,

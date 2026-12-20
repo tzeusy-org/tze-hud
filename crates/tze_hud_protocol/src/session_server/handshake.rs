@@ -252,6 +252,8 @@ pub(super) async fn handle_session_init(
         )
     };
     let mut session = StreamSession {
+        live: None,
+        local_peer: false,
         authorization,
         publication_defaults: Default::default(),
         session_id,
@@ -282,6 +284,7 @@ pub(super) async fn handle_session_init(
         payload: Some(ServerPayload::SessionEstablished(SessionEstablished {
             // Reuse the already-created UUID bytes directly; no need to
             // re-parse the string we just formatted.
+            live_surface: super::verbs::can_produce(&session),
             session_id: session_uuid.as_bytes().to_vec(),
             namespace,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,

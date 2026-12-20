@@ -84,6 +84,11 @@ impl SceneGraph {
     /// Wall expiry to report to agents (`hud_surfaces` and `wait_ms` deadline),
     /// preserving a frozen answer-window card's remaining time while away.
     pub fn reported_zone_publication_expiry(&self, record: &ZonePublishRecord) -> Option<u64> {
+        if let Some(pause) = self.paused_live_ttl
+            && pause.id == record.publication_id
+        {
+            return Some(self.now_wall_us().saturating_add(pause.remaining_us));
+        }
         let expiry = record.expires_at_wall_us?;
         let pause = self
             .overlay

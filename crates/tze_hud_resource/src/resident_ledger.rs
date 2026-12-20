@@ -10,6 +10,7 @@ pub enum ResidentClass {
     WidgetSource,
     WidgetRaster,
     Font,
+    LiveSurface,
 }
 
 /// Stable identity for one physical resident allocation.
@@ -43,6 +44,7 @@ impl ResidentLedgerLimits {
             ResidentClass::Resource => self.resource_bytes,
             ResidentClass::WidgetSource => self.widget_source_bytes,
             ResidentClass::WidgetRaster => self.widget_raster_bytes,
+            ResidentClass::LiveSurface => LIVE_BYTES,
             ResidentClass::Font => self.font_bytes,
         }
     }
@@ -50,6 +52,7 @@ impl ResidentLedgerLimits {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResidentLedgerSnapshot {
+    pub live_surface_bytes: u64,
     pub aggregate_bytes: u64,
     pub resource_bytes: u64,
     pub widget_source_bytes: u64,
@@ -67,6 +70,7 @@ impl ResidentLedgerSnapshot {
             ResidentClass::Resource => self.resource_bytes,
             ResidentClass::WidgetSource => self.widget_source_bytes,
             ResidentClass::WidgetRaster => self.widget_raster_bytes,
+            ResidentClass::LiveSurface => self.live_surface_bytes,
             ResidentClass::Font => self.font_bytes,
         }
     }
@@ -77,6 +81,7 @@ impl ResidentLedgerSnapshot {
             ResidentClass::Resource => self.resource_bytes += bytes,
             ResidentClass::WidgetSource => self.widget_source_bytes += bytes,
             ResidentClass::WidgetRaster => self.widget_raster_bytes += bytes,
+            ResidentClass::LiveSurface => self.live_surface_bytes += bytes,
             ResidentClass::Font => self.font_bytes += bytes,
         }
     }
@@ -92,6 +97,9 @@ impl ResidentLedgerSnapshot {
             }
             ResidentClass::WidgetRaster => {
                 self.widget_raster_bytes = self.widget_raster_bytes.saturating_sub(bytes)
+            }
+            ResidentClass::LiveSurface => {
+                self.live_surface_bytes = self.live_surface_bytes.saturating_sub(bytes)
             }
             ResidentClass::Font => self.font_bytes = self.font_bytes.saturating_sub(bytes),
         }
@@ -137,7 +145,24 @@ pub struct ResidentLedger {
     state: Arc<Mutex<LedgerState>>,
 }
 
+/// Single reservation includes the SHM ring, bounded ingress, decoded pixels,
+/// codec scratch, staging and resident GPU slots. Never borrow from another class.
+pub const LIVE_BYTES: u64 = 64 << 20;
+struct LiveReservation(ResidentLedger, AllocationId);
+impl Drop for LiveReservation {
+    fn drop(&mut self) {
+        self.0.release(ResidentClass::LiveSurface, &self.1);
+    }
+}
+
 impl ResidentLedger {
+    pub fn reserve_live(&self, stream_id: &str) -> Option<Arc<dyn Send + Sync>> {
+        let id = AllocationId(format!("live/{stream_id}"));
+        self.reserve(ResidentClass::LiveSurface, id.clone(), LIVE_BYTES)
+            .ok()?
+            .then(|| Arc::new(LiveReservation(self.clone(), id)) as Arc<dyn Send + Sync>)
+    }
+
     pub fn new(limits: ResidentLedgerLimits) -> Self {
         Self {
             limits,
@@ -252,6 +277,24 @@ mod tests {
             widget_raster_bytes: 20,
             font_bytes: 10,
         })
+    }
+
+    #[test]
+    fn live_reservation_covers_retiring_gpu_work_and_charges_aggregate() {
+        let small = ledger();
+        assert!(small.reserve_live("x").is_none());
+        let ledger = ResidentLedger::new(ResidentLedgerLimits {
+            aggregate_bytes: LIVE_BYTES * 2,
+            ..small.limits()
+        });
+        let charge = ledger.reserve_live("x").unwrap();
+        let upload = charge.clone();
+        drop(charge);
+        assert!(ledger.reserve_live("y").is_none());
+        assert_eq!(ledger.snapshot().live_surface_bytes, LIVE_BYTES);
+        drop(upload);
+        assert_eq!(ledger.snapshot().aggregate_bytes, 0);
+        assert!(ledger.reserve_live("y").is_some());
     }
 
     #[test]

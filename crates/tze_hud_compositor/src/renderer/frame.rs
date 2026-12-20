@@ -273,6 +273,14 @@ struct NotificationPresentation {
 }
 
 impl WindowedFrameBuild {
+    /// The pip target for pixel-only replay. The empty name denotes primary.
+    pub fn live_display(&self) -> Option<&str> {
+        self.textured_cmds.iter().find_map(|cmd| match &cmd.source {
+            super::draw_cmds::ImageSource::Live(b) => Some(b.display.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn build_generation(&self) -> u64 {
         self.build_generation
     }
@@ -726,6 +734,13 @@ impl Compositor {
             Some(LayerAttachment::Chrome),
             animation_now,
         );
+        if self.live_slot.is_some()
+            && !textured_cmds
+                .iter()
+                .any(|cmd| matches!(cmd.source, super::draw_cmds::ImageSource::Live(_)))
+        {
+            self.live_slot = None;
+        }
         // The system card is not part of this vertex list: it is drawn by the
         // final `encode_system_card_pass` above every other pass.
 
@@ -1040,7 +1055,7 @@ impl Compositor {
         };
         let surface_acquired = frame.acquisition.is_fresh();
 
-        let (encoder, encode_us, signature_current) =
+        let (encoder, encode_us, signature_current, live_draw) =
             self.encode_windowed_passes(build, target, display, &frame.view, true);
         let frame_start = build.frame_start;
         let mut telemetry = build.telemetry.clone();
@@ -1057,7 +1072,11 @@ impl Compositor {
         // the next acquire_frame() reacquires/reconfigures the surface. The underlying
         // acquire->submit-vs-reconfigure race is the separate Layer-2 fix.
         let submit_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.queue.submit(std::iter::once(cmd));
+            let index = self.queue.submit(std::iter::once(cmd));
+            if let (Some(draw), Some(slot)) = (live_draw, &mut self.live_slot) {
+                slot.last_submit = Some((self.device.clone(), index));
+                draw.record_submit();
+            }
         }));
         let gpu_submitted = submit_result.is_ok();
         let sync_mode = if surface.prefers_sync_wait() || self.is_software_adapter() {
@@ -1140,7 +1159,7 @@ impl Compositor {
         display: Option<&str>,
         view: &wgpu::TextureView,
         include_panel: bool,
-    ) -> (wgpu::CommandEncoder, u64, bool) {
+    ) -> (wgpu::CommandEncoder, u64, bool, Option<live::Draw>) {
         let mut tv = self.target_view(build, target, display);
         if tv.panel_here && !include_panel {
             tv.system_card_vertices = &[];
@@ -1221,7 +1240,7 @@ impl Compositor {
             }
         };
 
-        let (mut encoder, encode_us, signature_current) = self.encode_from_inputs(
+        let (mut encoder, encode_us, signature_current, live_draw) = self.encode_from_inputs(
             &tv.vertices,
             view,
             &cached.inputs,
@@ -1280,7 +1299,7 @@ impl Compositor {
         );
         self.prepared_encode_cache = Some(cached);
 
-        (encoder, encode_us, signature_current)
+        (encoder, encode_us, signature_current, live_draw)
     }
 
     /// Map a canvas-space build onto one display window (see
@@ -1295,6 +1314,22 @@ impl Compositor {
         display: Option<&str>,
     ) -> TargetView<'a> {
         let mut view = self.target_view_base(build, target, display);
+        if let Some(name) = build.live_display() {
+            let here = if name.is_empty() {
+                target.primary
+            } else {
+                !target.primary
+                    && self
+                        .display_layout
+                        .display_rect(name)
+                        .is_some_and(|rect| (rect.x, rect.y) == (target.x, target.y))
+            };
+            if !here {
+                view.textured_cmds
+                    .to_mut()
+                    .retain(|cmd| !matches!(cmd.source, super::draw_cmds::ImageSource::Live(_)));
+            }
+        }
         if let Some(tooltip) = build.widgets.tooltip_for_target(target, display) {
             view.affordance_items.to_mut().push(tooltip.text.clone());
             let rects = view.affordance_rects.to_mut();
@@ -1586,6 +1621,14 @@ impl Compositor {
             } = cmd;
             if !visible(*x, *y, *cw, *ch) {
                 continue;
+            }
+            if let super::draw_cmds::ImageSource::Live(binding) = source {
+                binding.radius.to_bits().hash(&mut hasher);
+                binding
+                    .live
+                    .frame(&binding.id)
+                    .map(|f| f.sequence)
+                    .hash(&mut hasher);
             }
             resource_id.hash(&mut hasher);
             std::mem::discriminant(source).hash(&mut hasher);

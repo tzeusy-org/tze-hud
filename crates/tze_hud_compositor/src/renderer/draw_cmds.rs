@@ -9,6 +9,7 @@ use tze_hud_scene::types::*;
 #[derive(Clone)]
 pub(super) enum ImageSource {
     Generic,
+    Live(std::sync::Arc<super::live::Binding>),
     Resident {
         proof: std::sync::Arc<ResidentRasterSource>,
         layer: LayerAttachment,

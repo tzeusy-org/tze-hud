@@ -61,6 +61,7 @@ pub fn proto_zone_content_to_scene(c: &proto::ZoneContent) -> Option<ZoneContent
             entries: sb.entries.clone(),
         })),
         Payload::SolidColor(c) => Some(ZoneContent::SolidColor(proto_rgba_to_scene(c))),
+        Payload::LiveSurface(id) => Some(ZoneContent::LiveSurface(id.clone())),
         // StaticImageRef → ZoneContent::StaticImage (WM-S2b types.proto delta; resource identity).
         // The resource_id carries the 32-byte BLAKE3 hash identifying the uploaded resource.
         Payload::StaticImageRef(r) => {

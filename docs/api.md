@@ -4,6 +4,7 @@ For a contract change, update the relevant reference, [invariants](invariants.md
 and token-footprint baseline in the same PR.
 
 - [Publishing and replies](api/publish.md)
+- [Live image previews in pip](api/live-preview.md)
 - [Identity, permissions and admin routes](api/identity.md)
 - [Configuration, widget dock and bindings](api/configuration.md)
 - [Keyboard shortcuts, control panel and notification capture](api/controls.md)
@@ -132,7 +133,7 @@ For example, publish a notification whose button arrives at `hud_input` as
 
 **`hud_hold`** `{surface*, ttl_ms*}` extends a holding, for any surface type.
 On a zone or widget, `ttl_ms` replaces the expiry with now + `ttl_ms` (not
-the original deadline), and 0 holds until `hud_clear`. A delayed publish
+the original deadline), and 0 holds until `hud_clear`, except for [live pip](api/live-preview.md#lifetime). A delayed publish
 that has not presented yet counts as held: its new expiry counts from
 presentation. A visible
 notification's fade moves with it; a held one never fades.
@@ -281,6 +282,8 @@ owner-placed `widget:` instances declared in config (such as `main-gauge` and
 | `Publish{surface, content \| params, ttl_ms, present_at_us?, expires_at_us?, key?}` | `RequestResult{seq, ok, code?, hint?, ttl_ms?}` |
 | `Clear{surface, key?}` (zone or widget) | `RequestResult` |
 | `Hold{surface, ttl_ms}` (zone or widget) | `SessionSuspended` / `SessionResumed` (safe mode) |
+| `OpenLiveSurface`, `QueryLiveSurface`, `CloseLiveSurface` | `RequestResult` with optional `live` status |
+| `PushLiveFrame` | Coalesced state, no receipt. See [live previews](api/live-preview.md). |
 | `ResourceUpload*` (images), `Heartbeat`, `SessionClose` | Resource upload replies, `Heartbeat`, `DegradationNotice` |
 
 `Publish.key` remains wire field 7. `Clear.key` is additive string field 2;
@@ -354,10 +357,10 @@ activate the internal native composer flag.
   both. Changing the setting affects later accepted publications only; it
   never retimes active or already-scheduled cards. Notifications without
   actions keep 8 s (urgency 0/1), 15 s (2), or 30 s (3+) from presentation.
-  Other zone content and widget publications have no derived content expiry.
+  Live pip has a [finite lifetime](api/live-preview.md#lifetime). Other zone content and widget publications have no derived content expiry.
   MCP's ordinary omitted zone TTL remains 60 s, and its explicit `ttl_ms: 0`
   holds even an action notification until cleared.
-- **Hold0 means until cleared for both zones and widgets.** Publish first,
+- **Hold0 means until cleared for zones and widgets except live pip.** Publish first,
   then `Hold{surface, ttl_ms: 0}`.
   Hold removes content expiry from the agent's active and pending publications
   on that zone; it is namespace-wide, not limited to one merge key. Pending

@@ -53,6 +53,7 @@ message StaticImageRef {
 
 message ZoneContent {
   oneof payload {
+    string              live_surface       = 7;  // Opaque producer stream id, pip only
     string              stream_text       = 1;
     NotificationPayload notification      = 2;
     StatusBarPayload    status_bar        = 3;

@@ -211,6 +211,107 @@ fn not_held(seq: u64, surface: &str) -> RequestResult {
 
 // ─── Publish ─────────────────────────────────────────────────────────────────
 
+pub(super) fn can_produce(session: &StreamSession) -> bool {
+    capability_set_covers(&session.capabilities, "upload_resource")
+        && capability_set_covers(&session.capabilities, "publish_zone:pip")
+}
+
+pub(super) async fn live_control(
+    state: &Arc<Mutex<SharedState>>,
+    session: &mut StreamSession,
+    tx: &tokio::sync::mpsc::Sender<Result<ServerMessage, Status>>,
+    seq: u64,
+    request: super::ClientPayload,
+    wake: &tze_hud_scene::render_wake::RenderWakeNotifier,
+) {
+    use super::ClientPayload::*;
+    use tze_hud_scene::live::LiveError;
+    if replay_cached(session, tx, seq).await {
+        return;
+    }
+    if !can_produce(session) {
+        return send_cached(
+            session,
+            tx,
+            fail(seq, "NOT_ALLOWED", "requires both upload and pip grants"),
+        )
+        .await;
+    }
+    let unavailable = || {
+        fail(
+            seq,
+            "INVALID_ARGUMENT",
+            "open a live stream and wait for readiness",
+        )
+    };
+    let result = match request {
+        OpenLiveSurface(open) => {
+            let (live, paused) = {
+                let st = state.lock().await;
+                let scene = st.scene.lock().await;
+                (
+                    scene.live.clone(),
+                    st.safe_mode_atomic
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+            };
+            if paused || session.safe_mode_active {
+                safe_mode(seq)
+            } else {
+                match super::live::open(session, &live, open, wake) {
+                    Ok(status) => {
+                        session.live = Some(live);
+                        RequestResult {
+                            live: Some(status),
+                            ..ok(seq)
+                        }
+                    }
+                    Err(LiveError::Busy) => fail(seq, "BUDGET_EXCEEDED", "wait for live capacity"),
+                    Err(LiveError::Invalid) => fail(
+                        seq,
+                        "INVALID_ARGUMENT",
+                        "check live dimensions, rate and encoding",
+                    ),
+                }
+            }
+        }
+        QueryLiveSurface(id) => {
+            if let Some((ready, admitted_sequence)) = session
+                .live
+                .as_ref()
+                .and_then(|l| l.query(&session.session_id, &id))
+            {
+                RequestResult {
+                    live: Some(LiveSurfaceStatus {
+                        ready,
+                        admitted_sequence,
+                        stream_id: id,
+                        ..Default::default()
+                    }),
+                    ..ok(seq)
+                }
+            } else {
+                unavailable()
+            }
+        }
+        CloseLiveSurface(id) => {
+            if session
+                .live
+                .as_ref()
+                .is_some_and(|l| l.close(&session.session_id, &id))
+            {
+                state.lock().await.scene.lock().await.sync_live_surface();
+                wake.notify();
+                ok(seq)
+            } else {
+                unavailable()
+            }
+        }
+        _ => unreachable!(),
+    };
+    send_cached(session, tx, result).await;
+}
+
 /// Publish to a zone or widget. Durable surfaces reply with `RequestResult`;
 /// ephemeral ones are fire-and-forget, success or failure (invariant 2).
 pub(super) async fn handle_publish(
@@ -221,10 +322,39 @@ pub(super) async fn handle_publish(
     publish: Publish,
     render_wake: &tze_hud_scene::render_wake::RenderWakeNotifier,
 ) {
+    let live = matches!(
+        publish.content.as_ref().and_then(|c| c.payload.as_ref()),
+        Some(crate::proto::zone_content::Payload::LiveSurface(_))
+    );
+    if live && replay_cached(session, tx, seq).await {
+        return;
+    }
     let surface = match allowed_surface(session, seq, &publish.surface) {
         Ok(s) => s,
+        Err(r) if live => return send_cached(session, tx, *r).await,
         Err(r) => return send_result(session, tx, *r).await,
     };
+    if live
+        && (publish.surface != "zone:pip"
+            || publish.ttl_ms > 60_000
+            || publish.present_at_us != 0
+            || publish.expires_at_us != 0)
+    {
+        return send_cached(
+            session,
+            tx,
+            fail(
+                seq,
+                "INVALID_ARGUMENT",
+                "use live_surface immediately on zone:pip with ttl_ms <= 60000",
+            ),
+        )
+        .await;
+    }
+    let mut publish = publish;
+    if live && publish.ttl_ms == 0 {
+        publish.ttl_ms = 30_000;
+    }
     let (result, ephemeral, persist, question_wakes) = {
         let mut st = state.lock().await;
         let paused = session.safe_mode_active
@@ -278,7 +408,9 @@ pub(super) async fn handle_publish(
         render_wake.notify();
     }
     persist_element_store(persist).await;
-    if !ephemeral {
+    if live {
+        send_cached(session, tx, result).await;
+    } else if !ephemeral {
         send_result(session, tx, result).await;
     }
 }
@@ -565,6 +697,9 @@ pub(super) async fn handle_clear(
             Some(Ok(())) => ok(seq),
             Some(Err(e)) => fail(seq, validation_error_code(&e), e.to_string()),
         };
+        if result.ok {
+            scene.sync_live_surface();
+        }
         (result, scene.take_notification_wait_notifiers())
     };
     for wake in question_wakes {
@@ -622,6 +757,13 @@ pub(super) async fn handle_hold(
                         Surface::Zone(zone) => {
                             let ttl_us =
                                 (hold.ttl_ms > 0).then(|| hold.ttl_ms.saturating_mul(1_000));
+                            if scene.live_hold_invalid(zone, &session.namespace, ttl_us) {
+                                return fail(
+                                    seq,
+                                    "INVALID_ARGUMENT",
+                                    "use live Hold ttl_ms in 1..60000",
+                                );
+                            }
                             if scene.hold_zone_publications(zone, &session.namespace, ttl_us) {
                                 held_ttl
                             } else {

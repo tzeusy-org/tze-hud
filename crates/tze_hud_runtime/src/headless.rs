@@ -224,6 +224,10 @@ impl HeadlessRuntime {
         // the compositor and the zone registry receives token-derived rendering
         // policies.  Mirrors what the windowed runtime does in its initializer.
         let mut scene = SceneGraph::new(config.width as f32, config.height as f32);
+        let ledger = runtime_context.resident_ledger.clone();
+        scene
+            .live
+            .set_budget(Arc::new(move |id| ledger.reserve_live(id)));
         let (runtime_widget_store, compositor_token_map): (
             Option<RuntimeWidgetStore>,
             std::collections::HashMap<String, String>,

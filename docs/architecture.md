@@ -11,6 +11,16 @@ implementation gaps are in [scope.md](scope.md).
 flows when ownership or observable behavior changes. Planned behavior belongs
 in scope; historical designs at `pre-reset-2026-10-02` are not requirements.
 
+## Live previews
+
+The [mailbox](../crates/tze_hud_scene/src/live.rs) holds one replaceable candidate,
+one decode in flight and the current preview outside scene versioning and static
+resource storage. The session owns ingress and the publication owns placement.
+A pixel wake reuses a cached build on just the pip display. An ordinary wake or
+due timer wins over that shortcut. The [renderer](../crates/tze_hud_compositor/src/renderer/live.rs)
+uploads changed generations, and the live reservation follows the final submit
+through GPU retirement. See [the wire contract](api/live-preview.md).
+
 ## Runtime flow
 
 ```mermaid

@@ -492,3 +492,165 @@ async fn resident_raster_respects_background_and_content_bands() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn live_pip_replays_only_on_its_display_with_contain_clip_and_target_alpha() {
+    use tze_hud_scene::live::LiveFrame;
+    let (mut c, surface) = require_gpu!(make_compositor_and_surface(128, 128).await);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    c.init_text_renderer(format);
+    c.overlay_mode = true;
+    let mut scene = SceneGraph::new(128., 128.);
+    scene.zone_registry = ZoneRegistry::with_defaults();
+    let pip = scene.zone_registry.zones.get_mut(PIP_ZONE).unwrap();
+    pip.geometry_policy = GeometryPolicy::Relative {
+        x_pct: 0.,
+        y_pct: 0.,
+        width_pct: 1.,
+        height_pct: 1.,
+    };
+    pip.rendering_policy.backdrop_radius = Some(12.);
+    pip.rendering_policy.transition_in_ms = None;
+    // Inject a bound publication directly. Admission belongs to the scene tests.
+    scene
+        .publish_to_zone(
+            PIP_ZONE,
+            ZoneContent::SolidColor(Rgba::BLACK),
+            "test",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    scene
+        .zone_registry
+        .active_publishes
+        .get_mut(PIP_ZONE)
+        .unwrap()[0]
+        .content = ZoneContent::LiveSurface("stream".into());
+    let rgba = |sequence, color: [u8; 4]| LiveFrame {
+        sequence,
+        width: 4,
+        height: 2,
+        nv12: false,
+        pixels: color.repeat(8),
+    };
+    scene
+        .live
+        .set_test_frame("stream", rgba(1, [255, 0, 0, 128]));
+    prime_text(&mut c, &scene);
+    let primary = crate::FrameTarget::primary(128, 128);
+    let build = c.build_windowed_frame(&mut scene, 128, 128);
+    assert_eq!(build.live_display(), Some(""));
+    let first = c.frame_signature(&build, &primary);
+    let image = c
+        .capture_windowed_display(&build, &primary, None, format)
+        .unwrap()
+        .rgba;
+    assert_pixel_color(
+        &image,
+        128,
+        64,
+        64,
+        [128, 0, 0, 128],
+        2,
+        "encoded premultiplication",
+    )
+    .unwrap();
+    assert_eq!(pixel_at(&image, 128, 64, 16)[3], 0, "letterbox");
+    assert_eq!(
+        pixel_at(&image, 128, 0, 32)[3],
+        128,
+        "letterboxed corner stays visible"
+    );
+    let prepared = c.glyphon_prepare_count();
+    scene
+        .live
+        .set_test_frame("stream", rgba(2, [0, 255, 0, 255]));
+    assert_ne!(first, c.frame_signature(&build, &primary));
+    let image = c
+        .capture_windowed_display(&build, &primary, None, format)
+        .unwrap()
+        .rgba;
+    assert_eq!(pixel_at(&image, 128, 64, 64), [0, 255, 0, 255]);
+    assert_eq!(prepared, c.glyphon_prepare_count());
+    assert!(
+        scene.live.record_submit("stream", 2).is_some(),
+        "capture is not a presentation sample"
+    );
+    scene
+        .live
+        .set_test_frame("stream", rgba(3, [0, 0, 255, 255]));
+    assert!(
+        c.present_windowed_frame_to(&build, &primary, &surface)
+            .gpu_submitted
+    );
+    assert!(scene.live.record_submit("stream", 3).is_none());
+
+    c.overlay_mode = false;
+    c.set_display_layout(crate::DisplayLayout::new(
+        vec![crate::DisplayRect {
+            name: "right".into(),
+            rect: Rect::new(128., 0., 128., 128.),
+            primary: false,
+        }],
+        &HashMap::from([(PIP_ZONE.into(), "right".into())]),
+    ));
+    let build = c.build_windowed_frame(&mut scene, 128, 128);
+    assert_eq!(build.live_display(), Some("RIGHT"));
+    let unchanged = c.frame_signature(&build, &primary);
+    scene.live.set_test_frame(
+        "stream",
+        LiveFrame {
+            sequence: 4,
+            width: 2,
+            height: 2,
+            nv12: true,
+            pixels: vec![63, 63, 63, 63, 102, 240],
+        },
+    );
+    assert_eq!(unchanged, c.frame_signature(&build, &primary));
+    let target = crate::FrameTarget {
+        x: 128.,
+        primary: false,
+        ..primary
+    };
+    let image = c
+        .capture_windowed_display(&build, &target, Some("RIGHT"), format)
+        .unwrap()
+        .rgba;
+    assert_eq!(pixel_at(&image, 128, 0, 0), [63, 63, 89, 255]);
+    assert_pixel_color(
+        &image,
+        128,
+        64,
+        64,
+        [255, 0, 0, 255],
+        3,
+        "limited-range BT.709",
+    )
+    .unwrap();
+
+    assert!(
+        c.present_windowed_frame_to(&build, &primary, &surface)
+            .gpu_submitted
+    );
+    assert!(
+        scene.live.record_submit("stream", 4).is_some(),
+        "the primary cannot claim a secondary sample"
+    );
+    scene.live.set_test_frame("stream", rgba(5, [255; 4]));
+    assert!(
+        c.present_windowed_display(&build, &target, Some("RIGHT"), &surface)
+            .gpu_submitted
+    );
+    assert!(scene.live.record_submit("stream", 5).is_none());
+    assert!(c.live_slot.is_some());
+    scene.live.reconcile(None);
+    c.capture_windowed_display(&build, &target, Some("RIGHT"), format)
+        .unwrap();
+    assert!(
+        c.live_slot.is_none(),
+        "retire the texture on an invalidated cached binding"
+    );
+}

@@ -264,6 +264,7 @@ impl RuntimeContext {
                 "widget_source_bytes": limits.widget_source_bytes,
                 "widget_raster_bytes": limits.widget_raster_bytes,
                 "font_bytes": limits.font_bytes,
+                "live_surface_bytes": tze_hud_resource::resident_ledger::LIVE_BYTES,
             },
             "usage": {
                 "aggregate_bytes": usage.aggregate_bytes,
@@ -271,6 +272,7 @@ impl RuntimeContext {
                 "widget_source_bytes": usage.widget_source_bytes,
                 "widget_raster_bytes": usage.widget_raster_bytes,
                 "font_bytes": usage.font_bytes,
+                "live_surface_bytes": usage.live_surface_bytes,
                 "allocation_count": usage.allocation_count,
             },
             "counters": {

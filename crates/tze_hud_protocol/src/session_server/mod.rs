@@ -45,6 +45,7 @@ pub mod degradation_notice_bus;
 mod element_persist;
 pub mod handshake;
 pub mod lifecycle;
+mod live;
 pub mod service;
 pub mod stream_session;
 pub mod upload;
@@ -220,6 +221,9 @@ impl HudSession for HudSessionImpl {
         &self,
         request: Request<tonic::Streaming<ClientMessage>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        let local_peer = request
+            .remote_addr()
+            .is_some_and(|addr| addr.ip().is_loopback());
         let mut inbound = request.into_inner();
         let state = self.state.clone();
         let agents = self.agents.clone();
@@ -289,6 +293,7 @@ impl HudSession for HudSessionImpl {
             };
 
             session.publication_defaults = publication_defaults;
+            session.local_peer = local_peer;
 
             {
                 let mut cleanup = cleanup.lock().unwrap_or_else(|p| p.into_inner());
@@ -463,7 +468,11 @@ impl SessionCleanup {
         let (changed, question_wakes) = {
             let st = self.state.lock().await;
             let mut scene = st.scene.lock().await;
-            let changed = scene.clear_publications_for_origin(session.publication_origin);
+            scene.live.disconnect(&session.session_id);
+            let before = scene.version;
+            scene.clear_publications_for_origin(session.publication_origin);
+            scene.sync_live_surface();
+            let changed = scene.version != before;
             (changed, scene.take_notification_wait_notifiers())
         };
         for wake in question_wakes {
@@ -572,6 +581,23 @@ async fn handle_client_message(
     };
 
     match payload {
+        ClientPayload::PushLiveFrame(push) => {
+            if let Some(live) = &session.live
+                && prost::Message::encoded_len(&push) <= 4 * 1024 * 1024 - 32
+            {
+                live.push(
+                    &session.session_id,
+                    &push.stream_id,
+                    push.frame_sequence,
+                    push.pixels,
+                );
+            }
+        }
+        request @ (ClientPayload::OpenLiveSurface(_)
+        | ClientPayload::QueryLiveSurface(_)
+        | ClientPayload::CloseLiveSurface(_)) => {
+            verbs::live_control(state, session, tx, client_sequence, request, render_wake).await
+        }
         ClientPayload::Publish(publish) => {
             handle_publish(state, session, tx, client_sequence, publish, render_wake).await;
         }
@@ -664,7 +690,18 @@ impl StreamSession {
                 // regression).
                 let is_lease_op = matches!(
                     &msg.payload,
-                    Some(ClientPayload::Hold(_)) | Some(ClientPayload::Clear(_))
+                    Some(
+                        ClientPayload::Hold(_)
+                            | ClientPayload::Clear(_)
+                            | ClientPayload::OpenLiveSurface(_)
+                            | ClientPayload::QueryLiveSurface(_)
+                            | ClientPayload::CloseLiveSurface(_)
+                    ) | Some(ClientPayload::Publish(Publish {
+                        content: Some(crate::proto::ZoneContent {
+                            payload: Some(crate::proto::zone_content::Payload::LiveSurface(_))
+                        }),
+                        ..
+                    }))
                 );
                 if is_lease_op
                     && msg.sequence > 0

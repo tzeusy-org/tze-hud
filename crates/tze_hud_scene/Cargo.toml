@@ -15,6 +15,9 @@ blake3 = { workspace = true }
 subtle = { workspace = true }
 sha2 = { workspace = true }
 arc-swap = { workspace = true }
+qoi = "=0.4.1"
+zune-jpeg = { version = "=0.5.14", default-features = false, features = ["std"] }
+zune-core = "=0.5.1"
 url = "=2.5.9"
 
 [features]

@@ -59,6 +59,7 @@ pub mod frame;
 pub mod hit_regions;
 pub(crate) mod icon;
 pub(crate) mod image_cache;
+mod live;
 mod notification_layout;
 mod notification_reply;
 mod notification_reveal;
@@ -229,6 +230,8 @@ pub struct Compositor {
     /// GPU SDF vector primitive pipelines (arcs/rings/circles, capsule segments,
     /// and gradient area fills) for both fullscreen and premultiplied overlay mode.
     vector_pipelines: crate::vector_primitives::VectorPrimitivePipelines,
+    live_slot: Option<live::Slot>,
+    live_format: wgpu::TextureFormat,
     pub width: u32,
     pub height: u32,
     frame_number: u64,
@@ -1250,6 +1253,8 @@ impl Compositor {
             rounded_rect_pipeline,
             rounded_rect_overlay_pipeline,
             vector_pipelines,
+            live_slot: None,
+            live_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             width,
             height,
             frame_number: 0,
@@ -1618,6 +1623,8 @@ impl Compositor {
             rounded_rect_pipeline,
             rounded_rect_overlay_pipeline,
             vector_pipelines,
+            live_slot: None,
+            live_format: surface_format,
             width: clamped_width,
             height: clamped_height,
             frame_number: 0,
@@ -3105,7 +3112,7 @@ impl Compositor {
         tiles_vertex_end: usize,
         chrome_vertex_start: usize,
         trim_atlas: bool,
-    ) -> (wgpu::CommandEncoder, u64, bool) {
+    ) -> (wgpu::CommandEncoder, u64, bool, Option<live::Draw>) {
         let encode_start = std::time::Instant::now();
         let mut signature_current = true;
 
@@ -3218,6 +3225,7 @@ impl Compositor {
             sh,
             Some(LayerAttachment::Content),
         );
+        let live_draw = self.encode_live(&mut encoder, frame_view, textured_cmds, sw, sh);
         self.encode_vector_primitives_pass(&mut encoder, frame_view, vector_primitives, sw, sh);
         self.encode_prepared_text_pass(
             &mut encoder,
@@ -3270,7 +3278,7 @@ impl Compositor {
             }
         }
         let encode_us = encode_start.elapsed().as_micros() as u64;
-        (encoder, encode_us, signature_current)
+        (encoder, encode_us, signature_current, live_draw)
     }
 
     /// Final pass of every frame: the system card (or, while open, the control
@@ -3332,7 +3340,7 @@ impl Compositor {
         let inputs = self.prepare_encode_inputs(sources.as_refs(), (surf_w, surf_h));
         let render_card_text = inputs.render_card_text;
         let empty_vectors = crate::vector_primitives::VectorPrimitiveBatches::default();
-        let (encoder, encode_us, signature_current) = self.encode_from_inputs(
+        let (encoder, encode_us, signature_current, _) = self.encode_from_inputs(
             vertices,
             frame_view,
             &inputs,

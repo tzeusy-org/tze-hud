@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod convert;
 pub(crate) mod lease;
+pub mod live_ring;
 pub mod session;
 pub mod session_server;
 /// Generated protobuf types and gRPC service definitions.
