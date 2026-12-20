@@ -1509,7 +1509,7 @@ async fn notification_backdrops_follow_zone_policy_and_urgency() {
         (first_alpha - 0.5).abs() < 0.01,
         "explicit backdrop_opacity must win, got {first_alpha}"
     );
-    // Without it, the card takes opacity.notification (canonical 0.92).
+    // Without it, the card takes opacity.notification (canonical 1.00).
     scene
         .zone_registry
         .zones
@@ -1519,7 +1519,7 @@ async fn notification_backdrops_follow_zone_policy_and_urgency() {
         .backdrop_opacity = None;
     let vertices = backdrop_vertices(&compositor, &scene);
     assert!(
-        (vertices[0].color[3] - 0.92).abs() < 0.01,
+        (vertices[0].color[3] - 1.0).abs() < 0.01,
         "opacity.notification default, got {}",
         vertices[0].color[3]
     );

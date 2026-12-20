@@ -834,7 +834,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "opacity.system_card",
         description: "System card and toast surface opacity",
-        default_value: "0.96",
+        default_value: "1.00",
     },
     CanonicalToken {
         key: "type.system_card.metadata.size",
@@ -880,7 +880,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "opacity.surface",
         description: "Opacity of container surfaces over the desktop (0.0-1.0)",
-        default_value: "0.92",
+        default_value: "1.00",
     },
     CanonicalToken {
         key: "opacity.scrim",
@@ -1408,7 +1408,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "opacity.notification",
         description: "Notification card fill opacity (0.0-1.0)",
-        default_value: "0.92",
+        default_value: "1.00",
     },
     CanonicalToken {
         key: "shape.notification",
@@ -1492,7 +1492,7 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
     CanonicalToken {
         key: "opacity.alert",
         description: "Alert banner fill opacity (0.0-1.0)",
-        default_value: "0.92",
+        default_value: "1.00",
     },
     CanonicalToken {
         key: "shape.alert",
