@@ -289,8 +289,11 @@ class FakeHud(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def hud(tmp_path):
+def hud(tmp_path, monkeypatch):
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.delenv("TZE_HUD_ROSTER_REPLY", raising=False)
     FakeHud.issued = 0
+    FakeHud.last_psk = ""
     FakeHud.grpc_target = "h:50051"
     FakeHud.requests, FakeHud.modes, FakeHud.entered = [], {}, {}
     FakeHud.sessions, FakeHud.opened, FakeHud.deletes, FakeHud.inputs = set(), 0, [], {}
@@ -304,15 +307,54 @@ def hud(tmp_path):
     FakeHud.reply_mode = False
     FakeHud.release = threading.Event()
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHud)
-    # Teardown is fixture housekeeping, not part of an adapter deadline.
+    # Handlers share FakeHud state. Finish every pending request before the
+    # next test resets it, including card and reply long polls.
+    server.daemon_threads = False
     thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     yield f"127.0.0.1:{server.server_port}", tmp_path
-    FakeHud.release.set()
+    with FakeHud.condition:
+        FakeHud.sessions.clear()
+        FakeHud.release.set()
+        FakeHud.condition.notify_all()
     server.shutdown()
     server.server_close()
     thread.join(timeout=2)
     assert not thread.is_alive()
+
+
+def pair_for_adapter(host, home):
+    """Exercise real HTTP pairing without starting another CLI for setup."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(SCRIPTS))
+        patch.setenv("HOME", str(home))
+        import hud_pair
+
+        assert hud_pair.main(["--host", host, "--code", CODE]) == 0
+
+
+@pytest.fixture
+def paired_home(hud):
+    host, home = hud
+    pair_for_adapter(host, home)
+    return home
+
+
+@pytest.fixture
+def hook_listener(monkeypatch):
+    """Real, nonblocking IPC endpoint for observing rejected hook requests."""
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from hud_hook_socket import HookListener
+
+    # Keep the UNIX socket path short independently of pytest's --basetemp.
+    with tempfile.TemporaryDirectory(prefix="hud-preflight-") as runtime:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", runtime)
+        listener = HookListener.open(os.getpid())
+        assert listener is not None
+        try:
+            yield listener
+        finally:
+            listener.close()
 
 
 def endpoint_file(home):
@@ -591,7 +633,7 @@ def receive_card(peer):
 
 def test_card_client_uses_a_sibling_and_acks_only_its_input(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -625,7 +667,7 @@ def test_card_client_uses_a_sibling_and_acks_only_its_input(hud):
 
 def test_disconnect_clears_one_card_and_refusal_logs_no_content(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -646,7 +688,7 @@ def test_disconnect_clears_one_card_and_refusal_logs_no_content(hud):
 @pytest.mark.parametrize("source", ["retained", "encoded", "old-callback"])
 def test_replacement_keeps_option_d_when_old_input_crosses_the_worker(hud, source):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -685,7 +727,7 @@ def test_replacement_keeps_option_d_when_old_input_crosses_the_worker(hud, sourc
 @pytest.mark.parametrize("cascade", [False, True])
 def test_scope_loss_cancels_waiters_and_relinks_on_the_next_card(hud, cascade):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -717,7 +759,7 @@ def test_scope_loss_cancels_waiters_and_relinks_on_the_next_card(hud, cascade):
 @pytest.mark.parametrize("failure", ["link", "unreachable"])
 def test_card_admission_fails_without_a_wait_or_a_second_initialize(hud, failure):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -737,7 +779,7 @@ def test_card_admission_fails_without_a_wait_or_a_second_initialize(hud, failure
 @pytest.mark.parametrize("other_kind", [False, True])
 def test_card_zone_hold_rearms_without_clearing(hud, other_kind):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -773,7 +815,7 @@ def test_card_zone_hold_rearms_without_clearing(hud, other_kind):
 
 def test_delayed_clear_may_cancel_replacement_and_is_not_retried(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -795,7 +837,7 @@ def test_delayed_clear_may_cancel_replacement_and_is_not_retried(hud):
 
 def test_accepted_action_wins_when_it_empties_the_zone_during_expiry_inspection(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -816,7 +858,7 @@ def test_accepted_action_wins_when_it_empties_the_zone_during_expiry_inspection(
 
 def test_two_adapters_isolate_cards_and_keep_all_four_model_slots(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-a-") as runtime_a, tempfile.TemporaryDirectory(prefix="hud-b-") as runtime_b:
         with AdapterProcess(home, host=host, runtime=runtime_a) as first, AdapterProcess(home, host=host, runtime=runtime_b) as second:
             first.ready()
@@ -844,7 +886,7 @@ def test_two_adapters_isolate_cards_and_keep_all_four_model_slots(hud):
 @pytest.mark.parametrize("clipped", [{"body": 42}, {"title": 10}, {"actions": 3}, ["body"]])
 def test_reject_clipped_clears_supersedes_and_flushes_final_ack(hud, clipped):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -899,7 +941,7 @@ def test_reject_clipped_clears_supersedes_and_flushes_final_ack(hud, clipped):
 ])
 def test_non_reject_or_empty_clipped_admits_card_normally(hud, reject_clipped, clipped):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -914,7 +956,7 @@ def test_non_reject_or_empty_clipped_admits_card_normally(hud, reject_clipped, c
 
 def test_live_hook_state_and_mirror_share_the_primary_scope(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime, mirror=True) as adapter:
             adapter.ready()
@@ -942,7 +984,7 @@ def test_live_hook_state_and_mirror_share_the_primary_scope(hud):
 
 def test_todo_counts_only_change_private_presence_not_the_transcript(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-todo-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -988,7 +1030,7 @@ def test_todo_counts_only_change_private_presence_not_the_transcript(hud):
 
 def test_malformed_packets_and_unsafe_listener_leave_model_calls_intact(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
         directory = Path(runtime) / "tze-hud"
         directory.mkdir()
@@ -1016,7 +1058,7 @@ def test_malformed_packets_and_unsafe_listener_leave_model_calls_intact(hud):
 
 def test_internal_state_404_reinitializes_once_and_resends_current_state(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -1037,7 +1079,7 @@ def test_internal_state_404_reinitializes_once_and_resends_current_state(hud):
 
 def test_hook_lane_does_not_take_one_of_the_four_model_workers(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -1056,7 +1098,7 @@ def test_hook_lane_does_not_take_one_of_the_four_model_workers(hud):
 
 def test_failed_mirror_delivery_logs_only_a_category_and_key_hash(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime, mirror=True) as adapter:
             adapter.ready()
@@ -1270,7 +1312,7 @@ def test_hud_env_derives_urls_and_reads_the_file(hud, monkeypatch):
     endpoint_file(home).chmod(0o600)
 
 
-def test_admin_sends_the_paired_psk_as_bearer(hud, monkeypatch, capsys):
+def test_admin_sends_the_paired_psk_as_bearer(hud):
     host, home = hud
     pair(host, home)
     env = {**os.environ, "HOME": str(home), "HUD_HOST": host}
@@ -1281,9 +1323,18 @@ def test_admin_sends_the_paired_psk_as_bearer(hud, monkeypatch, capsys):
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"path": "/admin/logs?tail=5"}
 
+
+def test_admin_doctor_diagnostics_and_owned_process_deadlines(tmp_path, monkeypatch, capsys):
+    # The doctor forks. Never start a background HTTP server in this test.
+    # All transport is injected, including the host and synthetic pairing.
+    host, home = "127.0.0.1:9090", tmp_path
+    synthetic_pair = "ab" * 32
     monkeypatch.syspath_prepend(str(SCRIPTS))
     monkeypatch.setenv("HOME", str(home))
     import hud_admin as admin
+    import hud_pair
+
+    hud_pair.write_psk(psk_file(home), synthetic_pair)
 
     if (sys.platform != "linux" or not hasattr(os, "fork") or
             not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")):
@@ -1292,7 +1343,7 @@ def test_admin_sends_the_paired_psk_as_bearer(hud, monkeypatch, capsys):
         unsupported = json.loads(capsys.readouterr().out)
         assert unsupported["reason"] == "deadline_unavailable"
         assert unsupported["action"] == admin.DOCTOR_HOST_ACTION
-        return  # The original logs/bearer control above still ran.
+        return
 
     sha, marker = "a" * 40, "synthetic-private-doctor-detail"
     outcome = {}
@@ -1370,7 +1421,7 @@ def test_admin_sends_the_paired_psk_as_bearer(hud, monkeypatch, capsys):
             if request.full_url.endswith("/admin/status"):
                 record("auth")
                 assert request.full_url == f"http://{host}/admin/status"
-                assert request.get_header("Authorization") == f"Bearer {FakeHud.last_psk}"
+                assert request.get_header("Authorization") == f"Bearer {synthetic_pair}"
                 if outcome.get("block_http"):
                     blocked_c_call()
                 if outcome.get("auth"):
@@ -1415,7 +1466,7 @@ def test_admin_sends_the_paired_psk_as_bearer(hud, monkeypatch, capsys):
         observed = json.loads(captured.out)
         assert observed["layer"] == layer and observed.get("reason") == reason
         assert trace_path.read_text().splitlines() == expected and not captured.err
-        assert marker not in captured.out and FakeHud.last_psk not in captured.out
+        assert marker not in captured.out and synthetic_pair not in captured.out
         if code:
             assert observed["action"]
 
@@ -1448,7 +1499,7 @@ def test_admin_sends_the_paired_psk_as_bearer(hud, monkeypatch, capsys):
         assert diagnostic["holdings"] == [{"agent": "first-agent", **metadata["holdings"]["agents"][0]["surfaces"][0]}]
         assert diagnostic["warnings"] == metadata["warnings"]["items"]
         assert len((json.dumps({"result": observed}) + "\n").encode()) <= 3072
-        assert marker not in captured.out and FakeHud.last_psk not in captured.out
+        assert marker not in captured.out and synthetic_pair not in captured.out
 
     malformed = []
     for source, field, value in [
@@ -1474,7 +1525,7 @@ def test_admin_sends_the_paired_psk_as_bearer(hud, monkeypatch, capsys):
         observed = json.loads(captured.out)
         assert observed["layer"] == "firewall" and observed["reason"] == "blocked"
         assert observed["diagnostics"] == admin.unavailable_diagnostics("malformed")
-        assert marker not in captured.out and FakeHud.last_psk not in captured.out
+        assert marker not in captured.out and synthetic_pair not in captured.out
 
     for state in ["pending", "unavailable"]:
         changed = copy.deepcopy(metadata)
@@ -1648,7 +1699,7 @@ def test_adapter_is_ready_on_the_initialized_notice_without_a_hud_request(hud):
     """The notice is consumed locally: a HUD that fails or stalls it cannot
     wedge the session, and requests after it go straight to the HUD."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     # Any notice that did reach the fake HUD would hang (id None is its key).
     FakeHud.modes[None] = "hold"
     with AdapterProcess(home) as adapter:
@@ -1696,7 +1747,7 @@ def test_adapter_is_ready_on_the_initialized_notice_without_a_hud_request(hud):
         assert sorted(adapter.receive()["id"] for _ in range(4)) == [f"held-{n}" for n in range(4)]
 
 
-def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
+def test_owned_children_distinguishes_exit_reuse_and_permission_denial(monkeypatch):
     # Controlled proc observations; no real PID reuse or permission changes.
     parent, gone, sibling = 9_000_001, 9_000_002, 9_000_003
     children_path = Path(f"/proc/{parent}/task/{parent}/children")
@@ -1742,9 +1793,9 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         outcomes[gone_path] = proc_stat(gone, state="Z")
         assert not child_live(gone, identity)
 
-    host, home = hud
-    pair(host, home)
-    env = {**os.environ, "HOME": str(home), "HUD_HOST": "127.0.0.1"}
+
+def test_mcp_headers_needs_a_bare_host(paired_home):
+    env = {**os.environ, "HOME": str(paired_home), "HUD_HOST": "127.0.0.1"}
     run = lambda e: subprocess.run(  # noqa: E731
         [sys.executable, str(SCRIPTS / "hud_env.py"), "mcp-headers"], capture_output=True, text=True, env=e
     )
@@ -1752,6 +1803,8 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
     bad = run({**env, "HUD_HOST": "127.0.0.1:9090"})
     assert bad.returncode == 1 and "bare host" in bad.stderr and not bad.stdout
 
+
+def test_adapter_deadlines_charge_parsing_and_distinguish_startup_from_input(monkeypatch):
     # Execute the production admission/reaping clock, without waiting out 60s
     # or giving established hud_input the startup cap.
     import runpy
@@ -1809,6 +1862,9 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         assert client.reap() and client.tasks[0].cancelled
         assert "phase unavailable" in json.loads(client.output)["error"]["message"]
 
+
+def test_initialize_worker_failure_categories_hide_private_details(hud, paired_home):
+    host, home = hud[0], paired_home
     # Controlled worker failures execute the actual key/network/error path in
     # private subprocesses. Exception details must never become MCP output.
     endpoint = {"host": "127.0.0.1", "url": f"http://{host}/mcp", "explicit": True}
@@ -1831,6 +1887,9 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         assert refused["error"]["message"] == f"HUD initialize {layer} " + ("lookup failed" if layer == "DNS" else "failed")
         assert "PRIVATE_FAILURE_SENTINEL" not in result.stdout and FakeHud.last_psk not in result.stdout
 
+
+def test_initialize_rejects_upstream_and_local_auth_failures(paired_home, monkeypatch):
+    home = paired_home
     original_reply = FakeHud.reply
     for status in (401, 403):
         request_id = f"initialize-auth-{status}"
@@ -1862,25 +1921,23 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
     finally:
         psk_file(home).write_text(FakeHud.last_psk)
 
-    # A reserved unroutable destination uses a synthetic key in a separate fake
-    # HOME. Refusal may be immediate; a stalled resolver/connect is still bounded.
-    unreachable_home = home / "unreachable"
-    key = unreachable_home / ".config/tze-hud/192.0.2.1.psk"
-    key.parent.mkdir(parents=True, mode=0o700)
-    key.write_text(FakeHud.last_psk)
-    key.chmod(0o600)
-    with AdapterProcess(unreachable_home, host="192.0.2.1:9") as adapter:
-        started = time.monotonic()
-        adapter.send("initialize", "unroutable-init")
-        refused = adapter.receive(timeout=6)
-        elapsed = time.monotonic() - started
-        assert refused["id"] == "unroutable-init" and refused["error"]["code"] == -32603
-        message = refused["error"]["message"]
-        assert message == "HUD initialize TCP failed" or "phase unavailable" in message
-        assert elapsed < 5.5  # 3s from accepted frame + interpreter/OS cleanup allowance.
-        assert adapter.stop() == 0 and FakeHud.last_psk not in adapter.stderr
 
-    FakeHud.release = threading.Event()
+def test_initialize_tcp_refused(paired_home):
+    # Keep the loopback port bound without listening throughout the attempt.
+    # No external routing, ambient firewall or free-port race.
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1", 0))
+        host = f"127.0.0.1:{bound.getsockname()[1]}"
+        with AdapterProcess(paired_home, host=host) as adapter:
+            adapter.send("initialize", "refused-init")
+            refused = adapter.receive(timeout=5.5)
+            assert refused["id"] == "refused-init" and refused["error"]["code"] == -32603
+            assert refused["error"]["message"] == "HUD initialize TCP failed"
+            assert adapter.stop() == 0 and FakeHud.last_psk not in adapter.stderr
+
+
+def test_held_initialize_obeys_deadline_and_reaps_worker(paired_home):
+    home = paired_home
     FakeHud.modes["initialize-held"] = "hold"
     with AdapterProcess(home) as adapter:
         started = time.monotonic()
@@ -1900,10 +1957,10 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         assert held and all(not Path(f"/proc/{pid}").exists() for pid in held)
     assert sum(r["body"].get("id") == "initialize-held" for r in FakeHud.requests) == 1
     assert FakeHud.last_psk not in adapter.stderr
-    FakeHud.release.set()
-    FakeHud.release = threading.Event()
 
-    with AdapterProcess(home) as adapter:
+
+def test_adapter_allows_ping_and_cancels_held_input(paired_home):
+    with AdapterProcess(paired_home) as adapter:
         initialize = adapter.ready()
         assert initialize["result"]["protocolVersion"] == "2025-06-18"
         assert initialize["result"]["instructions"] == "upstream sentinel"
@@ -1926,7 +1983,10 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         adapter.send("ping", 12)
         assert adapter.receive()["id"] == 12  # No cancelled10 or notification stdout.
         assert held and all(not child_live(pid, identity) for pid, identity in held.items())
-    FakeHud.release = threading.Event()
+
+
+def test_adapter_eof_reaps_four_workers_with_one_cleanup_budget(paired_home):
+    home = paired_home
     for request_id in [20, 21, 22, 23]:
         FakeHud.modes[request_id] = "hold"
     with AdapterProcess(home) as adapter:
@@ -1943,28 +2003,32 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         assert adapter.elapsed_cleanup < 2.8
         assert all(not Path(f"/proc/{pid}").exists() for pid in four)
     FakeHud.release.set()
-    for index, sig in enumerate([signal.SIGTERM, signal.SIGINT, signal.SIGKILL]):
-        FakeHud.release = threading.Event()
-        request_id = 50 + index
-        FakeHud.modes[request_id] = "hold"
-        with AdapterProcess(home) as adapter:
-            adapter.ready()
-            adapter.send("tools/call", request_id, {"name": "hud_input", "arguments": {"wait_ms": 30000}})
-            wait_request(request_id)
-            adapter.sample()
-            children = owned_children(adapter.process.pid)
-            assert children
-            code = adapter.stop(sig)
-            assert code == (-signal.SIGKILL if sig == signal.SIGKILL else 0)
-            assert adapter.elapsed_cleanup < 2.8
-            assert all(not child_live(pid, identity) for pid, identity in children.items())
-            if sig != signal.SIGKILL:
-                assert all(not Path(f"/proc/{pid}").exists() for pid in children)
-            # Abrupt parent cannot reap; ZOMBIE/OS-adoption is not a LIVE worker.
-        FakeHud.release.set()
-    FakeHud.release = threading.Event()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGKILL])
+def test_adapter_signal_stops_owned_workers(paired_home, sig):
+    request_id = 50
+    FakeHud.modes[request_id] = "hold"
+    with AdapterProcess(paired_home) as adapter:
+        adapter.ready()
+        adapter.send("tools/call", request_id, {"name": "hud_input", "arguments": {"wait_ms": 30000}})
+        wait_request(request_id)
+        adapter.sample()
+        children = owned_children(adapter.process.pid)
+        assert children
+        code = adapter.stop(sig)
+        assert code == (-signal.SIGKILL if sig == signal.SIGKILL else 0)
+        assert adapter.elapsed_cleanup < 2.8
+        assert all(not child_live(pid, identity) for pid, identity in children.items())
+        if sig != signal.SIGKILL:
+            assert all(not Path(f"/proc/{pid}").exists() for pid in children)
+        # Abrupt parent cannot reap; ZOMBIE/OS-adoption is not a LIVE worker.
+
+
+def test_adapter_trickling_response_obeys_absolute_deadline(paired_home):
+    home = paired_home
     FakeHud.modes[60] = "trickle"
-    # The production 60s admission/expiry is exercised by the clock above.
+    # Production 60s admission/expiry is exercised by the clock test.
     # Let normal readiness finish before shortening the private request budget.
     with AdapterProcess(home, short=0.3) as adapter:
         adapter.ready()
@@ -1976,6 +2040,10 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         assert result["id"] == 60 and result["error"]["code"] == -32603
     assert sum(r["body"].get("id") == 60 for r in FakeHud.requests) == 1
     FakeHud.release.set()
+
+
+def test_adapter_exits_on_undrained_or_closed_output(paired_home):
+    home = paired_home
     FakeHud.modes[70] = "large"
     with AdapterProcess(home, stall=0.2) as adapter:
         adapter.ready()
@@ -1995,6 +2063,9 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         assert adapter.process.wait(timeout=3) == 1
     assert FakeHud.last_psk not in adapter.stderr
 
+
+def test_adapter_wire_rejects_invalid_ids_and_nonfinite_parameters(paired_home):
+    home = paired_home
     # Raw wire input and a decimal-based receiver are independent of the adapter's
     # float parser. On uncorrected production the first response contains Infinity,
     # which must be a causal AssertionError rather than an uncaught parse exception.
@@ -2032,8 +2103,9 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         assert adapter.receive(strict=True) == {"jsonrpc": "2.0", "id": "finite-parameters", "result": {}}
         assert FakeHud.requests[-1]["body"]["params"] == finite and FakeHud.requests[-1]["authorized"]
 
-    FakeHud.release = threading.Event()
-    with AdapterProcess(home) as adapter:
+
+def test_invalid_cancellation_ids_cannot_alias_a_live_integer_id(paired_home):
+    with AdapterProcess(paired_home) as adapter:
         adapter.ready()
         FakeHud.modes[1] = "hold"  # Reuse a completed integer ID; bool/float must not alias it.
         with FakeHud.condition:
@@ -2059,9 +2131,10 @@ def test_mcp_headers_needs_a_bare_host(hud, monkeypatch):
         FakeHud.release.set()
         assert adapter.receive(strict=True) == {"jsonrpc": "2.0", "id": 1, "result": {}}
         assert sum(r["body"].get("id") == 1 for r in FakeHud.requests[previous:]) == 1
-    FakeHud.modes.pop(1)
 
-    with AdapterProcess(home) as adapter:
+
+def test_adapter_wire_rejects_invalid_upstream_numbers_and_recovers(paired_home):
+    with AdapterProcess(paired_home) as adapter:
         adapter.ready()
         for request_id, mode in enumerate([
             "raw-overflow", "raw-nan", "raw-infinity", "raw-negative-infinity", "raw-float-id"
@@ -2104,7 +2177,7 @@ def test_adapter_is_one_labeled_session_released_on_a_clean_stop(hud, stop):
     calls; every clean stop DELETEs the session within 1 s, even with a call
     in flight."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.modes["in-flight"] = "hold"
     with AdapterProcess(home) as adapter:
         adapter.ready()
@@ -2129,7 +2202,7 @@ def next_tool_text(adapter):
 
 def test_restart_notice_is_on_first_success_in_completion_order(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     with AdapterProcess(home) as adapter:
         adapter.ready()
@@ -2180,7 +2253,7 @@ def test_late_success_never_consumes_the_new_scope_notice(monkeypatch):
 
 def test_initial_upgrade_to_scopes_is_not_a_restart(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.no_session = True
     FakeHud.reply_mode = True
     with AdapterProcess(home) as adapter:
@@ -2194,7 +2267,7 @@ def test_adapter_reinitializes_once_after_404_and_retries_each_call(hud):
     """Four calls refused as an unknown session share one internal
     initialize (never forwarded) and are each retried once on the new id."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     with AdapterProcess(home) as adapter:
         adapter.ready()
         FakeHud.sessions.clear()  # the HUD restarted
@@ -2226,7 +2299,7 @@ def test_adapter_reinitializes_once_after_404_and_retries_each_call(hud):
 
 def test_a_stopping_adapter_never_reinitializes(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.modes["held"] = "hold"
     with AdapterProcess(home) as adapter:
         adapter.ready()
@@ -2268,7 +2341,7 @@ def test_a_background_waiter_joins_the_adapter_session(hud):
     replies to a portal the model attached through MCP. A clean stop removes
     the record."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     record = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
     item = {"id": "in-1", "s": "portal:main", "text": "ship it"}
     env = {**os.environ, "HOME": str(home)}
@@ -2300,7 +2373,7 @@ def crash_adapter(home):
 
 def test_death_watcher_only_fires_after_exit_and_pins_each_incarnation(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.modes[1] = "grace"
     method = "notifications/tze-hud/adapter-dead"
     grace = 0.4
@@ -2333,7 +2406,7 @@ def test_death_watcher_only_fires_after_exit_and_pins_each_incarnation(hud):
 
 def test_recover_same_client_then_release_on_clean_exit(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     record = crash_adapter(home)
     saved = json.loads(record.read_text())
     saved["unacked"] = ["handled"]
@@ -2361,7 +2434,7 @@ def test_recover_same_client_then_release_on_clean_exit(hud):
 @pytest.mark.parametrize("case", ["legacy", "removed", "rotated", "moved", "tampered", "old-schema", "unsafe"])
 def test_recovery_requires_private_matching_proof_and_server_acceptance(hud, case):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     record = crash_adapter(home)
     saved = json.loads(record.read_text())
     if case == "rotated":
@@ -2389,7 +2462,7 @@ def test_recovery_requires_private_matching_proof_and_server_acceptance(hud, cas
 
 def test_recovery_rejects_echoed_private_id(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     crash_adapter(home)
     FakeHud.modes[1] = "echo"
     with AdapterProcess(home) as adapter:
@@ -2400,7 +2473,7 @@ def test_recovery_rejects_echoed_private_id(hud):
 
 def test_recovery_links_hooks_only_from_the_winning_adapter(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     crash_adapter(home)
     with tempfile.TemporaryDirectory(prefix="recover-") as runtime, AdapterProcess(home, runtime=runtime) as primary:
         primary.ready()
@@ -2420,7 +2493,7 @@ def test_recovery_links_hooks_only_from_the_winning_adapter(hud):
 
 def test_recovery_metadata_cannot_be_supplied_by_model(hud):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     with AdapterProcess(home) as adapter:
         adapter.send("initialize", 1, {"_meta": {"tze-hud/resume": "other", "tze.hud/parent": "other", "tze-hud/adapter": 123}})
         assert "result" in adapter.receive()
@@ -2431,7 +2504,7 @@ def test_a_crashed_adapters_record_is_not_joined(hud):
     """A record whose adapter is gone (or whose pid was reused) is ignored:
     the client stays the agent's unscoped caller."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
                           capture_output=True, text=True, check=True)
     record = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
@@ -2451,7 +2524,7 @@ def test_a_failed_reinitialize_never_leaves_the_adapter_unscoped(hud):
     a later call never reaches the HUD without a session id: it waits on a
     fresh re-initialize and goes out on the new session."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     with AdapterProcess(home) as adapter:
         adapter.ready()
         FakeHud.sessions.clear()  # the HUD restarted
@@ -2589,7 +2662,7 @@ def test_a_loose_sessions_directory_is_made_private(hud):
     """A pre-existing group/world-readable sessions directory is tightened to
     0700 before the record is written, so helpers can read it."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     directory = home / ".config" / "tze-hud" / "sessions"
     directory.mkdir(mode=0o755)
     directory.chmod(0o755)
@@ -2607,7 +2680,7 @@ def test_unscoped_adapter_refuses_tool_calls_single_flight_and_stays_idle(hud):
     idle sends nothing, tools/call is refused with one single-flight internal
     initialize and never reaches the HUD, and a queued tools/list still runs."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.no_session = True
     FakeHud.inputs[None] = []
     record = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
@@ -2661,7 +2734,7 @@ def test_unscoped_adapter_scopes_on_next_tool_call_and_helper_joins(hud):
     tools/call opens one labelled scope, writes the session record, and sends no
     extra initialize on later calls; helpers stay unscoped before and join after."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.no_session = True
     FakeHud.inputs[None] = []
     record = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.json"
@@ -2719,7 +2792,7 @@ def test_unscoped_adapter_down_hud_and_rpc_error_outcomes(hud):
     advice; an unscoped JSON-RPC error from initialize is returned unchanged while
     a post-404 JSON-RPC error keeps 'HUD session ended...'."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.no_session = True
     with AdapterProcess(home) as adapter:
         adapter.ready()
@@ -2755,7 +2828,7 @@ def test_unscoped_hook_card_rescopes_and_opens_sibling(hud):
     """R1.2 S2: a hook card while unscoped triggers re-initialize, ends error on a
     scope-less HUD, and once scoped opens the linked sibling and shows the card."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.no_session = True
     with tempfile.TemporaryDirectory(prefix="hud-card-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
@@ -2817,7 +2890,7 @@ def test_unscoped_hook_events_rescope_after_30s_with_current_state_and_no_stale_
 
     # Real subprocess end-to-end with mirror=True and shortened hook-rescope interval.
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.no_session = True
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime, mirror=True, hook_rescope=1.5) as adapter:
@@ -2845,7 +2918,7 @@ def test_two_unscoped_adapters_scope_independently_and_isolate_input(hud):
     """R1.3 S3: two adapters crossing an update scope independently with labels,
     and A's input never appears in B's hud_input before or after."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.no_session = True
     with AdapterProcess(home, host=host) as first, AdapterProcess(home, host=host) as second:
         first.ready()
@@ -2900,17 +2973,6 @@ def wait_reply_hook(adapter, payload=b'{"tool_calls":[]}', timeout=3):
     raise AssertionError("reply_hook did not receive pending input in time")
 
 
-def wait_lane_requests(predicate, timeout=3):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        with FakeHud.condition:
-            found = [r for r in FakeHud.requests if predicate(r)]
-            if found:
-                return found
-            FakeHud.condition.wait(0.02)
-    raise AssertionError("expected reply lane request not observed")
-
-
 def publish_portal(adapter, req_id="pub-1", surface="portal:main"):
     adapter.send("tools/call", req_id, {
         "name": "hud_publish", "arguments": {"surface": surface, "content": "hi"},
@@ -2921,7 +2983,7 @@ def publish_portal(adapter, req_id="pub-1", surface="portal:main"):
 
 def test_roster_instruction_before_first_publish(hud, monkeypatch):
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     monkeypatch.setenv("TZE_HUD_ROSTER_REPLY", "1")
     with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
@@ -2979,14 +3041,14 @@ def test_reply_lane_delivery_shapes_formatting_and_receipt_exclusion(hud):
     """R8.1 S1-S8: portal reply, typed card answer, press, dismiss-named press,
     human X dismiss, multi-line indent + ANSI strip, receipt exclusion, empty=0."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
             publish_portal(adapter)
             hook_event(adapter, "UserPromptSubmit")
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
             # R8.1 S7: nothing pending -> 0 bytes.
             assert run_reply_hook(adapter) is None
 
@@ -3018,8 +3080,8 @@ def test_reply_lane_delivery_shapes_formatting_and_receipt_exclusion(hud):
             }
             # Next batch prints nothing; adapter ACKs i1-i5,i7 and leaves displaced i6 in hud_input.
             assert run_reply_hook(adapter) is None
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
-                               and set((r["body"]["params"]["arguments"].get("ack") or [])) >= {"i1", "i2", "i3", "i4", "i5", "i7"})
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and set((r["body"]["params"]["arguments"].get("ack") or [])) >= {"i1", "i2", "i3", "i4", "i5", "i7"})
             adapter.send("tools/call", "in-after", {"name": "hud_input", "arguments": {"wait_ms": 0}})
             resp = json.loads(adapter.receive()["result"]["content"][0]["text"])
             assert [i["id"] for i in resp["items"]] == ["i6"]
@@ -3029,7 +3091,7 @@ def test_reply_lane_long_preview_and_multi_batch_caps(hud):
     """R8.2 S1-S2: >2048B reply previews 512B at UTF-8 boundary once across turns and
     stays in hud_input; >2048B / >8 items split in order across batches."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     # 511 ASCII bytes + 3-byte UTF-8 char '雪' + padding = 3912 UTF-8 bytes total.
     long_text = "a" * 511 + "雪" + "b" * (3912 - 511 - 3)
@@ -3039,7 +3101,7 @@ def test_reply_lane_long_preview_and_multi_batch_caps(hud):
             adapter.ready()
             publish_portal(adapter)
             hook_event(adapter, "UserPromptSubmit")
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
             push_input("session-1", {"id": "big-1", "s": "portal:main", "text": long_text})
             got = wait_reply_hook(adapter)
             ctx = got["hookSpecificOutput"]["additionalContext"]
@@ -3068,8 +3130,8 @@ def test_reply_lane_long_preview_and_multi_batch_caps(hud):
             assert b2 == ["portal:main: msg-8", "portal:main: msg-9"]
             assert run_reply_hook(adapter) is None
 
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
-                               and "m9" in (r["body"]["params"]["arguments"].get("ack") or []))
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and "m9" in (r["body"]["params"]["arguments"].get("ack") or []))
             push_input("session-1", *[{"id": f"k{i}", "s": "portal:main", "text": chr(65 + i) * 1000} for i in range(3)])
             c1 = wait_reply_hook(adapter)["hookSpecificOutput"]["additionalContext"].splitlines()[1:]
             assert len(c1) == 2 and c1[0].endswith("A" * 1000) and c1[1].endswith("B" * 1000)
@@ -3081,18 +3143,17 @@ def test_reply_lane_exactly_once_model_input_ack_piggyback_and_reservation_expir
     """R8.3 S2-S4: in-flight model hud_input blocks hook; model-seen items never hit
     hook; piggybacked ack suppresses duplicate; expired reservation is not acked."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
             publish_portal(adapter)
             hook_event(adapter, "UserPromptSubmit")
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
 
             # R8.3 S2: model hud_input in flight -> hook gets nothing; returned item never goes to hook.
             push_input("session-1", {"id": "seen-1", "s": "portal:main", "text": "model took"})
-            wait_reply_hook_ready = False
             # Wait until lane read seen-1 before holding model hud_input.
             time.sleep(0.05)
             FakeHud.modes["m-in-1"] = "hold"
@@ -3111,8 +3172,8 @@ def test_reply_lane_exactly_once_model_input_ack_piggyback_and_reservation_expir
             lane_before = sum(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
             push_input("session-1", {"id": "pig-1", "s": "portal:main", "text": "hook took"})
             assert run_reply_hook(adapter) is None  # triggers lane poll to read pig-1
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
-                               and sum(x["body"].get("id") == "tze-hud-replies" for x in FakeHud.requests) > lane_before)
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and sum(x["body"].get("id") == "tze-hud-replies" for x in FakeHud.requests) > lane_before)
             time.sleep(0.05)  # let lane finish caching pig-1 before holding its ACK
             FakeHud.modes["tze-hud-replies"] = "hold"
             got = wait_reply_hook(adapter)
@@ -3159,7 +3220,7 @@ def test_reply_lane_waiter_lease_coordination(hud):
     """R8.3 S5 & G6: waiter started during confirmed vs expired reservation,
     and dead-pid lease replacement keeping lane down while new waiter runs."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     env = {**os.environ, "HOME": str(home)}
     env.pop("HUD_HOST", None)
@@ -3168,7 +3229,7 @@ def test_reply_lane_waiter_lease_coordination(hud):
             adapter.ready()
             publish_portal(adapter)
             hook_event(adapter, "UserPromptSubmit")
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
 
             # Case 1: waiter started during an EXPIRED reservation does not ACK it; lane then delivers once.
             push_input("session-1", {"id": "w-exp", "s": "portal:main", "text": "stay for lane"})
@@ -3196,8 +3257,8 @@ def test_reply_lane_waiter_lease_coordination(hud):
             assert "stay for lane" in got["hookSpecificOutput"]["additionalContext"]
 
             # Case 2: dead-pid lease is replaced by new waiter, keeping lane down while waiter runs.
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
-                               and "w-exp" in (r["body"]["params"]["arguments"].get("ack") or []))
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and "w-exp" in (r["body"]["params"]["arguments"].get("ack") or []))
             dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
                                   capture_output=True, text=True, check=True)
             lease = home / ".config" / "tze-hud" / "sessions" / f"{os.getpid()}.waiter"
@@ -3233,7 +3294,7 @@ def test_reply_lane_boundaries_unscoped_idle_helper_subagent_and_continuation(hu
     """R8.4 S1-S6: subagent refused, unscoped no-op, idle no-op, helper-only publish
     no-op, sibling hook card isolated, Stop-hook continuation resumes on main tool."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     # R8.4 S2: unscoped adapter makes zero reply-lane requests.
     FakeHud.no_session = True
@@ -3277,7 +3338,7 @@ def test_reply_lane_boundaries_unscoped_idle_helper_subagent_and_continuation(hu
             hook_event(adapter, "PreToolUse", prompt_id="22222222-2222-3333-4444-555555555555",
                        tool_name="Read", tool_use_id="tool-1")
             # R8.4 S1: subagent PostToolBatch with "agent_id": gets nothing while reply is pending.
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
             time.sleep(0.05)
             assert run_reply_hook(adapter, b'{"agent_id":"sub","tool_calls":[]}') is None
             got = wait_reply_hook(adapter)
@@ -3297,14 +3358,14 @@ def test_reply_lane_interruptions_unreachable_restart_clear_compact_and_esc(hud)
     404+reinit drops old state; /clear clears mirror & resets previewed while delivering
     other unacked replies; compact preserves state; Esc+new prompt delivers unacked."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime, mirror=True) as adapter:
             adapter.ready()
             publish_portal(adapter, "pub-other", "portal:other")
             hook_event(adapter, "UserPromptSubmit")
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
 
             # R8.5 S1: read two batches worth, then make HUD drop lane requests.
             push_input(
@@ -3320,8 +3381,8 @@ def test_reply_lane_interruptions_unreachable_restart_clear_compact_and_esc(hud)
             b2 = wait_reply_hook(adapter)
             assert "B" * 1500 in b2["hookSpecificOutput"]["additionalContext"]
             # Wait for the post-batch ACK attempt for b2 (carrying u1+u2), then confirm no timer spin-loop.
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
-                               and {"u1", "u2"} <= set(r["body"]["params"]["arguments"].get("ack") or []))
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and {"u1", "u2"} <= set(r["body"]["params"]["arguments"].get("ack") or []))
             time.sleep(0.05)
             drops_before = sum(r["body"].get("id") == "tze-hud-replies" for r in FakeHud.requests)
             time.sleep(0.15)
@@ -3329,8 +3390,8 @@ def test_reply_lane_interruptions_unreachable_restart_clear_compact_and_esc(hud)
             # Restore HUD -> next batch triggers retry and ACKs u1 and u2.
             del FakeHud.modes["tze-hud-replies"]
             assert run_reply_hook(adapter) is None
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
-                               and set(r["body"]["params"]["arguments"].get("ack") or []) >= {"u1", "u2"})
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and set(r["body"]["params"]["arguments"].get("ack") or []) >= {"u1", "u2"})
 
             # R8.5 S5: compact (SessionStart source=compact dropped by portal_hook) keeps state untouched.
             push_input("session-1", {"id": "c-big", "s": "portal:other", "text": "X" * 2500})
@@ -3373,14 +3434,14 @@ def test_reply_lane_aborts_inflight_poll_when_waiter_starts_and_survives_unhasha
     so it cannot race the waiter's unlink and double-deliver; unhashable model ack
     items (e.g. dicts) never crash augment_model_input or observe_model_input."""
     host, home = hud
-    pair(host, home)
+    pair_for_adapter(host, home)
     FakeHud.reply_mode = True
     with tempfile.TemporaryDirectory(prefix="hud-reply-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
             publish_portal(adapter)
             hook_event(adapter, "UserPromptSubmit")
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies")
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies")
 
             # Waiter appears while reply lane's 50s hud_input is in flight:
             # query() / start() must abort the in-flight worker so that after the
@@ -3403,8 +3464,8 @@ def test_reply_lane_aborts_inflight_poll_when_waiter_starts_and_survives_unhasha
             # Unhashable ack entry while unacked is non-empty must not crash the adapter.
             push_input("session-1", {"id": "u-bad", "s": "portal:main", "text": "keep alive"})
             assert run_reply_hook(adapter) is None  # triggers lane poll to read u-bad
-            wait_lane_requests(lambda r: r["body"].get("id") == "tze-hud-replies"
-                               and sum(x["body"].get("id") == "tze-hud-replies" for x in FakeHud.requests) >= 2)
+            wait_call(lambda r: r["body"].get("id") == "tze-hud-replies"
+                      and sum(x["body"].get("id") == "tze-hud-replies" for x in FakeHud.requests) >= 2)
             time.sleep(0.05)
             FakeHud.modes["tze-hud-replies"] = "hold"
             got = wait_reply_hook(adapter)

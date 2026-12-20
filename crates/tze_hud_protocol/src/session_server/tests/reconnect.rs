@@ -39,7 +39,7 @@ async fn fresh_init_uses_current_credentials_and_permissions() {
         let agents = directory(Some("old-key"), false).shared();
         let mut service = HudSessionImpl::new(scene, "unused-dev-key");
         service.agents = Arc::clone(&agents);
-        let (mut client, server) = setup_widget_test_with_service(service).await;
+        let (mut client, server) = serve_test(service).await;
 
         let (old_tx, _, mut old_stream) =
             handshake(&mut client, "auth-check-agent", "old-key").await;

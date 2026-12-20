@@ -15,16 +15,7 @@ async fn new_session_receives_existing_degradation_after_established() {
         })
         .await;
 
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let _server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    let mut client = connect_test_client_with_retry(addr.port()).await;
+    let (mut client, _server) = serve_test(service).await;
     let (_tx, messages, _stream) = handshake(&mut client, "degraded-new-agent", "test-key").await;
 
     assert!(matches!(
@@ -47,27 +38,11 @@ async fn test_degradation_notice_broadcast_to_active_session() {
     let service = HudSessionImpl::new(scene, "test-key");
     let degradation_notices = service.degradation_notices.clone();
 
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let _server = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-    let mut client = HudSessionClient::connect(format!("http://[::1]:{}", addr.port()))
-        .await
-        .unwrap();
+    let (mut client, _server) = serve_test(service).await;
 
     let (tx, _init_messages, mut stream) = handshake(&mut client, "degrad-agent", "test-key").await;
 
-    // Give the session task a brief moment to subscribe to the broadcast channel.
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-
+    // Receiving the initial DegradationNotice in handshake proves subscription.
     // Broadcast a RENDERING_SIMPLIFIED degradation notice from the "compositor side".
     let notice = DegradationNotice {
         level: DegradationLevel::RenderingSimplified as i32,

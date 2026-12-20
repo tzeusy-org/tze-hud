@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from _common import clean_git_env, discover_offline_stores, git_repo_root, run_git  # noqa: E402
+from _common import GateError, HostPrereqError, clean_git_env, discover_offline_stores, git_repo_root, run_git  # noqa: E402
 
 
 # Any edit touching these root/config/shared files falls back to whole-workspace testing.
@@ -35,6 +36,34 @@ WHOLE_WORKSPACE_PREFIXES = (
     "assets/",
 )
 
+PYTHON_SUITES = [
+    "doc-guards",
+    "python-scripts-ci",
+    "python-scripts-tests",
+    "python-tools",
+    "python-user-test",
+    "python-user-test-performance",
+]
+
+
+# Cargo metadata has no edge for files read by the tests of another package.
+# These checks are leaves: selecting an API example need not rebuild every
+# reverse dependent of the crate that validates it.
+TEST_INPUTS = {
+    "docs/api.md": ("tze_hud_mcp",),
+    ".claude/skills/hud-projection/*.md": ("tze_hud_mcp",),
+    ".claude/skills/th-hud-publish/*.md": ("tze_hud_mcp",),
+    ".claude/skills/hud-projection/SKILL.md": ("benchmark",),
+    ".claude/skills/th-hud-publish/SKILL.md": ("benchmark",),
+    ".claude/skills/user-test/references/message-payloads.md": ("tze_hud_mcp",),
+    ".claude/skills/user-test/scripts/*.json": ("tze_hud_mcp",),
+    ".claude/skills/user-test/scripts/notification-full-gamut.json": ("render_artifacts",),
+    ".claude/skills/user-test/scripts/*.py": ("integration",),
+    "app/tze_hud_app/config/production.toml": ("integration", "poc_demo", "render_artifacts"),
+    "scripts/ci/check_token_footprint.py": ("benchmark",),
+    "scripts/ci/token_footprint_baseline.json": ("benchmark",),
+}
+
 
 def compute_affected(
     changed_paths: list[str],
@@ -51,7 +80,7 @@ def compute_affected(
             return {
                 "whole_workspace": True,
                 "rust_packages": all_pkgs,
-                "python_suites": ["python-pytest", "python-scripts-ci", "python-tools"],
+                "python_suites": PYTHON_SUITES,
                 "reason": f"shared/root trigger: {rel}",
             }
 
@@ -81,21 +110,49 @@ def compute_affected(
                     rev_deps.setdefault(dst, set()).add(src)
 
     direct_rust: set[str] = set()
+    test_consumers: set[str] = set()
     py_suites: set[str] = set()
     unmatched_triggers: list[str] = []
 
     for rel in changed_paths:
+        for pattern, packages in TEST_INPUTS.items():
+            if fnmatchcase(rel, pattern):
+                test_consumers.update(packages)
+        if rel == "app/tze_hud_app/config/production.toml":
+            py_suites.add("python-scripts-tests")
+        if rel == "app/tze_hud_app/minisign.pub":
+            # Compiled into the runtime itself, so consumers are affected too.
+            direct_rust.add("tze_hud_runtime")
+        elif rel == "docs/QUICKSTART.md":
+            py_suites.add("python-user-test")
+        elif rel in (
+            "examples/benchmark/token_footprint_flow.py",
+            "crates/tze_hud_runtime/src/windowed/mod.rs",
+            "crates/tze_hud_runtime/src/windowed/native.rs",
+        ):
+            py_suites.add("python-scripts-ci")
+
         if rel.startswith("docs/") or rel in ("README.md", "AGENTS.md", "CLAUDE.md"):
             py_suites.update(("python-scripts-ci", "python-tools", "doc-guards"))
             continue
         if rel.startswith(".claude/skills/"):
-            py_suites.add("python-pytest")
-            continue
-        if rel.startswith("scripts/ci/"):
-            py_suites.add("python-scripts-ci")
+            py_suites.add("python-user-test")
+            if rel.startswith(".claude/skills/user-test/scripts/"):
+                py_suites.add("python-scripts-tests")
+            if rel.startswith(".claude/skills/user-test-performance/"):
+                py_suites.add("python-user-test-performance")
+            if rel.endswith(".md"):
+                py_suites.add("python-scripts-ci")
             continue
         if rel.startswith("scripts/"):
-            py_suites.add("python-pytest")
+            if not Path(rel).name.startswith("test_"):
+                py_suites.add("python-user-test")
+            if rel.startswith("scripts/ci/"):
+                if rel == "scripts/ci/windows_smoke.py":
+                    py_suites.add("python-scripts-tests")
+                py_suites.add("python-scripts-ci")
+            else:
+                py_suites.add("python-scripts-tests")
             continue
 
         matched_pkg: str | None = None
@@ -113,11 +170,11 @@ def compute_affected(
         return {
             "whole_workspace": True,
             "rust_packages": all_pkgs,
-            "python_suites": ["python-pytest", "python-scripts-ci", "python-tools"],
+            "python_suites": PYTHON_SUITES,
             "reason": f"unmapped file fallback: {unmatched_triggers[0]}",
         }
 
-    # Transitive reverse-dependency closure (BFS)
+    # Transitive reverse-dependency closure
     impacted_rust: set[str] = set()
     queue = list(direct_rust)
     while queue:
@@ -131,7 +188,7 @@ def compute_affected(
 
     return {
         "whole_workspace": False,
-        "rust_packages": sorted(impacted_rust),
+        "rust_packages": sorted(impacted_rust | (test_consumers & all_ws_names)),
         "python_suites": sorted(py_suites),
         "reason": "graph-derived",
     }
@@ -139,16 +196,17 @@ def compute_affected(
 
 def _collect_changed_paths(repo_root: Path, base: str | None) -> list[str]:
     if base is None:
-        mb = run_git(["merge-base", "HEAD", "origin/main"], cwd=repo_root, check=False)
-        if mb.returncode == 0 and mb.stdout.strip():
-            base = mb.stdout.strip()
-        else:
-            base = "HEAD~1"
-    committed = run_git(["diff", "--name-only", f"{base}..HEAD"], cwd=repo_root, check=False).stdout.splitlines()
-    unstaged = run_git(["diff", "--name-only"], cwd=repo_root, check=False).stdout.splitlines()
-    staged = run_git(["diff", "--cached", "--name-only"], cwd=repo_root, check=False).stdout.splitlines()
-    untracked = run_git(["ls-files", "--others", "--exclude-standard"], cwd=repo_root, check=False).stdout.splitlines()
-    return sorted({p for p in (*committed, *unstaged, *staged, *untracked) if p})
+        revision = run_git(["merge-base", "HEAD", "origin/main"], cwd=repo_root)
+    else:
+        revision = run_git(["rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], cwd=repo_root)
+    # Compare the working tree (including staged edits) directly to the base.
+    # Name-only rename detection drops the source package. NULs preserve all paths.
+    diff = run_git(
+        ["diff", "--no-renames", "--name-only", "-z", revision.stdout.strip(), "--"],
+        cwd=repo_root, text=False,
+    )
+    untracked = run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo_root, text=False)
+    return sorted({os.fsdecode(p) for p in (diff.stdout + untracked.stdout).split(b"\0") if p})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -157,11 +215,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
     parser.add_argument("--metadata-json", type=Path, default=None, help="Precomputed cargo metadata JSON")
     parser.add_argument("--changed-files", nargs="*", default=None, help="Explicit changed paths (for testing)")
+    parser.add_argument("--jobs", type=int, help="Forward the worker limit to tools/run-tests")
     parser.add_argument("--print-only", action="store_true", help="Print JSON selection and exit 0")
     args = parser.parse_args(argv)
+    if args.jobs is not None and args.jobs <= 0:
+        parser.error("--jobs must be positive")
 
-    repo_root = git_repo_root(args.root.resolve()) if args.changed_files is None else args.root.resolve()
-    changed = list(args.changed_files) if args.changed_files is not None else _collect_changed_paths(repo_root, args.base)
+    repo_root = args.root.resolve()
+    changed = args.changed_files
+    if changed is None:
+        try:
+            repo_root = git_repo_root(repo_root)
+            changed = _collect_changed_paths(repo_root, args.base)
+        except (GateError, subprocess.CalledProcessError) as exc:
+            print(f"affected-tests: cannot compute changes from base (supply a valid BASE): {exc}", file=sys.stderr)
+            return 1
 
     metadata: dict | None = None
     if args.metadata_json is not None:
@@ -190,75 +258,39 @@ def main(argv: list[str] | None = None) -> int:
         print("affected-tests: no affected targets")
         return 0
 
+    packages = plan["rust_packages"]
+    suites = plan["python_suites"]
+    gpu_crates = {"benchmark", "tze_hud_compositor", "tze_hud_runtime", "vertical_slice", "tze_hud_app", "render_artifacts", "integration"}
+    try:
+        stores = discover_offline_stores(
+            repo_root, os.environ,
+            require_cargo=bool(packages),
+            require_python_deps=bool(set(suites) - {"doc-guards"}),
+            require_lvp=bool(set(packages) & gpu_crates),
+        )
+    except HostPrereqError as exc:
+        print(f"affected-tests: {exc}", file=sys.stderr)
+        return 2
+
+    # Use the same coverage checks, isolation and scheduling as just test.
+    py = str(stores.python_exe)
+    cmd = [py, "tools/run-tests", "--offline", "--python-exe", py]
+    if args.jobs is not None:
+        cmd.extend(["--jobs", str(args.jobs)])
     if plan["whole_workspace"]:
-        print(f"affected-tests: whole-workspace fallback ({plan['reason']})")
-        return subprocess.run(
-            [sys.executable, str(repo_root / "tools/run-tests"), "--root", str(repo_root)],
-            cwd=str(repo_root),
-            close_fds=True,
-        ).returncode
+        print(f"affected-tests: whole-workspace fallback ({plan['reason']})", flush=True)
+    else:
+        for package in packages:
+            cmd.extend(["--package", package])
+        for suite in suites:
+            if suite != "doc-guards":
+                cmd.extend(["--suite", suite])
 
-    gpu_crates = {"tze_hud_compositor", "tze_hud_runtime", "vertical_slice", "tze_hud_app", "render_artifacts", "integration"}
-    needs_lvp = bool(set(plan["rust_packages"]) & gpu_crates)
-    stores = discover_offline_stores(
-        repo_root,
-        os.environ,
-        require_cargo=bool(plan["rust_packages"]),
-        require_python_deps=bool(set(plan["python_suites"]) - {"doc-guards"}),
-        require_lvp=needs_lvp,
-    )
-    env = dict(os.environ)
-    env["HEADLESS_FORCE_SOFTWARE"] = "1"
-    env["TZE_HUD_REQUIRE_GPU"] = "1"
-    if stores.lvp_icd is not None:
-        env["VK_ICD_FILENAMES"] = str(stores.lvp_icd)
-
-    rc = 0
-    if plan["rust_packages"]:
-        print(f"affected-tests: running Rust crates: {', '.join(plan['rust_packages'])}")
-        cmd = ["cargo", "nextest", "run", "--locked", "--offline"]
-        for pkg in plan["rust_packages"]:
-            cmd.extend(["-p", pkg])
-        if "tze_hud_runtime" in plan["rust_packages"]:
-            cmd.extend(["--features", "tze_hud_runtime/dev-mode"])
-        p = subprocess.run(cmd, cwd=str(repo_root), env=env, close_fds=True)
-        if p.returncode != 0:
-            rc = p.returncode
-
-    if plan["python_suites"]:
-        py = str(stores.python_exe)
-        if "python-pytest" in plan["python_suites"]:
-            p = subprocess.run(
-                [py, "-m", "pytest", ".claude/skills/user-test/tests/", "scripts/tests/", "-q"],
-                cwd=str(repo_root),
-                env=env,
-                close_fds=True,
-            )
-            if p.returncode != 0:
-                rc = p.returncode
-        if "python-scripts-ci" in plan["python_suites"]:
-            p = subprocess.run(
-                [py, "-m", "unittest", "discover", "-s", "scripts/ci"],
-                cwd=str(repo_root),
-                env=env,
-                close_fds=True,
-            )
-            if p.returncode != 0:
-                rc = p.returncode
-        if "doc-guards" in plan["python_suites"]:
-            for guard in ("tools/check-docs", "tools/check-traceability"):
-                p = subprocess.run([py, str(repo_root / guard), "--root", str(repo_root)], cwd=str(repo_root), env=env, close_fds=True)
-                if p.returncode != 0:
-                    rc = p.returncode
-        if "python-tools" in plan["python_suites"]:
-            p = subprocess.run(
-                [py, "-m", "unittest", "discover", "-s", "tools/tests"],
-                cwd=str(repo_root),
-                env=env,
-                close_fds=True,
-            )
-            if p.returncode != 0:
-                rc = p.returncode
+    rc = subprocess.run(cmd, cwd=repo_root, close_fds=True).returncode
+    if "doc-guards" in suites:
+        for guard in ("tools/check-docs", "tools/check-traceability"):
+            result = subprocess.run([py, guard, "--root", str(repo_root)], cwd=repo_root, close_fds=True)
+            rc = rc or result.returncode
     return rc
 
 

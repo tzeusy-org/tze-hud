@@ -689,16 +689,7 @@ async fn test_graceful_disconnect_session_close() {
     });
     service.budget_enforcer = Some(witness.clone());
     let (_observer, mut handlers) = observe_session_handlers(&owned_state);
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    let mut owned_client = connect_test_client_with_retry(port).await;
+    let (mut owned_client, server) = serve_test(service).await;
     let mut peers = Vec::new();
     for namespace in ["budget-cleanup", "budget-peer"] {
         let (tx, mut stream, handler) =
@@ -1102,74 +1093,95 @@ async fn retired_wire_fields_decode_as_absent() {
     }
 }
 
-/// Poll until the registry reports `expected` sessions (bounded, no fixed sleep).
-async fn wait_for_session_count(state: &Arc<Mutex<SharedState>>, expected: usize) -> usize {
-    for _ in 0..100 {
-        let count = state.lock().await.sessions.session_count();
-        if count == expected {
-            return count;
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-    }
-    state.lock().await.sessions.session_count()
-}
-
-/// A session whose outbound stream is already gone when the handler tries to
-/// send the initial DegradationNotice exits early. That exit must still
-/// unregister the session (registry entry and its outbound sender), while a
-/// healthy session keeps its entry.
+/// Drop the actual response receiver after SessionEstablished but before the
+/// initial DegradationNotice. The failed send must release only that session.
 #[tokio::test]
 async fn degradation_notice_send_failure_unregisters_session() {
-    let (mut client, server, state) = setup_test_with_state().await;
+    use tonic::codec::{Codec, EncodeBody, ProstCodec};
 
-    // Healthy control session.
+    let service = Arc::new(HudSessionImpl::new(
+        SceneGraph::new(800.0, 600.0),
+        "test-key",
+    ));
+    let state = &service.state;
+    let (mut client, server) = serve_test(Arc::clone(&service)).await;
     let (_healthy_tx, _msgs, _healthy_stream) = handshake(&mut client, "healthy", "test-key").await;
-    assert_eq!(wait_for_session_count(&state, 1).await, 1);
+    let (_observer, mut handlers) = observe_session_handlers(state);
+    let blocker = state.lock().await;
+    assert_eq!(blocker.sessions.session_count(), 1);
     assert!(
-        state
-            .lock()
-            .await
+        blocker
             .sessions
             .session_for_namespace("healthy")
-            .is_some_and(|s| s.server_message_tx.is_some())
+            .unwrap()
+            .server_message_tx
+            .is_some()
     );
 
-    // Hold the registry lock so the doomed handler parks mid-handshake; drop
-    // its client connection meanwhile so every later send fails.
-    let blocker = state.lock().await;
-    let (doomed_tx, rx) = tokio::sync::mpsc::channel::<ClientMessage>(1);
-    doomed_tx
-        .send(ClientMessage {
-            sequence: 1,
-            timestamp_wall_us: now_wall_us(),
-            payload: Some(ClientPayload::SessionInit(SessionInit {
-                agent_id: "doomed".to_string(),
-
-                auth_credential: Some(crate::auth::psk_credential("test-key".to_string())),
-            })),
+    // Exercise the real Tonic handler directly so we can close its outbound
+    // channel without racing a TCP reset. Keep inbound open to rule out EOF.
+    let init = ClientMessage {
+        sequence: 1,
+        timestamp_wall_us: now_wall_us(),
+        payload: Some(ClientPayload::SessionInit(SessionInit {
+            agent_id: "doomed".into(),
+            auth_credential: Some(crate::auth::psk_credential("test-key")),
+        })),
+    };
+    let reading = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&reading);
+    let input = tokio_stream::once(init)
+        .map(move |msg| {
+            signal.notify_one();
+            Ok(msg)
         })
-        .await
-        .unwrap();
-    let mut doomed_client = client.clone();
-    let doomed_stream = doomed_client
-        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .chain(tokio_stream::pending());
+    let mut codec = ProstCodec::<ClientMessage, ClientMessage>::default();
+    let body = EncodeBody::new_client(codec.encoder(), input, None, None);
+    let request = tonic::Streaming::new_request(codec.decoder(), body, None, None);
+    let mut outbound = service
+        .session(Request::new(request))
         .await
         .unwrap()
         .into_inner();
-    // Let the handler read SessionInit and park on the registry lock, then
-    // reset the stream (the response receiver is dropped server-side).
-    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-    drop(doomed_stream);
-    drop(doomed_tx);
-    drop(doomed_client);
-    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-    drop(blocker);
+    let handler = handlers.recv().await.unwrap();
 
-    // Only the healthy session remains registered.
-    assert_eq!(wait_for_session_count(&state, 1).await, 1);
+    // On this current-thread runtime the handler reads SessionInit and parks
+    // at the locked registry. Queue behind registration in the FIFO mutex
+    // before unlocking, so installing the outbound sender must wait for us.
+    reading.notified().await;
+    let (registered, ()) = tokio::join!(biased; state.lock(), async { drop(blocker) });
+    assert_eq!(registered.sessions.session_count(), 2);
+    assert!(
+        registered
+            .sessions
+            .session_for_namespace("doomed")
+            .unwrap()
+            .server_message_tx
+            .is_none()
+    );
+    let first = outbound.next().await.unwrap().unwrap();
+    assert!(matches!(
+        first.payload,
+        Some(ServerPayload::SessionEstablished(_))
+    ));
+    drop(outbound);
+    drop(registered);
+
+    tokio::time::timeout(Duration::from_secs(5), handler.task)
+        .await
+        .expect("failed notice send must end the handler while input remains open")
+        .expect("handler must exit normally");
     let st = state.lock().await;
+    assert_eq!(st.sessions.session_count(), 1);
     assert!(st.sessions.session_for_namespace("doomed").is_none());
-    assert!(st.sessions.session_for_namespace("healthy").is_some());
+    assert!(
+        st.sessions
+            .session_for_namespace("healthy")
+            .unwrap()
+            .server_message_tx
+            .is_some()
+    );
     drop(st);
     server.abort();
 }

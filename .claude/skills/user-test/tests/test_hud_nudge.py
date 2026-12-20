@@ -26,7 +26,7 @@ from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     hook_event,
     hook_process,
     hud,
-    pair,
+    pair_for_adapter,
     receive_card,
     wait_call,
     wait_card,
@@ -66,7 +66,7 @@ def settle(adapter, content="A completed reply.\nAn omitted second line."):
 @pytest.fixture
 def adapter(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-nudge-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as client:
             client.ready()
@@ -365,7 +365,7 @@ def test_sent_clear_may_cancel_the_next_idle_without_delivering_an_instruction(a
 
 def test_three_idle_sessions_and_a_question_route_independently(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with ExitStack() as contexts:
         clients, nudges, scopes, titles = [], [], [], set()
         for index in range(3):

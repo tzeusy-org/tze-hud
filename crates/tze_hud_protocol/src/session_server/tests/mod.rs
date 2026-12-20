@@ -30,12 +30,13 @@ async fn next_server_msg(
     stream.next().await.unwrap().unwrap()
 }
 
-/// Agents whose `allow` list is deliberately narrow, for the denial tests.
+/// Agents whose `allow` list is deliberately narrow, for permission tests.
 /// Every other agent id the dev PSK claims is unrestricted.
 fn restricted_test_agents() -> HashMap<String, Vec<String>> {
-    let agents: [(&str, &[&str]); 5] = [
+    let agents: [(&str, &[&str]); 6] = [
         ("no-input-agent", &["create_tiles", "read_scene_topology"]),
         ("zone-only-agent", &["publish_zone:subtitle"]),
+        ("widget-wildcard-agent", &["publish_widget:*"]),
         ("widget-no-cap-agent", &["create_tiles"]),
         ("asset-no-cap", &["create_tiles"]),
         ("resource-no-cap", &["create_tiles"]),
@@ -54,38 +55,34 @@ async fn setup_test() -> (
     HudSessionClient<tonic::transport::Channel>,
     tokio::task::JoinHandle<()>,
 ) {
-    let scene = SceneGraph::new(800.0, 600.0);
-    let service =
-        HudSessionImpl::new(scene, "test-key").with_agent_permissions(restricted_test_agents());
+    let (client, handle, _) = setup_test_with_state().await;
+    (client, handle)
+}
 
+/// Bind once before spawning. The socket can already queue a connection while
+/// Tonic starts, and the HTTP/2 handshake itself establishes readiness.
+async fn serve_test(
+    service: impl Into<Arc<HudSessionImpl>>,
+) -> (
+    HudSessionClient<tonic::transport::Channel>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
+    // Match Tonic's default TCP_NODELAY even with our own ephemeral listener.
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    let service = HudSessionServer::from_arc(service.into());
     let handle = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
+            .add_service(service)
             .serve_with_incoming(incoming)
             .await
             .unwrap();
     });
-
-    let client = connect_test_client_with_retry(addr.port()).await;
-
+    let client = HudSessionClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
     (client, handle)
-}
-
-async fn connect_test_client_with_retry(port: u16) -> HudSessionClient<tonic::transport::Channel> {
-    let endpoint = format!("http://[::1]:{port}");
-    for attempt in 0..25 {
-        if let Ok(client) = HudSessionClient::connect(endpoint.clone()).await {
-            return client;
-        }
-        if attempt < 24 {
-            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-        }
-    }
-    panic!("failed to connect test client to {endpoint} after retries");
 }
 
 /// Helper: create a bidirectional stream and perform handshake.
@@ -109,7 +106,6 @@ async fn handshake(
         timestamp_wall_us: now_wall_us(),
         payload: Some(ClientPayload::SessionInit(SessionInit {
             agent_id: agent_id.to_string(),
-
             auth_credential: Some(crate::auth::psk_credential(psk.to_string())),
         })),
     })
@@ -119,12 +115,18 @@ async fn handshake(
     let mut response_stream = client.session(stream).await.unwrap().into_inner();
 
     // Collect SessionEstablished and current degradation state.
-    let mut messages = Vec::new();
-    for _ in 0..2 {
-        if let Some(msg) = response_stream.next().await {
-            messages.push(msg.unwrap());
-        }
-    }
+    let messages = vec![
+        next_server_msg(&mut response_stream).await,
+        next_server_msg(&mut response_stream).await,
+    ];
+    assert!(matches!(
+        messages[0].payload,
+        Some(ServerPayload::SessionEstablished(_))
+    ));
+    assert!(matches!(
+        messages[1].payload,
+        Some(ServerPayload::DegradationNotice(_))
+    ));
 
     (tx, messages, response_stream)
 }
@@ -152,24 +154,7 @@ async fn setup_test_with_state_and_render_wake(
     service.render_wake = render_wake;
     let shared_state = service.state.clone();
 
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let handle = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-    let client = HudSessionClient::connect(format!("http://[::1]:{}", addr.port()))
-        .await
-        .unwrap();
-
+    let (client, handle) = serve_test(service).await;
     (client, handle, shared_state)
 }
 
@@ -240,85 +225,7 @@ async fn setup_widget_test() -> (
     tokio::task::JoinHandle<()>,
 ) {
     let service = setup_widget_service().await;
-    setup_widget_test_with_service(service).await
-}
-
-async fn setup_widget_test_with_service(
-    service: HudSessionImpl,
-) -> (
-    HudSessionClient<tonic::transport::Channel>,
-    tokio::task::JoinHandle<()>,
-) {
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let handle = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-    let client = HudSessionClient::connect(format!("http://[::1]:{}", addr.port()))
-        .await
-        .unwrap();
-
-    (client, handle)
-}
-
-/// Helper: handshake with specific capabilities in SessionInit.
-///
-/// Widget capability checks use `session.capabilities` which is populated
-/// from the SessionInit `requested_capabilities` list.
-async fn handshake_with_capabilities(
-    client: &mut HudSessionClient<tonic::transport::Channel>,
-    agent_id: &str,
-    psk: &str,
-    extra_caps: &[&str],
-) -> (
-    tokio::sync::mpsc::Sender<ClientMessage>,
-    Vec<ServerMessage>,
-    tonic::Streaming<ServerMessage>,
-) {
-    let (tx, rx) = tokio::sync::mpsc::channel::<ClientMessage>(64);
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-
-    let mut caps = vec![
-        "create_tiles".to_string(),
-        "access_input_events".to_string(),
-        "read_scene_topology".to_string(),
-    ];
-    for c in extra_caps {
-        caps.push(c.to_string());
-    }
-
-    tx.send(ClientMessage {
-        sequence: 1,
-        timestamp_wall_us: now_wall_us(),
-        payload: Some(ClientPayload::SessionInit(SessionInit {
-            agent_id: agent_id.to_string(),
-
-            auth_credential: Some(crate::auth::psk_credential(psk.to_string())),
-        })),
-    })
-    .await
-    .unwrap();
-
-    let mut streaming = client.session(stream).await.unwrap().into_inner();
-
-    // Collect the full ordered handshake baseline.
-    let mut init_messages = Vec::new();
-    for _ in 0..2 {
-        if let Some(msg) = streaming.next().await {
-            init_messages.push(msg.unwrap());
-        }
-    }
-
-    (tx, init_messages, streaming)
+    serve_test(service).await
 }
 
 // ─── Invariants 1 and 4 over the real gRPC session path ──────────────────────
@@ -413,17 +320,6 @@ async fn setup_test_with_clock(
     let service = HudSessionImpl::new(scene, "test-key");
     let state = Arc::clone(&service.state);
 
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-
-    let client = connect_test_client_with_retry(addr.port()).await;
+    let (client, handle) = serve_test(service).await;
     (client, handle, state)
 }

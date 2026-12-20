@@ -41,6 +41,87 @@ class RunTestsIntegrityTests(unittest.TestCase):
             close_fds=True,
         )
 
+    def test_gate_cannot_be_narrowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_python_repo(root)
+            for selector in ("one", "--python-only", "--rust-only"):
+                with self.subTest(selector=selector):
+                    res = self._run(root, "--gate", selector)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("full suite", res.stderr)
+
+    def test_selected_suites_shard_once_and_reject_missing_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_python_repo(root)
+            target = root / ".claude/skills/user-test/tests"
+            target.mkdir(parents=True)
+            (target / "test_cases.py").write_text(
+                "from pathlib import Path\nimport pytest\n"
+                "@pytest.mark.parametrize('i', range(13))\n"
+                "def test_example(i): Path(str(i)).touch(exist_ok=False)\n"
+            )
+            extra = root / ".claude/skills/user-test-performance/scripts"
+            extra.mkdir(parents=True)
+            (extra / "test_extra.py").write_bytes((root / "tests/test_ok.py").read_bytes())
+            res = self._run(root, "--jobs", "4", "--suite", "python-user-test",
+                            "--suite", "python-user-test-performance")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("2 suite(s), 0 failed, 14 passed", res.stdout)
+            self.assertEqual(len(list(root.glob("[0-9]*"))), 13)
+            missing = self._run(root, "--suite", "python-tests", "--suite", "python-tools")
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("python-tools", missing.stderr)
+
+    def test_pytest_rejects_empty_files_and_filtered_import_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_python_repo(root)
+            target = root / "scripts/tests"
+            target.mkdir(parents=True)
+            (target / "test_good.py").write_text("def test_good(): pass\n")
+            (target / "test_empty.py").write_text("# no tests\n")
+            res = self._run(root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("test_empty.py", res.stderr)
+            (root / "tests/test_error.py").write_text("raise RuntimeError('broken import')\n")
+            res = self._run(root, "good")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("broken import", res.stderr)
+
+    def test_nextest_filter_excludes_only_unselected_cases_and_checks_identities(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").touch()
+            cargo = root / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, os\n"
+                "assert '-p' in sys.argv and 'demo' in sys.argv\n"
+                "assert os.environ['CARGO_BUILD_JOBS'] == '1'\n"
+                "if sys.argv[2] == 'list':\n"
+                "    cases = {t: {'filter-match': {'status': s}} for t, s in "
+                "[('a', 'matches'), ('b', 'matches'), ('other', 'mismatch')]}\n"
+                "    print(json.dumps({'rust-suites': {'demo': {'package-name': 'demo', "
+                "'binary-name': 'demo', 'testcases': cases}}}))\n"
+                "else:\n"
+                "    for name in os.getenv('RESULTS', 'ab'):\n"
+                "        print(json.dumps({'type': 'test', 'name': 'demo::demo$'+name, 'event': 'ok'}))\n"
+                "    print('Summary [0s] 2 tests run: 2 passed, 1 skipped', file=sys.stderr)\n"
+            )
+            cargo.chmod(0o755)
+            path = str(root) + os.pathsep + os.environ["PATH"]
+            for results, expected in (("ab", 0), ("aa", 1), ("ac", 1)):
+                with self.subTest(results=results):
+                    res = self._run(root, "-j", "1", "--package", "demo", "a", "b",
+                                    env_overrides={"PATH": path, "RESULTS": results, "CARGO_BUILD_JOBS": "-1"})
+                    self.assertEqual(res.returncode, expected, res.stderr)
+                    if expected:
+                        self.assertIn("mismatch", res.stderr)
+                    else:
+                        self.assertIn("2 passed, 0 skipped", res.stdout)
+
     def test_passing_repo_emits_strict_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

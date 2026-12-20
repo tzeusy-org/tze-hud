@@ -82,14 +82,8 @@ async fn test_safe_mode_rejects_mutations() {
             .unwrap()
             .ephemeral = false;
     }
-    let (mut client, server) = setup_widget_test_with_service(service).await;
-    let (tx, _, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "paused-hold-agent",
-        "test-key",
-        &["publish_zone:notification-area", "publish_widget:gauge"],
-    )
-    .await;
+    let (mut client, server) = serve_test(service).await;
+    let (tx, _, mut stream) = handshake(&mut client, "paused-hold-agent", "test-key").await;
     let snapshot = |scene: &SceneGraph| {
         serde_json::json!({
             "scene": scene,

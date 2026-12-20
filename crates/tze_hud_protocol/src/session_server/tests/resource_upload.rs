@@ -22,14 +22,9 @@ async fn test_resource_upload_backpressure_keeps_heartbeat_responsive() {
             upload_rate_limit_bytes_per_sec: 8,
             ..tze_hud_resource::ResourceStoreConfig::default()
         });
-    let (mut client, handle) = setup_widget_test_with_service(service).await;
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-heartbeat-backpressure",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (mut client, handle) = serve_test(service).await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "resource-heartbeat-backpressure", "test-key").await;
 
     let chunk_a = vec![0xAB; 8];
     let chunk_b = vec![0xCD; 8];
@@ -143,8 +138,7 @@ async fn test_resource_upload_backpressure_keeps_heartbeat_responsive() {
 #[tokio::test]
 async fn test_resource_upload_start_requires_upload_resource_capability() {
     let (mut client, handle) = setup_widget_test().await;
-    let (tx, _init_msgs, mut stream) =
-        handshake_with_capabilities(&mut client, "resource-no-cap", "test-key", &[]).await;
+    let (tx, _init_msgs, mut stream) = handshake(&mut client, "resource-no-cap", "test-key").await;
     let payload = tiny_png_1x1_rgba();
     let hash = blake3::hash(&payload).as_bytes().to_vec();
 
@@ -196,13 +190,7 @@ async fn test_resource_upload_start_requires_upload_resource_capability() {
 #[tokio::test]
 async fn test_resource_upload_inline_and_dedup_short_circuit() {
     let (mut client, handle) = setup_widget_test().await;
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-inline",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) = handshake(&mut client, "resource-inline", "test-key").await;
 
     let payload = tiny_png_1x1_rgba();
     let hash = blake3::hash(&payload).as_bytes().to_vec();
@@ -261,13 +249,7 @@ async fn test_resource_upload_inline_and_dedup_short_circuit() {
 #[tokio::test]
 async fn test_resource_upload_chunked_ack_then_complete() {
     let (mut client, handle) = setup_widget_test().await;
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-chunked",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) = handshake(&mut client, "resource-chunked", "test-key").await;
 
     let payload = tiny_png_1x1_rgba();
     let hash = blake3::hash(&payload).as_bytes().to_vec();
@@ -336,13 +318,8 @@ async fn test_resource_upload_chunked_ack_then_complete() {
 #[tokio::test]
 async fn test_resource_upload_chunked_concurrent_limit_rejected() {
     let (mut client, handle) = setup_widget_test().await;
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-concurrent-limit",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "resource-concurrent-limit", "test-key").await;
 
     // ResourceStore allows at most 4 in-flight uploads per agent namespace.
     for offset in 0..5u8 {
@@ -394,14 +371,9 @@ async fn test_resource_upload_chunked_concurrent_limit_rejected() {
 async fn test_resource_upload_chunked_success_correlates_by_request_sequence() {
     let service = setup_widget_service().await;
     let shared_state = service.state.clone();
-    let (mut client, handle) = setup_widget_test_with_service(service).await;
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-correlation",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (mut client, handle) = serve_test(service).await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "resource-correlation", "test-key").await;
 
     let payload_a = tiny_rgba_1x1([0, 0, 0, 0xFF]);
     let payload_b = tiny_rgba_1x1([0xFF, 0, 0, 0xFF]);
@@ -551,9 +523,8 @@ async fn test_resource_upload_chunked_success_correlates_by_request_sequence() {
         ("resource-owner", "resource-peer", 47u8),
     ] {
         let (owner_tx, owner_init, mut owner_stream) =
-            handshake_with_capabilities(&mut client, owner, "test-key", &["upload_resource"]).await;
-        let (peer_tx, peer_init, mut peer_stream) =
-            handshake_with_capabilities(&mut client, peer, "test-key", &["upload_resource"]).await;
+            handshake(&mut client, owner, "test-key").await;
+        let (peer_tx, peer_init, mut peer_stream) = handshake(&mut client, peer, "test-key").await;
         let owner_session_id = match &owner_init[0].payload {
             Some(ServerPayload::SessionEstablished(e)) => bytes_to_scene_id(&e.session_id).unwrap(),
             other => panic!("expected owner SessionEstablished, got {other:?}"),
@@ -710,13 +681,8 @@ async fn test_resource_upload_chunked_success_correlates_by_request_sequence() {
 #[tokio::test]
 async fn test_resource_upload_chunked_zero_size_rejected() {
     let (mut client, handle) = setup_widget_test().await;
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-zero-size",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "resource-zero-size", "test-key").await;
 
     tx.send(ClientMessage {
         sequence: 2,
@@ -754,14 +720,9 @@ async fn test_resource_upload_chunked_zero_size_rejected() {
 async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
     let service = setup_widget_service().await;
     let shared_state = service.state.clone();
-    let (mut client, handle) = setup_widget_test_with_service(service).await;
-    let (tx, init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-chunk-error",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (mut client, handle) = serve_test(service).await;
+    let (tx, init_msgs, mut stream) =
+        handshake(&mut client, "resource-chunk-error", "test-key").await;
 
     let payload = tiny_png_1x1_rgba();
     let hash = blake3::hash(&payload).as_bytes().to_vec();
@@ -986,13 +947,8 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
     )
     .await
     .expect("closed event lane must not prevent worker termination");
-    let (fresh_tx, fresh_init, mut fresh_stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-chunk-error",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (fresh_tx, fresh_init, mut fresh_stream) =
+        handshake(&mut client, "resource-chunk-error", "test-key").await;
     let mut recovered_after_worker = 0;
     for offset in 0..5u8 {
         let sequence = 2 + u64::from(offset);
@@ -1083,13 +1039,8 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
         .await
         .expect("full event lane must not hang worker join")
         .unwrap();
-    let (full_tx, full_init, mut full_stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-chunk-error",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (full_tx, full_init, mut full_stream) =
+        handshake(&mut client, "resource-chunk-error", "test-key").await;
     let mut recovered_after_full_lane = 0;
     for offset in 0..5u8 {
         let sequence = 2 + u64::from(offset);
@@ -1135,13 +1086,8 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
             max_total_texture_bytes: 0,
             ..Default::default()
         });
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-chunk-error",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "resource-chunk-error", "test-key").await;
 
     // Repair guidance must describe the category, rather than repeat the
     // upload-flow diagram for every independent rejection.
@@ -1242,13 +1188,8 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
     // earlier failed upload's separate store-cleanup ownership.
     drop(tx);
     drop(stream);
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-capacity-recovery",
-        "test-key",
-        &["upload_resource"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "resource-capacity-recovery", "test-key").await;
     // Four accepted unfinished uploads leave the fifth at the existing limit.
     // The recovery action must use a supported completion call, not an absent
     // upload-abort verb or an immediate retry that cannot free capacity.
@@ -1295,14 +1236,9 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
 async fn test_resident_upload_then_static_image_references_uploaded_resource_id() {
     let service = setup_widget_service().await;
     let shared_state = service.state.clone();
-    let (mut client, handle) = setup_widget_test_with_service(service).await;
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "resource-scene-node",
-        "test-key",
-        &["upload_resource", "modify_own_tiles"],
-    )
-    .await;
+    let (mut client, handle) = serve_test(service).await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "resource-scene-node", "test-key").await;
 
     let payload = tiny_png_1x1_rgba();
     let hash = blake3::hash(&payload).as_bytes().to_vec();

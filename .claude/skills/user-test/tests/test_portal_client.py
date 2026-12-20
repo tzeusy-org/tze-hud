@@ -197,7 +197,7 @@ class LoopbackToolHarness:
         self.fail_text = None
         self.fail_remaining = 0
         self.trickle = False
-        self.guard = threading.Lock()
+        self.guard = threading.Condition()
         harness = self
 
         class Server(http.server.BaseHTTPRequestHandler):
@@ -213,12 +213,12 @@ class LoopbackToolHarness:
                 held = ((harness.block_text is not None and content == harness.block_text)
                         or (harness.block_clear and request["params"]["name"] == "hud_clear"))
                 if not (harness.hold_before_commit and held):
-                    harness.committed.append(request)
+                    harness.commit(request)
                 if held:
                     harness.received.set()
                     harness.release.wait(harness.hold_timeout)
                 if harness.hold_before_commit and held:
-                    harness.committed.append(request)
+                    harness.commit(request)
                 if harness.drop_ack:
                     self.close_connection = True
                     return
@@ -293,6 +293,15 @@ class LoopbackToolHarness:
             time.sleep(0.01)
         assert not self.workers(), "owned hook supervisor/HTTP child did not terminate"
 
+    def commit(self, request):
+        with self.guard:
+            self.committed.append(request)
+            self.guard.notify_all()
+
+    def wait_for_commits(self, count):
+        with self.guard:
+            assert self.guard.wait_for(lambda: len(self.committed) == count, timeout=1)
+
     def publications(self):
         return [r["params"]["arguments"] for r in self.records if r["params"]["name"] == "hud_publish"]
 
@@ -313,12 +322,14 @@ class UsageHarness(LoopbackToolHarness):
         assert self.libc.prctl(36, 1, 0, 0, 0) == 0
         (home / ".config/tze-hud").chmod(0o700)
         self.env["TZ"] = "UTC"
+        self.env.pop("HUD_USAGE_WIDGET", None)
         self.reset = int(time.time()) + 3600
         self.process_results = []
         self.owned_children = []
         self.registration_errors = []
         self.registration_stop = threading.Event()
         self.sleep_registered = threading.Event()
+        self.helper_registered = threading.Event()
         self.registration_thread = None
         self.worker_script = USAGE
         self.hold_timeout = 5
@@ -354,8 +365,8 @@ class UsageHarness(LoopbackToolHarness):
                         with self.guard:
                             self.owned_children.append((pid, os.pidfd_open(pid), role))
                         connection.sendall(b"+")
-                        if role == b"s":
-                            self.sleep_registered.set()
+                        registered = self.sleep_registered if role == b"s" else self.helper_registered
+                        registered.set()
                 except Exception as error:
                     self.registration_errors.append(repr(error))
 
@@ -705,10 +716,7 @@ def test_usage_uncertain_generation_allows_distinct_transition(tmp_path, failure
         local = h.state()
         assert local["ack"] == {"generation": local["generation"], "key": [0, -1]}
         h.release.set()
-        deadline = time.monotonic() + 1
-        while len(h.committed) != 3 and time.monotonic() < deadline:
-            time.sleep(0.005)
-        assert len(h.committed) == 3
+        h.wait_for_commits(3)
         if failure in ("late-commit", "crash"):
             # Production helper requests 41,42,clear; the old server mutation
             # survives its client and resurrects 41 after acknowledged clear.
@@ -735,9 +743,7 @@ def test_usage_uncertain_generation_allows_distinct_transition(tmp_path, failure
             assert newer["ack"] == {"generation": newer["generation"], "key": [h.reset + 7200, 1]}
             assert h.committed[-1] == h.records[-1]
             h.release.set()
-            deadline = time.monotonic() + 1
-            while len(h.committed) != len(h.records) and time.monotonic() < deadline:
-                time.sleep(0.005)
+            h.wait_for_commits(len(h.records))
             assert h.committed[-2:] == [h.records[-1], h.records[-2]]
             assert h.committed[-1]["params"]["name"] == "hud_clear"
             h.replay(h.payload(1, h.reset + 7200))
@@ -769,9 +775,7 @@ def test_usage_wrapper_stdout_and_detached_cancellation(tmp_path):
         out, err = p.communicate(timeout=1)
         assert out == err == b""
         h.release.set()
-        deadline = time.monotonic() + 0.8
-        while h.state()["ack"] is None and time.monotonic() < deadline:
-            time.sleep(0.005)
+        h.reap_detached(time.monotonic() + 0.8)
         assert h.state()["ack"]["key"] == [h.reset, 41]
         assert time.monotonic() - started < 1
         h.wait_idle()
@@ -835,6 +839,7 @@ def test_usage_wrapper_stdout_and_detached_cancellation(tmp_path):
             with open(state_path.parent / "state.lock", "r+") as locked:
                 if failure == "lock":
                     fcntl.flock(locked, fcntl.LOCK_EX)
+                h.helper_registered.clear()
                 started = time.monotonic()
                 result = subprocess.run(["bash", str(script)], cwd=h.home, env=h.env,
                                         input=json.dumps(h.payload(42)).encode(), capture_output=True, timeout=1)
@@ -844,9 +849,12 @@ def test_usage_wrapper_stdout_and_detached_cancellation(tmp_path):
                 assert elapsed < 0.5
                 h.process_results.append({"wrapper_failure": failure, "elapsed_s": elapsed,
                                           "stdout_bytes": len(result.stdout), "stderr_bytes": len(result.stderr)})
-                # Await the detached helper's fixed budget while retaining the
-                # fixture fault; there is no timer/retry in production code.
-                time.sleep(1.05)
+                # Keep the fault active until the real detached helper exits.
+                # The wrapper may finish before the setsid shim registers.
+                assert h.helper_registered.wait(1)
+                h.reap_detached()
+                assert h.process_results[-1]["role"] == "h"
+                assert h.process_results[-1]["returncode"] == 0
             h.env.pop("HUD_USAGE_WIDGET", None)
             if failure == "missing-pair":
                 key.with_suffix(".saved").rename(key)

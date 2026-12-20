@@ -58,6 +58,82 @@ class AffectedTestsSelectionTests(unittest.TestCase):
         )
         return json.loads(proc.stdout)
 
+    def test_invalid_base_is_not_an_empty_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            create_synthetic_repo(root)
+            proc = subprocess.run(
+                [sys.executable, str(AFFECTED), "--root", tmp, "--print-only", "missing-rev"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("base", proc.stderr)
+
+    def test_git_tracks_both_sides_of_moves_and_local_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            create_synthetic_repo(root)
+            names = ["src", "dest", "local", "new", "staged", "unrelated"]
+            packages = []
+            for name in names:
+                folder = root / name
+                folder.mkdir()
+                packages.append({"name": name, "manifest_path": str(folder / "Cargo.toml")})
+                (folder / "lib.rs").write_text(f"// {name}\n")
+            (root / "meta.json").write_text(json.dumps({"packages": packages}))
+            _git(root, "add", "-A")
+            _git(root, "commit", "-qm", "workspace")
+            _git(root, "mv", "src/lib.rs", "dest/moved.rs")
+            _git(root, "commit", "-qm", "move")
+            (root / "local/lib.rs").write_text("// unstaged")
+            (root / "staged/lib.rs").write_text("// staged")
+            _git(root, "add", "staged")
+            (root / "new/odd\nname.rs").write_text("// untracked")
+            result = subprocess.check_output(
+                [sys.executable, str(AFFECTED), "--root", tmp, "--print-only", "HEAD~1",
+                 "--metadata-json", str(root / "meta.json")],
+            )
+            self.assertEqual(json.loads(result)["rust_packages"], sorted(names[:-1]))
+
+    def test_shared_fixtures_select_their_actual_consumers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = ["tze_hud_mcp", "benchmark", "integration", "render_artifacts", "poc_demo", "other"]
+            meta = {"packages": [{"name": name, "manifest_path": str(root / name / "Cargo.toml")}
+                                 for name in names]}
+            api = self._run_plan(root, meta, ["docs/api.md"])
+            self.assertEqual(api["rust_packages"], ["tze_hud_mcp"])
+            self.assertIn("doc-guards", api["python_suites"])
+            mixed = self._run_plan(root, meta, ["tools/run-tests", "docs/api.md"])
+            self.assertIn("doc-guards", mixed["python_suites"])
+            smoke = self._run_plan(root, meta, ["scripts/ci/windows_smoke.py"])
+            self.assertIn("python-scripts-tests", smoke["python_suites"])
+            config = self._run_plan(root, meta, ["app/tze_hud_app/config/production.toml"])
+            self.assertIn("python-scripts-tests", config["python_suites"])
+            skill = self._run_plan(root, meta, [".claude/skills/hud-projection/SKILL.md"])
+            self.assertEqual(skill["rust_packages"], ["benchmark", "tze_hud_mcp"])
+            self.assertIn("python-scripts-ci", skill["python_suites"])
+            self.assertIn("python-user-test", skill["python_suites"])
+            perf = self._run_plan(root, meta, [".claude/skills/user-test-performance/scripts/widget_soak_runner.py"])
+            self.assertIn("python-user-test-performance", perf["python_suites"])
+            self.assertEqual(perf["rust_packages"], [])
+
+    def test_selected_unittest_cannot_silently_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            create_synthetic_repo(root)
+            test = root / "scripts/ci/test_skip.py"
+            test.parent.mkdir(parents=True)
+            test.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_skip(self): self.skipTest('hidden')\n")
+            result = subprocess.run(
+                [sys.executable, str(AFFECTED), "--root", tmp, "HEAD", "--jobs", "1"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("python-scripts-ci", result.stdout, result.stderr)
+            self.assertIn("1 skipped", result.stdout)
+            self.assertNotIn("python-tests", result.stdout)
+
     def test_graph_reverse_closure_and_root_config_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

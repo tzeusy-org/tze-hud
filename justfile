@@ -218,12 +218,7 @@ test-integration:
 # Pure-Python suites (pytest + scripts/ci + tools/tests)
 # Needs scripts/requirements-dev.txt; `just bootstrap` installs it into .venv.
 test-python:
-    {{py}} -m pytest \
-        .claude/skills/user-test/tests/ \
-        scripts/tests/ \
-        -q
-    {{py}} -m unittest discover -s scripts/ci
-    {{py}} -m unittest discover -s tools/tests
+    python3 tools/run-tests --python-exe {{py}} --python-only
 
 # Tier-L gesture checks (local only, not in `ci`): builds the Linux HUD and drives it
 # on a private Xvfb display with XTEST input; `python3 scripts/ci/hud_gestures.py --list`

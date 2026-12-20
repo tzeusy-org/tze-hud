@@ -36,12 +36,12 @@ CLI: `tools/gate [--no-dep-cache] [--no-reuse] [--timeout-secs N] [COMMIT]`
    - Use curated symlink-only `PATH` from `tools/host-tools.json`.
    - Enforce `rust-toolchain.toml` exact channel (`1.88`) and components (`rustfmt`, `clippy`).
 4. **Phased parallel execution & shared-host CPU budgeting:**
-   - Partition `CARGO_BUILD_JOBS` from available CPUs (`N = nproc`): test builds get `max(1, N // 2)`, lint/clippy gets `max(1, N // 4)`, using separate `CARGO_TARGET_DIR` directories so concurrent Cargo processes never serialize on target locks.
+   - Partition `CARGO_BUILD_JOBS` from the process CPU affinity mask (fallback to host CPU count): test builds get `max(1, N // 2)`, lint/clippy gets `max(1, N // 4)`, using separate `CARGO_TARGET_DIR` directories so concurrent Cargo processes never serialize on target locks.
    - **Phase 1 (parallel):**
      - `shellcheck` on all tracked executable shell scripts (`tools/`, `scripts/`, `.githooks/`).
      - `cargo fmt --all --check`.
      - `cargo clippy --locked --offline --workspace --all-targets --features benchmark/headless -- -D warnings` (plus `windows-gnu` cross-target clippy on `tze_hud_runtime`, `tze_hud_compositor`, `tze_hud_config` when the target is installed).
-     - Test-binary pre-compilation (`cargo nextest run --locked --offline --no-run` for workspace + `integration` + `benchmark --features headless --bin token_footprint_calibration`).
+     - Test-binary pre-compilation using `cargo nextest list --locked --offline --list-type binaries-only` for the workspace (including headless benchmark and calibration tests) and integration. Store the binary manifests and locked Cargo metadata in the private test target for phase 3. Build the calibration executable there too.
      - Python syntax check (`py_compile`) across `tools/` and `scripts/`.
    - **Phase 2 (parallel, gated on Phase 1):**
      - Existing guards: `scripts/ci/check_untracked_evidence.sh`, `scripts/ci/check_host_identifiers.py`, `scripts/ci/check_current_references.py`, `scripts/ci/check_dev_mode_defaults.py`, `cargo machete`, `cargo deny --offline check licenses bans sources`.
@@ -55,10 +55,16 @@ CLI: `tools/gate [--no-dep-cache] [--no-reuse] [--timeout-secs N] [COMMIT]`
 
 ## 4. Test Runner (`tools/run-tests`)
 
-CLI: `tools/run-tests [--gate] [--no-build] [--timeout-secs N] [--budget-secs N] [FILTER...]`
+Use `just test [--jobs N] [--package NAME] [--suite NAME] [FILTER...]` for edits.
+See [parallel agent testing](../development/parallel-tests.md) for target selection and worker sizing.
+The gate invokes `tools/run-tests --gate --no-build` with a private phase-1 target.
+It refuses package, suite, language and case filters. The runner passes both Cargo
+and binary metadata to nextest for discovery and execution, then matches every
+successful JSON event against the selected package, binary and case. Only explicit
+filter exclusions may account for nextest's skipped count during local runs.
 
 - Enforces zero unrecognized/disabled/symlinked files under `tests/`.
-- Runs Rust workspace tests (`cargo nextest` with `VK_ICD_FILENAMES` pinned to llvmpipe, `HEADLESS_FORCE_SOFTWARE=1`, `TZE_HUD_REQUIRE_GPU=1`), `tests/integration`, `token_footprint_calibration` determinism check, and Python suites (`pytest` + `unittest discover -s scripts/ci` + `unittest discover -s tools/tests`).
+- Runs Rust workspace tests (`cargo nextest` with `VK_ICD_FILENAMES` pinned to llvmpipe, `HEADLESS_FORCE_SOFTWARE=1`, `TZE_HUD_REQUIRE_GPU=1`), `tests/integration`, `token_footprint_calibration` determinism check, and Python suites (pytest for user-test and scripts/tests, unittest discovery for scripts/ci, tools/tests, user-test-performance scripts and any top-level Python tests). The user-test workers compare ordered collections and execute disjoint slices. Each slice reconciles passed IDs and rejects skips and expected failures, including subtest failures.
 - Under `--gate`: refuses `--timeout-secs` above default (`300s` per suite), reconciles discovered tests against executed tests, prints advisory warning when wall-clock time exceeds 80% of budget (`60s` default), and emits exactly one `RUN_TESTS_SUMMARY:` line.
 - With `[FILTER...]`: fails non-zero if no suite or test case matches the filter.
 
@@ -74,7 +80,7 @@ CLI: `tools/watch-main --remote <url-or-path> --state-dir <dir> [--min-free-mb N
 
 ## 6. Fast Affected Loop, 3-Layer Cache, Staging, Compatibility & Offline Packaging
 
-- **Affected tests (`tools/affected-tests` / `just test-affected [BASE]`):** Computes impacted workspace crates strictly from offline `cargo metadata` reverse-dependency closure plus `git diff`, falling back to the whole workspace on root config, lockfile, toolchain, nextest, assets, or tooling changes.
+- **Affected tests (`tools/affected-tests` / `just test-affected [BASE]`):** Computes impacted workspace crates strictly from offline `cargo metadata` reverse-dependency closure plus a NUL-delimited base-to-worktree diff and untracked paths. Moves include both paths. Explicit cross-package test inputs supplement Cargo edges. An invalid base fails. The planner falls back to the whole workspace on root config, lockfile, toolchain, nextest, assets, or tooling changes.
 - **3-Layer Clone-Local Reuse (`tools/_cache.py` under `<git-common-dir>/tze-cache/`):**
   1. `gate-pass/<tree-hash>`: tree-level pass reuse; invalidated on failure or `FLAKY`.
   2. `dep-cache/<key>`: allowlist-sanitized external third-party dependencies only (zero workspace artifacts), non-blocking `flock` (`LOCK_SH|LOCK_NB` hit, `LOCK_EX|LOCK_NB` publish, cold fallback if busy, never unlinking `.lock` files, bounded LRU eviction, self-healing on corruption). Bypassable with `--no-dep-cache` or `--no-reuse`.

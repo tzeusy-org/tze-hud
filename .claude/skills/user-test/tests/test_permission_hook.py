@@ -19,7 +19,6 @@ for _path in (TESTS_DIR, HOOK_SCRIPTS, USER_TEST_SCRIPTS):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-import hud_hook_socket as hooks
 import permission_hook
 import portal_hook
 from test_hud_pair import (  # noqa: F401 - re-export hud fixture
@@ -28,7 +27,8 @@ from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     card_calls,
     deliver_card_action,
     hud,
-    pair,
+    hook_listener,
+    pair_for_adapter,
     wait_call,
     wait_card,
 )
@@ -183,28 +183,11 @@ def test_format_card_rejects_missing_unsafe_or_nested_fields(tool_name, tool_inp
     slice1_payload("Bash", {"command": "a" * 161}),
     slice1_payload("mcp__probe__deep", {"cfg": {"k": "v"}}),
 ])
-def test_preflight_rejections_never_open_adapter_socket(payload, tmp_path):
+def test_preflight_rejections_never_open_adapter_socket(payload, hook_listener):
     # REQ-perm-prompt-005, REQ-perm-prompt-006
-    runtime = tmp_path / "run"
-    runtime.mkdir(mode=0o700)
-    env = {**os.environ, "XDG_RUNTIME_DIR": str(runtime)}
-    old_xdg = os.environ.get("XDG_RUNTIME_DIR")
-    os.environ["XDG_RUNTIME_DIR"] = str(runtime)
-    try:
-        listener = hooks.HookListener.open(os.getpid())
-        assert listener is not None
-        try:
-            result = run_hook(payload, env=env)
-            assert_fallback(result)
-            with pytest.raises(BlockingIOError):
-                listener.socket.accept()
-        finally:
-            listener.close()
-    finally:
-        if old_xdg is None:
-            os.environ.pop("XDG_RUNTIME_DIR", None)
-        else:
-            os.environ["XDG_RUNTIME_DIR"] = old_xdg
+    assert_fallback(run_hook(payload))
+    with pytest.raises(BlockingIOError):
+        hook_listener.socket.accept()
 
 
 # --- REQ-perm-prompt-002 & REQ-perm-prompt-008: Decision encoding, CLI args & malformed stdin ---
@@ -299,7 +282,7 @@ def test_non_linux_platform_fails_closed_without_socket(monkeypatch):
 def test_e2e_allow_and_deny_without_mirror(hud, button_index, expected_decision):
     # REQ-perm-prompt-001, REQ-perm-prompt-002, REQ-perm-prompt-009
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime, mirror=False) as adapter:
             adapter.ready()
@@ -346,7 +329,7 @@ def test_e2e_dismiss_expiry_refusal_and_missing_socket_fallback(hud, mode):
             assert time.monotonic() - started < 1.0
             assert_fallback(result)
         return
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -385,7 +368,7 @@ def test_e2e_dismiss_expiry_refusal_and_missing_socket_fallback(hud, mode):
 def test_e2e_option_d_replacement_isolation(hud, stale_dismiss):
     # REQ-perm-prompt-004
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -420,7 +403,7 @@ def test_e2e_option_d_replacement_isolation(hud, stale_dismiss):
 def test_e2e_runtime_clipped_clears_and_falls_back(hud, clipped):
     # REQ-perm-prompt-006
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -440,7 +423,7 @@ def test_request_card_returns_clipped_on_first_packet_and_rejects_non_bool(hud):
         timeout_ms=1000, reject_clipped=1,
     ) == {"end": "error"}
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -459,7 +442,7 @@ def test_request_card_returns_clipped_on_first_packet_and_rejects_non_bool(hud):
 def test_e2e_lock_freeze_and_press_grace_rearm_delivers_allow(hud):
     # REQ-perm-prompt-007
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -480,7 +463,7 @@ def test_e2e_lock_freeze_and_press_grace_rearm_delivers_allow(hud):
 def test_e2e_signal_closes_socket_clears_card_and_falls_back(hud, sig):
     # REQ-perm-prompt-007
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -500,7 +483,7 @@ def test_e2e_signal_closes_socket_clears_card_and_falls_back(hud, sig):
 def test_e2e_wall_clock_ceiling_clears_card_before_hook_timeout(hud):
     # REQ-perm-prompt-007
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -571,7 +554,7 @@ def test_e2e_wall_clock_ceiling_clears_card_before_hook_timeout(hud):
 def test_e2e_permission_admission_timeout_and_in_flight_disconnect(hud, mode):
     # REQ-perm-prompt-003, REQ-perm-prompt-007
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-perm-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()

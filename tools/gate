@@ -247,7 +247,10 @@ def _check_narrowed_python_tests(
     canonical_limits: dict[str, int | None] = {"timeout_secs": None, "budget_secs": None}
 
     candidate_files: list[Path] = []
-    for base_rel in ("tests", "tools/tests", "scripts/ci", "scripts/tests", ".claude/skills/user-test/tests"):
+    for base_rel in (
+        "tests", "tools/tests", "scripts/ci", "scripts/tests",
+        ".claude/skills/user-test/tests", ".claude/skills/user-test-performance/scripts",
+    ):
         base = export_dir / base_rel
         if base.is_dir():
             candidate_files.extend(sorted(base.rglob("test_*.py")))
@@ -495,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
             _init_ephemeral_git_index(export_dir, clean_env)
 
             # Shared-host CPU job partitioning.
-            cpus = os.cpu_count() or 4
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
             test_jobs = max(1, cpus // 2)
             lint_jobs = max(1, cpus // 4)
             target_clippy = tmp_root / "target-clippy"
@@ -604,47 +607,29 @@ def main(argv: list[str] | None = None) -> int:
                 build_env["CARGO_BUILD_JOBS"] = str(test_jobs)
                 has_integration = (export_dir / "tests/integration/Cargo.toml").is_file()
                 has_benchmark = (export_dir / "examples/benchmark/Cargo.toml").is_file()
-                # Chain test-binary pre-builds inside one worker sharing target_tests (zero lock contention!).
+                # One Cargo writer. Capture exact binaries in the private phase-1
+                # target so phase 3 can list and execute without rebuilding.
+                targets = {"rust-workspace": "--workspace --all-targets"}
                 if has_integration:
-                    build_script = (
-                        "set -euo pipefail; "
-                        "cargo nextest run --locked --offline --no-run --workspace --all-targets "
-                        "--exclude integration --features tze_hud_runtime/dev-mode; "
-                        "cargo nextest run --locked --offline --no-run -p integration --tests"
+                    targets["rust-workspace"] += " --exclude integration --features tze_hud_runtime/dev-mode"
+                    targets["rust-integration"] = "-p integration --tests"
+                if has_benchmark:
+                    targets["rust-workspace"] += " --features benchmark/headless"
+                commands = [
+                    "set -euo pipefail",
+                    'mkdir -p "$CARGO_TARGET_DIR"',
+                    'cargo metadata --locked --offline --all-features --format-version 1 > "$CARGO_TARGET_DIR/cargo.json"',
+                ]
+                for name, flags in targets.items():
+                    commands.append(
+                        f'cargo nextest list --locked --offline --list-type binaries-only --message-format json '
+                        f'{flags} > "$CARGO_TARGET_DIR/{name}.json"'
                     )
-                    if has_benchmark:
-                        build_script += (
-                            "; cargo test --locked --offline --no-run -p benchmark "
-                            "--features headless --bin token_footprint_calibration"
-                        )
-                    p1_tasks.append(
-                        (
-                            "build-tests",
-                            ["bash", "-c", build_script],
-                            export_dir,
-                            build_env,
-                            None,
-                        )
+                if has_benchmark:
+                    commands.append(
+                        "cargo build --locked --offline -p benchmark --features headless --bin token_footprint_calibration"
                     )
-                else:
-                    p1_tasks.append(
-                        (
-                            "build-tests",
-                            [
-                                "cargo",
-                                "nextest",
-                                "run",
-                                "--locked",
-                                "--offline",
-                                "--no-run",
-                                "--workspace",
-                                "--all-targets",
-                            ],
-                            export_dir,
-                            build_env,
-                            None,
-                        )
-                    )
+                p1_tasks.append(("build-tests", ["bash", "-c", "; ".join(commands)], export_dir, build_env, None))
 
             print(f"gate: phase 1 ({len(p1_tasks)} parallel checks, commit={commit_oid[:12]})")
             p1_results = _run_parallel(p1_tasks)

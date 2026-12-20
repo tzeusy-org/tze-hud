@@ -19,8 +19,9 @@ from test_hud_pair import (  # noqa: F401 - re-export hud fixture
     card_calls,
     deliver_card_action,
     hook_process,
+    hook_listener,
     hud,
-    pair,
+    pair_for_adapter,
     wait_call,
     wait_card,
 )
@@ -64,7 +65,7 @@ def assert_fallback(proc, *, timeout=3):
 @pytest.fixture
 def ask_adapter(hud):
     host, home = hud
-    assert pair(host, home).returncode == 0
+    pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-ask-") as runtime:
         with AdapterProcess(home, host=host, runtime=runtime) as adapter:
             adapter.ready()
@@ -74,7 +75,7 @@ def ask_adapter(hud):
 @pytest.mark.parametrize("mode", ["multiselect", "extra-option", "duplicate-question", "duplicate-label",
                                   "unsafe-label", "multiline", "description", "preview", "packet-size", "stdin-size", "syntax", "wrong-event",
                                   "wrong-tool", "nonfinite"])
-def test_whole_call_preflight(ask_adapter, mode):
+def test_whole_call_preflight(hook_listener, mode):
     request = payload()
     first, second = request["tool_input"]["questions"]
     if mode == "multiselect":
@@ -103,9 +104,11 @@ def test_whole_call_preflight(ask_adapter, mode):
         request["tool_name"] = "ExitPlanMode"
     elif mode == "nonfinite":
         request["tool_input"]["metadata"] = {"value": float("inf")}
-    with ask_process(request, ask_adapter.env) as proc:
+    with ask_process(request, os.environ) as proc:
         assert_fallback(proc)
-    assert not card_calls("hud_publish")
+    # Invalid questions must stop before even connecting to the adapter.
+    with pytest.raises(BlockingIOError):
+        hook_listener.socket.accept()
 
 
 @pytest.mark.parametrize("mode", ["single", "multiple", "partial", "signal", "refused", "clipped"])

@@ -83,15 +83,9 @@ async fn test_durable_widget_publish_receives_result() {
                 });
         }
     }
-    let (mut client, _handle) = setup_widget_test_with_service(service).await;
+    let (mut client, _handle) = serve_test(service).await;
 
-    let (tx, init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "widget-agent",
-        "test-key",
-        &["publish_widget:gauge"],
-    )
-    .await;
+    let (tx, init_msgs, mut stream) = handshake(&mut client, "widget-agent", "test-key").await;
 
     // Send a WidgetPublish for the durable "gauge" widget
     tx.send(ClientMessage {
@@ -587,13 +581,8 @@ async fn test_widget_publish_missing_capability_rejected() {
 async fn test_widget_publish_wildcard_capability_allows_publish() {
     let (mut client, _handle) = setup_widget_test().await;
 
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "widget-wildcard-agent",
-        "test-key",
-        &["publish_widget:*"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "widget-wildcard-agent", "test-key").await;
 
     tx.send(ClientMessage {
         sequence: 2,
@@ -620,6 +609,20 @@ async fn test_widget_publish_wildcard_capability_allows_publish() {
         other => panic!("Expected WidgetPublishResult, got: {other:?}"),
     }
 
+    // A widget wildcard must not accidentally grant global access.
+    let denied = request(
+        &tx,
+        &mut stream,
+        3,
+        ClientPayload::Clear(Clear {
+            surface: "zone:subtitle".into(),
+            key: String::new(),
+        }),
+    )
+    .await;
+    assert!(!denied.ok);
+    assert_eq!(denied.code, "NOT_ALLOWED");
+
     drop(tx);
 }
 
@@ -628,13 +631,8 @@ async fn test_widget_publish_wildcard_capability_allows_publish() {
 async fn test_widget_publish_not_found() {
     let (mut client, _handle) = setup_widget_test().await;
 
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "widget-notfound-agent",
-        "test-key",
-        &["publish_widget:nonexistent"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "widget-notfound-agent", "test-key").await;
 
     tx.send(ClientMessage {
         sequence: 2,
@@ -678,13 +676,8 @@ async fn test_widget_publish_not_found() {
 async fn test_widget_publish_unknown_parameter() {
     let (mut client, _handle) = setup_widget_test().await;
 
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "widget-badparam-agent",
-        "test-key",
-        &["publish_widget:gauge"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "widget-badparam-agent", "test-key").await;
 
     tx.send(ClientMessage {
         sequence: 2,
@@ -759,13 +752,8 @@ async fn test_widget_publish_unknown_parameter() {
 async fn test_durable_widget_publish_repeated_requests_are_correlated() {
     let (mut client, _handle) = setup_widget_test().await;
 
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "widget-correlation-agent",
-        "test-key",
-        &["publish_widget:gauge"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "widget-correlation-agent", "test-key").await;
 
     for (sequence, level) in [(2u64, 0.25f32), (3u64, 0.75f32)] {
         tx.send(ClientMessage {
@@ -855,28 +843,10 @@ async fn test_ephemeral_widget_no_publish_result() {
         });
     }
 
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        tonic::transport::Server::builder()
-            .add_service(HudSessionServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    let mut client = HudSessionClient::connect(format!("http://[::1]:{}", addr.port()))
-        .await
-        .unwrap();
+    let (mut client, handle) = serve_test(service).await;
 
-    let (tx, _init_msgs, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "ephemeral-widget-agent",
-        "test-key",
-        &["publish_widget:live-bar"],
-    )
-    .await;
+    let (tx, _init_msgs, mut stream) =
+        handshake(&mut client, "ephemeral-widget-agent", "test-key").await;
 
     // Publish to ephemeral widget
     tx.send(ClientMessage {
@@ -931,14 +901,8 @@ async fn grpc_transition_ms_snaps_to_zero_while_os_reduces_motion() {
     use crate::proto::widget_parameter_value_proto::Value as Param;
     let service = setup_widget_service().await;
     let scene_ref = service.state.lock().await.scene.clone();
-    let (mut client, _handle) = setup_widget_test_with_service(service).await;
-    let (tx, _init, mut stream) = handshake_with_capabilities(
-        &mut client,
-        "widget-agent",
-        "test-key",
-        &["publish_widget:gauge"],
-    )
-    .await;
+    let (mut client, _handle) = serve_test(service).await;
+    let (tx, _init, mut stream) = handshake(&mut client, "widget-agent", "test-key").await;
     for (sequence, reduce_motion, level, expected) in
         [(2u64, true, 0.25f32, 0u32), (3, false, 0.5, 150)]
     {

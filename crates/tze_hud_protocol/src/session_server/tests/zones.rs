@@ -787,23 +787,7 @@ async fn test_ephemeral_zone_no_publish_result() {
             });
     }
 
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        tonic::transport::Server::builder()
-            .add_service(crate::proto::session::hud_session_server::HudSessionServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    let mut client = crate::proto::session::hud_session_client::HudSessionClient::connect(format!(
-        "http://[::1]:{}",
-        addr.port()
-    ))
-    .await
-    .unwrap();
+    let (mut client, handle) = serve_test(service).await;
 
     let (tx, _init_messages, mut stream) =
         handshake(&mut client, "ephemeral-publisher", "test-key").await;
@@ -896,23 +880,7 @@ async fn test_durable_zone_publish_result() {
             });
     }
 
-    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        tonic::transport::Server::builder()
-            .add_service(crate::proto::session::hud_session_server::HudSessionServer::new(service))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    let mut client = crate::proto::session::hud_session_client::HudSessionClient::connect(format!(
-        "http://[::1]:{}",
-        addr.port()
-    ))
-    .await
-    .unwrap();
+    let (mut client, handle) = serve_test(service).await;
 
     let (tx, _init_messages, mut stream) =
         handshake(&mut client, "durable-publisher", "test-key").await;

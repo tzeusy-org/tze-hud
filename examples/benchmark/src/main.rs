@@ -788,21 +788,30 @@ mod headless_impl {
     /// behavior stays cheap to test.
     #[cfg(test)]
     pub(crate) async fn run_paced_contention_probe_for_test(frame_count: u64) -> u64 {
+        contention_probe(frame_count, |frame| {
+            production_contention_task_index(frame).is_some()
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn contention_probe(frame_count: u64, contended: impl Fn(u64) -> bool) -> u64 {
         let scene: Arc<Mutex<SceneGraph>> = Arc::new(Mutex::new(SceneGraph::new(1920.0, 1080.0)));
         let mut scene_lock_miss_count = 0u64;
         let mut summary = SessionSummary::new();
 
         for frame_idx in 0..frame_count {
-            let holder = if production_contention_task_index(frame_idx).is_some() {
+            let holder = if contended(frame_idx) {
                 let scene = Arc::clone(&scene);
                 let (ready_tx, ready_rx) = oneshot::channel();
+                let (release_tx, release_rx) = oneshot::channel();
                 let handle = tokio::spawn(async move {
                     let _guard = scene.lock().await;
-                    let _ = ready_tx.send(());
-                    tokio::time::sleep(CONTENTION_HOLD).await;
+                    ready_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
                 });
-                wait_for_contention_ready(ready_rx, frame_idx).await;
-                Some(handle)
+                ready_rx.await.unwrap();
+                Some((release_tx, handle))
             } else {
                 None
             };
@@ -815,8 +824,9 @@ mod headless_impl {
             telemetry.scene_lock_miss_count = scene_lock_miss_count;
             summary.record_frame_correctness(&telemetry);
 
-            if let Some(handle) = holder {
-                let _ = handle.await;
+            if let Some((release, handle)) = holder {
+                release.send(()).unwrap();
+                handle.await.unwrap();
             }
         }
 
@@ -1310,106 +1320,19 @@ mod tests {
     }
 }
 
-// ─── Contention-mechanism tests (headless feature) ───────────────────────────
-//
-// These tests validate the load-bearing scene-lock contention logic — a
-// concurrent task holding the scene lock while a frame loop attempts the
-// production `tokio::sync::Mutex::try_lock` path, accumulating real misses into
-// `SessionSummary::scene_lock_misses` — WITHOUT spinning up the full GPU
-// `HeadlessRuntime`. They exercise the exact same mutex type and `try_lock`
-// method the windowed compositor uses (windowed.rs Stage 4), so a non-zero
-// result here is a genuine contention signal, not a poked counter.
+// A real task holds the lock across each scheduled try_lock attempt.
 #[cfg(all(test, feature = "headless"))]
 mod contention_tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
-    use tokio::sync::Mutex;
+    use crate::headless_impl::contention_probe;
 
-    use tze_hud_scene::graph::SceneGraph;
-    use tze_hud_telemetry::{FrameTelemetry, SessionSummary};
-
-    /// A concurrent holder racing a `try_lock` frame loop must produce a
-    /// genuine, non-zero `scene_lock_misses` accumulated through the real
-    /// telemetry path. We assert only `> 0` (never an exact count) so the test
-    /// is deterministic-not-flaky: the handshake guarantees at least one miss
-    /// while the floating total stays unasserted.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn try_lock_contention_yields_nonzero_scene_lock_misses() {
-        let scene: Arc<Mutex<SceneGraph>> = Arc::new(Mutex::new(SceneGraph::new(1920.0, 1080.0)));
-        let holding = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // Background "handler" task: holds the scene lock in bursts, flagging
-        // its hold window so the frame loop can race it deterministically.
-        let holder = {
-            let scene = Arc::clone(&scene);
-            let holding = Arc::clone(&holding);
-            let stop = Arc::clone(&stop);
-            tokio::spawn(async move {
-                while !stop.load(Ordering::Acquire) {
-                    {
-                        let _guard = scene.lock().await;
-                        holding.store(true, Ordering::Release);
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                        holding.store(false, Ordering::Release);
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-        };
-
-        // Frame loop using the identical production acquisition: try_lock; on a
-        // miss, bump the running total and snapshot it into FrameTelemetry.
-        let mut scene_lock_miss_count: u64 = 0;
-        let mut summary = SessionSummary::new();
-        for frame_idx in 0..200u64 {
-            // Wait until the holder is inside its hold window (bounded).
-            let wait_start = Instant::now();
-            while !holding.load(Ordering::Acquire)
-                && wait_start.elapsed() < Duration::from_millis(20)
-            {
-                tokio::time::sleep(Duration::from_micros(100)).await;
-            }
-            if scene.try_lock().is_err() {
-                scene_lock_miss_count = scene_lock_miss_count.saturating_add(1);
-            }
-            let mut telemetry = FrameTelemetry::new(frame_idx);
-            telemetry.scene_lock_miss_count = scene_lock_miss_count;
-            summary.record_frame_correctness(&telemetry);
-        }
-
-        stop.store(true, Ordering::Release);
-        let _ = holder.await;
-
-        assert!(
-            summary.scene_lock_misses > 0,
-            "concurrent holder racing a try_lock frame loop must yield a real \
-             non-zero scene_lock_misses (got {})",
-            summary.scene_lock_misses,
-        );
+        assert_eq!(contention_probe(200, |_| true).await, 200);
     }
 
-    /// With no concurrent holder, the same try_lock frame loop must report a
-    /// genuine zero — proving the non-zero result above comes from real
-    /// contention, not an always-incrementing counter.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn try_lock_without_contention_stays_zero() {
-        let scene: Arc<Mutex<SceneGraph>> = Arc::new(Mutex::new(SceneGraph::new(1920.0, 1080.0)));
-        let mut scene_lock_miss_count: u64 = 0;
-        let mut summary = SessionSummary::new();
-        for frame_idx in 0..200u64 {
-            if scene.try_lock().is_err() {
-                scene_lock_miss_count = scene_lock_miss_count.saturating_add(1);
-            }
-            let mut telemetry = FrameTelemetry::new(frame_idx);
-            telemetry.scene_lock_miss_count = scene_lock_miss_count;
-            summary.record_frame_correctness(&telemetry);
-        }
-        assert_eq!(
-            summary.scene_lock_misses, 0,
-            "uncontended try_lock loop must report a genuine zero",
-        );
+        assert_eq!(contention_probe(200, |_| false).await, 0);
     }
 }
 
@@ -1442,6 +1365,7 @@ mod paced_contention_model_tests {
     async fn paced_contention_probe_yields_bounded_nonzero_try_lock_misses() {
         let observed = run_paced_contention_probe_for_test(180).await;
 
+        assert_eq!(observed, production_contention_target_frames(180));
         assert!(
             observed > 0,
             "paced contention should still produce a real non-zero try_lock miss signal",
