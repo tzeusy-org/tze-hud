@@ -137,8 +137,26 @@ agents until one is paired.
   set to zero for the original adapter or its resume nonce for a successor.
   Only a matching primary and its linked sibling are released. The HUD
   checks the nonce and removes the session under the same lock used to
-  resume it. A stale notification cannot release a successor. Without a
-  successful release, ordinary TTL and portal idle rules apply.
+  resume it. A stale notification cannot release a successor. When a
+  replacement resumes with `_meta["tze-hud/adapter-confirm"] = true`, the HUD
+  stages the new `tze-hud/adapter` nonce as pending (retiring any prior
+  sibling and requiring the pending nonce for new sibling links) while
+  keeping the committed release nonce unchanged. Only after receiving the
+  `initialize` response and confirming that its local watcher registered the
+  process descriptor does the replacement send the authenticated, scoped
+  notification `notifications/tze-hud/adapter-ready` with `params.adapter`
+  set to that nonce (retrying transient delivery failures with bounded
+  backoff inside the grace window); the HUD then promotes the matching
+  pending nonce under the same lock and ignores stale or mismatched
+  confirmations. If the
+  `initialize` reply is lost, the replacement dies before arming its watcher,
+  or watcher startup fails, no confirmation arrives and the prior watcher
+  retains release authority unless a later replacement completes confirmed
+  takeover first. Legacy resumes without `tze-hud/adapter-confirm: true`
+  rotate the committed nonce immediately and clear any pending nonce.
+  Compatible HUD restarts preserve a staged pending nonce alongside the
+  committed nonce. Without a successful release, ordinary TTL and portal
+  idle rules apply.
   An unknown or ended id gets
   a bare `404` before anything runs; the client re-initializes. The paired
   stdio adapter never sends a tool call without a session: when `initialize`

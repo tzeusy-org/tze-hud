@@ -61,6 +61,7 @@ class FixtureAdapter(stdio.Adapter):
                 "reserved": lane.reservation is not None, "polling": lane.task() is not None,
                 "idle": timeout is None, "prompt": self.presence.prompt,
                 "waiting": self.presence.reply_waiting,
+                "watcher": self.watcher is not None,
                 "requests": [t.request.get("id") for t in self.tasks],
             }).encode()
             if state != previous:
@@ -106,13 +107,20 @@ if __name__ == "__main__":
             raise SystemExit(run_watcher(channel))
 
     settings = json.loads(sys.argv.pop())
-    if settings["watch"] is not None:
+    if settings["watch"] is not None or settings.get("watch_fail") is not None:
         # Forward the production --watch arguments and inherited pidfd,
-        # adding one private control channel for the watcher only.
+        # adding one private control channel or injected spawn failure for the watcher only.
         popen = stdio.subprocess.Popen
 
         def launch(command, **kwargs):
             if command[2:3] == ["--watch"]:
+                fail = settings.get("watch_fail")
+                if fail == "oserror":
+                    raise OSError("simulated watcher spawn failure")
+                if fail == "exit":
+                    return popen([command[0], "-c", "raise SystemExit(1)"],
+                                 stdin=kwargs.get("stdin"), stdout=kwargs.get("stdout"),
+                                 stderr=kwargs.get("stderr"))
                 command = [command[0], __file__, *command[2:], str(settings["watch"])]
                 kwargs["pass_fds"] += (settings["watch"],)
             return popen(command, **kwargs)

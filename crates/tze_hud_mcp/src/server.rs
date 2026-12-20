@@ -143,8 +143,10 @@ pub const LABEL_META_KEY: &str = "tze-hud/label";
 const PROJECT_META_KEY: &str = "tze-hud/project";
 const RESUME_META_KEY: &str = "tze-hud/resume";
 const ADAPTER_META_KEY: &str = "tze-hud/adapter";
+const ADAPTER_CONFIRM_META_KEY: &str = "tze-hud/adapter-confirm";
 const PARENT_META_KEY: &str = "tze.hud/parent";
 const ADAPTER_DEAD: &str = "notifications/tze-hud/adapter-dead";
+const ADAPTER_READY: &str = "notifications/tze-hud/adapter-ready";
 const SESSION_STATE_METHOD: &str = "notifications/tze/session_state";
 
 /// A successful tool result: one text block of compact JSON.
@@ -654,12 +656,16 @@ impl McpServer {
         let adapter_nonce = field(ADAPTER_META_KEY)
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
+        let adapter_confirm =
+            field(ADAPTER_CONFIRM_META_KEY).and_then(serde_json::Value::as_bool) == Some(true);
         let mut scene = self.scene.lock().await;
         // No await between detaching a stale hook sibling and clearing its
         // holdings. Keep the primary's label, scene, portals and input intact.
         if parent.is_none()
             && let Some(id) = resume
-            && let Some((primary, sibling)) = self.scopes.resume(agent, id, adapter_nonce)
+            && let Some((primary, sibling)) =
+                self.scopes
+                    .resume(agent, id, adapter_nonce, adapter_confirm)
         {
             if let Some(sibling) = sibling {
                 self.release_scope(scene, &sibling, "adapter replaced", false);
@@ -765,7 +771,7 @@ impl McpServer {
         let respond = |resp: McpResponse| serde_json::to_string(&resp).unwrap_or_default();
         let parsed = serde_json::from_str::<McpRequest>(body);
         if let Some(scope) = scope
-            && !matches!(&parsed, Ok(r) if r.method == ADAPTER_DEAD)
+            && !matches!(&parsed, Ok(r) if matches!(r.method.as_str(), ADAPTER_DEAD | ADAPTER_READY))
             && (scope.parent.is_none()
                 || !matches!(&parsed, Ok(r) if r.method == SESSION_STATE_METHOD))
         {
@@ -833,6 +839,15 @@ impl McpServer {
                         true,
                     )
                     .await;
+                }
+                String::new()
+            }
+            ADAPTER_READY => {
+                if id.is_none()
+                    && let Some(primary) = scope
+                    && let Some(nonce) = request.params["adapter"].as_u64()
+                {
+                    self.scopes.confirm_adapter(primary, nonce);
                 }
                 String::new()
             }

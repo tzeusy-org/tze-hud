@@ -109,6 +109,135 @@ fn adapter_dead(nonce: u64) -> String {
     json!({"jsonrpc":"2.0", "method":ADAPTER_DEAD, "params":{"adapter":nonce}}).to_string()
 }
 
+fn adapter_ready(nonce: u64) -> String {
+    json!({"jsonrpc":"2.0", "method":ADAPTER_READY, "params":{"adapter":nonce}}).to_string()
+}
+
+#[tokio::test]
+async fn confirmed_takeover_keeps_old_watcher_armed_until_ready_and_recovers_after_lost_reply() {
+    let (s, _) = server();
+
+    // Case 1: Deliberately lost initialize response (no adapter-ready) leaves the old watcher armed.
+    let a = session(&s, "lost").await;
+    let primary_a = scope_of(&s, &a);
+    let old_hook = open(&s, json!({PARENT_META_KEY: primary_a.id})).await;
+    ok(&s, &a, "hud_publish", question("keep")).await;
+    let staged = json!({
+        RESUME_META_KEY: primary_a.id,
+        ADAPTER_META_KEY: 29,
+        ADAPTER_CONFIRM_META_KEY: true,
+    });
+    assert_eq!(open(&s, staged).await.session_id, a.session_id);
+    assert!(!session_live(&s, &old_hook).await);
+    // Stale sibling link from the dead adapter is refused; pending successor may link immediately.
+    let stale_link = rpc(
+        &s,
+        &ctx(),
+        "initialize",
+        json!({"_meta": {PARENT_META_KEY: primary_a.id}}),
+    )
+    .await;
+    assert_eq!(stale_link["error"]["code"], -32602);
+    let pending_hook = open(
+        &s,
+        json!({PARENT_META_KEY: primary_a.id, ADAPTER_META_KEY: 29}),
+    )
+    .await;
+    // Without adapter-ready(29), the pending nonce cannot close the scope, while the old watcher (0) can.
+    s.dispatch(&adapter_dead(29), &a).await;
+    assert!(session_live(&s, &a).await);
+    s.dispatch(&adapter_dead(0), &a).await;
+    assert!(primary_a.is_released());
+    assert!(!session_live(&s, &a).await);
+    assert!(!session_live(&s, &pending_hook).await);
+    assert_eq!(card_count(&s).await, 0);
+
+    // Case 2: Lost reply followed by Adapter #3 recovery + confirm fences both old (0) and lost (31).
+    let b = session(&s, "recover").await;
+    let primary_b = scope_of(&s, &b);
+    ok(&s, &b, "hud_publish", question("survive")).await;
+    let resume_2 = json!({
+        RESUME_META_KEY: primary_b.id,
+        ADAPTER_META_KEY: 31,
+        ADAPTER_CONFIRM_META_KEY: true,
+    });
+    assert_eq!(open(&s, resume_2.clone()).await.session_id, b.session_id);
+    // Reusing the already-staged nonce opens a fresh scope rather than colliding.
+    let dup = open(&s, resume_2).await;
+    assert_ne!(dup.session_id, b.session_id);
+    assert_eq!(s.end_session(&dup).await, SessionEnd::Released);
+    // Adapter #3 supersedes pending 31 with 32 before the old watcher fires.
+    let resume_3 = json!({
+        RESUME_META_KEY: primary_b.id,
+        ADAPTER_META_KEY: 32,
+        ADAPTER_CONFIRM_META_KEY: true,
+    });
+    assert_eq!(open(&s, resume_3).await.session_id, b.session_id);
+    // Stale or malformed adapter-ready calls are ignored without promoting or regressing.
+    let stale_hook = rpc(
+        &s,
+        &ctx(),
+        "initialize",
+        json!({"_meta": {PARENT_META_KEY: primary_b.id, ADAPTER_META_KEY: 31}}),
+    )
+    .await;
+    assert_eq!(stale_hook["error"]["code"], -32602);
+    let hook_3 = open(
+        &s,
+        json!({PARENT_META_KEY: primary_b.id, ADAPTER_META_KEY: 32}),
+    )
+    .await;
+    let mut with_id: Value = serde_json::from_str(&adapter_ready(32)).unwrap();
+    with_id["id"] = json!(1);
+    s.dispatch(&with_id.to_string(), &b).await;
+    s.dispatch(&adapter_ready(32), &ctx()).await;
+    s.dispatch(&adapter_ready(32), &hook_3).await;
+    s.dispatch(&adapter_ready(31), &b).await;
+    s.dispatch(&adapter_ready(0), &b).await;
+    // Still unconfirmed; now Adapter #3 confirms 32.
+    assert!(s.dispatch(&adapter_ready(32), &b).await.is_empty());
+    // Stale ready(31) and dead(0 / 31) are strictly fenced.
+    s.dispatch(&adapter_ready(31), &b).await;
+    s.dispatch(&adapter_dead(0), &b).await;
+    s.dispatch(&adapter_dead(31), &b).await;
+    assert!(session_live(&s, &b).await);
+    assert!(session_live(&s, &hook_3).await);
+    assert_eq!(card_count(&s).await, 1);
+    // Confirmed owner's watcher (32) cleanly releases primary and sibling.
+    s.dispatch(&adapter_dead(32), &b).await;
+    assert!(primary_b.is_released());
+    assert!(!session_live(&s, &hook_3).await);
+    assert_eq!(card_count(&s).await, 0);
+
+    // Case 3: Legacy resume without confirm flag rotates immediately and clears any staged pending nonce.
+    let c = session(&s, "legacy-over-pending").await;
+    let primary_c = scope_of(&s, &c);
+    assert_eq!(
+        open(
+            &s,
+            json!({RESUME_META_KEY: primary_c.id, ADAPTER_META_KEY: 41, ADAPTER_CONFIRM_META_KEY: true}),
+        )
+        .await
+        .session_id,
+        c.session_id
+    );
+    assert_eq!(
+        open(
+            &s,
+            json!({RESUME_META_KEY: primary_c.id, ADAPTER_META_KEY: 42})
+        )
+        .await
+        .session_id,
+        c.session_id
+    );
+    s.dispatch(&adapter_ready(41), &c).await;
+    s.dispatch(&adapter_dead(0), &c).await;
+    s.dispatch(&adapter_dead(41), &c).await;
+    assert!(session_live(&s, &c).await);
+    s.dispatch(&adapter_dead(42), &c).await;
+    assert!(primary_c.is_released());
+}
+
 #[tokio::test]
 async fn resume_keeps_the_primary_and_retires_its_hook_sibling() {
     let (s, hub) = hub_portal(server().0);
@@ -208,7 +337,13 @@ async fn handoff_keeps_primary_input_and_epoch_only_for_an_unchanged_pairing() {
     let ns = scope_of(&old, &a).namespace.clone();
     let meta = json!({RESUME_META_KEY:a.session_id,ADAPTER_META_KEY:7});
     assert_eq!(open(&old, meta).await.session_id, a.session_id);
-    let meta = json!({PARENT_META_KEY:a.session_id, ADAPTER_META_KEY:7});
+    let pending_meta = json!({
+        RESUME_META_KEY: a.session_id,
+        ADAPTER_META_KEY: 9,
+        ADAPTER_CONFIRM_META_KEY: true,
+    });
+    assert_eq!(open(&old, pending_meta).await.session_id, a.session_id);
+    let meta = json!({PARENT_META_KEY:a.session_id, ADAPTER_META_KEY:9});
     let hook = open(&old, meta).await;
     ok(&old, &a, "hud_publish", question("keep")).await;
     activate(&old, card_of(&old, &ns).await, Some(0)).await;
@@ -234,12 +369,15 @@ async fn handoff_keeps_primary_input_and_epoch_only_for_an_unchanged_pairing() {
     }
     assert!(!session_live(&new, &hook).await);
     new.dispatch(&adapter_dead(0), &a).await;
+    // Staged pending nonce survived handoff; confirming promotes 9 and fences 7.
+    new.dispatch(&adapter_ready(9), &a).await;
+    new.dispatch(&adapter_dead(7), &a).await;
     assert_eq!(scope_of(&new, &a).project.as_deref(), Some("project"));
     assert_eq!(scope_of(&new, &a).label().as_deref(), Some("a"));
     assert_eq!(ok(&new, &a, "hud_input", json!({})).await, delivered);
     let acked = ack_all(&new, &a, &delivered).await;
     assert_eq!(acked, json!({"items":[], "remaining":0}));
-    new.dispatch(&adapter_dead(7), &a).await;
+    new.dispatch(&adapter_dead(9), &a).await;
     assert!(!session_live(&new, &a).await);
     let changed = directory(hash_psk(&psk()), "resident_mcp");
     config.agents.store(Arc::new(changed));

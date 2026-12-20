@@ -51,6 +51,12 @@ class FakeHud(BaseHTTPRequestHandler):
     card_default_ttl_ms = 60_000
     no_session = False
     reply_mode = False
+    enforce_grace = False
+    drop_resume_reply = False
+    fail_ready_attempts = 0
+    expire_on_ready = False
+    adapter_nonces = {}
+    pending_nonces = {}
 
     def do_DELETE(self):
         session = self.headers.get("Mcp-Session-Id")
@@ -131,6 +137,30 @@ class FakeHud(BaseHTTPRequestHandler):
                 return
             method = body["method"]
             if method.startswith("notifications/"):
+                if self.enforce_grace and session is not None and "id" not in body:
+                    nonce = body.get("params", {}).get("adapter")
+                    with self.condition:
+                        if method == "notifications/tze-hud/adapter-ready":
+                            if self.expire_on_ready:
+                                type(self).expire_on_ready = False
+                                self.sessions.discard(session)
+                                self.adapter_nonces.pop(session, None)
+                                self.pending_nonces.pop(session, None)
+                                self.condition.notify_all()
+                                return self.reply(404, b"")
+                            if self.fail_ready_attempts > 0:
+                                type(self).fail_ready_attempts -= 1
+                                return self.reply(503, {"code": "UNAVAILABLE"})
+                            if type(nonce) is int and nonce > 0 and self.pending_nonces.get(session) == nonce:
+                                self.adapter_nonces[session] = nonce
+                                self.pending_nonces[session] = 0
+                                self.condition.notify_all()
+                        elif method == "notifications/tze-hud/adapter-dead":
+                            if type(nonce) is int and self.adapter_nonces.get(session, 0) == nonce:
+                                self.sessions.discard(session)
+                                self.adapter_nonces.pop(session, None)
+                                self.pending_nonces.pop(session, None)
+                                self.condition.notify_all()
                 self.send_response(200)  # Current HUD convention, not spec202 fiction.
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -148,6 +178,23 @@ class FakeHud(BaseHTTPRequestHandler):
                 if prior and mode == "echo":
                     result["instructions"] = prior
                 if prior and prior in self.sessions and mode != "legacy":
+                    if self.enforce_grace:
+                        meta = body.get("params", {}).get("_meta", {})
+                        nonce = meta.get("tze-hud/adapter")
+                        confirm = meta.get("tze-hud/adapter-confirm") is True
+                        with self.condition:
+                            if type(nonce) is int and nonce > 0 and nonce not in (
+                                self.adapter_nonces.get(prior, 0),
+                                self.pending_nonces.get(prior, 0),
+                            ):
+                                if confirm:
+                                    self.pending_nonces[prior] = nonce
+                                else:
+                                    self.adapter_nonces[prior] = nonce
+                                    self.pending_nonces[prior] = 0
+                                self.condition.notify_all()
+                                if self.drop_resume_reply:
+                                    return
                     return self.reply(200, {"jsonrpc": "2.0", "id": request_id, "result": result},
                                       {"Mcp-Session-Id": prior})
                 if not self.no_session:
@@ -159,6 +206,9 @@ class FakeHud(BaseHTTPRequestHandler):
                         type(self).opened += 1
                         headers["Mcp-Session-Id"] = f"session-{type(self).opened}"
                         self.sessions.add(headers["Mcp-Session-Id"])
+                        if self.enforce_grace:
+                            self.adapter_nonces[headers["Mcp-Session-Id"]] = 0
+                            self.pending_nonces[headers["Mcp-Session-Id"]] = 0
                         if parent is not None:
                             self.parents[headers["Mcp-Session-Id"]] = parent
             elif method == "tools/list":
@@ -306,6 +356,11 @@ def hud(tmp_path, monkeypatch):
     FakeHud.card_default_ttl_ms = 60_000
     FakeHud.no_session = False
     FakeHud.reply_mode = False
+    FakeHud.enforce_grace = False
+    FakeHud.drop_resume_reply = False
+    FakeHud.fail_ready_attempts = 0
+    FakeHud.expire_on_ready = False
+    FakeHud.adapter_nonces, FakeHud.pending_nonces = {}, {}
     FakeHud.release = threading.Event()
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeHud)
     # Handlers share FakeHud state. Finish every pending request before the
@@ -397,8 +452,8 @@ def child_live(pid, identity):
 class AdapterProcess:
     """One real shipped entry or private same-loop injection, isolated fake HOME."""
     def __init__(self, home, *, host=None, config=".mcp.json", short=None, stall=None,
-                 runtime=None, mirror=False, hook_rescope=False, watch=None, observe=False,
-                 presence_seconds=None):
+                 runtime=None, mirror=False, hook_rescope=False, watch=None, watch_fail=None,
+                 observe=False, presence_seconds=None):
         project = SCRIPTS.parents[3]
         self.home = home
         self.short = short
@@ -418,7 +473,7 @@ class AdapterProcess:
         entry = json.loads((project / config).read_text())["mcpServers"]["tze-hud"]
         command = [entry["command"], *entry["args"]]
         self.trace = child = None
-        if hook_rescope or observe or any(v is not None for v in (short, stall, watch, presence_seconds)):
+        if hook_rescope or observe or any(v is not None for v in (short, stall, watch, watch_fail, presence_seconds)):
             self.rescope_enabled = home / "enable-hook-rescope"
             self.reservation_guard = home / "guard-hook-reservation"
             if observe:
@@ -428,7 +483,8 @@ class AdapterProcess:
                 "presence_seconds": presence_seconds,
                 "rescope": str(self.rescope_enabled) if hook_rescope else None,
                 "reservation_guard": str(self.reservation_guard),
-                "watch": watch.fileno() if watch else None, "stall": stall,
+                "watch": watch.fileno() if watch else None, "watch_fail": watch_fail,
+                "stall": stall,
                 "trace": child.fileno() if child else None,
             }
             command = [sys.executable, "-u", str(Path(__file__).with_name("adapter_fixture.py")), json.dumps(settings)]
@@ -2506,6 +2562,7 @@ def test_death_watcher_only_fires_after_exit_and_pins_each_incarnation(hud):
     pair_for_adapter(host, home)
     FakeHud.modes[1] = "grace"
     method = "notifications/tze-hud/adapter-dead"
+    ready_method = "notifications/tze-hud/adapter-ready"
 
     @contextmanager
     def watched():
@@ -2521,14 +2578,28 @@ def test_death_watcher_only_fires_after_exit_and_pins_each_incarnation(hud):
     def notices():
         return [r for r in FakeHud.requests if r["body"]["method"] == method]
 
+    def readies():
+        return [r for r in FakeHud.requests if r["body"]["method"] == ready_method]
+
     for generation in range(2):
         with watched() as (adapter, clock):
+            init = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"][-1]
+            epoch = init["body"]["params"]["_meta"].get("tze-hud/adapter", 0)
+            assert bool(epoch) == bool(generation)
+            assert init["body"]["params"]["_meta"].get("tze-hud/adapter-confirm") is (True if generation else None)
+            if generation:
+                confirmed = wait_call(lambda r: r["body"]["method"] == ready_method)
+                assert confirmed["authorized"] and confirmed["session"] == "session-1"
+                assert confirmed["body"] == {"jsonrpc": "2.0", "method": ready_method, "params": {"adapter": epoch}}
+            adapter.wait_for(requests=[], idle=True)
             adapter.send(method, params={"adapter": 0})  # A client cannot impersonate the watcher.
+            adapter.send(ready_method, params={"adapter": 99})  # Nor confirm takeover from stdin.
             adapter.send("ping", "drain")
             assert adapter.receive() == {"jsonrpc": "2.0", "id": "drain", "result": {}}
             adapter.wait_for(requests=["drain"])
             adapter.wait_for(requests=[], idle=True)
             assert len(notices()) == generation
+            assert len(readies()) == generation
 
             # Pin the live watcher for cleanup, then independently observe the
             # adapter's death and the watcher's entry into the full grace period.
@@ -2545,15 +2616,132 @@ def test_death_watcher_only_fires_after_exit_and_pins_each_incarnation(hud):
             assert len(notices()) == generation + 1
             sent = notices()[-1]
             assert sent["authorized"] and sent["session"] == "session-1"
-            init = [r for r in FakeHud.requests if r["body"]["method"] == "initialize"][-1]
-            epoch = init["body"]["params"]["_meta"].get("tze-hud/adapter", 0)
-            assert bool(epoch) == bool(generation)
             assert sent["body"] == {"jsonrpc": "2.0", "method": method, "params": {"adapter": epoch}}
     with watched() as (adapter, clock):
         assert adapter.stop() == 0
         assert clock.recv(128) == b""  # Clean shutdown cancels the armed watcher.
     assert len(notices()) == 2
     assert FakeHud.deletes == ["session-1"]
+
+
+def test_confirmed_takeover_lost_reply_recovery_and_watcher_failure(hud):
+    """A lost initialize reply or failed watcher startup leaves the prior watcher armed;
+    subsequent recovery confirms takeover and fences the old watcher."""
+    host, home = hud
+    pair_for_adapter(host, home)
+    FakeHud.modes[1] = "grace"
+    FakeHud.enforce_grace = True
+    dead_method = "notifications/tze-hud/adapter-dead"
+    ready_method = "notifications/tze-hud/adapter-ready"
+
+    @contextmanager
+    def watched():
+        clock, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with worker, AdapterProcess(home, watch=worker, observe=True) as adapter, clock:
+            worker.close()
+            clock.settimeout(5)
+            adapter.ready()
+            assert clock.recv(128) == b"watching"
+            yield adapter, clock
+
+    def kill_into_grace(adapter, clock):
+        adapter.sample()
+        signal.pidfd_send_signal(adapter.pidfd, signal.SIGKILL)
+        assert adapter.process.wait(timeout=3) == -signal.SIGKILL
+        assert json.loads(clock.recv(128)) == {"exited": True, "grace": 30}
+
+    def readies(session):
+        return [r for r in FakeHud.requests if r["body"]["method"] == ready_method and r["session"] == session]
+
+    # 1. Deliberately lost initialize reply: HUD stages pending nonce, replacement never arms watcher,
+    #    old watcher still releases the session cleanly.
+    with watched() as (first, clock1):
+        kill_into_grace(first, clock1)
+        FakeHud.drop_resume_reply = True
+        with AdapterProcess(home) as lost:
+            lost.send("initialize", 1, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}})
+            assert "error" in lost.receive()
+        FakeHud.drop_resume_reply = False
+        assert FakeHud.pending_nonces["session-1"] > 0
+        assert FakeHud.adapter_nonces["session-1"] == 0
+        assert not readies("session-1")
+        clock1.sendall(b"advance")
+        assert first.stop() == -signal.SIGKILL
+    with FakeHud.condition:
+        assert FakeHud.condition.wait_for(lambda: "session-1" not in FakeHud.sessions, 3)
+
+    # 2. Lost initialize reply followed by Adapter #3 recovery before grace expires:
+    #    Adapter #3 confirms takeover after arming its watcher, fencing Watcher #1;
+    #    Watcher #3 then owns release when Adapter #3 dies.
+    with watched() as (first, clock1):
+        kill_into_grace(first, clock1)
+        FakeHud.drop_resume_reply = True
+        with AdapterProcess(home) as lost:
+            lost.send("initialize", 1, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}})
+            assert "error" in lost.receive()
+        FakeHud.drop_resume_reply = False
+        lost_nonce = FakeHud.pending_nonces["session-2"]
+        assert lost_nonce > 0 and FakeHud.adapter_nonces["session-2"] == 0
+        # Drop/fail the first two adapter-ready attempts so bounded retry promotes the nonce.
+        FakeHud.fail_ready_attempts = 2
+        with watched() as (recovered, clock3):
+            with FakeHud.condition:
+                assert FakeHud.condition.wait_for(lambda: FakeHud.adapter_nonces.get("session-2", 0) > 0, 5)
+            attempts = readies("session-2")
+            assert len(attempts) == 3
+            epoch3 = attempts[-1]["body"]["params"]["adapter"]
+            assert epoch3 > 0 and epoch3 != lost_nonce
+            assert FakeHud.adapter_nonces["session-2"] == epoch3
+            assert FakeHud.pending_nonces["session-2"] == 0
+            # Old watcher fires now and must be fenced.
+            clock1.sendall(b"advance")
+            assert first.stop() == -signal.SIGKILL
+            wait_call(lambda r: r["body"]["method"] == dead_method and r["session"] == "session-2"
+                      and r["body"]["params"]["adapter"] == 0)
+            assert "session-2" in FakeHud.sessions
+            recovered.send("ping", "still-live")
+            assert recovered.receive() == {"jsonrpc": "2.0", "id": "still-live", "result": {}}
+            # Killing Adapter #3 lets Watcher #3 cleanly release session-2.
+            kill_into_grace(recovered, clock3)
+            clock3.sendall(b"advance")
+            assert recovered.stop() == -signal.SIGKILL
+    with FakeHud.condition:
+        assert FakeHud.condition.wait_for(lambda: "session-2" not in FakeHud.sessions, 3)
+
+    # 3. Watcher spawn failure (both Popen OSError and early watcher exit before poll registration):
+    #    replacement does NOT send adapter-ready, leaving the old watcher able to release.
+    for index, fail_mode in enumerate(("oserror", "exit"), start=3):
+        session_id = f"session-{index}"
+        with watched() as (first, clock1):
+            kill_into_grace(first, clock1)
+            with AdapterProcess(home, watch_fail=fail_mode, observe=True) as replacement:
+                replacement.ready()
+                replacement.wait_for(requests=[], idle=True, watcher=False)
+                assert not readies(session_id)
+                assert FakeHud.adapter_nonces[session_id] == 0
+                assert FakeHud.pending_nonces[session_id] > 0
+                clock1.sendall(b"advance")
+                assert first.stop() == -signal.SIGKILL
+                with FakeHud.condition:
+                    assert FakeHud.condition.wait_for(lambda: session_id not in FakeHud.sessions, 3)
+            assert "session cleanup unavailable" in replacement.stderr
+
+    # 4. 404 UnknownSession on adapter-ready triggers immediate reinitialize without stalling.
+    with watched() as (first, clock1):
+        kill_into_grace(first, clock1)
+        FakeHud.expire_on_ready = True
+        with AdapterProcess(home, observe=True) as replacement:
+            replacement.send("initialize", 1, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}})
+            assert replacement.receive()["result"]["serverInfo"]["name"] == "fake-upstream"
+            replacement.send("notifications/initialized")
+            with FakeHud.condition:
+                assert FakeHud.condition.wait_for(lambda: "session-6" in FakeHud.sessions, 5)
+            replacement.wait_for(requests=[], idle=True)
+            replacement.send("ping", "after-404")
+            assert replacement.receive() == {"jsonrpc": "2.0", "id": "after-404", "result": {}}
+            assert FakeHud.requests[-1]["session"] == "session-6"
+        clock1.sendall(b"advance")
+        assert first.stop() == -signal.SIGKILL
 
 
 def test_recover_same_client_then_release_on_clean_exit(hud):
@@ -2647,7 +2835,10 @@ def test_recovery_metadata_cannot_be_supplied_by_model(hud):
     host, home = hud
     pair_for_adapter(host, home)
     with AdapterProcess(home) as adapter:
-        adapter.send("initialize", 1, {"_meta": {"tze-hud/resume": "other", "tze.hud/parent": "other", "tze-hud/adapter": 123}})
+        adapter.send("initialize", 1, {"_meta": {
+            "tze-hud/resume": "other", "tze.hud/parent": "other",
+            "tze-hud/adapter": 123, "tze-hud/adapter-confirm": True,
+        }})
         assert "result" in adapter.receive()
         assert FakeHud.requests[-1]["body"]["params"]["_meta"] == PROJECT_META
 

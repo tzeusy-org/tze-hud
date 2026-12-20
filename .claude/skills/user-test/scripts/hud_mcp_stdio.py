@@ -40,7 +40,10 @@ INITIALIZE_TIMEOUT = "HUD initialize DNS/TCP/startup deadline exceeded (phase un
 TERM_SECONDS = 1.0
 END_SECONDS = 1.0
 GRACE_SECONDS = 30
+CONFIRM_BACKOFFS = (0.25, 0.5, 1.0, 2.0, 4.0)
 ADAPTER_DEAD = "notifications/tze-hud/adapter-dead"
+ADAPTER_READY = "notifications/tze-hud/adapter-ready"
+ADAPTER_CONFIRM_META_KEY = "tze-hud/adapter-confirm"
 LABEL_META_KEY = "tze-hud/label"
 REINIT_ID = "tze-hud-reinitialize"
 SESSION_HEADER = "Mcp-Session-Id"
@@ -136,7 +139,11 @@ def worker(parent: int | None, deadline: float) -> int:
         owner = job.get("owner") if initializing else None
         if owner and job.get("resume") and (prior := previous_scope(owner, job["endpoint"], request, key)):
             nonce = int.from_bytes(os.urandom(8), "big") or 1
-            request["params"]["_meta"].update({"tze-hud/resume": prior, "tze-hud/adapter": nonce})
+            request["params"]["_meta"].update({
+                "tze-hud/resume": prior,
+                "tze-hud/adapter": nonce,
+                ADAPTER_CONFIRM_META_KEY: True,
+            })
         phase = "protocol"
         url = urlsplit(job["endpoint"]["url"])
         body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
@@ -211,7 +218,7 @@ class Task:
         self.payload = memoryview(payload)
         self.output = bytearray()
         self.abort_phase = self.abort_deadline = None
-        self.cancelled = self.result_seen = self.retried = self.internal = False
+        self.cancelled = self.result_seen = self.retried = self.internal = self.confirm = False
         self.presence = self.card = self.reply = None
         self.model_input = False
         self.reply_ack = ()
@@ -223,6 +230,7 @@ class Adapter:
     init_request = None
     reinitializing = False
     watcher = ending = None
+    confirm_retry = None
     owner = None  # The client process whose helpers may join this session.
     epoch = None
     restart_pending = False
@@ -445,7 +453,7 @@ class Adapter:
             self.reinitialized(False)
 
     def admit(self, request, deadline=None, *, retried=False, internal=False,
-              presence=None, card=None, card_session=None, reply=None):
+              presence=None, card=None, card_session=None, reply=None, confirm=False):
         if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
             self.queue(failure(None, "Invalid JSON-RPC message"))
             return
@@ -460,26 +468,27 @@ class Adapter:
                 wanted = params.get("requestId")
                 if valid_id(wanted):
                     self.abort([t for t in self.tasks if t.presence is None and t.card is None
-                                and getattr(t, "reply", None) is None
+                                and getattr(t, "reply", None) is None and not getattr(t, "confirm", False)
                                 and "id" in t.request and t.request["id"] == wanted
                                 and t.request["method"] != "initialize" and not t.result_seen])
             return
-        if not has_id and method in ("notifications/initialized", ADAPTER_DEAD):
-            # Only the local death watcher may send ADAPTER_DEAD.
+        if not has_id and method in ("notifications/initialized", ADAPTER_DEAD, ADAPTER_READY) and not confirm:
+            # Only the local watcher may send ADAPTER_DEAD, and only this adapter may send ADAPTER_READY.
             if method == "notifications/initialized" and self.protocol is not None:
                 self.initialized = True
             return
         # Queue behind one initialize. Never fall back to an unscoped call after losing a session.
         needs_scope = self.had_session or (self.unscoped and self.initialized and method not in UNSCOPED_METHODS)
-        if (not internal and card is None and reply is None and method != "initialize"
+        if (not internal and not confirm and card is None and reply is None and method != "initialize"
                 and (self.reinitializing or (self.session is None and not self.stop and needs_scope))):
             due = deadline if deadline is not None else time.monotonic() + REQUEST_SECONDS
             self.retry.append((request, due, retried))
             self.reinitialize()
             return
         # An abandoned re-initialize can still be exiting; its id is not live.
-        foreground = presence is None and card is None and reply is None
-        pending = [t for t in self.tasks if t.presence is None and t.card is None and getattr(t, "reply", None) is None]
+        foreground = presence is None and card is None and reply is None and not confirm
+        pending = [t for t in self.tasks if t.presence is None and t.card is None
+                   and getattr(t, "reply", None) is None and not getattr(t, "confirm", False)]
         if foreground and has_id and any(t.request.get("id") == request_id and not (internal and t.cancelled)
                                          for t in pending):
             self.queue(failure(request_id, "Request ID is already pending"))
@@ -526,7 +535,7 @@ class Adapter:
             self.stop = self.fatal = True
             return
         task = Task(process, pidfd, request, deadline, payload)
-        task.retried, task.internal = retried, internal
+        task.retried, task.internal, task.confirm = retried, internal, confirm
         task.presence, task.card, task.reply = presence, card, reply
         task.model_input, task.reply_ack, task.session = model_input, reply_ack, session
         self.tasks.append(task)
@@ -601,8 +610,13 @@ class Adapter:
         self.sync_session_record()
 
     def stop_watcher(self):
+        self.confirm_retry = None
         if self.watcher:
-            self.watcher.kill()
+            if self.watcher.stdout is not None and not self.watcher.stdout.closed:
+                self.unregister(self.watcher.stdout)
+                self.watcher.stdout.close()
+            if self.watcher.poll() is None:
+                self.watcher.kill()
             self.watcher.wait()
             self.watcher = None
 
@@ -612,15 +626,69 @@ class Adapter:
                               "session": self.session, "end": not watch}).encode()
         args = (["--watch", str(self.pidfd), str(GRACE_SECONDS)] if watch else
                 ["--worker", str(os.getpid()), str(self.ending_deadline)])
+        proc = None
         try:
             proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *args],
                                     pass_fds=(self.pidfd,) if watch else (), start_new_session=watch,
-                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE if watch else subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
             with proc.stdin:
                 proc.stdin.write(payload)
+            if watch:
+                os.set_blocking(proc.stdout.fileno(), False)
+                self.selector.register(proc.stdout, selectors.EVENT_READ, ("watcher_ready", proc))
             return proc
         except OSError:
+            if proc is not None:
+                if proc.stdout is not None and not proc.stdout.closed:
+                    self.unregister(proc.stdout)
+                    proc.stdout.close()
+                proc.kill()
+                proc.wait()
             print("hud_mcp_stdio: session cleanup unavailable", file=sys.stderr)
+
+    def watcher_ready(self, proc):
+        try:
+            data = os.read(proc.stdout.fileno(), 8)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        self.unregister(proc.stdout)
+        proc.stdout.close()
+        if proc is not self.watcher:
+            return
+        if data == b"1":
+            if self.epoch and self.session and not self.stop:
+                self.confirm_retry = (self.session, self.epoch, 0, 0.0)
+                self.start_confirm(time.monotonic())
+        else:
+            self.stop_watcher()
+            print("hud_mcp_stdio: session cleanup unavailable", file=sys.stderr)
+
+    def start_confirm(self, now):
+        if self.stop or self.confirm_retry is None or any(t.confirm for t in self.tasks):
+            return
+        session, epoch, attempts, next_at = self.confirm_retry
+        if session != self.session or epoch != self.epoch or self.watcher is None:
+            self.confirm_retry = None
+            return
+        if next_at is None or now < next_at:
+            return
+        self.confirm_retry = (session, epoch, attempts, None)
+        request = {"jsonrpc": "2.0", "method": ADAPTER_READY, "params": {"adapter": epoch}}
+        if not self.admit(request, now + INITIALIZE_SECONDS, confirm=True):
+            self.schedule_confirm_retry(session, epoch, attempts, now)
+
+    def schedule_confirm_retry(self, session, epoch, attempts, now):
+        if self.stop or session != self.session or epoch != self.epoch or self.watcher is None:
+            self.confirm_retry = None
+            return
+        if attempts < len(CONFIRM_BACKOFFS):
+            self.confirm_retry = (session, epoch, attempts + 1, now + CONFIRM_BACKOFFS[attempts])
+        else:
+            self.confirm_retry = None
+            print("hud_mcp_stdio: takeover confirmation failed", file=sys.stderr)
 
     def end_session(self):
         if self.owner is not None:
@@ -674,6 +742,12 @@ class Adapter:
                 if task.card is not None:
                     self.cards.result(task.card, None, None, True)
                     return
+                if task.confirm:
+                    self.confirm_retry = None
+                    if not self.stop and task.session == self.session:
+                        self.set_session(None)
+                        self.reinitialize()
+                    return
                 if task.internal:
                     self.reinitialized(False)
                     return
@@ -715,6 +789,15 @@ class Adapter:
             if not task.cancelled and not self.stop:
                 self.cards.result(task.card, response, opened, False, ambiguous=ambiguous)
             return
+        if task.confirm:
+            ok = not task.cancelled and not worker_failed and task.process.returncode == 0
+            if ok:
+                self.confirm_retry = None
+            elif self.confirm_retry is not None:
+                session, epoch, attempts, _ = self.confirm_retry
+                if task.session == session:
+                    self.schedule_confirm_retry(session, epoch, attempts, time.monotonic())
+            return
         if task.reply is not None:
             if not task.cancelled and task.session == self.session and not self.stop and self.replies is not None:
                 self.replies.result(task.reply, None if worker_failed else response)
@@ -753,15 +836,15 @@ class Adapter:
         if method == "initialize":
             self.initializing = False
             result = response.get("result") if isinstance(response, dict) else None
+            revision = result.get("protocolVersion") if isinstance(result, dict) else None
+            if isinstance(revision, str) and re_protocol(revision):
+                self.protocol = revision
             if isinstance(result, dict):
                 if isinstance(opened, str):
                     self.set_session(opened, envelope)
                 else:
                     self.unscoped = True
                     self.last_rescope = time.monotonic()
-            revision = result.get("protocolVersion") if isinstance(result, dict) else None
-            if isinstance(revision, str) and re_protocol(revision):
-                self.protocol = revision
         if self.replies is not None and not worker_failed and task.session == self.session:
             if task.model_input:
                 self.replies.observe_model_input(task, response)
@@ -843,6 +926,7 @@ class Adapter:
                 self.frames()
                 self.start_presence()
                 now = time.monotonic()
+                self.start_confirm(now)
                 self.cards.start(now)
                 if self.replies is not None:
                     self.replies.start(now)
@@ -850,6 +934,8 @@ class Adapter:
                     if expires is not None and now >= expires:
                         self.close_peer(peer)
                 deadlines = [t.abort_deadline or t.deadline for t in self.tasks]
+                if self.confirm_retry is not None and self.confirm_retry[3] is not None and not self.stop:
+                    deadlines.append(self.confirm_retry[3])
                 deadlines.extend(expires for expires in self.peers.values() if expires is not None)
                 deadlines.extend(self.cards.select_deadlines())
                 if self.replies is not None:
@@ -869,6 +955,8 @@ class Adapter:
                         self.accept_hook()
                     elif kind == "hook_peer" and not self.stop and task in self.peers:
                         self.hook_ready(task)
+                    elif kind == "watcher_ready":
+                        self.watcher_ready(task)
                     elif kind == "output" and not self.stop:
                         try:
                             size = os.write(sys.stdout.fileno(), self.output[:CHUNK])
@@ -943,7 +1031,7 @@ def with_label(request):
     params = dict(params) if isinstance(params, dict) else {}
     meta = params.get("_meta")
     meta = dict(meta) if isinstance(meta, dict) else {}
-    for reserved in ("tze-hud/resume", "tze.hud/parent", "tze-hud/adapter"):
+    for reserved in ("tze-hud/resume", "tze.hud/parent", "tze-hud/adapter", ADAPTER_CONFIRM_META_KEY):
         meta.pop(reserved, None)
     if label := session_label():
         meta[LABEL_META_KEY] = label
@@ -961,6 +1049,12 @@ def main():
         # Inherited pidfd pins the adapter even if its PID is recycled.
         poll = select.poll()
         poll.register(int(sys.argv[2]), select.POLLIN)
+        with open(os.devnull, "wb") as null:
+            try:
+                os.write(1, b"1")
+            except OSError:
+                pass
+            os.dup2(null.fileno(), 1)
         if poll.poll()[0][1] & select.POLLIN:
             time.sleep(float(sys.argv[3]))
             return worker(None, time.monotonic() + INITIALIZE_SECONDS)

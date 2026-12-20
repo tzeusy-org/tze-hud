@@ -43,6 +43,8 @@ pub struct Scope {
     pub(crate) project: Option<String>,
     // Under the live table lock. Zero permits legacy links until the first resume.
     adapter_nonce: AtomicU64,
+    // Under the live table lock. Staged confirmed-takeover nonce awaiting adapter-ready.
+    pending_adapter_nonce: AtomicU64,
     pub(crate) binding: Mutex<Option<[u8; 32]>>,
     label: Mutex<Option<SessionLabel>>,
     last_call: AtomicU64,
@@ -258,7 +260,12 @@ impl Scopes {
                 let primary = live
                     .get(id)
                     .filter(|s| s.agent == agent && s.parent.is_none())?;
-                let required = primary.adapter_nonce.load(Ordering::Relaxed);
+                let pending = primary.pending_adapter_nonce.load(Ordering::Relaxed);
+                let required = if pending != 0 {
+                    pending
+                } else {
+                    primary.adapter_nonce.load(Ordering::Relaxed)
+                };
                 if required != 0 && required != adapter_nonce {
                     return None;
                 }
@@ -305,6 +312,7 @@ impl Scopes {
             },
             parent: parent.map(|p| p.id.clone()),
             adapter_nonce: AtomicU64::new(0),
+            pending_adapter_nonce: AtomicU64::new(0),
             binding: Default::default(),
             label: Mutex::new(label),
             last_call: AtomicU64::new(self.tick()),
@@ -318,11 +326,14 @@ impl Scopes {
 
     /// Reuse only a live primary. Detach its previous hook lane under the
     /// same lock so a racing sibling admission cannot be mistaken for it.
+    /// When `confirm` is true, stage `adapter_nonce` until the replacement
+    /// confirms its watcher is armed; otherwise rotate immediately.
     pub(crate) fn resume(
         &self,
         agent: &str,
         id: &str,
         adapter_nonce: u64,
+        confirm: bool,
     ) -> Option<(Arc<Scope>, Option<Arc<Scope>>)> {
         if adapter_nonce == 0 {
             return None;
@@ -332,13 +343,47 @@ impl Scopes {
             .get(id)
             .filter(|s| s.agent == agent && s.parent.is_none())?
             .clone();
+        let committed = primary.adapter_nonce.load(Ordering::Relaxed);
+        let pending = primary.pending_adapter_nonce.load(Ordering::Relaxed);
+        if adapter_nonce == committed || adapter_nonce == pending {
+            return None;
+        }
         // A delayed link from the previous adapter must not take the reopened slot.
-        primary
-            .adapter_nonce
-            .store(adapter_nonce, Ordering::Relaxed);
+        if confirm {
+            primary
+                .pending_adapter_nonce
+                .store(adapter_nonce, Ordering::Relaxed);
+        } else {
+            primary
+                .adapter_nonce
+                .store(adapter_nonce, Ordering::Relaxed);
+            primary.pending_adapter_nonce.store(0, Ordering::Relaxed);
+        }
         self.record_call(&primary);
         let sibling = Self::detach_sibling(&mut live, id);
         Some((primary, sibling))
+    }
+
+    /// Promote a staged takeover nonce under the resume lock once the
+    /// replacement adapter has armed its local watcher.
+    pub(crate) fn confirm_adapter(&self, scope: &Scope, nonce: u64) -> bool {
+        if nonce == 0 {
+            return false;
+        }
+        let live = self.live();
+        if scope.parent.is_none()
+            && live
+                .get(&scope.id)
+                .is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), scope))
+            && scope
+                .pending_adapter_nonce
+                .compare_exchange(nonce, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            scope.adapter_nonce.store(nonce, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     /// End scope `id` of `agent` and its sibling, if any.
@@ -355,7 +400,12 @@ impl Scopes {
     /// close the successor or the new hook lane it may have opened.
     pub(crate) fn close_adapter(&self, scope: &Scope, nonce: u64) -> Vec<Arc<Scope>> {
         let mut live = self.live();
-        if scope.parent.is_none() && scope.adapter_nonce.load(Ordering::Relaxed) == nonce {
+        if scope.parent.is_none()
+            && live
+                .get(&scope.id)
+                .is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), scope))
+            && scope.adapter_nonce.load(Ordering::Relaxed) == nonce
+        {
             return Self::remove(&mut live, &scope.id);
         }
         Vec::new()
@@ -414,6 +464,10 @@ impl Scopes {
     }
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Primary {
     id: String,
@@ -422,6 +476,8 @@ struct Primary {
     label: Option<SessionLabel>,
     project: Option<String>,
     nonce: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pending_nonce: u64,
     last_ms: u64,
     state: Option<AgentState>,
 }
@@ -448,6 +504,7 @@ impl McpServer {
                 label: s.session_label(),
                 project: s.project.clone(),
                 nonce: s.adapter_nonce.load(Ordering::Relaxed),
+                pending_nonce: s.pending_adapter_nonce.load(Ordering::Relaxed),
                 last_ms: s.last_call_ms.load(Ordering::Relaxed),
                 state: states.get(&s.namespace).cloned(),
             });
@@ -500,6 +557,12 @@ impl McpServer {
                 parent: None,
                 label: Mutex::new(row.label),
                 adapter_nonce: row.nonce.into(),
+                pending_adapter_nonce: if row.pending_nonce != row.nonce {
+                    row.pending_nonce
+                } else {
+                    0
+                }
+                .into(),
                 binding: Mutex::new(Some(row.binding)),
                 last_call: scopes.tick().into(),
                 last_call_ms: Arc::new(row.last_ms.into()),
