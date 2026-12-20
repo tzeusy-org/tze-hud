@@ -284,6 +284,34 @@ target = "client_skills"
 python = 436
 markdown = 140
 
+[[allowances]]
+feature = "baseline-3f466f08"
+approval = "Owner approved baseline reconciliation in chat 2026-12-20 for pre-existing growth through 3f466f08 only (render +51/+389, ui_and_shell +129/+265)"
+target = "render"
+rust = 51
+rust_test = 389
+
+[[allowances]]
+feature = "baseline-3f466f08"
+approval = "Owner approved baseline reconciliation in chat 2026-12-20 for pre-existing growth through 3f466f08 only (render +51/+389, ui_and_shell +129/+265)"
+target = "ui_and_shell"
+rust = 129
+rust_test = 265
+
+[[allowances]]
+feature = "hud-z2b6l.1"
+approval = "hud-z2b6l.1 Spec #1 owner-signed in chat 2026-12-18T18:10:36Z (render <= +520 rust / +350 rust_test, ui_and_shell <= +180 rust / +220 rust_test). Measured against 3f466f08, zero spare headroom"
+target = "render"
+rust = 516
+rust_test = 339
+
+[[allowances]]
+feature = "hud-z2b6l.1"
+approval = "hud-z2b6l.1 Spec #1 owner-signed in chat 2026-12-18T18:10:36Z (render <= +520 rust / +350 rust_test, ui_and_shell <= +180 rust / +220 rust_test). Measured against 3f466f08, zero spare headroom"
+target = "ui_and_shell"
+rust = 166
+rust_test = 210
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

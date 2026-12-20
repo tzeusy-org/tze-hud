@@ -3,6 +3,37 @@ use std::borrow::Cow;
 use super::*;
 use crate::display::FrameTarget;
 use crate::pipeline::{RoundedRectBorder, RoundedRectClip};
+use crate::vector_primitives::VectorPrimitiveBatches;
+
+/// How [`Compositor::present_windowed_display`] synchronizes with the GPU queue
+/// after submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentSyncMode {
+    /// Block until GPU execution completes (`Maintain::Wait`). Required for
+    /// headless/readback targets and CPU software adapters (`llvmpipe`/`WARP`).
+    #[default]
+    Wait,
+    /// Poll without blocking (`Maintain::Poll`) so hardware swapchains can
+    /// pipeline frames behind `SwapchainSlot`'s `desired_maximum_frame_latency`.
+    NonBlocking,
+}
+
+#[derive(PartialEq, Eq)]
+struct PreparedKey {
+    build_generation: u64,
+    display: Option<String>,
+    target: (u32, u32, u32, u32, bool),
+    include_panel: bool,
+    overlay_mode: bool,
+    degradation_level: DegradationLevel,
+}
+
+/// Retained glyphon-prepared inputs for single-target cached build replay.
+pub(super) struct PreparedEncodeCache {
+    key: PreparedKey,
+    inputs: EncodeInputs,
+    render_menu_text: bool,
+}
 
 /// One display window's view of a [`WindowedFrameBuild`], in that window's
 /// pixel / NDC space (see [`Compositor::target_view`]).
@@ -11,6 +42,7 @@ struct TargetView<'a> {
     height: u32,
     vertices: Cow<'a, [RectVertex]>,
     textured_cmds: Cow<'a, [TexturedDrawCmd]>,
+    vector_primitives: Cow<'a, VectorPrimitiveBatches>,
     rr_background: Cow<'a, [RoundedRectDrawCmd]>,
     text_background: Cow<'a, [TextItem]>,
     tile_rr: Cow<'a, [Vec<RoundedRectDrawCmd>]>,
@@ -176,6 +208,8 @@ fn hash_visible_triangles(hasher: &mut impl std::hash::Hasher, vertices: &[RectV
 /// interaction path's `spin_acquire` and dropped drag-move samples) down to the
 /// cheap scene-read build phase.
 pub struct WindowedFrameBuild {
+    /// Monotonic compositor build generation, used to match cached glyphon prepares.
+    build_generation: u64,
     /// Frame telemetry accumulated during the build (tile/node/lease counts,
     /// frame number). `present_windowed_frame` fills in the encode/submit/total
     /// timings and returns it.
@@ -192,6 +226,8 @@ pub struct WindowedFrameBuild {
     chrome_vertex_start: usize,
     /// Textured image draw commands (composited above the color geometry).
     textured_cmds: Vec<TexturedDrawCmd>,
+    /// GPU SDF vector primitives (area fills, arcs/rings/circles, capsule segments).
+    vector_primitives: VectorPrimitiveBatches,
     /// Scene-free encode inputs (rounded-rect cmds + unprepared text). Each
     /// display window maps and glyphon-prepares its own view at present time.
     encode_sources: EncodeSources,
@@ -232,6 +268,19 @@ struct NotificationPresentation {
 }
 
 impl WindowedFrameBuild {
+    pub fn build_generation(&self) -> u64 {
+        self.build_generation
+    }
+
+    pub fn vector_primitives_mut(&mut self) -> &mut VectorPrimitiveBatches {
+        &mut self.vector_primitives
+    }
+
+    pub fn with_vector_primitives(mut self, batches: VectorPrimitiveBatches) -> Self {
+        self.vector_primitives = batches;
+        self
+    }
+
     pub fn dock_hover(&self) -> Option<&std::sync::Arc<super::DockHoverFrame>> {
         self.widgets.dock_hover()
     }
@@ -883,7 +932,11 @@ impl Compositor {
         // doc-comment for why this is unconditional now). Consumes `drag_handles`.
         self.populate_drag_handle_hit_regions_from(scene, drag_handles);
 
+        self.build_generation = self.build_generation.wrapping_add(1);
+        let build_generation = self.build_generation;
+
         WindowedFrameBuild {
+            build_generation,
             telemetry,
             surf_w,
             surf_h,
@@ -893,6 +946,7 @@ impl Compositor {
             tiles_vertex_end,
             chrome_vertex_start,
             textured_cmds,
+            vector_primitives: VectorPrimitiveBatches::default(),
             encode_sources,
             drag_handle_vertices,
             drag_highlight_cmds,
@@ -1001,12 +1055,20 @@ impl Compositor {
             self.queue.submit(std::iter::once(cmd));
         }));
         let gpu_submitted = submit_result.is_ok();
+        let sync_mode = if surface.prefers_sync_wait() || self.is_software_adapter() {
+            PresentSyncMode::Wait
+        } else {
+            PresentSyncMode::NonBlocking
+        };
         let present_result = submit_result.and_then(|_| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // present(): no-op for headless, swap-chain flip for windowed. `frame`
-                // (the surface-texture guard) is still alive here; dropped just below.
                 surface.present();
-                self.device.poll(wgpu::Maintain::Wait);
+                let poll = if sync_mode == PresentSyncMode::Wait {
+                    wgpu::Maintain::Wait
+                } else {
+                    wgpu::Maintain::Poll
+                };
+                self.device.poll(poll);
             }))
         });
         if present_result.is_ok() && signature_current {
@@ -1104,31 +1166,63 @@ impl Compositor {
         let sw = tv.width as f32;
         let sh = tv.height as f32;
 
-        // Glyphon prepare for this target (its viewport and pixel space), right
-        // before the encode that replays it.
-        let render_menu_text = self.prepare_menu_text(&tv.context_menu_text, tv.width, tv.height);
-        let inputs = self.prepare_encode_inputs(
-            EncodeSourceRefs {
-                rr_background: &tv.rr_background,
-                text_background: &tv.text_background,
-                tile_rr: &tv.tile_rr,
-                tile_text: &tv.tile_text,
-                rr_content: &tv.rr_content,
-                text_content: &tv.text_content,
-                rr_post: &tv.rr_post,
-                text_chrome: &tv.text_chrome,
-                card_items: &tv.card_items,
-                affordance_items: &tv.affordance_items,
-                affordance_rects: &tv.affordance_rects,
-            },
-            (tv.width, tv.height),
-        );
+        // Reuse already-prepared glyphon GPU buffers when replaying the exact
+        // same build onto the same target (e.g. live-surface ticks or retries).
+        let geometry = EncodeSourceRefs {
+            rr_background: &tv.rr_background,
+            text_background: &tv.text_background,
+            tile_rr: &tv.tile_rr,
+            tile_text: &tv.tile_text,
+            rr_content: &tv.rr_content,
+            text_content: &tv.text_content,
+            rr_post: &tv.rr_post,
+            text_chrome: &tv.text_chrome,
+            card_items: &tv.card_items,
+            affordance_items: &tv.affordance_items,
+            affordance_rects: &tv.affordance_rects,
+        };
+        let key = PreparedKey {
+            build_generation: build.build_generation,
+            display: display.map(str::to_owned),
+            target: (
+                target.x.to_bits(),
+                target.y.to_bits(),
+                tv.width,
+                tv.height,
+                target.primary,
+            ),
+            include_panel,
+            overlay_mode: self.overlay_mode,
+            degradation_level: self.degradation_level,
+        };
+        let cache_hit = self
+            .prepared_encode_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key);
+        let cached = if cache_hit {
+            self.prepared_encode_cache
+                .take()
+                .expect("checked cache hit")
+        } else {
+            self.prepared_encode_cache = None;
+            self.glyphon_prepare_count = self.glyphon_prepare_count.wrapping_add(1);
+            let render_menu_text =
+                self.prepare_menu_text(&tv.context_menu_text, tv.width, tv.height);
+            let inputs = self.prepare_encode_inputs(geometry, (tv.width, tv.height));
+            PreparedEncodeCache {
+                key,
+                inputs,
+                render_menu_text,
+            }
+        };
 
         let (mut encoder, encode_us, signature_current) = self.encode_from_inputs(
             &tv.vertices,
             view,
-            &inputs,
+            &cached.inputs,
+            geometry,
             &tv.textured_cmds,
+            tv.vector_primitives.as_ref(),
             tv.width,
             tv.height,
             self.overlay_mode,
@@ -1136,6 +1230,7 @@ impl Compositor {
             &build.tile_spans,
             build.tiles_vertex_end,
             build.chrome_vertex_start,
+            !cache_hit,
         );
 
         // ── Image pass: draw textured quads on top of color geometry ─────────
@@ -1159,7 +1254,7 @@ impl Compositor {
         if !tv.context_menu_cmds.is_empty() {
             self.encode_rounded_rect_pass(&mut encoder, view, &tv.context_menu_cmds, sw, sh);
         }
-        if render_menu_text {
+        if cached.render_menu_text {
             self.encode_menu_text_pass(&mut encoder, view);
         }
 
@@ -1175,9 +1270,10 @@ impl Compositor {
             view,
             tv.system_card_vertices,
             tv.system_card_rounded_rects.as_ref(),
-            inputs.render_card_text,
+            cached.inputs.render_card_text,
             (sw, sh),
         );
+        self.prepared_encode_cache = Some(cached);
 
         (encoder, encode_us, signature_current)
     }
@@ -1242,6 +1338,7 @@ impl Compositor {
                 height: build.surf_h,
                 vertices: Cow::Borrowed(&build.vertices),
                 textured_cmds: Cow::Borrowed(&build.textured_cmds),
+                vector_primitives: Cow::Borrowed(&build.vector_primitives),
                 rr_background: Cow::Borrowed(&build.encode_sources.rr_background),
                 text_background: Cow::Borrowed(&build.encode_sources.text_background),
                 tile_rr: Cow::Borrowed(&build.encode_sources.tile_rr),
@@ -1351,6 +1448,11 @@ impl Compositor {
             height: th,
             vertices: Cow::Owned(vertices),
             textured_cmds: Cow::Owned(textured_cmds),
+            vector_primitives: if build.vector_primitives.is_empty() {
+                Cow::Borrowed(&build.vector_primitives)
+            } else {
+                Cow::Owned(build.vector_primitives.translated(dx, dy))
+            },
             rr_background: Cow::Owned(shift_rr(&build.encode_sources.rr_background)),
             text_background: Cow::Owned(text_background),
             tile_rr: Cow::Owned(tile_rr),
@@ -1444,12 +1546,13 @@ impl Compositor {
             card.id.hash(&mut hasher);
         }
         (tv.width, tv.height, self.overlay_mode).hash(&mut hasher);
+        self.font_epoch.hash(&mut hasher);
         (self.degradation_level as u8).hash(&mut hasher);
         let bg = build.bg_vertex_count.min(tv.vertices.len());
         hash_visible_triangles(&mut hasher, &tv.vertices[..bg]);
         0xB6u8.hash(&mut hasher); // background / rest split
         let chrome = build.chrome_vertex_start.clamp(bg, tv.vertices.len());
-        hash_visible_triangles(&mut hasher, &tv.vertices[bg..chrome]);
+        hash_visible_triangles(&mut hasher, &tv.vertices[build.tiles_vertex_end..chrome]);
         0xC6u8.hash(&mut hasher); // Content SDF / Chrome flat split
         hash_visible_triangles(&mut hasher, &tv.vertices[chrome..]);
         for list in [
@@ -1525,15 +1628,6 @@ impl Compositor {
             }
         };
         hash_rr_list(&mut hasher, tv.rr_background.as_ref());
-        0xD9u8.hash(&mut hasher); // single section sentinel for tile_rr
-        for tile_cmds in tv.tile_rr.iter() {
-            if tile_cmds
-                .iter()
-                .any(|cmd| visible(cmd.x, cmd.y, cmd.width, cmd.height))
-            {
-                hash_rr_list(&mut hasher, tile_cmds);
-            }
-        }
         for list in [
             tv.rr_content.as_ref(),
             tv.rr_post.as_ref(),
@@ -1559,17 +1653,20 @@ impl Compositor {
             }
         };
         hash_text_slice(&mut hasher, tv.text_background.as_ref());
-        0xE2u8.hash(&mut hasher); // single section sentinel for tile_text
-        for tile_items in tv.tile_text.iter() {
-            if tile_items.iter().any(|i| {
-                visible(
-                    i.clip_pixel_x,
-                    i.clip_pixel_y,
-                    i.clip_bounds_width,
-                    i.clip_bounds_height,
-                )
-            }) {
-                hash_text_slice(&mut hasher, tile_items);
+        // Match the interleaved tile passes. Separate flat and text streams lose
+        // occlusion when identical backdrops swap order. Skip off-display tiles.
+        let mut empty = std::collections::hash_map::DefaultHasher::new();
+        hash_rr_list(&mut empty, &[]);
+        hash_text_slice(&mut empty, &[]);
+        for (idx, span) in build.tile_spans.iter().enumerate() {
+            let mut tile = std::collections::hash_map::DefaultHasher::new();
+            hash_visible_triangles(&mut tile, &tv.vertices[span.base_flat.clone()]);
+            hash_rr_list(&mut tile, &tv.tile_rr[idx]);
+            hash_visible_triangles(&mut tile, &tv.vertices[span.overlay_flat.clone()]);
+            hash_text_slice(&mut tile, &tv.tile_text[idx]);
+            let digest = tile.finish();
+            if digest != empty.finish() {
+                digest.hash(&mut hasher);
             }
         }
         hash_text_slice(&mut hasher, tv.text_content.as_ref());
@@ -1577,16 +1674,19 @@ impl Compositor {
         hash_text_slice(&mut hasher, tv.context_menu_text.as_ref());
         hash_text_slice(&mut hasher, tv.affordance_items.as_ref());
         hash_text_slice(&mut hasher, tv.card_items.as_ref());
+        tv.vector_primitives.hash_visible(w, h, &mut hasher);
         if let Some(wr) = &self.widget_renderer {
-            let [_, dock_quads] = tv.widget_quads;
-            for quad in dock_quads {
-                if let Some((entry, bounds)) = wr.drawable_widget(quad, w, h) {
-                    0xA9u8.hash(&mut hasher);
-                    hash_f32s(
-                        &mut hasher,
-                        &[bounds.x, bounds.y, bounds.width, bounds.height],
-                    );
-                    entry.dock_pixels.hash(&mut hasher);
+            let [standalone_quads, dock_quads] = tv.widget_quads;
+            for (tag, quads) in [(0xAAu8, standalone_quads), (0xA9, dock_quads)] {
+                tag.hash(&mut hasher);
+                for quad in quads {
+                    if let Some((entry, bounds)) = wr.drawable_widget(quad, w, h) {
+                        hash_f32s(
+                            &mut hasher,
+                            &[bounds.x, bounds.y, bounds.width, bounds.height],
+                        );
+                        entry.pixels_hash.hash(&mut hasher);
+                    }
                 }
             }
         }
@@ -1678,6 +1778,7 @@ impl Compositor {
         scene: &mut SceneGraph,
         surface: &HeadlessSurface,
     ) -> (FrameTelemetry, bool) {
+        self.invalidate_prepared_encode_cache();
         #[cfg(any(test, feature = "dev-mode"))]
         self.begin_headless_work_observation();
         let frame_start = std::time::Instant::now();

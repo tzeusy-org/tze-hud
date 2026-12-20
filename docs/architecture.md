@@ -36,9 +36,15 @@ The production frame turn is [`FrameTurnState::run_frame_turn`](../crates/tze_hu
 widget registration, timed sweep, animation/prune, fallback fonts, markdown then
 truncation prime, composer drain, idle decision and backend build/result accounting.
 The windowed [`frame_work`](../crates/tze_hud_runtime/src/windowed/frame_work.rs)
-adapter builds under the scene lock, releases it before surface submission, and
-acknowledges only successful ordinary primary work. Winit still owns settle and
-OS presentation; display retry/chrome/degradation wake adapters remain windowed.
+adapter plans under the scene lock and releases it before surface submission.
+A secondary retry can reuse the previous build at matching scene and geometry
+versions and dimensions. The compositor reuses prepared text for consecutive
+encodes of the same build and target. Hardware windows poll after submission.
+Software adapters and headless targets wait for completion.
+On multiple displays, an unchanged primary with current hover geometry can
+acknowledge the scene without presenting again. A full turn with only a
+secondary submission still contributes one degradation sample. Winit owns
+settle and OS presentation.
 [`HeadlessRuntime`](../crates/tze_hud_runtime/src/headless.rs) uses the same turn
 with explicit fresh-readback demand and its original input-response boundary.
 The [`event-loop harness`](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs)

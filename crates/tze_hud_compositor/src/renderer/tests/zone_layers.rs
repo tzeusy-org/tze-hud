@@ -544,7 +544,7 @@ async fn test_three_pass_ordering_independent_of_registration_order() {
         compositor.build_frame_vertices(&layered, 1280.0, 720.0, &mut FrameTelemetry::new(0));
     assert_eq!((bg_end, chrome_start, flat.len()), (6, 12, 18));
     let sources = compositor.collect_encode_sources(&layered, 1280, 720, true);
-    let inputs = compositor.prepare_encode_inputs(sources.as_refs(), (1280, 720));
+    let inputs = sources.as_refs();
     assert!(inputs.rr_background.is_empty());
     assert_eq!(inputs.rr_content.len(), 1, "actual card border");
     assert_eq!(inputs.rr_post.len(), 1, "actual Chrome SDF control");

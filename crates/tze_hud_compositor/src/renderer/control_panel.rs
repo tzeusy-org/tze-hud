@@ -2084,6 +2084,7 @@ impl Compositor {
         self.control_panel = panel;
         self.control_panel_display = display;
         self.control_panel_layout = None;
+        self.invalidate_prepared_encode_cache();
         true
     }
 
@@ -2106,6 +2107,7 @@ impl Compositor {
             return false;
         }
         self.closed_notice = notice;
+        self.invalidate_prepared_encode_cache();
         true
     }
 

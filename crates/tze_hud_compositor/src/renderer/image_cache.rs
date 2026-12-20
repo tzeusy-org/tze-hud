@@ -450,6 +450,8 @@ impl super::Compositor {
     /// Calling this multiple times replaces the existing rasterizer (e.g. on
     /// surface resize or format change).
     pub fn init_text_renderer(&mut self, format: wgpu::TextureFormat) {
+        self.font_epoch = self.font_epoch.wrapping_add(1);
+        self.invalidate_prepared_encode_cache();
         self.subtitle_layouts.borrow_mut().invalidate();
         self.status_bar_layouts.borrow_mut().invalidate();
         self.notification_reveal_measure = None;
@@ -520,6 +522,8 @@ impl super::Compositor {
         if !rasterizer.poll_system_fallback() {
             return false;
         }
+        self.font_epoch = self.font_epoch.wrapping_add(1);
+        self.invalidate_prepared_encode_cache();
         self.truncation_cache_scene_version = u64::MAX;
         self.truncation_cache_scene_instance = None;
         self.notification_layouts.borrow_mut().invalidate();

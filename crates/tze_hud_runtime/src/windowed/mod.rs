@@ -1830,6 +1830,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                             pending_h,
                             &compositor.device,
                         );
+                        frame_work.invalidate_primary_ledger();
                         // Update compositor's cached dimensions.
                         compositor.width = pending_w;
                         compositor.height = pending_h;
@@ -1844,6 +1845,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                         if targets.generation == display_targets_generation {
                             false
                         } else {
+                            frame_work.invalidate_primary_ledger();
                             display_targets_generation = targets.generation;
                             compositor.set_display_layout(targets.layout.clone());
                             reported_lost.retain(|lost| {
@@ -1970,6 +1972,18 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                         .and_then(|live| live.if_changed(&mut tokens_seen))
                         .map(|map| compositor.set_token_map((*map).clone()))
                         .is_some();
+                    if surface_recovery.reconfigured_surface()
+                        || safe_mode_flipped
+                        || card_changed
+                        || panel_changed
+                        || notice_changed
+                        || outlines_changed
+                        || tokens_changed
+                    {
+                        frame_work.invalidate_primary_ledger();
+                    } else if displays_need_frame {
+                        frame_work.invalidate_cache();
+                    }
                     surface_repaint_pending = update_surface_repaint_pending(
                         surface_repaint_pending,
                         surface_recovery.reconfigured_surface()
@@ -2000,6 +2014,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                         let frame_work::PreparedFrameWork {
                             plan,
                             render,
+                            replay_cached,
                             capture,
                             markdown_prime_us,
                             next_wall_us,
@@ -2041,7 +2056,10 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                                         crate::idle_efficiency::RuntimeWakeupSource::TtlDeadline,
                                     )
                                 });
-                            if let Some(build) = &render {
+                            let retry_build = render.as_ref().or_else(|| {
+                                replay_cached.then(|| frame_work.cached_build()).flatten()
+                            });
+                            if let Some(build) = retry_build {
                                 // A secondary retry can be the first successful
                                 // compact draw. Retain unrelated hit geometry.
                                 let snapshot = hit_test_snapshot.load();
@@ -2057,14 +2075,18 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                             for wake in question_wakes {
                                 wake.notify();
                             }
-                            if let Some(build) = render
+                            let retry_build = render.as_ref().or_else(|| {
+                                replay_cached.then(|| frame_work.cached_build()).flatten()
+                            });
+                            if let Some(build) = retry_build
                                 && displays::present_to_secondaries(
                                     &mut compositor,
-                                    &build,
+                                    build,
                                     &mut secondaries,
                                     compositor_wake.counters(),
                                     &display_targets,
                                 )
+                                .is_some()
                             {
                                 let _ = frame_ready_tx.send(true);
                                 compositor_wake.notify_main(
@@ -2169,29 +2191,46 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                             }
 
                             // ── Stage 6–7: Present lock-free ──────────────────
-                            let present_outcome = compositor.present_windowed_frame_to(
-                                &build,
-                                &tze_hud_compositor::FrameTarget::primary(surf_w, surf_h),
-                                surface_for_compositor.as_ref(),
-                            );
-                            // Input latency ends at the actual primary queue submission,
-                            // even if a later present/poll failure clears stage telemetry.
-                            let latency_gpu_submitted = present_outcome.gpu_submitted;
+                            let primary_target =
+                                tze_hud_compositor::FrameTarget::primary(surf_w, surf_h);
+                            let primary_sig = (!secondaries.is_empty()).then(|| {
+                                compositor.display_frame_signature(&build, &primary_target, None)
+                            });
+                            let present_primary = primary_sig.is_none_or(|sig| {
+                                frame_work.primary_needs_present(
+                                    sig,
+                                    displays::primary_hover_attachment_current(
+                                        &build,
+                                        &primary_target,
+                                        surface_for_compositor.as_ref(),
+                                    ),
+                                )
+                            });
+                            let present_outcome = present_primary.then(|| {
+                                compositor.present_windowed_frame_to(
+                                    &build,
+                                    &primary_target,
+                                    surface_for_compositor.as_ref(),
+                                )
+                            });
                             // Secondary windows present the same build, each
                             // only when what it shows changed.
-                            let secondary_submitted = displays::present_to_secondaries(
+                            let secondary_sample = displays::present_to_secondaries(
                                 &mut compositor,
                                 &build,
                                 &mut secondaries,
                                 compositor_wake.counters(),
                                 &display_targets,
                             );
-                            let compositor_telemetry = &present_outcome.telemetry;
-                            let frame_submitted = compositor_telemetry.stage7_gpu_submit_us > 0;
+                            let primary_submitted = present_outcome
+                                .as_ref()
+                                .is_some_and(|o| o.telemetry.stage7_gpu_submit_us > 0);
+                            let latency_gpu_submitted = secondary_sample.is_some()
+                                || present_outcome.as_ref().is_some_and(|o| o.gpu_submitted);
                             surface_repaint_pending = update_surface_repaint_pending(
                                 surface_repaint_pending,
                                 false,
-                                frame_submitted,
+                                !present_primary || primary_submitted,
                             );
                             let degradation_work_time_us =
                                 degradation_work_start.elapsed().as_micros() as u64;
@@ -2200,14 +2239,27 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                             // "compositor thread MUST signal the main thread via
                             // FrameReadySignal, and only the main thread SHALL call
                             // surface.present()."
-                            if frame_submitted && let Some(handoff) = &handoff_child {
+                            if primary_submitted && let Some(handoff) = &handoff_child {
                                 handoff.first_present();
                             }
-                            frame_work.record_primary_submission(
-                                &present_outcome,
+                            if let Some(outcome) = &present_outcome {
+                                frame_work.record_primary_present(
+                                    primary_sig,
+                                    outcome,
+                                    (built_scene_version, built_geometry_epoch),
+                                );
+                            } else {
+                                frame_work.record_primary_skipped((
+                                    built_scene_version,
+                                    built_geometry_epoch,
+                                ));
+                            }
+                            frame_work.store_cached_build(
+                                build,
                                 (built_scene_version, built_geometry_epoch),
+                                (surf_w, surf_h),
                             );
-                            if !frame_submitted && secondary_submitted {
+                            if !primary_submitted && secondary_sample.is_some() {
                                 let _ = frame_ready_tx.send(true);
                                 compositor_wake.notify_main(
                                     crate::idle_efficiency::RuntimeWakeupSource::FrameReady,
@@ -2215,52 +2267,50 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                             }
 
                             // Telemetry emit (Stage 8)
-                            let mut telem = tze_hud_telemetry::FrameTelemetry::new(
-                                compositor_telemetry.frame_number,
+                            let latency = drain_windowed_input_latency(
+                                &pending_input_latency,
+                                &presented_batch_ids,
+                                latency_gpu_submitted,
                             );
-                            telem.frame_time_us = frame_start.elapsed().as_micros() as u64;
-                            telem.degradation_work_time_us = degradation_work_time_us;
-                            telem.degradation_level = applied_degradation_level.as_u8();
-                            telem.stage6_render_encode_us =
-                                compositor_telemetry.stage6_render_encode_us;
-                            telem.stage7_gpu_submit_us = compositor_telemetry.stage7_gpu_submit_us;
-                            telem.tile_count = compositor_telemetry.tile_count;
-                            // Propagate commit-time markdown prime cost.
-                            // Non-zero only on frames where scene.version changed;
-                            // zero on steady-state frames (cache hit, no parse work).
-                            telem.markdown_prime_us = markdown_prime_us;
-                            // Snapshot the cumulative scene-lock miss count so this
-                            // frame's telemetry record carries contention history
-                            //. No extra cost on the success path: plain
-                            // u64 read, no atomics, no cross-thread access.
-                            telem.scene_lock_miss_count = scene_lock_miss_count;
-                            if let Some((local_ack_us, scene_commit_us, next_present_us)) =
-                                drain_windowed_input_latency(
-                                    &pending_input_latency,
-                                    &presented_batch_ids,
-                                    latency_gpu_submitted,
-                                )
+                            if let Some(mut telem) =
+                                frame_work::turn_telemetry(present_outcome, secondary_sample)
                             {
-                                telem.input_to_local_ack_us = local_ack_us;
-                                telem.input_to_scene_commit_us = scene_commit_us;
-                                telem.input_to_next_present_us = next_present_us;
-                            }
-                            telemetry.record(telem);
+                                let frame_submitted = telem.stage7_gpu_submit_us > 0;
+                                telem.frame_time_us = frame_start.elapsed().as_micros() as u64;
+                                telem.degradation_work_time_us = degradation_work_time_us;
+                                telem.degradation_level = applied_degradation_level.as_u8();
+                                // Propagate commit-time markdown prime cost.
+                                // Non-zero only on frames where scene.version changed;
+                                // zero on steady-state frames (cache hit, no parse work).
+                                telem.markdown_prime_us = markdown_prime_us;
+                                // Snapshot the cumulative scene-lock miss count so this
+                                // frame's telemetry record carries contention history
+                                //. No extra cost on the success path: plain
+                                // u64 read, no atomics, no cross-thread access.
+                                telem.scene_lock_miss_count = scene_lock_miss_count;
+                                if let Some((local_ack_us, scene_commit_us, next_present_us)) =
+                                    latency
+                                {
+                                    telem.input_to_local_ack_us = local_ack_us;
+                                    telem.input_to_scene_commit_us = scene_commit_us;
+                                    telem.input_to_next_present_us = next_present_us;
+                                }
+                                telemetry.record(telem);
 
-                            let completed_at_us =
-                                degradation_clock_start.elapsed().as_micros() as u64;
-                            if frame_submitted
-                                && let Some(event) = degradation_controller
-                                    .record_frame_at(degradation_work_time_us, completed_at_us)
-                            {
-                                publish_degradation_transition(
-                                    &degradation_controller,
-                                    event,
-                                    degradation_notices.as_ref(),
-                                );
+                                let completed_at_us =
+                                    degradation_clock_start.elapsed().as_micros() as u64;
+                                if frame_submitted
+                                    && let Some(event) = degradation_controller
+                                        .record_frame_at(degradation_work_time_us, completed_at_us)
+                                {
+                                    publish_degradation_transition(
+                                        &degradation_controller,
+                                        event,
+                                        degradation_notices.as_ref(),
+                                    );
+                                }
                             }
                         }
-
                         // ── Admin screenshot (render half) ────────────────
                         // Lock released: render offscreen, copy once, reply.
                         if let Some(capture) = capture {

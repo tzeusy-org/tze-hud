@@ -451,7 +451,7 @@ impl PresentLedger {
     /// A stale denied raster draw submitted different pixels from prediction.
     /// Forget that signature and owe one bounded retry, without reporting a
     /// surface failure or allowing a same-pixel replacement to settle it.
-    fn record_current(
+    pub(super) fn record_current(
         &mut self,
         signature: u64,
         submitted: bool,
@@ -549,15 +549,15 @@ pub(super) fn next_secondary_retry<'a>(
 }
 
 /// Present `build` to each secondary that shows something else and is not
-/// backing off. Returns whether any present submitted.
+/// backing off. Return one successful sample for the full turn.
 pub(super) fn present_to_secondaries(
     compositor: &mut tze_hud_compositor::Compositor,
     build: &tze_hud_compositor::renderer::frame::WindowedFrameBuild,
     secondaries: &mut [SecondaryTarget],
     counters: &crate::idle_efficiency::IdleEfficiencyCounters,
     display_targets: &SharedDisplayTargets,
-) -> bool {
-    let mut any_submitted = false;
+) -> Option<tze_hud_telemetry::FrameTelemetry> {
+    let mut sample = None;
     for target in secondaries {
         let frame_target = target.frame_target();
         let signature =
@@ -611,9 +611,11 @@ pub(super) fn present_to_secondaries(
                 .unwrap_or_else(|e| e.into_inner())
                 .report_healthy(&target.name);
         }
-        any_submitted |= submitted;
+        if submitted {
+            sample = Some(outcome.telemetry);
+        }
     }
-    any_submitted
+    sample
 }
 
 /// A recertified column can have identical pixels and metadata. Only the
@@ -630,6 +632,27 @@ fn runtime_hover_attachment_current(
                 && current.column.shares_attachment(&presented.frame.column)
         })
     })
+}
+
+/// Whether the primary surface's last presented dock hover receipt still covers
+/// `build`'s dock hover on `frame_target`.
+pub(super) fn primary_hover_attachment_current(
+    build: &tze_hud_compositor::renderer::frame::WindowedFrameBuild,
+    frame_target: &FrameTarget,
+    surface: &WindowSurface,
+) -> bool {
+    let build_hover = build.dock_hover().filter(|hover| {
+        (!hover.runtime_targets.is_empty() || !hover.captions.is_empty())
+            && hover.column.display
+                == Rect::new(
+                    frame_target.x,
+                    frame_target.y,
+                    frame_target.width as f32,
+                    frame_target.height as f32,
+                )
+    });
+    let presented_hover = build_hover.and_then(|_| surface.presented_dock_hover());
+    runtime_hover_attachment_current(build_hover.map(Arc::as_ref), presented_hover.as_deref())
 }
 
 /// Attributes for an overlay window covering `spec` (shared by the primary
