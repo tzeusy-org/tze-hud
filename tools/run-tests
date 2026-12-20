@@ -7,16 +7,22 @@ import argparse
 import ast
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext, suppress
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+
+
+sys.dont_write_bytecode = True
+from _common import HostPrereqError, default_jobs, exclusive, target_lock_name, worker_slots
 
 
 DEFAULT_BUDGET_SECS = 60
@@ -243,6 +249,98 @@ def _parse_nextest_summary(stderr_text: str) -> tuple[int, int, int, int] | None
     return total, passed, failed, skipped
 
 
+def _cargo(root: Path, env: dict[str, str]) -> list[str]:
+    if env.get("TZE_HUD_SHARED_TARGET_GUARD"):
+        return [sys.executable, str(root / "scripts/cargo_source_guard.py"), "--"]
+    return ["cargo"]
+
+
+def _gpu_filter(root: Path) -> str:
+    """Use nextest's own filter evaluator rather than a second package list."""
+    path = root / ".config/nextest.toml"
+    if not path.is_file():
+        return ""
+    config = tomllib.loads(path.read_text(encoding="utf-8"))
+    overrides = config.get("profile", {}).get("default", {}).get("overrides", [])
+    return " | ".join(f"({rule['filter']})" for rule in overrides if rule.get("test-group") == "gpu")
+
+
+def _nextest_failures(stdout: str, stderr: str) -> str:
+    # Backtraces can consume the entire bounded tail before the assertion
+    # reaches the gate log. Prefer the failing test's structured output.
+    messages = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "test" and event.get("event") == "failed":
+            output = str(event.get("stdout", "")).partition("stack backtrace:")[0]
+            messages.append(f"{event.get('name')}: {output.strip()[:1200]}")
+    return "\n".join(messages[:4]) if messages else stderr[-2500:]
+
+
+class _SuiteCommands:
+    """Bound all commands in a suite by one deadline, excluding admission."""
+
+    def __init__(self, root: Path, env: dict[str, str], timeout_secs: int, pass_fds: tuple[int, ...]):
+        self.root = root
+        self.env = env
+        self.pass_fds = pass_fds
+        self.timeout = timeout_secs
+        self.deadline = time.monotonic() + timeout_secs
+
+    def run(self, cmd: list[str], *, stdout=subprocess.PIPE, gpu=False, env=None) -> subprocess.CompletedProcess:
+        queued = time.monotonic()
+        if queued >= self.deadline:
+            raise subprocess.TimeoutExpired(cmd, self.timeout)
+        with exclusive("gpu") if gpu else nullcontext(()) as gpu_fds:
+            self.deadline += time.monotonic() - queued
+            with subprocess.Popen(
+                cmd, cwd=self.root, env=env if env is not None else self.env,
+                stdout=stdout, stderr=subprocess.PIPE, text=True,
+                pass_fds=self.pass_fds + gpu_fds, start_new_session=os.name == "posix",
+            ) as process:
+                try:
+                    out, err = process.communicate(timeout=self.deadline - time.monotonic())
+                except BaseException:
+                    # Killing only the direct child can leave Cargo running
+                    # after a source guard dies and its target/GPU lease ends.
+                    if os.name == "posix":
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                    raise
+                return subprocess.CompletedProcess(cmd, process.returncode, out, err)
+
+
+def _prepare_nextest(
+    commands: _SuiteCommands, cargo: list[str], cargo_meta: Path, binaries: Path,
+    extra_args: list[str], offline: bool,
+) -> str | None:
+    # Compile once, then list, classify and run those exact executables.
+    # Nothing is reused across edits. Only dependency-based filtersets
+    # require the complete package graph.
+    lock_flags = ["--locked", "--offline"] if offline else ["--locked"]
+    steps = []
+    if not cargo_meta.is_file():
+        config = commands.root / ".config/nextest.toml"
+        graph = config.is_file() and re.search(r"\br?deps\s*\(", config.read_text(encoding="utf-8"))
+        flags = ["--all-features"] if graph else ["--no-deps"]
+        steps.append((cargo_meta, ["metadata", *lock_flags, "--format-version", "1", *flags]))
+    steps.append((binaries, [
+        "nextest", "list", *lock_flags, *extra_args, "--list-type", "binaries-only", "--message-format", "json",
+    ]))
+    for output, args in steps:
+        with output.open("wb") as stream:
+            proc = commands.run([*cargo, *args], stdout=stream)
+        if proc.returncode:
+            output.unlink(missing_ok=True)
+            return f"{args[0]} failed: {proc.stderr[-3000:]}"
+    return None
+
+
 def _run_nextest_suite(
     name: str,
     root: Path,
@@ -251,46 +349,25 @@ def _run_nextest_suite(
     *,
     env: dict[str, str],
     threads: int,
-    prebuilt: Path | None,
+    manifests: Path,
+    build: bool,
     timeout_secs: int,
     offline: bool,
+    pass_fds: tuple[int, ...],
 ) -> SuiteResult:
     start = time.monotonic()
     res = SuiteResult(name=name)
-    lock_flags = ["--locked", "--offline"] if offline else ["--locked"]
+    cargo = _cargo(root, env)
+    cargo_meta, binaries = manifests / "cargo.json", manifests / f"{name}.json"
+    commands = _SuiteCommands(root, env, timeout_secs, pass_fds)
+    if build:
+        error = _prepare_nextest(commands, cargo, cargo_meta, binaries, extra_args, offline)
+        if error:
+            return SuiteResult(name, failed=1, duration_secs=time.monotonic() - start, error_detail=error)
 
-    build_args = [*lock_flags, *extra_args]
-    if prebuilt is not None:
-        build_args = [
-            "--cargo-metadata", str(prebuilt / "cargo.json"),
-            "--binaries-metadata", str(prebuilt / f"{name}.json"),
-        ]
-    list_cmd = [
-        "cargo",
-        "nextest",
-        "list",
-        *build_args,
-        "--ignore-default-filter",
-        "--message-format",
-        "json",
-        *filters,
-    ]
-    try:
-        list_proc = subprocess.run(
-            list_cmd,
-            cwd=str(root),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_secs,
-            close_fds=True,
-        )
-    except subprocess.TimeoutExpired:
-        res.failed = 1
-        res.duration_secs = time.monotonic() - start
-        res.error_detail = f"nextest list timed out after {timeout_secs}s"
-        return res
+    build_args = ["--cargo-metadata", str(cargo_meta), "--binaries-metadata", str(binaries)]
+    list_cmd = [*cargo, "nextest", "list", *build_args, "--ignore-default-filter", "--message-format", "json"]
+    list_proc = commands.run([*list_cmd, *filters])
     if list_proc.returncode != 0:
         res.failed = 1
         res.duration_secs = time.monotonic() - start
@@ -318,36 +395,26 @@ def _run_nextest_suite(
         res.error_detail = "zero runnable tests discovered"
         return res
 
-    run_cmd = [
-        "cargo",
-        "nextest",
-        "run",
-        *build_args,
-        "--ignore-default-filter",
-        "--no-tests=fail",
-        "--no-fail-fast",
-        "--test-threads", str(threads),
-        "--message-format", "libtest-json-plus",
-    ]
-    run_cmd.extend(filters)
+    # The gate already holds its GPU lease. For editable checkouts,
+    # intersect the selected cases with the actual group filter so even a
+    # CPU-only slice of a mixed package stays independent of GPU jobs.
+    gpu_filter = _gpu_filter(root) if build and sys.platform == "linux" else ""
+    needs_gpu = False
+    if gpu_filter:
+        if not filters and "--workspace" in extra_args:
+            needs_gpu = True
+        else:
+            probe = commands.run([*list_cmd, "-E", gpu_filter, *filters])
+            if probe.returncode:
+                return SuiteResult(name, failed=1, error_detail=f"GPU discovery failed: {probe.stderr[-1200:]}")
+            gpu_cases, _, _ = _nextest_cases(probe.stdout)
+            needs_gpu = bool(gpu_cases)
 
-    try:
-        run_proc = subprocess.run(
-            run_cmd,
-            cwd=str(root),
-            env={**env, "NEXTEST_EXPERIMENTAL_LIBTEST_JSON": "1"},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_secs,
-            close_fds=True,
-        )
-    except subprocess.TimeoutExpired:
-        res.failed = 1
-        res.duration_secs = time.monotonic() - start
-        res.error_detail = f"timed out after {timeout_secs}s"
-        return res
-
+    run_proc = commands.run(
+        [*cargo, "nextest", "run", *build_args, "--ignore-default-filter", "--no-tests=fail",
+         "--no-fail-fast", "--test-threads", str(threads), "--message-format", "libtest-json-plus", *filters],
+        env={**env, "NEXTEST_EXPERIMENTAL_LIBTEST_JSON": "1"}, gpu=needs_gpu,
+    )
     res.duration_secs = time.monotonic() - start
     combined = (run_proc.stdout or "") + "\n" + (run_proc.stderr or "")
     parsed = _parse_nextest_summary(run_proc.stderr)
@@ -363,7 +430,8 @@ def _run_nextest_suite(
     res.skipped = max(0, skipped - excluded)
     if run_proc.returncode != 0:
         res.failed = max(res.failed, 1)
-        res.error_detail = f"nextest exited {run_proc.returncode}\n{combined[-2500:]}"
+        errors = _nextest_failures(run_proc.stdout, run_proc.stderr)
+        res.error_detail = f"nextest exited {run_proc.returncode}\n{errors}"
         return res
 
     actual: Counter[str] = Counter()
@@ -390,6 +458,7 @@ def _run_token_footprint_suite(
     timeout_secs: int,
     offline: bool,
     prebuilt: Path | None,
+    pass_fds: tuple[int, ...],
 ) -> SuiteResult:
     start = time.monotonic()
     res = SuiteResult(name="token-footprint", discovered=2)
@@ -402,27 +471,13 @@ def _run_token_footprint_suite(
 
         command = (
             [str(prebuilt / "debug/token_footprint_calibration")] if prebuilt else
-            ["cargo", "run", *lock_flags, "-p", "benchmark", "--features", "headless",
+            [*_cargo(root, env), "run", *lock_flags, "-p", "benchmark", "--features", "headless",
              "--bin", "token_footprint_calibration", "--"]
         )
+        commands = _SuiteCommands(root, env, timeout_secs, pass_fds)
         for output in (m1, m2):
             cmd = [*command, "--output", str(output)]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(root),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout_secs,
-                    close_fds=True,
-                )
-            except subprocess.TimeoutExpired:
-                res.failed = 1
-                res.duration_secs = time.monotonic() - start
-                res.error_detail = f"timed out after {timeout_secs}s"
-                return res
+            proc = commands.run(cmd)
             if proc.returncode != 0:
                 res.failed = 1
                 res.duration_secs = time.monotonic() - start
@@ -435,25 +490,10 @@ def _run_token_footprint_suite(
             res.error_detail = "token_footprint_calibration output is not byte-identical across runs"
             return res
 
-        chk = subprocess.run(
-            [
-                python_exe,
-                "scripts/ci/check_token_footprint.py",
-                "--measurement",
-                str(m1),
-                "--baseline",
-                "scripts/ci/token_footprint_baseline.json",
-                "--output",
-                str(rep),
-            ],
-            cwd=str(root),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_secs,
-            close_fds=True,
-        )
+        chk = commands.run([
+            python_exe, "scripts/ci/check_token_footprint.py", "--measurement", str(m1),
+            "--baseline", "scripts/ci/token_footprint_baseline.json", "--output", str(rep),
+        ])
         res.duration_secs = time.monotonic() - start
         if chk.returncode != 0:
             res.failed = 1
@@ -507,6 +547,7 @@ sys.exit(rc)
 def _pytest_shard(
     name: str, root: Path, directory: str, filters: list[str], index: int, count: int,
     *, env: dict[str, str], python_exe: str, timeout_secs: int,
+    pass_fds: tuple[int, ...],
 ) -> SuiteResult:
     start = time.monotonic()
     res = SuiteResult(name=name)
@@ -516,24 +557,43 @@ def _pytest_shard(
         if errors:
             return SuiteResult(name, failed=1, error_detail="\n".join(errors))
 
-    with tempfile.TemporaryDirectory(prefix="tg-") as tmp:
+    # Linux socket paths have 107 bytes. Each shard needs a short private
+    # root without inherited setgid, as the adapter requires exact mode 0700.
+    ipc = name == "python-user-test" and sys.platform == "linux"
+    with tempfile.TemporaryDirectory(prefix="tg-", dir="/tmp" if ipc else None) as tmp:
+        if ipc:
+            os.chmod(tmp, 0o700)
+            env = {**env, "TMPDIR": tmp}
         receipt = Path(tmp) / "results.json"
         cmd = [
             python_exe, "-c", _PYTEST_HARNESS, str(receipt), directory,
             str(index), str(count), json.dumps(filters),
-            "-q", "-o", "xfail_strict=true", f"--basetemp={tmp}/b", "-p", "no:cacheprovider",
+            "-q", "--tb=short", "-o", "xfail_strict=true", f"--basetemp={tmp}/b", "-p", "no:cacheprovider",
         ]
         try:
-            proc = subprocess.run(
-                cmd, cwd=root, env={**env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
-                capture_output=True, text=True, timeout=timeout_secs,
+            proc = _SuiteCommands(root, env, timeout_secs, pass_fds).run(
+                cmd, env={**env, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
             )
         except subprocess.TimeoutExpired:
             return SuiteResult(name, failed=1, error_detail=f"pytest timed out after {timeout_secs}s")
 
         res.duration_secs = time.monotonic() - start
-        data = json.loads(receipt.read_text()) if receipt.is_file() else {}
-        cases = data.get("collected", [])
+        try:
+            data = json.loads(receipt.read_text())
+            keys = ("collected", "files", "passed", "skipped", "failed")
+            if not isinstance(data, dict) or not all(
+                isinstance(data.get(key), list) and all(isinstance(item, str) for item in data[key])
+                for key in keys
+            ):
+                raise ValueError("missing or malformed case lists")
+        except (OSError, ValueError) as exc:
+            res.failed = 1
+            res.error_detail = (
+                f"pytest shard {index+1}/{count} exited {proc.returncode}, invalid receipt: {exc}\n"
+                f"{(proc.stdout + proc.stderr)[-2500:]}"
+            )
+            return res
+        cases = data["collected"]
         res.collection = cases
         expected = cases[index::count]
         res.discovered = len(expected)
@@ -541,8 +601,11 @@ def _pytest_shard(
         res.skipped = len(data.get("skipped", []))
         res.failed = len(data.get("failed", []))
         missing = sorted({str(f.resolve()) for f in files} - set(data.get("files", [])))
-        if not data or proc.returncode not in (0, 5) or res.failed or res.skipped:
-            res.error_detail = f"pytest shard {index+1}/{count} exited {proc.returncode}\n{(proc.stdout + proc.stderr)[-2500:]}"
+        if proc.returncode not in (0, 5) or res.failed or res.skipped:
+            output = proc.stdout + proc.stderr
+            if len(output) > 3000:
+                output = output[:2000] + "\n…\n" + output[-1000:]
+            res.error_detail = f"pytest shard {index+1}/{count} exited {proc.returncode}\n{output}"
         elif not filters and missing:
             res.error_detail = f"pytest files with no tests: {missing}"
         elif len(cases) != len(set(cases)) or sorted(data["passed"]) != sorted(expected):
@@ -666,6 +729,7 @@ def _run_unittest_dir(
     env: dict[str, str],
     python_exe: str,
     timeout_secs: int,
+    pass_fds: tuple[int, ...],
 ) -> SuiteResult:
     start = time.monotonic()
     res = SuiteResult(name=name)
@@ -691,16 +755,7 @@ def _run_unittest_dir(
     # Also verify every test_*.py file contains at least one test case.
     cmd = [python_exe, "-c", _UNITTEST_HARNESS, str(target), *filters]
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(root),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_secs,
-            close_fds=True,
-        )
+        proc = _SuiteCommands(root, env, timeout_secs, pass_fds).run(cmd)
     except subprocess.TimeoutExpired:
         res.failed = 1
         res.duration_secs = time.monotonic() - start
@@ -741,12 +796,16 @@ def _run_unittest_dir(
     return res
 
 
-def _default_jobs() -> int:
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-    return max(1, min(12, cpus // 2))
-
-
 def main(argv: list[str] | None = None) -> int:
+    try:
+        with ExitStack() as leases:
+            return _run(argv, leases)
+    except HostPrereqError as exc:
+        print(f"run-tests: HOST_PREREQ_ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(argv: list[str] | None, leases: ExitStack) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
     parser.add_argument("--gate", action="store_true", help="Strict gate mode (refuse raised limits)")
@@ -759,7 +818,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python-only", action="store_true", help="Run only Python suites")
     parser.add_argument("--suite", action="append", default=[], help="Select a suite by name (repeatable)")
     parser.add_argument("--package", "-p", action="append", default=[], help="Select a Rust package (repeatable)")
-    parser.add_argument("--jobs", "-j", type=int, default=_default_jobs(), help="Combined Python/nextest worker budget")
+    parser.add_argument("--jobs", "-j", type=int, default=default_jobs(), help="Combined Python/nextest worker budget")
     parser.add_argument("filters", nargs="*", help="Optional suite/test filters")
     args = parser.parse_args(argv)
 
@@ -818,7 +877,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         python_exe = sys.executable
 
-    run_all_start = time.monotonic()
     filters = args.filters
     offline = args.offline or args.gate
     targeted = bool(filters or args.suite or args.package or args.python_only or args.rust_only)
@@ -841,8 +899,6 @@ def main(argv: list[str] | None = None) -> int:
             return False
         return not selected or name in selected
 
-    common = dict(env=env, timeout_secs=args.timeout_secs)
-    python = dict(**common, python_exe=python_exe)
     rust = {}
     integration = (root / "tests/integration/Cargo.toml").is_file()
     if (root / "Cargo.toml").is_file():
@@ -891,10 +947,28 @@ def main(argv: list[str] | None = None) -> int:
         if not args.gate or "CARGO_TARGET_DIR" not in env:
             parser.error("--no-build requires the gate's private phase-1 target")
         prebuilt = Path(env["CARGO_TARGET_DIR"])
+    manifests = prebuilt
+    if rust and manifests is None:
+        manifests = Path(leases.enter_context(tempfile.TemporaryDirectory(prefix="nextest-")))
     has_rust = bool(rust or token)
+    # A committed gate reserves its own host slots before entering its
+    # ephemeral HOME. Do not nest leases or expose the real HOME to tests.
+    target_fds = cpu_fds = ()
+    if not args.no_build and (root / "Cargo.toml").is_file():
+        if has_rust:
+            target_fds = leases.enter_context(exclusive(target_lock_name(root)))
+        grant = leases.enter_context(worker_slots(args.jobs))
+        args.jobs, cpu_fds = grant.jobs, grant.fds
+    # A cancelled parent must not release resources under a surviving child.
+    common = dict(env=env, timeout_secs=args.timeout_secs)
+    python = dict(**common, python_exe=python_exe, pass_fds=cpu_fds)
+    run_all_start = time.monotonic()
     py_jobs = min(10, max(1, (args.jobs * 2 // 3) if has_rust else args.jobs)) if suites else 0
     rust_jobs = max(1, args.jobs - py_jobs)
     if has_rust:
+        if lvp:
+            # Each software device otherwise starts a worker per CPU.
+            env["LP_NUM_THREADS"] = str(min(4, rust_jobs))
         cap = env.get("CARGO_BUILD_JOBS", "")
         if cap.isdecimal() and int(cap) > 0:
             cap = min(int(cap), rust_jobs)
@@ -920,10 +994,27 @@ def main(argv: list[str] | None = None) -> int:
 
         pending = None if has_rust and args.jobs == 1 else submit_python()
         for name, flags in rust.items():
-            results.append(_run_nextest_suite(name, root, flags, filters, threads=rust_jobs,
-                                              prebuilt=prebuilt, offline=offline, **common))
+            try:
+                result = _run_nextest_suite(
+                    name, root, flags, filters, threads=rust_jobs, manifests=manifests,
+                    build=not args.no_build, offline=offline, pass_fds=target_fds + cpu_fds, **common,
+                )
+            except subprocess.TimeoutExpired:
+                result = SuiteResult(name, failed=1, duration_secs=args.timeout_secs,
+                                     error_detail=f"suite timed out after {args.timeout_secs}s")
+            except (ValueError, KeyError, TypeError) as exc:
+                result = SuiteResult(name, failed=1, error_detail=f"invalid nextest evidence: {exc}")
+            results.append(result)
         if token:
-            results.append(_run_token_footprint_suite(root, offline=offline, prebuilt=prebuilt, **python))
+            with exclusive("gpu") if prebuilt is None else nullcontext(()) as gpu_fds:
+                try:
+                    results.append(_run_token_footprint_suite(
+                        root, offline=offline, prebuilt=prebuilt, python_exe=python_exe,
+                        pass_fds=target_fds + cpu_fds + gpu_fds, **common,
+                    ))
+                except subprocess.TimeoutExpired:
+                    results.append(SuiteResult("token-footprint", failed=1, duration_secs=args.timeout_secs,
+                                               error_detail=f"suite timed out after {args.timeout_secs}s"))
         if pending is None:
             pending = submit_python()
         for name, workers in pending.items():

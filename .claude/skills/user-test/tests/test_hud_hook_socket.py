@@ -392,7 +392,7 @@ def test_reply_hook_runtime_socket_parity(tmp_path, monkeypatch, case):
     assert actual == (None if expected is None else str(expected))
 
 
-def test_reply_hook_foreign_uid_and_40ms_deadline_refused(runtime, monkeypatch, capsys):
+def test_reply_hook_foreign_uid_refused(runtime, monkeypatch, capsys):
     import io
     mod = load_reply_hook()
     owner = os.getpid()
@@ -411,36 +411,61 @@ def test_reply_hook_foreign_uid_and_40ms_deadline_refused(runtime, monkeypatch, 
         with peer:
             peer.settimeout(0.5)
             assert peer.recv(1) == b""
-
-        # Elapsed >= 40 ms before `took` prints nothing and sends no `took`.
-        monkeypatch.setattr(mod, "peer_uid", lambda _: os.getuid())
-        ticks = iter([10.0, 10.001, 10.041])
-        monkeypatch.setattr(mod.time, "monotonic", lambda: next(ticks))
-        received = []
-
-        def serve():
-            conn, _ = listener.socket.accept()
-            with conn:
-                conn.settimeout(1.0)
-                received.append(conn.recv(4096))
-                conn.send(b"0123456789abcdef\n{\"ok\":true}")
-                received.append(conn.recv(4096))
-
-        import threading
-        t = threading.Thread(target=serve)
-        t.start()
-        monkeypatch.setattr(mod.sys, "stdin", type("S", (), {"buffer": io.BytesIO(b"{}")})())
-        mod.main()
-        t.join(timeout=2)
-        assert capsys.readouterr().out == ""
-        assert received == [b'{"v":1,"op":"replies"}', b""]
     finally:
         listener.close()
 
 
+@pytest.mark.parametrize("read_at, took_at, timeouts, delivered", [
+    (0.015, 0.016, [], False),       # No receive budget left.
+    (0.014, 0.040, [0.001], False),  # The confirmation deadline is exclusive.
+    (0.014, 0.039999, [0.001], True),
+])
+def test_reply_hook_deadlines(runtime, monkeypatch, capsys, read_at, took_at, timeouts, delivered):
+    import io
+    from types import SimpleNamespace
+
+    mod = load_reply_hook()
+    listener = hooks.HookListener.open(os.getpid())
+    assert listener is not None
+    server = None
+    reads = []
+
+    class Peer(mod._socket.socket):
+        def connect(self, address):
+            nonlocal server
+            super().connect(address)
+            server, _ = listener.socket.accept()
+            server.settimeout(2)
+
+        def recv(self, size):
+            # Queue the response before the real read. The remaining
+            # receive budget is observable without racing a server thread.
+            reads.append(self.gettimeout())
+            server.sendall(b'0123456789abcdef\n{"ok":true}')
+            return super().recv(size)
+
+    try:
+        ticks = iter([0, read_at, took_at])
+        monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=ticks.__next__))
+        monkeypatch.setattr(mod._socket, "socket", Peer)
+        monkeypatch.setattr(mod.os, "getppid", os.getpid)
+        monkeypatch.setattr(mod.sys, "argv", [str(REPLY_HOOK)])
+        monkeypatch.setattr(mod.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"{}")))
+        mod.main()
+        assert reads == pytest.approx(timeouts)
+        assert capsys.readouterr().out == ('{"ok":true}' if delivered else "")
+        assert server.recv(4096) == b'{"v":1,"op":"replies"}'
+        if delivered:
+            assert server.recv(4096) == b'{"v":1,"op":"took","t":"0123456789abcdef"}'
+        assert server.recv(1) == b""
+    finally:
+        if server is not None:
+            server.close()
+        listener.close()
+
+
 def test_reply_hook_exchange_subagent_and_timeout_bounds(runtime):
-    import threading
-    import time as _time
+    from concurrent.futures import ThreadPoolExecutor
 
     listener = hooks.HookListener.open(os.getpid())
     assert listener is not None
@@ -454,78 +479,39 @@ def test_reply_hook_exchange_subagent_and_timeout_bounds(runtime):
         assert_silent(res)
         with pytest.raises(BlockingIOError):
             listener.socket.accept()
-        listener.socket.settimeout(2.0)
+        listener.socket.settimeout(3)
 
         # Happy path: receives exact stdout JSON and sends `took`.
         expected_out = b'{"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"hi"}}'
         token = b"a1b2c3d4e5f60708"
-        seen = []
-
-        def serve_ok():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                subprocess.run,
+                [sys.executable, "-I", "-S", str(Path(__file__).with_name("adapter_fixture.py")), "--reply-hook"],
+                input=b'{"tool_calls":[]}', capture_output=True, timeout=5,
+            )
             conn, _ = listener.socket.accept()
             with conn:
-                conn.settimeout(1.0)
-                seen.append(hooks.receive_event(conn, allow_reply=True))
-                conn.send(token + b"\n" + expected_out)
-                seen.append(hooks.receive_event(conn, allow_reply=True))
-
-        t = threading.Thread(target=serve_ok)
-        t.start()
-        res = subprocess.run(
-            [sys.executable, "-I", "-S", str(REPLY_HOOK)],
-            input=b'{"tool_calls":[]}', capture_output=True, timeout=2,
-        )
-        t.join(timeout=2)
+                conn.settimeout(3)
+                assert hooks.receive_event(conn, allow_reply=True) == {"v": 1, "op": "replies"}
+                conn.sendall(token + b"\n" + expected_out)
+                assert hooks.receive_event(conn, allow_reply=True) == {"v": 1, "op": "took", "t": token.decode()}
+            res = pending.result()
         assert res.returncode == 0 and res.stdout == expected_out and res.stderr == b""
-        assert seen == [{"v": 1, "op": "replies"}, {"v": 1, "op": "took", "t": token.decode()}]
 
-        # No answer (stalled peer) exits 0 silently within 15 ms + 30 ms slack.
-        seen.clear()
-        hold = threading.Event()
-
-        def serve_silent():
-            conn, _ = listener.socket.accept()
-            with conn:
-                conn.settimeout(1.0)
-                seen.append(conn.recv(4096))
-                hold.wait(0.2)
-
-        t = threading.Thread(target=serve_silent)
-        t.start()
-        t0 = _time.monotonic()
+        # Withhold the answer until the hook itself signals expiry by
+        # closing its socket. A late reply must never produce a `took`.
         res = subprocess.run(
             [sys.executable, "-I", "-S", str(REPLY_HOOK)],
-            input=b"{}", capture_output=True, timeout=2,
+            input=b"{}", capture_output=True, timeout=3,
         )
-        elapsed_ms = (_time.monotonic() - t0) * 1000
-        hold.set()
-        t.join(timeout=2)
         assert_silent(res)
-        assert elapsed_ms < 120
-
-        # Answer after 18 ms (> 15 ms window): empty stdout and no `took`.
-        seen.clear()
-
-        def serve_late():
-            conn, _ = listener.socket.accept()
-            with conn:
-                conn.settimeout(0.5)
-                seen.append(conn.recv(4096))
-                _time.sleep(0.018)
-                try:
-                    conn.send(token + b"\n" + expected_out)
-                    seen.append(conn.recv(4096))
-                except OSError:
-                    seen.append(b"")
-
-        t = threading.Thread(target=serve_late)
-        t.start()
-        res = subprocess.run(
-            [sys.executable, "-I", "-S", str(REPLY_HOOK)],
-            input=b"{}", capture_output=True, timeout=2,
-        )
-        t.join(timeout=2)
-        assert_silent(res)
-        assert seen[0] == b'{"v":1,"op":"replies"}' and seen[1] == b""
+        conn, _ = listener.socket.accept()
+        with conn:
+            conn.settimeout(3)
+            assert conn.recv(4096) == b'{"v":1,"op":"replies"}'
+            assert conn.recv(4096) == b""
+            with pytest.raises(BrokenPipeError):
+                conn.sendall(token + b"\n" + expected_out)
     finally:
         listener.close()

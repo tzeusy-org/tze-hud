@@ -29,24 +29,11 @@ fn empty_portal_view(id: &str, name: &str) -> tze_hud_portal::PortalView {
     }
 }
 
-/// Serializes headless device creation: concurrent wgpu/Vulkan construction
-/// from the parallel libtest harness can wedge the driver (see `just test-gpu`).
-static GPU_INIT_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Returns `true` when the test should be skipped due to missing GPU.
-///
-/// Tests that require a wgpu adapter (GPU or software renderer) hang
-/// indefinitely on `request_adapter` in environments without any GPU
-/// or software fallback (e.g., minimal CI containers without llvmpipe).
-///
-/// Set `TZE_HUD_SKIP_GPU_TESTS=1` to opt out all GPU-dependent tests.
-/// In CI, Mesa/llvmpipe is installed and `HEADLESS_FORCE_SOFTWARE=1` is
-/// set instead, so GPU tests run via a software adapter.
-fn should_skip_gpu_tests() -> bool {
-    std::env::var("TZE_HUD_SKIP_GPU_TESTS")
-        .map(|v| v.trim() == "1")
-        .unwrap_or(false)
-}
+// Use the same optional local fallback and mandatory CI checks as the
+// integration tests, including one initialization lock per libtest process.
+#[path = "../../../tests/common/gpu.rs"]
+mod gpu;
+use gpu::{GPU_INIT_MUTEX, gpu_required};
 
 /// Process-wide count of GPU-gated tests that hit `require_gpu!`'s early
 /// return (no wgpu adapter available, or `TZE_HUD_SKIP_GPU_TESTS=1`).
@@ -60,31 +47,10 @@ fn should_skip_gpu_tests() -> bool {
 /// no-op'd in a no-GPU sandbox; only CI's GPU/llvmpipe lane actually ran them.
 /// `require_gpu!` now `eprintln!`s a loud, greppable
 /// `"SKIPPED (no GPU)"` marker — carrying the exact call-site location and
-/// this running count — on every skip, so `grep -c "SKIPPED (no GPU)"` over
-/// captured test output tells a contributor exactly how many render-path
-/// tests did NOT run for real in this environment.
+/// this running count. When TZE_HUD_REQUIRE_GPU=1, the shared helper
+/// fails on missing adapters before reaching this local-only fallback.
 static GPU_SKIP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Skips a GPU-dependent test by returning early if no GPU is available.
-///
-/// Usage inside an `async fn` test:
-/// ```ignore
-/// let (mut compositor, surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
-/// ```
-///
-/// Expands to a `match` that returns `()` when the helper returns `None` (no
-/// adapter found or `TZE_HUD_SKIP_GPU_TESTS=1`) — by default `cargo test`
-/// then reports the test as an ordinary `ok`, identical to a test that ran
-/// the real render path. To make that gap visible instead of silent
-///, the `None` arm first prints a `"SKIPPED (no GPU)"` marker
-/// carrying the exact `require_gpu!` call site (`file!()`/`line!()` resolve
-/// to the *invocation* site here, not this macro definition, so each call
-/// site gets its own precise, independently-greppable location) and the
-/// running `GPU_SKIP_COUNT`. This is deliberately NOT turned into a
-/// panic/failure: no-GPU / no-llvmpipe environments (including some CI
-/// lanes) are expected to skip these tests, and a hard failure there would
-/// break every headless environment instead of just surfacing the coverage
-/// gap.
 macro_rules! require_gpu {
     ($expr:expr) => {
         match $expr {
@@ -135,25 +101,7 @@ fn scene_with_node(node: Node) -> SceneGraph {
 /// let (mut compositor, surface) = require_gpu!(make_compositor_and_surface(256, 256).await);
 /// ```
 async fn make_compositor_and_surface(w: u32, h: u32) -> Option<(Compositor, HeadlessSurface)> {
-    if should_skip_gpu_tests() {
-        eprintln!("SKIPPED (no GPU) reason: TZE_HUD_SKIP_GPU_TESTS=1 is set");
-        return None;
-    }
-    let built = {
-        let _guard = GPU_INIT_MUTEX.lock().await;
-        Compositor::new_headless(w, h).await
-    };
-    match built {
-        Ok(compositor) => {
-            let surface = HeadlessSurface::new(&compositor.device, w, h);
-            Some((compositor, surface))
-        }
-        Err(CompositorError::NoAdapter) => {
-            eprintln!("SKIPPED (no GPU) reason: no wgpu adapter available in this environment");
-            None
-        }
-        Err(e) => panic!("unexpected compositor error: {e}"),
-    }
+    gpu::new_gpu(w, h).await
 }
 
 fn token_overrides<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> {

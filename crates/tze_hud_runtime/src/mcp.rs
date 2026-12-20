@@ -852,6 +852,21 @@ mod tests {
         }
     }
 
+    /// Returning from bind is the readiness signal for real loopback requests.
+    async fn bind_loopback(psk: &str) -> (ShutdownToken, tokio::task::JoinHandle<()>, SocketAddr) {
+        let shutdown = ShutdownToken::new();
+        let (handle, addrs) =
+            start_mcp_http_server(make_scene(), make_config(0, psk), shutdown.clone(), None)
+                .await
+                .expect("bind");
+        let [addr] = addrs.as_slice() else {
+            panic!("expected one ephemeral listener");
+        };
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+        (shutdown, handle, *addr)
+    }
+
     /// Helper: send an HTTP POST to the given addr with a JSON body.
     async fn http_post(addr: SocketAddr, body: &str, bearer: Option<&str>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -888,12 +903,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_http_routes_by_method_and_path() {
-        let shutdown = ShutdownToken::new();
-        let (handle, addrs) =
-            start_mcp_http_server(make_scene(), make_config(0, "k"), shutdown.clone(), None)
-                .await
-                .expect("start");
-        let addr = addrs[0];
+        let (shutdown, handle, addr) = bind_loopback("k").await;
         let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let post = |path: &str| {
             format!(
@@ -1132,7 +1142,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn admin_status_names_the_open_panel_display() {
         let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
         let ui = crate::operator::surface_status::UiHandle::default();
@@ -1158,20 +1168,9 @@ mod tests {
     async fn admin_screenshot_is_guarded_then_served_as_png() {
         use crate::http::AdminRoute::Screenshot;
         let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
-        let (endpoint, inbox) = crate::operator::screenshot::capture_channel(|| {});
-        std::thread::spawn(move || {
-            loop {
-                if let Some(req) = inbox.next_live() {
-                    let _ = req.reply.send(Ok(tze_hud_compositor::CapturedFrame {
-                        width: 1,
-                        height: 1,
-                        rgba: vec![1, 2, 3, 4],
-                    }));
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        });
+        let (signal, mut wake) = tokio::sync::mpsc::unbounded_channel();
+        let (endpoint, inbox) =
+            crate::operator::screenshot::capture_channel(move || signal.send(()).unwrap());
         src.capture = Some(endpoint);
         async fn get(src: &StatusSource, bearer: Option<&str>) -> crate::http::Response {
             let req = admin_get("/admin/screenshot", bearer);
@@ -1180,7 +1179,28 @@ mod tests {
         // The guard runs before any capture is requested.
         assert_eq!(get(&src, None).await.status, 401);
         assert_eq!(get(&src, Some("star-psk")).await.status, 403);
-        let ok = get(&src, Some("root-psk")).await;
+        assert!(wake.try_recv().is_err(), "unauthorized capture requested");
+        // Serve the actual compositor wake. A missed wake makes the endpoint
+        // time out and complete first, instead of leaving a polling thread.
+        let ok = {
+            let request = get(&src, Some("root-psk"));
+            tokio::pin!(request);
+            tokio::select! {
+                Some(()) = wake.recv() => {},
+                early = &mut request => panic!("capture finished before wake: {}", early.status),
+            }
+            let capture = inbox.next_live().expect("one live capture on wake");
+            capture
+                .reply
+                .send(Ok(tze_hud_compositor::CapturedFrame {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![1, 2, 3, 4],
+                }))
+                .expect("request still live");
+            request.await
+        };
+        assert!(wake.try_recv().is_err(), "duplicate capture requested");
         assert_eq!((ok.status, ok.content_type), (200, "image/png"));
         assert_eq!(&ok.body[..4], b"\x89PNG");
         // No capture endpoint (headless runtime): 503, not a hang.
@@ -1191,14 +1211,7 @@ mod tests {
     #[tokio::test]
     async fn admin_restart_is_guarded_single_flight_and_ignores_the_body() {
         use crate::http::AdminRoute::Restart;
-        use crate::operator::handoff::{ChildProc, RestartHandle};
-        struct Silent;
-        impl ChildProc for Silent {
-            fn try_wait(&mut self) -> std::io::Result<Option<String>> {
-                Ok(None)
-            }
-            fn kill(&mut self) {}
-        }
+        use crate::operator::handoff::RestartHandle;
         let mut src = admin_source(std::env::temp_dir().join("tze_hud_no_such.log"));
         let post = |bearer: Option<&str>| {
             let mut req = admin_get("/admin/restart", bearer);
@@ -1222,12 +1235,16 @@ mod tests {
             503
         );
 
-        let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let n = Arc::clone(&spawned);
+        // Hold the first launch in flight until the conflicting request has
+        // returned. Slow scheduling cannot make the busy window disappear.
+        let (started, attempts) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
         src.restart = Some(RestartHandle::with_spawner(
             Box::new(move |_| {
-                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(Box::new(Silent))
+                started.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+                Err(std::io::Error::other("end controlled restart"))
             }),
             Arc::new(|| {}),
             std::time::Duration::from_millis(300),
@@ -1236,19 +1253,20 @@ mod tests {
         let first = handle_admin(Restart, &post(Some("root-psk")), &src).await;
         assert_eq!(first.status, 202);
         assert_eq!(first.body, br#"{"restarting":true}"#);
+        attempts
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("no relaunch attempted");
         let second = handle_admin(Restart, &post(Some("root-psk")), &src).await;
         assert_eq!(second.status, 429);
         assert!(String::from_utf8_lossy(&second.body).contains("BUSY"));
-        // Exactly one relaunch was attempted (the restart runs on its own thread).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while spawned.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no relaunch attempted"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        // Dropping the outer handle leaves the sender owned by the worker.
+        // Disconnection proves completion with no second launch queued.
+        drop(src.restart.take());
+        assert_eq!(
+            attempts.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[tokio::test]
@@ -1992,14 +2010,10 @@ mod tests {
 
     #[tokio::test]
     async fn admin_routes_are_served_over_the_socket() {
-        let shutdown = ShutdownToken::new();
-        let (handle, addrs) =
-            start_mcp_http_server(make_scene(), make_config(0, "k"), shutdown.clone(), None)
-                .await
-                .expect("start");
+        let (shutdown, handle, addr) = bind_loopback("k").await;
         // The dev PSK resolves to an unrestricted `*` identity: no admin.
         let r = http_raw(
-            addrs[0],
+            addr,
             "GET /admin/status HTTP/1.1\r\nAuthorization: Bearer k\r\n\r\n",
         )
         .await;
@@ -2007,7 +2021,7 @@ mod tests {
             r.starts_with("HTTP/1.1 403 ") && r.contains("NOT_ADMIN"),
             "{r}"
         );
-        let r = http_raw(addrs[0], "GET /admin/logs HTTP/1.1\r\n\r\n").await;
+        let r = http_raw(addr, "GET /admin/logs HTTP/1.1\r\n\r\n").await;
         assert!(r.starts_with("HTTP/1.1 401 "), "{r}");
         shutdown.trigger(crate::threads::ShutdownReason::Clean);
         handle.await.expect("task");
@@ -2015,12 +2029,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_http_rejects_ambiguous_requests_before_dispatch() {
-        let shutdown = ShutdownToken::new();
-        let (handle, addrs) =
-            start_mcp_http_server(make_scene(), make_config(0, "k"), shutdown.clone(), None)
-                .await
-                .expect("start");
-        let addr = addrs[0];
+        let (shutdown, handle, addr) = bind_loopback("k").await;
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
         let n = body.len();
         let auth = "Authorization: Bearer k\r\n";
@@ -2107,16 +2116,10 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_server_binds_and_responds() {
-        let scene = make_scene();
-        let config = make_config(0, "test-psk");
-        let shutdown = ShutdownToken::new();
-
-        let (handle, _mcp_addr) = start_mcp_http_server(scene, config, shutdown.clone(), None)
-            .await
-            .expect("bind should succeed");
-
-        // Give the task a moment to start its accept loop.
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let (shutdown, handle, addr) = bind_loopback("test-psk").await;
+        let body = r#"{"jsonrpc":"2.0","method":"ping","params":{},"id":1}"#;
+        let response = http_post(addr, body, Some("test-psk")).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains("\"result\""));
 
         // Signal shutdown.
         shutdown.trigger(crate::threads::ShutdownReason::Clean);
@@ -2125,18 +2128,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_http_tools_list_authenticated() {
-        let scene = make_scene();
-        let config = make_config(0, "test-key");
-        let shutdown = ShutdownToken::new();
-
-        let (handle, addrs) = start_mcp_http_server(scene, config, shutdown.clone(), None)
-            .await
-            .expect("bind");
-        let addr = addrs[0];
-
-        // Give the task time to enter accept loop.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
+        let (shutdown, handle, addr) = bind_loopback("test-key").await;
         let body = r#"{"jsonrpc":"2.0","method":"tools/list","params":{},"id":1}"#;
         let resp = http_post(addr, body, Some("test-key")).await;
 
@@ -2225,7 +2217,8 @@ mod tests {
             .send(vec![control.v4, control.v6])
             .unwrap();
         assert_eq!(control.next_attempt().await, (control.v6, None));
-        let status_request = "GET /admin/status HTTP/1.1\r\nAuthorization: Bearer root-psk\r\n\r\n";
+        let status_request =
+            "GET /admin/status?cpu=0 HTTP/1.1\r\nAuthorization: Bearer root-psk\r\n\r\n";
         let status = http_raw(addrs[0], status_request).await;
         let status: serde_json::Value =
             serde_json::from_str(status.split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -2373,8 +2366,14 @@ mod tests {
         let idle_while_off = async |control: &mut crate::net_addrs::TailnetControl| {
             let both = vec![control.v4, control.v6];
             control.addresses.send(both).unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            assert!(control.attempts.try_recv().is_err(), "no watcher while off");
+            // Drive only the negative observation window virtually. Real
+            // socket operations below still use the normal monotonic clock.
+            tokio::time::pause();
+            let attempt = tokio::time::timeout(second, control.attempts.recv()).await;
+            tokio::time::resume();
+            assert!(attempt.is_err(), "unexpected bind while off: {attempt:?}");
+            // Only the fixture may hold an address receiver until re-enabled.
+            assert_eq!(control.addresses.receiver_count(), 1);
             assert_eq!(*rig.pairing.binds(&[]).lock().unwrap(), addrs);
         };
         idle_while_off(&mut control).await;
@@ -2490,17 +2489,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_http_unauthenticated_returns_error() {
-        let scene = make_scene();
-        let config = make_config(0, "real-key");
-        let shutdown = ShutdownToken::new();
-
-        let (handle, addrs) = start_mcp_http_server(scene, config, shutdown.clone(), None)
-            .await
-            .expect("bind");
-        let addr = addrs[0];
-
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
+        let (shutdown, handle, addr) = bind_loopback("real-key").await;
         // Send request with NO bearer token — should get an error response.
         let body = r#"{"jsonrpc":"2.0","method":"tools/list","params":{},"id":2}"#;
         let resp = http_post(addr, body, None).await;
@@ -2516,17 +2505,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_http_wrong_psk_returns_error() {
-        let scene = make_scene();
-        let config = make_config(0, "correct-key");
-        let shutdown = ShutdownToken::new();
-
-        let (handle, addrs) = start_mcp_http_server(scene, config, shutdown.clone(), None)
-            .await
-            .expect("bind");
-        let addr = addrs[0];
-
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
+        let (shutdown, handle, addr) = bind_loopback("correct-key").await;
         // Send with wrong bearer token.
         let body = r#"{"jsonrpc":"2.0","method":"tools/list","params":{},"id":3}"#;
         let resp = http_post(addr, body, Some("wrong-key")).await;
@@ -2646,8 +2625,6 @@ mod tests {
             .expect("bind");
         let addr = addrs[0];
 
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
         let body = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"hud_publish","arguments":{"surface":"zone:test-zone","content":"hello from MCP"}},"id":4}"#;
         let resp = http_post(addr, body, Some("test-key")).await;
 
@@ -2742,7 +2719,7 @@ mod tests {
         }
         let status = http_raw(
             addr,
-            "GET /admin/status HTTP/1.0\r\nAuthorization: Bearer test-key\r\n\r\n",
+            "GET /admin/status?cpu=0 HTTP/1.0\r\nAuthorization: Bearer test-key\r\n\r\n",
         )
         .await;
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
@@ -2797,16 +2774,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_server_shuts_down_cleanly() {
-        let scene = make_scene();
-        let config = make_config(0, "key");
-        let shutdown = ShutdownToken::new();
-
-        let (handle, _mcp_addr) = start_mcp_http_server(scene, config, shutdown.clone(), None)
-            .await
-            .expect("bind");
-
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
+        let (shutdown, handle, _) = bind_loopback("key").await;
         // Trigger shutdown and verify the task exits within a reasonable time.
         shutdown.trigger(crate::threads::ShutdownReason::Clean);
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
@@ -2842,12 +2810,13 @@ mod tests {
             .agent_id;
         let shutdown = ShutdownToken::new();
 
+        let (wake, mut renders) = tokio::sync::watch::channel(());
         let (handle, addrs) = start_mcp_http_server_with_scope_closer(
             Arc::clone(&scene),
             config,
             shutdown.clone(),
             Some(portals.clone()),
-            tze_hud_scene::render_wake::RenderWakeNotifier::default(),
+            tze_hud_scene::render_wake::RenderWakeNotifier::new(move || wake.send_replace(())),
             tze_hud_scene::render_wake::RenderWakeNotifier::default(),
             Arc::clone(&safe_mode),
             Some(closer.clone()),
@@ -2912,15 +2881,18 @@ mod tests {
         assert_eq!(scene.lock().await.scope_holdings(&ns_a).zones, 1);
         assert_eq!(scene.lock().await.scope_holdings(&ns_s).zones, 1);
         assert_eq!(scene.lock().await.scope_holdings(&ns_b).zones, 1);
+        renders.mark_unchanged();
         assert!(closer.close(ns_a.clone()));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
+                renders
+                    .changed()
+                    .await
+                    .expect("scope release wakes the renderer");
                 let s = scene.lock().await;
                 if s.scope_holdings(&ns_a).is_empty() && s.scope_holdings(&ns_s).is_empty() {
                     break;
                 }
-                drop(s);
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await

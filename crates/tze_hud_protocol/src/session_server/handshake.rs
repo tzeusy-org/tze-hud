@@ -17,7 +17,6 @@ use tze_hud_scene::types::ResourceBudget;
 
 use super::lifecycle::SessionState;
 use super::stream_session::StreamSession;
-use super::upload::UploadByteRateLimiter;
 use super::{DEFAULT_HEARTBEAT_INTERVAL_MS, now_wall_us};
 
 /// Owns the exact successful budget registration across handshake and handler awaits.
@@ -266,9 +265,7 @@ pub(super) async fn handle_session_init(
         lease_correlation_cache: LeaseCorrelationCache::new(
             DEFAULT_LEASE_CORRELATION_CACHE_CAPACITY,
         ),
-        resource_upload_rate_limiter: UploadByteRateLimiter::with_limit(
-            upload_rate_limit_bytes_per_sec,
-        ),
+        upload_rate_limit_bytes_per_sec,
     };
 
     let compositor_ts = now_wall_us();

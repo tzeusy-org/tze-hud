@@ -183,6 +183,7 @@ class LoopbackToolHarness:
         self.home = home
         home.mkdir()
         self.private_cwd = str(home.resolve())
+        self.worker_script = SPEC.origin
         self.records = []
         self.committed = []
         self.hold_before_commit = False
@@ -271,27 +272,33 @@ class LoopbackToolHarness:
         self.thread.join(2)
         assert not self.thread.is_alive()
 
-    def workers(self):
-        # Restrict observation to this fixture's private cwd; never inspect
-        # another session's environment, credentials or process arguments.
-        found = []
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                if os.readlink(entry / "cwd") == self.private_cwd:
-                    args = (entry / "cmdline").read_bytes().split(b"\0")
-                    if str(self.worker_script).encode() in args:
-                        found.append(int(entry.name))
-            except (OSError, RuntimeError):
-                continue
-        return found
+    def owns(self, entry):
+        # Check the private cwd before inspecting a worker command line.
+        try:
+            return (os.readlink(entry / "cwd") == self.private_cwd and
+                    str(self.worker_script).encode() in (entry / "cmdline").read_bytes().split(b"\0"))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            return False
 
     def wait_idle(self):
         deadline = time.monotonic() + 3
-        while self.workers() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert not self.workers(), "owned hook supervisor/HTTP child did not terminate"
+        # A supervisor can spawn one last worker before exiting. Rescan only
+        # after an observed exit and use the same cleanup budget throughout.
+        while True:
+            owned = next((p for p in Path("/proc").iterdir() if p.name.isdigit() and self.owns(p)), None)
+            if owned is None:
+                return
+            assert time.monotonic() < deadline, "owned hook workers did not terminate"
+            try:
+                fd = os.pidfd_open(int(owned.name))
+            except ProcessLookupError:
+                continue
+            try:
+                if self.owns(owned):  # The PID might have changed hands before pinning.
+                    assert select.select([fd], [], [], max(0, deadline - time.monotonic()))[0], (
+                        f"owned hook worker {owned.name} did not terminate")
+            finally:
+                os.close(fd)
 
     def commit(self, request):
         with self.guard:
@@ -940,13 +947,13 @@ def test_usage_failures_are_silent_private_bounded_and_event_driven(tmp_path):
         for index, module in enumerate(("hud_env", "hud_mcp")):
             marker.unlink(missing_ok=True)
             (imports / "sitecustomize.py").write_text(
-                "import sys, time\n"
+                "import signal, sys\n"
                 "class SlowImport:\n"
                 "    def find_spec(self, fullname, path=None, target=None):\n"
                 f"        if fullname == {module!r}:\n"
                 f"            with open({str(marker)!r}, 'w') as out:\n"
                 "                out.write(fullname)\n"
-                "            time.sleep(1.5)\n"
+                "            signal.pause()\n"
                 "sys.meta_path.insert(0, SlowImport())\n")
             h.env["PYTHONPATH"] = str(imports) + (
                 os.pathsep + original_pythonpath if original_pythonpath else "")
@@ -1077,18 +1084,47 @@ def test_waiter_lease_creates_0600_sends_unacked_once_and_cleans_up(tmp_path, mo
             return tool_response({"items": [], "remaining": 0})
         return tool_response({"items": [{"id": "i9", "s": "portal:p", "text": "hi"}], "remaining": 0})
 
-    t0 = time.monotonic()
+    waits = []
+    monkeypatch.setattr(client.time, "sleep", waits.append)
     with mock.patch.object(client, "session", return_value={"host": "127.0.0.1", "url": "http://127.0.0.1:9090/mcp", "session": "s-1", "owner": owner}), \
             mock.patch.object(client, "rpc", fake_rpc):
         client.main(["poll", "--wait-ms", "10", "--rounds", "2"])
-    elapsed = time.monotonic() - t0
-    assert elapsed >= 0.065
+    assert waits == [0.07]
     assert not lease_path.exists()
     assert observed["calls"] == [
         {"wait_ms": 10, "max_items": 4, "ack": ["u1", "u2"]},
         {"wait_ms": 10, "max_items": 4},
     ]
     assert json.loads(capsys.readouterr().out.strip())["id"] == "i9"
+
+
+@pytest.mark.parametrize("confirmed_at, expected", [(0.049, ["pending"]), (0.050, [])])
+def test_waiter_handoff_observes_only_timely_confirmations(tmp_path, monkeypatch, confirmed_at, expected):
+    from hud_mcp_stdio import Adapter, ReplyLane
+
+    # Drive exactly the interval between the real lease creation and record
+    # read. Scheduling a second interpreter inside 50 ms cannot prove this.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TZE_HUD_ROSTER_REPLY", raising=False)
+    adapter = Adapter.__new__(Adapter)
+    adapter.owner, adapter.session, adapter.proof = os.getpid(), "test-session", None
+    adapter.endpoint = {"host": "127.0.0.1", "url": "http://127.0.0.1:9090/mcp"}
+    adapter.tasks, adapter.stop = [], False
+    adapter.replies = lane = ReplyLane(adapter)
+    lane.turn_active = True
+    lane.cache = [{"id": "pending", "s": "portal:main", "text": "ship"}]
+    adapter.sync_session_record()
+    packet, expires = lane.query(0, roster=False)
+    assert expires == 0.050
+
+    def handoff(seconds):
+        assert seconds > expires and lane.paused(0.049)
+        lane.confirm(packet.partition(b"\n")[0].decode(), confirmed_at)
+
+    monkeypatch.setattr(client.time, "sleep", handoff)
+    joined = dict(adapter.endpoint, owner=adapter.owner, session=adapter.session)
+    with client.waiter_lease(joined) as ack:
+        assert ack == expected
 
 
 @pytest.mark.parametrize("change", [
@@ -1125,6 +1161,7 @@ def test_waiter_lease_replaces_dead_pid_and_preserves_live_pid(tmp_path, monkeyp
                           capture_output=True, text=True, check=True)
     lease_path.write_text(dead.stdout)
     lease_path.chmod(0o600)
+    monkeypatch.setattr(client.time, "sleep", lambda _: None)
     with client.waiter_lease({"owner": owner}):
         assert lease_path.read_text().strip() == str(os.getpid())
     assert not lease_path.exists()
@@ -1168,7 +1205,7 @@ def test_waiter_lease_unlinks_on_signal(tmp_path, sig):
             sessions = h.home / ".config" / "tze-hud" / "sessions"
             sessions.mkdir(mode=0o700, parents=True)
             # Launch a dummy adapter child of THIS test process so inherited_session matches os.getpid().
-            dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            dummy = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
             try:
                 rec = sessions / f"{os.getpid()}.json"
                 rec.write_text(json.dumps({
@@ -1180,9 +1217,8 @@ def test_waiter_lease_unlinks_on_signal(tmp_path, sig):
                 env = {**h.env}
                 env.pop("HUD_HOST", None)
                 proc = subprocess.Popen(
-                    [sys.executable, str(ROOT / ".claude/skills/hud-projection/scripts/portal_client.py"),
-                     "poll", "--wait-ms", "30000"],
-                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    [sys.executable, h.worker_script, "poll", "--wait-ms", "30000"],
+                    cwd=h.private_cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 lease = sessions / f"{os.getpid()}.waiter"
                 assert h.received.wait(3)
@@ -1191,8 +1227,7 @@ def test_waiter_lease_unlinks_on_signal(tmp_path, sig):
                 proc.communicate(timeout=3)
                 assert not lease.exists()
             finally:
-                dummy.kill()
-                dummy.wait()
+                dummy.communicate(timeout=3)
         finally:
             h.release.set()
             srv.shutdown()

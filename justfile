@@ -10,7 +10,8 @@
 #   just fmt              # format check
 #   just clippy           # lint check
 #   just pre-push         # ref-aware fmt + workspace all-target Clippy
-#   just test [filter...] # unified test runner (tools/run-tests); fast targeted edit loop with filter
+#   just test [-j N] [-p PACKAGE] [--suite NAME] [filter...]  # local test runner
+#   just test-affected [BASE] [--print-only] [--jobs N]       # inspect or run affected tests
 #   just test-gpu         # GPU subset only (compositor + pixel_readback), llvmpipe-pinned, with timeouts
 #   just test-integration # integration headless suites
 #   just test-python      # pure-Python suites (pytest + scripts/ci + tools/tests)
@@ -54,6 +55,9 @@ py := if path_exists(".venv/bin/python3") == "true" { ".venv/bin/python3" } else
 # Explicit shared-target policy. Unset mode keeps bare Cargo and user defaults.
 # The effective pre-push hook reaches these same commands via pre-push-check.
 cargo := if env_var_or_default("TZE_HUD_SHARED_TARGET_GUARD", "") == "" { "cargo" } else { py + " scripts/cargo_source_guard.py --" }
+# Authoring, test and lint commands cooperate with local gate admission.
+build := py + " tools/_capacity.py -- " + cargo
+gpu := py + " tools/_capacity.py --gpu --"
 deny_probe := if env_var_or_default("TZE_HUD_SHARED_TARGET_GUARD", "") == "" { "cargo deny --version" } else { py + " scripts/cargo_source_guard.py --tool-available deny --version" }
 
 # Default recipe: fast compilation gate
@@ -67,12 +71,12 @@ render-scene *args:
     set -euo pipefail
     [[ -f "{{lvp}}" ]] || { echo 'required llvmpipe ICD is missing' >&2; exit 1; }
     export VK_ICD_FILENAMES="{{lvp}}" HEADLESS_FORCE_SOFTWARE=1 TZE_HUD_REQUIRE_GPU=1
-    {{cargo}} run --quiet -p render_artifacts --bin render-scene -- "$@"
+    {{gpu}} {{cargo}} run --quiet -p render_artifacts --bin render-scene -- "$@"
 
 # CPU retained WidgetRenderPlan/resvg mode of the same authoring binary.
 [positional-arguments]
 render-widget *args:
-    {{cargo}} run --quiet -p render_artifacts --bin render-scene -- "$@"
+    {{build}} run --quiet -p render_artifacts --bin render-scene -- "$@"
 
 # ── Authoritative Gate, Landing & Structural Guards ──────────────────────────
 
@@ -151,7 +155,7 @@ size-check:
 
 # cargo check: fast compilation gate (no codegen)
 check:
-    {{cargo}} check --workspace
+    {{build}} check --workspace
 
 # cargo fmt --check: formatting gate (mirror CI static job)
 fmt:
@@ -164,7 +168,7 @@ fmt-fix:
 
 # cargo clippy: all targets + calibration headless cfg, deny warnings (mirror CI)
 clippy:
-    {{cargo}} clippy --workspace --all-targets --features benchmark/headless -- -D warnings
+    {{build}} clippy --workspace --all-targets --features benchmark/headless -- -D warnings
 
 # Git supplies all proposed ref tuples; direct invocation checks current HEAD.
 [positional-arguments]
@@ -177,7 +181,7 @@ pre-push mode="head":
 pre-push-check:
     python3 scripts/ci/check_host_identifiers.py
     {{cargo}} fmt --all --check
-    {{cargo}} clippy --workspace --all-targets --features benchmark/headless -- -D warnings
+    {{build}} clippy --workspace --all-targets --features benchmark/headless -- -D warnings
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 
@@ -196,12 +200,12 @@ test-affected *args:
 # Builds first so the 15-minute timeout bounds test execution, not compilation.
 test-gpu:
     test -f {{lvp}} || { echo "missing {{lvp}} (install mesa-vulkan-drivers)"; exit 1; }
-    {{cargo}} test -p tze_hud_compositor --all-targets --no-run
-    {{cargo}} test -p tze_hud_runtime --test it --features dev-mode --no-run
+    {{build}} test -p tze_hud_compositor --all-targets --no-run
+    {{build}} test -p tze_hud_runtime --test it --features dev-mode --no-run
     VK_ICD_FILENAMES={{lvp}} HEADLESS_FORCE_SOFTWARE=1 LLVMPIPE_CI=1 TZE_HUD_REQUIRE_GPU=1 \
-        timeout 900 {{cargo}} test -p tze_hud_compositor --all-targets
+        {{gpu}} timeout 900 {{cargo}} test -p tze_hud_compositor --all-targets
     VK_ICD_FILENAMES={{lvp}} HEADLESS_FORCE_SOFTWARE=1 LLVMPIPE_CI=1 TZE_HUD_REQUIRE_GPU=1 \
-        timeout 900 {{cargo}} test -p tze_hud_runtime --test it --features dev-mode pixel_readback::
+        {{gpu}} timeout 900 {{cargo}} test -p tze_hud_runtime --test it --features dev-mode pixel_readback::
 
 # Pure-Python contract tests for the versioned idle artifact gate and its
 # startup-atomic Windows launcher.
@@ -213,7 +217,7 @@ idle-efficiency-checker:
 # Runs every integration target.
 test-integration:
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
-    HEADLESS_FORCE_SOFTWARE=1 {{cargo}} test -p integration --tests
+    HEADLESS_FORCE_SOFTWARE=1 {{gpu}} {{cargo}} test -p integration --tests
 
 # Pure-Python suites (pytest + scripts/ci + tools/tests)
 # Needs scripts/requirements-dev.txt; `just bootstrap` installs it into .venv.
@@ -233,13 +237,13 @@ gesture *scenarios:
 # Deterministic LLM-facing token-footprint gate (mirror CI test job, last step)
 token-footprint:
     mkdir -p test_results/token-footprint
-    {{cargo}} test -p benchmark --features headless --bin token_footprint_calibration
+    {{build}} test -p benchmark --features headless --bin token_footprint_calibration
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
-    HEADLESS_FORCE_SOFTWARE=1 {{cargo}} run -p benchmark --features headless \
+    HEADLESS_FORCE_SOFTWARE=1 {{gpu}} {{cargo}} run -p benchmark --features headless \
         --bin token_footprint_calibration -- \
         --output test_results/token-footprint/measurement.json
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
-    HEADLESS_FORCE_SOFTWARE=1 {{cargo}} run -p benchmark --features headless \
+    HEADLESS_FORCE_SOFTWARE=1 {{gpu}} {{cargo}} run -p benchmark --features headless \
         --bin token_footprint_calibration -- \
         --output test_results/token-footprint/repeat.json
     cmp test_results/token-footprint/measurement.json test_results/token-footprint/repeat.json
@@ -252,7 +256,7 @@ token-footprint:
 production-boot:
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
     HEADLESS_FORCE_SOFTWARE=1 \
-        {{cargo}} test \
+        {{gpu}} {{cargo}} test \
             -p vertical_slice \
             --test production_boot \
             -- --nocapture
@@ -261,7 +265,7 @@ production-boot:
 canonical-app-boot:
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
     HEADLESS_FORCE_SOFTWARE=1 \
-        {{cargo}} test \
+        {{gpu}} {{cargo}} test \
             -p tze_hud_app \
             --test production_boot \
             -- --nocapture
@@ -292,7 +296,7 @@ clippy-windows-gnu:
     if ! rustup target list --installed | grep -qx x86_64-pc-windows-gnu; then
         echo "SKIPPED: clippy-windows-gnu needs the rustup target (rustup target add x86_64-pc-windows-gnu)"; exit 0
     fi
-    CARGO_FEATURE_PURE=1 {{cargo}} clippy \
+    CARGO_FEATURE_PURE=1 {{build}} clippy \
         -p tze_hud_runtime \
         -p tze_hud_compositor \
         -p tze_hud_config \

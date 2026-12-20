@@ -16,6 +16,14 @@ flow = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(flow)
 
 
+BARRIERS = (
+    "notification-choice-ready\n",
+    "notification-choice-wait-start\n",
+    "notification-choice-labels-start\n",
+    "portal-ask-wait-start\n",
+)
+
+
 def fake_rpc_factory(calls):
     def fake_rpc(method, params):
         calls.append((method, params))
@@ -61,7 +69,7 @@ class CanonicalFlowTests(unittest.TestCase):
         environment = mock.patch.dict(flow.os.environ, {"HUD_MAX_NOTIFICATION_ACTIONS": "4"})
         environment.start()
         self.addCleanup(environment.stop)
-        readiness = mock.patch("sys.stdin", io.StringIO("notification-choice-ready\n"))
+        readiness = mock.patch("sys.stdin", io.StringIO("".join(BARRIERS)))
         readiness.start()
         self.addCleanup(readiness.stop)
 
@@ -127,23 +135,26 @@ class CanonicalFlowTests(unittest.TestCase):
         self.assertEqual([call["arguments"]["ack"] for call in ack], [["i1"], ["i2"]])
 
     def test_choice_poll_requires_shared_activation_readiness(self):
-        for readiness in ("notification-choice-ready\n", "", "unexpected\n"):
-            with self.subTest(readiness=readiness):
-                flow.transactions.clear()
-                calls = []
-                with mock.patch.object(flow, "rpc", fake_rpc_factory(calls)), mock.patch(
-                    "sys.stdout"
-                ), mock.patch("sys.stdin", io.StringIO(readiness)):
-                    if readiness == "notification-choice-ready\n":
-                        flow.main()
-                        answer = next(t for t in flow.transactions
-                                      if t["flow"] == "notification_choice" and t["operation"] == "2_answer")
-                        self.assertEqual(json.loads(answer["request_body"])["params"]["arguments"], {})
-                    else:
-                        with self.assertRaises(RuntimeError):
+        calls = []
+        with mock.patch.object(flow, "rpc", fake_rpc_factory(calls)), mock.patch("sys.stdout"):
+            flow.main()
+        answer = next(t for t in flow.transactions
+                      if t["flow"] == "notification_choice" and t["operation"] == "2_answer")
+        self.assertEqual(json.loads(answer["request_body"])["params"]["arguments"], {})
+
+    def test_driver_never_issues_a_call_before_its_barrier(self):
+        for index, expected in enumerate((10, 13, 14, 15)):
+            for bad in ("", "unexpected\n"):
+                with self.subTest(index=index, bad=bad):
+                    flow.transactions.clear()
+                    calls = []
+                    readiness = "".join(BARRIERS[:index]) + bad
+                    with mock.patch.object(flow, "rpc", fake_rpc_factory(calls)), mock.patch(
+                        "sys.stdout"
+                    ), mock.patch("sys.stdin", io.StringIO(readiness)):
+                        with self.assertRaisesRegex(RuntimeError, "fixture"):
                             flow.main()
-                        self.assertFalse(any(t["flow"] == "notification_choice" and t["operation"] == "2_answer"
-                                             for t in flow.transactions))
+                        self.assertEqual(len(calls), expected)
 
     def test_unexpected_tool_error_raises(self):
         def failing_rpc(method, params):

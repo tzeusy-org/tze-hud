@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -11,8 +12,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 
 GIT_STRIP_ENV_VARS = (
@@ -410,3 +412,102 @@ def check_submodules_in_tree(repo_root: Path, commit: str) -> list[str]:
         if len(parts) >= 4 and parts[0] == "160000":
             submodules.append(parts[3])
     return submodules
+
+
+# Keep Linux admission in the gate's original helper set. Agents on an older
+# branch extract only gate, _common and _cache when integrating newer commits.
+# Always acquire gate/target, workers, GPU in that order. Only kernel locks
+# are live. The lock files persist across commands.
+def _cpus() -> list[int]:
+    if hasattr(os, "sched_getaffinity"):
+        return sorted(os.sched_getaffinity(0))
+    return list(range(os.cpu_count() or 1))
+
+
+def default_jobs() -> int:
+    return max(1, min(12, len(_cpus()) // 2))
+
+
+def target_lock_name(root: Path) -> str:
+    target = os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR") or "target"
+    path = (root / target).resolve()
+    return "target-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:24]
+
+
+def _acquire(stack: ExitStack, name: str, *, wait: bool = True) -> int | None:
+    import fcntl
+
+    path = Path.home() / ".cache/tze-hud/capacity" / f"{name}.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except OSError as exc:
+            os.close(fd)
+            if not wait and isinstance(exc, BlockingIOError):
+                return None
+            raise
+        stack.callback(os.close, fd)
+        return fd
+    except OSError as exc:
+        raise HostPrereqError(f"cannot lease {name}: {exc}") from exc
+
+
+@contextmanager
+def exclusive(name: str) -> Iterator[tuple[int, ...]]:
+    """Report queue time separately, before any tool timeout starts."""
+    if sys.platform != "linux":
+        yield ()
+        return
+    with ExitStack() as stack:
+        start = time.monotonic()
+        label = name.split("-")[0]
+        fd = _acquire(stack, name, wait=False)
+        if fd is None:
+            print(f"capacity: waiting for {label}", file=sys.stderr, flush=True)
+            fd = _acquire(stack, name)
+        print(f"capacity: {label} wait={time.monotonic() - start:.3f}s", file=sys.stderr, flush=True)
+        yield (fd,)
+
+
+@dataclass(frozen=True)
+class Workers:
+    jobs: int
+    fds: tuple[int, ...] = ()
+
+
+@contextmanager
+def worker_slots(requested: int) -> Iterator[Workers]:
+    """Lease at most one job per available CPU, including overlapping masks."""
+    if sys.platform != "linux":
+        yield Workers(requested)
+        return
+    start = time.monotonic()
+    cpus = _cpus()
+    # Spread simultaneous applicants across the mask, especially when full.
+    offset = os.getpid() % len(cpus)
+    cpus = cpus[offset:] + cpus[:offset]
+    with ExitStack() as stack:
+        held = []
+        # A blocking lock on one arbitrary slot can strand an edit behind
+        # a full build while other CPUs sit idle. Recheck the whole mask
+        # with bounded backoff only when no slots at all are available.
+        delay = 0.01
+        while not held:
+            for cpu in cpus:
+                fd = _acquire(stack, f"cpu-{cpu}", wait=False)
+                if fd is not None:
+                    held.append(fd)
+                    if len(held) == requested:
+                        break
+            if not held:
+                if delay == 0.01:
+                    print("capacity: waiting for workers", file=sys.stderr, flush=True)
+                time.sleep(delay)
+                delay = min(0.2, delay * 2)
+        print(
+            f"capacity: workers={len(held)}/{requested} wait={time.monotonic() - start:.3f}s",
+            file=sys.stderr, flush=True,
+        )
+        yield Workers(len(held), tuple(held))

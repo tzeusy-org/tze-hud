@@ -815,40 +815,39 @@ impl HeadlessEventLoopHarness {
         firewall: Option<Arc<crate::firewall::FirewallProbe>>,
         effects: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> crate::shell::control_panel::RuntimeControl {
+        use crate::operator::logs::LogPaths;
+        use crate::shell::control_panel::RuntimeControl;
+
         let restart = crate::operator::handoff::RestartHandle::with_spawner(
             Box::new(|_| Err(std::io::Error::other("test harness: no new instance"))),
             Arc::new(|| {}),
             std::time::Duration::from_millis(200),
             Default::default(),
         );
-        let mut control = crate::shell::control_panel::RuntimeControl::system(
-            cfg,
-            live,
-            Some(restart),
-            None,
-            firewall,
-        );
+        let mut control = RuntimeControl::system(cfg, live, Some(restart), None, firewall);
+        // Match in-place startup for a scratch config without installing process-wide paths.
+        let config = control.config_path.as_deref();
+        control.log_dir = LogPaths::select(config, false, None, None, control.log_dir)
+            .directory()
+            .to_owned();
         let record = move |effects: &Arc<std::sync::Mutex<Vec<String>>>, what: String| {
             effects.lock().unwrap_or_else(|e| e.into_inner()).push(what);
         };
-        let (e1, e2, e3) = (
-            Arc::clone(&effects),
-            Arc::clone(&effects),
-            Arc::clone(&effects),
-        );
+        let remote = Arc::clone(&effects);
         control.remote = Arc::new(move |action, ports| {
-            record(&e1, format!("firewall {action:?} {ports:?}"));
+            record(&remote, format!("firewall {action:?} {ports:?}"));
             Ok("done".to_owned())
         });
+        let open = Arc::clone(&effects);
         control.open = Arc::new(move |path| {
-            record(&e2, format!("open {}", path.display()));
+            record(&open, format!("open {}", path.display()));
             Ok(())
         });
         let autostart = Arc::new(std::sync::atomic::AtomicBool::new(false));
         control.autostart = Some(Arc::new(move |set| {
             if let Some(on) = set {
                 autostart.store(on, std::sync::atomic::Ordering::SeqCst);
-                record(&e3, format!("autostart {on}"));
+                record(&effects, format!("autostart {on}"));
             }
             Ok(autostart.load(std::sync::atomic::Ordering::SeqCst))
         }));
@@ -2004,7 +2003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_turn_skips_idle_and_renders_scene_changes_and_animation() {
+    async fn gpu_production_turn_skips_idle_and_renders_scene_changes_and_animation() {
         let _gpu = crate::test_support::lock_headless_runtime().await;
         let mut cfg = super::super::WindowedConfig::default();
         cfg.window.width = 320;
@@ -2351,7 +2350,7 @@ mod tests {
     /// `/admin/status` `portals` and `idle_since_ms` read the state real frame
     /// builds and the production input path leave behind (T13).
     #[tokio::test]
-    async fn admin_status_reports_rendered_portal_state() {
+    async fn gpu_admin_status_reports_rendered_portal_state() {
         use serde_json::Value;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tze_hud_portal::hub::{PortalKey, Publish};
@@ -2527,7 +2526,7 @@ mod tests {
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             stream
                 .write_all(
-                    b"GET /admin/status HTTP/1.0\r\nAuthorization: Bearer status-fixture-key\r\n\r\n",
+                    b"GET /admin/status?cpu=0 HTTP/1.0\r\nAuthorization: Bearer status-fixture-key\r\n\r\n",
                 )
                 .await
                 .unwrap();
@@ -2561,7 +2560,7 @@ mod tests {
     /// OUTPUT, an unmoved key changes nothing, and the caret keeps them as
     /// text keys.
     #[tokio::test]
-    async fn portal_escape_keeps_draft_and_reading_keys_scroll_output() {
+    async fn gpu_portal_escape_keeps_draft_and_reading_keys_scroll_output() {
         use serde_json::Value;
         use tze_hud_portal::hub::{PortalKey, Publish};
         use tze_hud_scene::clock::TestClock;
@@ -2870,6 +2869,25 @@ mod tests {
         assert_eq!(inputs(), Vec::<String>::new());
     }
 
+    /// The compositor shapes OUTPUT on the first frame. The next portal
+    /// drain hands that layout to the input processor.
+    fn render_portal_output(
+        runtime: &mut CaptureRenderHarness,
+    ) -> (SceneId, tze_hud_scene::PortalDocumentLayout) {
+        assert!(runtime.turn(true), "render the published portal");
+        runtime.turn(true);
+        let tile = *runtime.events.scene().tiles.keys().next().unwrap();
+        let layout = runtime
+            .events
+            .app
+            .state
+            .input_processor
+            .portal_output_layout(tile)
+            .expect("shaped OUTPUT")
+            .clone();
+        (tile, layout)
+    }
+
     /// Portal reading (hud-ljhku.2) through the production pointer and key
     /// paths over a really shaped OUTPUT: links open through the link worker
     /// on release (rate limited, never on a drag or second click), drags and
@@ -2877,18 +2895,19 @@ mod tests {
     /// clears, Tab/Enter reach links, and the admin entry reports cursor,
     /// hint and selection length. Nothing reaches the agent's input.
     #[tokio::test]
-    async fn portal_output_reading_links_selection_copy_and_cursor() {
+    async fn gpu_portal_output_reading_links_selection_copy_and_cursor() {
+        use std::time::Duration;
+        use tokio::time::advance;
         use tze_hud_input::KeyboardModifiers;
-        use tze_hud_input::portal_reading::{OutputReading, ReadingStop};
+        use tze_hud_input::portal_reading::ReadingStop;
         use tze_hud_portal::hub::{PortalKey, Publish};
         use tze_hud_scene::clock::TestClock;
 
         let _gpu = crate::test_support::lock_headless_runtime().await;
-        let clock = Arc::new(TestClock::new(1_000));
         let mut cfg = super::super::WindowedConfig::default();
         cfg.window.width = 800;
         cfg.window.height = 600;
-        let mut runtime = CaptureRenderHarness::boot(cfg, clock.clone()).await;
+        let mut runtime = CaptureRenderHarness::boot(cfg, Arc::new(TestClock::new(1_000))).await;
         let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&opened);
         runtime.events.app.state.notification_link_opener.worker = Some(Arc::new(move |url| {
@@ -2919,16 +2938,7 @@ mod tests {
                 portals.clock.now_us(),
             )
             .expect("publish accepted");
-        runtime.settle(&clock);
-        let tile = *runtime.events.scene().tiles.keys().next().unwrap();
-        let layout = runtime
-            .events
-            .app
-            .state
-            .input_processor
-            .portal_output_layout(tile)
-            .expect("shaped OUTPUT")
-            .clone();
+        let (tile, layout) = render_portal_output(&mut runtime);
         let hrefs: Vec<&str> = layout.reading.links.iter().map(|l| &*l.href).collect();
         assert_eq!(
             hrefs,
@@ -2974,8 +2984,11 @@ mod tests {
             let r = &runtime.events.app.state.input_processor.output_reading;
             (r.selection_chars(tile, &layout), r.link_hint(tile, &layout))
         };
-        let multi_click =
-            OutputReading::default().multi_click + std::time::Duration::from_millis(100);
+        let join_workers = |events: &mut HeadlessEventLoopHarness| {
+            for worker in events.app.state.notification_link_opener.workers.drain(..) {
+                worker.join().unwrap();
+            }
+        };
         // Ctrl+C down and up, as a keyboard delivers it (a consumed key-down
         // swallows characters until its release).
         let ctrl_c = |runtime: &mut CaptureRenderHarness| {
@@ -3003,6 +3016,7 @@ mod tests {
         };
 
         // R2.1 S1: press and release within the threshold opens once on release.
+        tokio::time::pause();
         let alpha = link_at(&runtime, 0);
         pointer(&mut runtime, alpha, PointerEventKind::Down);
         assert_eq!(launches(&runtime), 0, "nothing opens on press");
@@ -3017,8 +3031,8 @@ mod tests {
             PointerEventKind::Up,
         );
         assert_eq!(launches(&runtime), 1);
-        // R2.1 S4: the same href again within 2 s (not a double-click) does not launch.
-        std::thread::sleep(multi_click);
+        // R2.1 S4: outside multi-click, one millisecond before the link can reopen.
+        advance(Duration::from_millis(1_999)).await;
         runtime.events.click(alpha.0, alpha.1);
         assert_eq!(launches(&runtime), 1, "same href within 2 s is refused");
 
@@ -3031,7 +3045,6 @@ mod tests {
 
         // R2.1 S8 / R2.4 S1: hover a link: hand cursor, underline, host hint.
         let gamma = link_at(&runtime, 2);
-        std::thread::sleep(multi_click);
         pointer(&mut runtime, gamma, PointerEventKind::Move);
         assert_eq!(
             runtime.events.app.state.reading_cursor,
@@ -3091,7 +3104,6 @@ mod tests {
         );
 
         // R2.2 S1: drag across three lines, Ctrl+C copies exactly that text.
-        std::thread::sleep(multi_click);
         let five = layout.content.find("Line five").unwrap();
         let from = at(
             &runtime,
@@ -3138,7 +3150,6 @@ mod tests {
         runtime.events.press_named_key("Escape");
 
         // R2.3 S1: hover the block, press its copy button: verbatim copy, "Copied".
-        std::thread::sleep(multi_click);
         let (bs, be) = layout.reading.code_blocks[0];
         let block = at(&runtime, bs, bs + 1, 0.0);
         pointer(&mut runtime, block, PointerEventKind::Move);
@@ -3174,9 +3185,8 @@ mod tests {
                 .is_some_and(|b| b.copied)
         );
 
-        // R2.1 S7: Tab from the composer reaches the first link; Enter opens it
-        // (alpha's 2 s window has passed, so it launches).
-        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        // R2.1 S7: Tab from the composer reaches the first link. Enter
+        // obeys the same two-second repeat window as the pointer.
         let (x, y) = runtime.events.composer_center().expect("composer");
         runtime.events.click(x, y);
         runtime.events.press_named_key("Tab");
@@ -3191,22 +3201,19 @@ mod tests {
             Some((tile, ReadingStop::Link(0)))
         );
         runtime.events.press_named_key("Enter");
-        assert_eq!(launches(&runtime), 3);
+        assert_eq!(launches(&runtime), 2, "Enter at 1,999 ms is refused");
+        advance(Duration::from_millis(1)).await;
+        runtime.events.press_named_key("Enter");
+        assert_eq!(launches(&runtime), 3, "Enter at 2 s reopens alpha");
         // R3.2 S3: the focused link's hint pill shows what the press did in
         // place of its host; the admin hint stays the host, never the URL.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let decor = loop {
-            runtime.settle(&clock);
-            let decor = runtime.events.scene().overlay.portal_reading[&tile].clone();
-            if decor.hint_feedback == Some(tze_hud_scene::LinkFeedbackState::Opened) {
-                break decor;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "pill never showed Opened"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        join_workers(&mut runtime.events);
+        assert!(runtime.turn(true), "draw the finished worker's feedback");
+        let decor = runtime.events.scene().overlay.portal_reading[&tile].clone();
+        assert_eq!(
+            decor.hint_feedback,
+            Some(tze_hud_scene::LinkFeedbackState::Opened),
+        );
         assert_eq!(decor.hint.unwrap().0, "alpha.example");
         assert_eq!(
             runtime.events.scene().overlay.link_feedback,
@@ -3259,7 +3266,6 @@ mod tests {
 
         // A stale OUTPUT selection never takes a composer Ctrl+C:
         // a primary press outside OUTPUT clears it, browser-style.
-        std::thread::sleep(multi_click);
         pointer(&mut runtime, from, PointerEventKind::Down);
         pointer(&mut runtime, to, PointerEventKind::Move);
         pointer(&mut runtime, to, PointerEventKind::Up);
@@ -3294,16 +3300,7 @@ mod tests {
         );
 
         // Every activation went to the worker; nothing reached hud_input.
-        for worker in runtime
-            .events
-            .app
-            .state
-            .notification_link_opener
-            .workers
-            .drain(..)
-        {
-            worker.join().unwrap();
-        }
+        join_workers(&mut runtime.events);
         // Each launch runs on its own worker thread, so arrival order varies.
         let mut opened = opened.lock().unwrap().clone();
         opened.sort();
@@ -3326,20 +3323,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn portal_output_edge_drag_shift_click_granular_and_select_all() {
+    async fn gpu_portal_output_edge_drag_shift_click_granular_and_select_all() {
+        use super::super::lifecycle::input_event_time as now;
         use std::sync::atomic::Ordering;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+        use tokio::time::advance;
         use tze_hud_input::portal_reading::EDGE_SCROLL_INTERVAL;
         use tze_hud_portal::hub::{PortalKey, Publish};
         use tze_hud_scene::clock::TestClock;
         use winit::keyboard::ModifiersState;
 
         let _gpu = crate::test_support::lock_headless_runtime().await;
-        let clock = Arc::new(TestClock::new(1_000));
         let mut cfg = super::super::WindowedConfig::default();
         cfg.window.width = 800;
         cfg.window.height = 600;
-        let mut runtime = CaptureRenderHarness::boot(cfg, clock.clone()).await;
+        let mut runtime = CaptureRenderHarness::boot(cfg, Arc::new(TestClock::new(1_000))).await;
         runtime.events.app.state.notification_link_opener.worker = Some(Arc::new(|_| Ok(())));
         let portals = runtime
             .events
@@ -3366,16 +3364,7 @@ mod tests {
                 portals.clock.now_us(),
             )
             .expect("publish accepted");
-        runtime.settle(&clock);
-        let tile = *runtime.events.scene().tiles.keys().next().unwrap();
-        let layout = runtime
-            .events
-            .app
-            .state
-            .input_processor
-            .portal_output_layout(tile)
-            .expect("shaped OUTPUT")
-            .clone();
+        let (tile, layout) = render_portal_output(&mut runtime);
         assert!(layout.height > layout.viewport.height, "scrollable OUTPUT");
 
         let bounds = runtime.events.scene().tiles[&tile].bounds;
@@ -3402,6 +3391,16 @@ mod tests {
             ip.portal_output_layout(tile)
                 .map_or(0, |l| ip.output_reading.selection_chars(tile, l))
         };
+
+        tokio::time::pause();
+        let multi_click = runtime
+            .events
+            .app
+            .state
+            .input_processor
+            .output_reading
+            .multi_click;
+        let separate_click = multi_click + Duration::from_millis(1);
 
         // Idle: no drag tick armed.
         assert_eq!(
@@ -3438,10 +3437,10 @@ mod tests {
             .next_edge_scroll()
             .expect("edge tick armed while held outside OUTPUT");
         let chars_before = sel_chars(&runtime);
-        let mut tick_now = due;
+        assert_eq!(due, now() + EDGE_SCROLL_INTERVAL);
         for _ in 0..4 {
-            assert!(runtime.events.app.settle_output_edge_scroll(tick_now));
-            tick_now += EDGE_SCROLL_INTERVAL;
+            advance(EDGE_SCROLL_INTERVAL).await;
+            assert!(runtime.events.app.settle_output_edge_scroll(now()));
         }
         let scroll_after = runtime.events.scene().tile_scroll_offset_local(tile).1;
         assert!(scroll_after < scroll_before, "OUTPUT scrolled up");
@@ -3485,12 +3484,8 @@ mod tests {
             .state
             .safe_mode_atomic
             .store(true, Ordering::Release);
-        assert!(
-            !runtime
-                .events
-                .app
-                .settle_output_edge_scroll(Instant::now() + Duration::from_secs(1))
-        );
+        advance(EDGE_SCROLL_INTERVAL).await;
+        assert!(!runtime.events.app.settle_output_edge_scroll(now()));
         assert_eq!(
             runtime
                 .events
@@ -3554,7 +3549,7 @@ mod tests {
         let top_left = (bounds.x + layout.viewport.x + 1.0, vp_top + 2.0);
         runtime.events.app.state.press_window = Some(winit::window::WindowId::dummy());
         runtime.events.app.state.keyboard_window = Some(0);
-        std::thread::sleep(Duration::from_millis(550));
+        advance(separate_click).await;
         pointer(&mut runtime, top_left, PointerEventKind::Down);
         pointer(
             &mut runtime,
@@ -3575,7 +3570,9 @@ mod tests {
             .output_reading
             .next_edge_scroll()
             .expect("edge tick armed for byte-0 upward drag");
-        assert!(runtime.events.app.settle_output_edge_scroll(first_tick));
+        advance(EDGE_SCROLL_INTERVAL).await;
+        assert_eq!(first_tick, now());
+        assert!(runtime.events.app.settle_output_edge_scroll(now()));
         assert!(
             sel_chars(&runtime) > 0,
             "first edge-scroll tick starts the selection"
@@ -3611,9 +3608,12 @@ mod tests {
         );
         // Click line 1, Shift+click the link on line 0 -> extends backwards, link_launches unchanged.
         let line1_pt = (vp_left + 20.0, vp_top + layout.line_height * 1.5);
-        std::thread::sleep(Duration::from_millis(550));
+        advance(separate_click).await;
         runtime.events.click(line1_pt.0, line1_pt.1);
         assert_eq!(sel_chars(&runtime), 0);
+        advance(separate_click).await;
+        runtime.events.click(line1_pt.0, line1_pt.1);
+        assert_eq!(sel_chars(&runtime), 0, "a late click starts a new sequence");
         runtime.events.app.state.modifiers = ModifiersState::SHIFT;
         runtime.events.click(link_pt.0, link_pt.1);
         runtime.events.app.state.modifiers = ModifiersState::empty();
@@ -3657,8 +3657,9 @@ mod tests {
         let line1_start = layout.content.find("Line 01 alpha beta gamma").unwrap();
         let alpha_pt = byte_pt(line1_start + 8, line1_start + 13);
         let gamma_pt = byte_pt(line1_start + 19, line1_start + 24);
-        std::thread::sleep(Duration::from_millis(550));
+        advance(separate_click).await;
         runtime.events.click(alpha_pt.0, alpha_pt.1);
+        advance(multi_click).await;
         pointer(&mut runtime, alpha_pt, PointerEventKind::Down);
         pointer(&mut runtime, gamma_pt, PointerEventKind::Move);
         pointer(&mut runtime, gamma_pt, PointerEventKind::Up);
@@ -3711,7 +3712,7 @@ mod tests {
         runtime.events.press_named_key("Escape");
         assert_eq!(sel_chars(&runtime), 0);
         // Plain click in OUTPUT transfers focus to the portal tile (blurs composer).
-        std::thread::sleep(Duration::from_millis(550));
+        advance(separate_click).await;
         runtime.events.click(line1_pt.0, line1_pt.1);
         assert_eq!(sel_chars(&runtime), 0);
         ctrl_key(&mut runtime, "KeyA", "a");
@@ -3742,7 +3743,7 @@ mod tests {
                 .is_some()
         );
         portals.hub.lock().unwrap().clear(&key).expect("clear");
-        runtime.settle(&clock);
+        assert!(runtime.turn(true), "render the portal removal");
         assert_eq!(
             runtime
                 .events
@@ -3768,7 +3769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dock_terminal_pose_stays_owed_after_failed_submit_and_capture() {
+    async fn gpu_dock_terminal_pose_stays_owed_after_failed_submit_and_capture() {
         use crate::operator::screenshot::capture_channel;
         use tze_hud_scene::clock::TestClock;
         use tze_hud_scene::dock::{DockLayout, DockMetrics, DockPointer, DockProjection};
@@ -3886,7 +3887,7 @@ mod tests {
     /// consumer. A failed ordinary acquire exposes capture advancing the ledger
     /// even when copying the already-presented version would look harmless.
     #[tokio::test]
-    async fn building_an_idle_frame_leaves_the_idle_gate_inputs_unchanged() {
+    async fn gpu_building_an_idle_frame_leaves_the_idle_gate_inputs_unchanged() {
         use crate::operator::screenshot::capture_channel;
         use tze_hud_scene::clock::TestClock;
 

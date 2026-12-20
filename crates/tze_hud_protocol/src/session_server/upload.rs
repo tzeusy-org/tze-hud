@@ -6,11 +6,10 @@
 
 use crate::proto::session::*;
 use crate::session::SharedState;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use tokio::time::{Duration, Instant};
 use tze_hud_resource::{
     AgentBudget, ResourceError as StoreResourceError, ResourceStored as StoreResourceStored,
     ResourceType as StoreResourceType, UploadId, UploadStartRequest,
@@ -29,61 +28,73 @@ pub(super) struct ResidentUploadState {
 
 /// Sliding-window byte limiter for resident upload payload intake.
 ///
-/// Tracks accepted upload bytes in a 1-second window. The session handler
-/// uses this to apply transport backpressure by delaying additional read
-/// processing until enough bytes leave the active window.
+/// Only the upload worker waits for byte capacity. The session loop
+/// remains free to answer heartbeats.
 #[derive(Debug)]
 pub(super) struct UploadByteRateLimiter {
-    pub(super) limit_bytes_per_second: usize,
+    limit_bytes_per_second: usize,
+    #[cfg(test)]
+    waits: Option<tokio::sync::mpsc::UnboundedSender<Duration>>,
     window: VecDeque<(Instant, usize)>,
     bytes_in_window: usize,
 }
 
 impl UploadByteRateLimiter {
+    const WINDOW: Duration = Duration::from_secs(1);
+
     pub(super) fn with_limit(limit_bytes_per_second: usize) -> Self {
         Self {
             limit_bytes_per_second,
+            #[cfg(test)]
+            waits: None,
             window: VecDeque::new(),
             bytes_in_window: 0,
         }
     }
 
-    fn prune(&mut self, now: Instant) {
-        while let Some(&(ts, bytes)) = self.window.front() {
-            if now.duration_since(ts) >= Duration::from_secs(1) {
-                self.window.pop_front();
-                self.bytes_in_window = self.bytes_in_window.saturating_sub(bytes);
-            } else {
-                break;
+    #[cfg(test)]
+    pub(super) fn observe_waits(
+        mut self,
+        waits: Option<tokio::sync::mpsc::UnboundedSender<Duration>>,
+    ) -> Self {
+        self.waits = waits;
+        self
+    }
+
+    /// Drop expired reservations. Only a full window waits for its oldest entry.
+    fn delay_until_available(&mut self, now: Instant) -> Option<Duration> {
+        while let Some(&(at, bytes)) = self.window.front() {
+            let age = now.duration_since(at);
+            if age < Self::WINDOW {
+                return (self.bytes_in_window >= self.limit_bytes_per_second)
+                    .then_some(Self::WINDOW - age);
             }
+            self.window.pop_front();
+            self.bytes_in_window = self.bytes_in_window.saturating_sub(bytes);
         }
+        None
     }
 
-    pub(super) fn available_bytes(&mut self, now: Instant) -> usize {
+    /// Charge a payload across as many windows as needed. A zero limit is unlimited.
+    pub(super) async fn acquire(&mut self, mut bytes: usize) {
         if self.limit_bytes_per_second == 0 {
-            return usize::MAX;
-        }
-        self.prune(now);
-        self.limit_bytes_per_second
-            .saturating_sub(self.bytes_in_window)
-    }
-
-    pub(super) fn reserve_bytes(&mut self, now: Instant, bytes: usize) {
-        if self.limit_bytes_per_second == 0 || bytes == 0 {
             return;
         }
-        self.window.push_back((now, bytes));
-        self.bytes_in_window = self.bytes_in_window.saturating_add(bytes);
-    }
+        while bytes > 0 {
+            let now = Instant::now();
+            if let Some(delay) = self.delay_until_available(now) {
+                #[cfg(test)]
+                if let Some(waits) = &self.waits {
+                    let _ = waits.send(delay);
+                }
+                tokio::time::sleep(delay).await;
+                continue;
+            }
 
-    pub(super) fn next_delay(&mut self, now: Instant) -> Duration {
-        if self.limit_bytes_per_second == 0 {
-            return Duration::ZERO;
-        }
-        self.prune(now);
-        match self.window.front() {
-            Some((ts, _)) => Duration::from_secs(1).saturating_sub(now.duration_since(*ts)),
-            None => Duration::ZERO,
+            let admitted = bytes.min(self.limit_bytes_per_second - self.bytes_in_window);
+            self.window.push_back((now, admitted));
+            self.bytes_in_window = self.bytes_in_window.saturating_add(admitted);
+            bytes -= admitted;
         }
     }
 }
@@ -145,7 +156,7 @@ pub(super) async fn run_upload_worker(
     authorization: tze_hud_scene::config::agents::PairingAuthorization,
     mut command_rx: tokio::sync::mpsc::Receiver<UploadWorkerCommand>,
     event_tx: tokio::sync::mpsc::Sender<UploadWorkerEvent>,
-    upload_rate_limit_bytes_per_sec: usize,
+    mut upload_rate_limiter: UploadByteRateLimiter,
     render_wake: tze_hud_scene::render_wake::RenderWakeNotifier,
 ) {
     let store = {
@@ -155,8 +166,6 @@ pub(super) async fn run_upload_worker(
     let authority: Arc<dyn tze_hud_resource::upload::RasterUploadAuthority> =
         Arc::new(ResidentRasterAuthority(authorization));
     let mut in_flight_uploads: HashMap<[u8; 16], ResidentUploadState> = HashMap::new();
-    let mut upload_rate_limiter =
-        UploadByteRateLimiter::with_limit(upload_rate_limit_bytes_per_sec);
 
     'worker: while let Some(command) = command_rx.recv().await {
         // The session loop drops its event receiver before joining this worker.
@@ -280,7 +289,7 @@ pub(super) async fn run_upload_worker(
                     tokio::select! {
                         biased;
                         _ = event_tx.closed() => break 'worker,
-                        _ = apply_upload_transport_backpressure(&mut upload_rate_limiter, inline_bytes) => {}
+                        _ = upload_rate_limiter.acquire(inline_bytes) => {}
                     }
                 }
 
@@ -391,7 +400,7 @@ pub(super) async fn run_upload_worker(
                     tokio::select! {
                         biased;
                         _ = event_tx.closed() => break 'worker,
-                        _ = apply_upload_transport_backpressure(&mut upload_rate_limiter, chunk.data.len()) => {}
+                        _ = upload_rate_limiter.acquire(chunk.data.len()) => {}
                     }
                 }
 
@@ -557,29 +566,6 @@ fn proto_resource_type_to_store(resource_type: i32) -> Option<StoreResourceType>
 pub(super) fn upload_id_bytes_from_slice(upload_id: &[u8]) -> Option<[u8; 16]> {
     let arr: [u8; 16] = upload_id.try_into().ok()?;
     Some(arr)
-}
-
-pub(super) async fn apply_upload_transport_backpressure(
-    limiter: &mut UploadByteRateLimiter,
-    mut bytes: usize,
-) {
-    while bytes > 0 {
-        let now = Instant::now();
-        let available = limiter.available_bytes(now);
-        if available > 0 {
-            let consumed = bytes.min(available);
-            limiter.reserve_bytes(now, consumed);
-            bytes -= consumed;
-            continue;
-        }
-
-        let delay = limiter.next_delay(now);
-        if delay.is_zero() {
-            tokio::task::yield_now().await;
-        } else {
-            tokio::time::sleep(delay).await;
-        }
-    }
 }
 
 pub(super) async fn register_uploaded_scene_resource(

@@ -2618,17 +2618,18 @@ async fn poc_panel_chords_rebind_live_and_save() {
     assert!(saved().contains("# Open the control panel with agents running."));
 }
 
-/// CP-7 and CP-10 through the panel: a live setting applies at once and is
-/// saved to `[runtime]` with the owner's comments kept; a value a flag set is
-/// read-only and names the flag; a port is saved, marked "Restart to apply"
-/// and counted by Restart now, whose failure leaves this instance up and says
-/// why; System's toggles and openers reach the OS (recorded by the harness).
+/// CP-7 and CP-10 verify live saves preserve comments, read-only rows name
+/// their flag, staged ports count toward restart, and a failed restart leaves
+/// the HUD running with a reason. The harness records System's OS effects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poc_panel_runtime_rows_apply_save_and_stage_a_restart() {
     use tze_hud_compositor::PanelControl;
     use tze_hud_runtime::launch::Source;
     let dir = tempfile::tempdir().expect("scratch dir");
-    let config = dir.path().join("tze_hud.toml");
+    // Exercise the shortened label even with a short host temp path.
+    let app = dir.path().join("long-hud-test-profile").join("panel");
+    std::fs::create_dir_all(&app).expect("in-place app directory");
+    let config = app.join("tze_hud.toml");
     std::fs::write(&config, PRODUCTION_CONFIG).expect("config copy");
     let mut cfg = runtime_config();
     cfg.config_file_path = Some(config.display().to_string());
@@ -2918,13 +2919,12 @@ async fn poc_panel_runtime_rows_apply_save_and_stage_a_restart() {
     let effects = poc.hud.panel_effects();
     assert_eq!(effects[0], "autostart true");
     assert_eq!(effects[1], format!("open {}", config.display()));
-    // The folder the row names is the one opened.
-    let logs = poc
-        .hud
-        .control_panel_row("system.open_logs")
-        .and_then(|item| item.detail)
-        .expect("the log folder row names its folder");
-    assert_eq!(effects[2], format!("open {logs}"));
+    let logs = app.join("logs");
+    assert_eq!(effects[2], format!("open {}", logs.display()));
+    assert!(logs.is_dir());
+    let row = poc.hud.control_panel_row("system.open_logs").unwrap();
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(row.detail.unwrap(), format!("…{sep}panel{sep}logs"));
 }
 
 /// A responsive agent is told what the human did (docs/api.md): safe mode

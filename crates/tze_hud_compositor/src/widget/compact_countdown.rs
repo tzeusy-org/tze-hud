@@ -274,21 +274,15 @@ mod tests {
         let (fonts, resolved) =
             crate::fonts::build_font_system(&crate::fonts::FontConfig::from_token_map(&tokens));
         set_widget_fonts(crate::fonts::loaded_font_files(fonts.db()), &resolved);
+        let manifest = include_bytes!("../../../../assets/widget_bundles/countdown/widget.toml");
+        let card = include_bytes!("../../../../assets/widget_bundles/countdown/card.svg");
+        let dock = include_bytes!("../../../../assets/widget_bundles/countdown/dock.svg");
         let BundleScanResult::Ok(bundle) = load_bundle_from_files(
             "builtin:countdown",
             &[
-                (
-                    "widget.toml",
-                    include_bytes!("../../../../assets/widget_bundles/countdown/widget.toml"),
-                ),
-                (
-                    "card.svg",
-                    include_bytes!("../../../../assets/widget_bundles/countdown/card.svg"),
-                ),
-                (
-                    "dock.svg",
-                    include_bytes!("../../../../assets/widget_bundles/countdown/dock.svg"),
-                ),
+                ("widget.toml", manifest),
+                ("card.svg", card),
+                ("dock.svg", dock),
             ],
             &tokens,
         ) else {
@@ -298,21 +292,16 @@ mod tests {
     }
 
     fn params(label: &str, severity: &str, hours: u64) -> HashMap<String, WidgetParameterValue> {
+        use WidgetParameterValue::{Deadline, Enum, String};
         let mut deadline = WidgetDeadline::relative(86_400_000);
         deadline.snapshot(1_000_000 + (hours.saturating_sub(24)) * 3_600_000_000);
-        // The admitted duration remains 24 hours. Rewinding the wall to1s
+        // The admitted duration remains 24 hours. Rewinding the wall to 1s
         // legitimately exposes a longer existing formatted readout.
         widget_params_at(
             &HashMap::from([
-                ("label".into(), WidgetParameterValue::String(label.into())),
-                (
-                    "severity".into(),
-                    WidgetParameterValue::Enum(severity.into()),
-                ),
-                (
-                    "ends_in_ms".into(),
-                    WidgetParameterValue::Deadline(deadline),
-                ),
+                ("label".into(), String(label.into())),
+                ("severity".into(), Enum(severity.into())),
+                ("ends_in_ms".into(), Deadline(deadline)),
             ]),
             1_000_000,
         )
@@ -322,15 +311,9 @@ mod tests {
         bundle: &LoadedBundle,
         params: &HashMap<String, WidgetParameterValue>,
     ) -> PreparedCountdown {
-        let dock = bundle.dock.as_ref().unwrap();
-        let layer = &dock.layers[0];
-        prepare(
-            std::str::from_utf8(&bundle.svg_contents[&layer.svg_file]).unwrap(),
-            &layer.bindings,
-            &HashMap::new(),
-            params,
-        )
-        .unwrap()
+        let layer = &bundle.dock.as_ref().unwrap().layers[0];
+        let svg = std::str::from_utf8(&bundle.svg_contents[&layer.svg_file]).unwrap();
+        prepare(svg, &layer.bindings, &HashMap::new(), params).unwrap()
     }
 
     fn text(svg: &str, id: &str) -> String {
@@ -662,36 +645,53 @@ mod tests {
     }
 
     #[test]
-    fn compact_countdown_uses_realized_geometry_and_keeps_every_normal_hour_value() {
-        for theme in ["tonal-glass", "classic", "blueprint"] {
-            let bundle = bundle(
-                theme,
-                &[
-                    ("space.s", "10"),
-                    ("type.body.m.line_height", "22"),
-                    ("type.readout.line_height", "24"),
-                ],
+    fn compact_countdown_uses_realized_geometry_and_keeps_every_normal_hour_value_tonal_glass() {
+        check_every_normal_hour_value("tonal-glass");
+    }
+
+    #[test]
+    fn compact_countdown_uses_realized_geometry_and_keeps_every_normal_hour_value_classic() {
+        check_every_normal_hour_value("classic");
+    }
+
+    #[test]
+    fn compact_countdown_uses_realized_geometry_and_keeps_every_normal_hour_value_blueprint() {
+        check_every_normal_hour_value("blueprint");
+    }
+
+    fn check_every_normal_hour_value(theme: &str) {
+        let bundle = bundle(
+            theme,
+            &[
+                ("space.s", "10"),
+                ("type.body.m.line_height", "22"),
+                ("type.readout.line_height", "24"),
+            ],
+        );
+        let prepared = prepare_bundle(&bundle, &params("Cutover", "error", 24));
+        assert!(!prepared.svg.contains("translate(10 0) scale("));
+        let rollback = prepare_bundle(&bundle, &params("Cutover", "error", 100));
+        assert_eq!(text(&rollback.svg, "value"), "100 h 00");
+        assert!(!rollback.svg.contains("translate(10 0) scale("));
+        let label = ink_bounds(&prepared.svg, "label").unwrap();
+        let (metrics, readout) = text_bounds(&prepared.svg, "value").unwrap();
+        assert!(label.left() >= 10.0 && label.top() >= 3.0 && label.bottom() <= 25.0);
+        assert!(readout.left() >= 10.0 && readout.top() >= 25.0 && readout.bottom() <= 49.0);
+        // Only the readout changes. Verify it keeps the full card's geometry
+        // before skipping the fixed label and artwork during the sweep.
+        let probe = isolate(&prepared.svg, Some("value"));
+        assert_eq!(text_bounds(&probe, "value"), Some((metrics, readout)));
+        for minutes in 60..=1_440 {
+            let value = format!("{} h {:02}", minutes / 60, minutes % 60);
+            let svg = apply_svg_attribute(&probe, "value", "text-content", &value);
+            let (metrics, ink) = text_bounds(&svg, "value").unwrap();
+            assert!(
+                metrics.right().max(ink.right()) <= 160.0 - 10.0 - 24.0,
+                "{theme}/{value}: {ink:?}"
             );
-            let prepared = prepare_bundle(&bundle, &params("Cutover", "error", 24));
-            assert!(!prepared.svg.contains("translate(10 0) scale("));
-            let rollback = prepare_bundle(&bundle, &params("Cutover", "error", 100));
-            assert_eq!(text(&rollback.svg, "value"), "100 h 00");
-            assert!(!rollback.svg.contains("translate(10 0) scale("));
-            let label = ink_bounds(&prepared.svg, "label").unwrap();
-            let readout = ink_bounds(&prepared.svg, "value").unwrap();
-            assert!(label.left() >= 10.0 && label.top() >= 3.0 && label.bottom() <= 25.0);
-            assert!(readout.left() >= 10.0 && readout.top() >= 25.0 && readout.bottom() <= 49.0);
-            for minutes in 60..=1_440 {
-                let value = format!("{} h {:02}", minutes / 60, minutes % 60);
-                let svg = apply_svg_attribute(&prepared.svg, "value", "text-content", &value);
-                let (metrics, ink) = text_bounds(&svg, "value").unwrap();
-                assert!(
-                    metrics.right().max(ink.right()) <= 160.0 - 10.0 - 24.0,
-                    "{theme}/{value}: {ink:?}"
-                );
-            }
         }
     }
+
     /// The admitted 24h duration does not bound strings after wall rollback.
     /// Keep the representational maximum complete inside the actual mark lane.
     #[test]

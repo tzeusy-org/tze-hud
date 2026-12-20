@@ -32,6 +32,9 @@ use tze_hud_scene::types::ResourceBudget;
 /// `allow`-derived permissions (see [`AgentDirectory`]).
 pub struct HudSessionImpl {
     pub state: Arc<Mutex<SharedState>>,
+    /// Service-local observation of actual upload waits, before sleeping.
+    #[cfg(test)]
+    pub(super) upload_waits: Option<tokio::sync::mpsc::UnboundedSender<std::time::Duration>>,
     pub(super) publication_defaults: tze_hud_scene::PublicationDefaults,
     /// Runtime-owned callback that wakes the windowed event/compositor loops
     /// after render-relevant session work is accepted or enqueued.
@@ -85,6 +88,8 @@ impl HudSessionImpl {
     pub fn from_deps(deps: SessionDeps) -> Self {
         Self {
             state: deps.state,
+            #[cfg(test)]
+            upload_waits: None,
             publication_defaults: deps.publication_defaults,
             render_wake: deps.render_wake,
             agents: deps.agents,

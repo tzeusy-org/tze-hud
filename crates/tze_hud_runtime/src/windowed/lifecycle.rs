@@ -39,6 +39,12 @@ use super::portal::{
 use super::window_go_to::GoToOrigin;
 use super::{WindowedQuiescentEfficiencyConfig, WinitApp};
 
+/// Pointer arrivals and keyboard link activations share a repeat window.
+/// Tokio uses the system monotonic clock unless the harness pauses it.
+pub(super) fn input_event_time() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 /// Time budget for main-thread interactive-feedback lock acquisition (~1 frame at 60 fps).
 pub(super) const INTERACTION_LOCK_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(12);
@@ -1250,15 +1256,12 @@ impl WinitApp {
         Some((frac * draft_text_len.unwrap_or(0) as f64).round() as usize)
     }
 
-    /// Handle one pointer event: local feedback, drags and agent dispatch.
-    ///
-    /// In overlay mode, dynamically toggles cursor hittest based on whether the
-    /// cursor is inside any active hit-region:
-    /// - Inside a hit-region → `set_cursor_hittest(true)` (window captures events).
-    /// - Outside all hit-regions → `set_cursor_hittest(false)` (events pass through).
+    /// Dispatch local feedback, drags and agent events. In overlay mode the
+    /// window captures input over active hit regions and passes it through elsewhere.
     pub(super) fn enqueue_pointer_event(&mut self, kind: PointerEventKind) {
         // A press or release behind retained ones waits its turn:
         // replaying them in order is what keeps a click a click.
+        let at = input_event_time();
         let shift =
             self.state.modifiers.shift_key() || shift_key_is_physically_down().unwrap_or(false);
         if !self.state.pending_pointer_buttons.is_empty() {
@@ -1267,16 +1270,12 @@ impl WinitApp {
                 self.state.pending_pointer_move = true;
                 self.schedule_shared_scene_availability_wake();
             } else {
-                self.retain_pointer_button(
-                    kind,
-                    Instant::now(),
-                    shift,
-                    self.pointer_notification_observation(),
-                );
+                let observation = self.pointer_notification_observation();
+                self.retain_pointer_button(kind, at, shift, observation);
             }
             return;
         }
-        self.process_pointer_event(kind, true, Instant::now(), shift, None);
+        self.process_pointer_event(kind, true, at, shift, None);
     }
 
     /// Retain a press or release the scene lock could not take,

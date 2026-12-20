@@ -1140,25 +1140,23 @@ fn platform_backends() -> wgpu::Backends {
 impl Compositor {
     /// Create a new headless compositor.
     ///
-    /// Checks the `HEADLESS_FORCE_SOFTWARE` environment variable.  When set to
-    /// `1`, wgpu adapter selection uses `force_fallback_adapter = true`, which
-    /// selects llvmpipe on Linux or WARP on Windows. Primary backends are tried
-    /// first; GL is initialized only if none provides a software adapter.
-    ///
-    /// "When set, the wgpu adapter selection MUST request a software fallback
-    /// (force_fallback_adapter = true)."
+    /// `HEADLESS_FORCE_SOFTWARE=1` requests a fallback adapter (llvmpipe
+    /// on Linux or WARP on Windows). Try primary backends before GL since
+    /// initializing EGL may contact a window server even for headless work.
     pub async fn new_headless(width: u32, height: u32) -> Result<Self, CompositorError> {
-        // Check HEADLESS_FORCE_SOFTWARE env var ("conventionally
-        // named HEADLESS_FORCE_SOFTWARE").
-        let force_software = std::env::var("HEADLESS_FORCE_SOFTWARE")
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false);
+        // Unit and dev-mode builds (including both full gate suites) check
+        // actual nextest assignment before touching a driver.
+        #[cfg(any(test, feature = "dev-mode"))]
+        if std::env::var_os("NEXTEST").is_some() {
+            assert_eq!(
+                std::env::var("NEXTEST_TEST_GROUP").as_deref(),
+                Ok("gpu"),
+                "headless test must join the gpu group in .config/nextest.toml"
+            );
+        }
 
-        // All software adapters have the same device-type preference, so wgpu
-        // selects a primary backend before GL. Defer GL initialization until it
-        // is needed: EGL may contact a window server even for headless work.
-        // Keep GL-only software hosts supported and leave hardware selection
-        // across all backends unchanged.
+        let force_software =
+            std::env::var("HEADLESS_FORCE_SOFTWARE").is_ok_and(|v| v.trim() == "1");
         let backend_sets: &[wgpu::Backends] = if force_software {
             &[wgpu::Backends::PRIMARY, wgpu::Backends::SECONDARY]
         } else {
@@ -1209,26 +1207,18 @@ impl Compositor {
             )));
         }
 
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let pipeline = Self::create_pipeline(&device);
-        let clear_pipeline =
-            Self::create_clear_pipeline(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
-        let rounded_rect_pipeline =
-            Self::create_rounded_rect_pipeline(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
-        let rounded_rect_overlay_pipeline = Self::create_rounded_rect_overlay_pipeline(
-            &device,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-        );
-        let vector_pipelines = crate::vector_primitives::VectorPrimitivePipelines::new(
-            &device,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-        );
+        let clear_pipeline = Self::create_clear_pipeline(&device, format);
+        let rounded_rect_pipeline = Self::create_rounded_rect_pipeline(&device, format);
+        let rounded_rect_overlay_pipeline =
+            Self::create_rounded_rect_overlay_pipeline(&device, format);
+        let vector_pipelines =
+            crate::vector_primitives::VectorPrimitivePipelines::new(&device, format);
 
         let texture_rect_bind_group_layout = create_texture_rect_bind_group_layout(&device);
-        let texture_rect_pipeline = create_texture_rect_pipeline(
-            &device,
-            &texture_rect_bind_group_layout,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-        );
+        let texture_rect_pipeline =
+            create_texture_rect_pipeline(&device, &texture_rect_bind_group_layout, format);
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image_linear_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,

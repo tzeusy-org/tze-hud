@@ -4,8 +4,7 @@ Give each agent a separate Git worktree and Cargo target. Use the same offline
 dependency store and Python environment. Keep writable build output, nextest
 reports and working files private to the checkout. When using a managed target,
 follow the [source freshness policy](source-freshness.md). Keep one Cargo writer
-per checkout, including IDE checks. Cargo lock wait counts against the suite
-timeout.
+per checkout, including IDE checks.
 
 ## Pick the smallest useful run
 
@@ -36,32 +35,112 @@ are `python-user-test`, `python-user-test-performance`, `python-scripts-tests`,
 
 ## Size the workers
 
-The runner defaults to half the CPUs available to the process, between one
-and twelve. Set `--jobs` per invocation. With one slot the suites run serially.
-With more, Python subprocesses overlap one Cargo lane, with the remaining
-slots assigned to nextest and Cargo builds. The busiest pytest suite uses
-separate processes with identical collection and disjoint case lists.
-Results print in plan order. A pytest shard time is the longest worker time.
-No plugin installation is needed.
+Start with `-j 2` for a small package on a shared 20-CPU host. Use `-j 1` when a
+dozen agents need to start together or memory is tight. Leave the default for
+a full test pass or an isolated large build. The default requests half the
+process's available CPUs, rounded down and bounded to 1–12. A positive
+`CARGO_BUILD_JOBS` can further limit compilation.
 
-This is a per-run limit. Tests can create their own threads and subprocesses.
-For four simultaneous agents on a 20-CPU machine, start with two slots each
-and reserve capacity for compiling and landing. Adjust using actual queue
-time, memory pressure and throughput. Keep independent full gates rare.
-The landing lock serializes integration across worktrees of one clone.
-GPU serialization only covers a single nextest invocation.
+A single worker runs suites serially. With more workers, Python processes
+overlap one Cargo build at a time. Nextest and Cargo use the remaining slots.
+The user-test pytest workers collect the same IDs and execute disjoint slices.
+Results print in plan order. The reported time for a sharded suite is the
+longest worker time.
 
-## Before scaling up
+## What shares capacity
 
-- Measure one, four and twelve concurrent worktrees with the same edits.
-  Compare wall time, Cargo lock wait, peak memory, disk growth and failure
-  counts. Keep cold builds separate from warm runs. Check that each run
-  observes identical test IDs and its own outputs.
-- Coordinate host-wide compile and llvmpipe capacity before increasing full
-  gate concurrency. Keep separate worktree targets and bound their retention.
-- Replace remaining IPC sleeps and real-time polling with explicit readiness,
-  completion or injected time. Check the live adapter reply lane and upload
-  rate limiter first. Preserve the original failures and never retry to green.
-- Keep the [full gate](../engineering/tooling-spec.md) as landing authority.
-  The affected planner depends on explicit mappings for non-Cargo inputs.
-  Update the mappings and their regression tests together when fixtures move.
+On Linux the runner, gate and cooperating build recipes use kernel file locks
+under `~/.cache/tze-hud/capacity/`. Agents using the same home directory share
+these limits across clones and worktrees. Read `capacity:` lines on stderr for
+the resource blocking a command, worker counts and seconds spent waiting.
+
+1. Editable Rust commands acquire the selected target first. Use the normal
+   worktree `target/` or set `CARGO_TARGET_DIR` explicitly. A target hidden
+   behind a custom Cargo configuration can evade coordination. Keep a target
+   exclusive to one checkout even when no other writer is active.
+2. Each command takes up to its requested slots from the CPUs in its affinity
+   mask. A partial grant starts immediately. A saturated command waits for
+   any eligible slot. A slot limits scheduled jobs. Tests, compilers and
+   drivers can create additional threads or child processes.
+3. The runner uses nextest's GPU filter on the selected cases. CPU-only
+   selections bypass the GPU lock, including filtered runs of mixed crates.
+   A GPU selection holds the lock for the invocation of nextest. The gate
+   holds it for phase 3, including calibration. The `gpu` group also runs one
+   case at a time within each suite. The runner caps llvmpipe workers at four.
+   Mark GPU cases in the mixed window harness and hit-test modules with
+   `gpu_` and verify both nextest suites after editing the group filter.
+
+Only one full Cargo gate runs at a time under the same home directory. A
+queued gate checks for a matching pass again on entry. The separate landing
+lock serializes integration within a clone. Private build directories under
+`~/.cache/tze-hud/builds/` avoid exhausting memory-backed temporary storage.
+Allow space for the gate alongside the dependency cache and each worker's
+target. Keep [target retention](source-freshness.md#retention) bounded.
+
+Locks release when the last holder exits. Leave the lock files in place.
+Direct Cargo, IDE builds, other users and separate hosts need independent
+coordination. A queued GPU selection can still hold CPU slots and its target.
+Admission time is outside the suite timeout. An internal Cargo lock wait
+after admission consumes the normal timeout.
+
+Linux hook tests create a private directory per shard under `/tmp`. This keeps
+socket names short and prevents a setgid worker directory from changing the
+permissions the adapter checks. The large Cargo targets stay on disk.
+
+## Local fleet measurements
+
+On 2026-12-20, a Linux host with 20 available CPUs, 23 GiB RAM and mold ran
+102 invocations across separate Git worktrees. Each ran
+`just test --offline -p tze_hud_telemetry` with the specified job count.
+Each checkout added the same test with a distinct frame count, exercised
+the real collector and wrote the observed count to a private receipt.
+The cold runs used new private targets. The warm runs edited that count in
+each checkout before rebuilding. All 102 invocations passed 37 cases each,
+with the expected receipt and zero skips or ignores.
+
+Each cell gives **cold / warm**. Throughput is completed invocations per
+minute over the whole batch. The p95 uses nearest rank, the slowest agent
+in these small batches. Wait includes worker and target admission. RSS
+is the sampled sum over the process trees and can count shared pages twice.
+
+| Agents | Jobs each | p95 seconds | Runs/min | p95 wait seconds | Peak RSS MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 5.30 / 0.93 | 11 / 65 | 0 / 0 | 565 / 327 |
+| 4 | 2 | 8.10 / 2.12 | 30 / 113 | 0 / 0 | 2,252 / 1,562 |
+| 12 | 1 | 22.59 / 6.04 | 32 / 119 | 0.001 / 0 | 4,347 / 2,863 |
+| 12 | 2 | 24.13 / 4.37 | 30 / 165 | 17.55 / 3.13 | 5,390 / 3,799 |
+| 12 | 10 (default) | 33.32 / 6.29 | 22 / 114 | 27.83 / 5.13 | 2,225 / 1,184 |
+
+The cold targets added about 101 MiB each, or 1,208 MiB for twelve. The warm
+edits reduced the total slightly. The rows above averaged 1.4–3.7 other busy
+cores. These are sizing observations for a small CPU package. A full graphics
+build has a much larger footprint. Compare like edits and host load before
+changing the limits.
+
+## Full-suite checks
+
+In two standalone workspace profiles on that host, the GPU group went from
+1,226 to 313 cases. With four nextest threads, the earlier 2,723 cases took
+113.7 seconds and the later 2,748 took 42.2 seconds. The separate integration
+suite also serializes its 15 GPU cases. These were different revisions with
+different background load. Both profiles used mold with debug info disabled.
+
+A committed-tree gate with all three external dependency caches warm ran
+3,749 tests across eight suites in 63.3 seconds, including 54.4 seconds for the
+workspace and 54.6 seconds for the longest Python shard in parallel. The full
+gate took 176.8 seconds, above the 60-second advisory target. It spent 12.1
+seconds restoring dependencies and 98.9 seconds building tests alongside
+the two Clippy runs. Scratch targets peaked around 7.3 GiB. Keep workspace
+outputs private and measure build time separately when tuning this path.
+
+A cold audit with `just gate --no-reuse` passed the same test count in
+235.2 seconds overall, with 173.2 seconds for phase 1 and 59.2 seconds for
+test execution. The two gate runs averaged 2.1 and 3.3 other busy cores
+respectively. Neither reused a prior test result.
+
+Run `just test-affected --print-only` to check the plan after moving fixtures.
+The planner includes explicit non-Cargo inputs. Keep its mappings and tests
+together. The [full gate](../engineering/tooling-spec.md) remains the
+landing authority. Keep the first failure and diagnose it before changing
+the tree. A repeated run of an unchanged, previously successful tree can
+reuse its pass immediately and tells you little about a real edit.

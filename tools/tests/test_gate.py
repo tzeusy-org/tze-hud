@@ -46,6 +46,8 @@ def create_synthetic_repo(root: Path, *, test_body: str | None = None, manifest:
     _git(root, "config", "commit.gpgsign", "false")
 
     (root / "tools").mkdir()
+    # A worker started before an incoming tooling change still extracts only
+    # _common and _cache with the new gate. Keep that launch path exercised.
     for name in ("_common.py", "_cache.py", "gate", "run-tests", "check-docs", "check-traceability"):
         dst = root / "tools" / name
         shutil.copy2(TOOLS_SRC / name, dst)

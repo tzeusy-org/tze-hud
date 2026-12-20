@@ -246,12 +246,17 @@ unchanged against `http://127.0.0.1:9090/mcp`:
 ## Running the gates
 
 Ordinary linewise `just` recipes use `sh`, including on Windows. Bash shebang
-recipes, including `test`, use their declared `#!/usr/bin/env bash` interpreter.
+recipes use their declared `#!/usr/bin/env bash` interpreter.
 The recipes also use POSIX utilities and `python3`. Run `just` from Git Bash,
 or from PowerShell with Git's `usr\bin` on `PATH` so `sh`, `bash`, `env` and
 `cygpath` are available. In plain PowerShell without that, shell recipes fail.
-`just test` requires exactly `cargo-nextest` 0.9.114 and uses the same arguments
-as Linux CI: `cargo nextest run --workspace --all-targets --exclude integration --features tze_hud_runtime/dev-mode`.
+`just test` requires exactly `cargo-nextest` 0.9.114. The runner compiles a
+private binary manifest for each selected Rust suite, with runtime dev mode and
+headless benchmarks in the full workspace build. For Rust-only work use
+`just test --rust-only` or select a package with `-p`. The full Python suite
+includes Linux process and filesystem tests. Linux worker and GPU locks
+are inactive on Windows. Give simultaneous checkouts separate Cargo targets
+and schedule GPU runs individually.
 
 | Recipe | On Windows |
 |---|---|
@@ -260,7 +265,8 @@ as Linux CI: `cargo nextest run --workspace --all-targets --exclude integration 
 | `test-gpu` | Always fails: it requires the Linux Mesa llvmpipe ICD. Leave it to CI |
 | `clippy-windows-gnu` | Prints `SKIPPED` unless the `x86_64-pc-windows-gnu` Rust target is installed. This lint recipe uses portable Rust and does not require MinGW. On an MSVC host, plain `clippy` already covers the same Windows code paths |
 | `cargo-deny`, `deps-unused` | Need `cargo install --locked cargo-deny cargo-machete` |
-| `idle-efficiency-checker`, `test-python` | Work once `python3` is fixed |
+| `idle-efficiency-checker` | Requires a working `python3` |
+| `test-python` | Includes Linux-only fixtures. Select portable cases with `just test --suite python-scripts-ci <filter>` |
 
 The hardware-GPU note: on Linux, concurrent device creation with a hardware
 Vulkan ICD (NVIDIA) has hung tests, which is why the recipes pin llvmpipe
@@ -276,7 +282,7 @@ The earlier 120s texture-budget timeout was untraced; its cause remains unproved
 
 Nextest's `gpu` group limits
 constructor-reaching test processes to one, conservatively including CPU cases
-in those packages; other CPU cases retain normal global parallelism. For a
+in mixed modules. Other CPU cases retain normal global parallelism. For a
 separate diagnostic Nextest command, global concurrency is `--test-threads=1`,
 without libtest's `--` separator. Retained focused libtest
 commands use `cargo test -p <crate> -- --test-threads=1`. Record the exact

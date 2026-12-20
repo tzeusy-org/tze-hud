@@ -20,6 +20,9 @@ from _cache import (  # noqa: E402
     FlakyTestError,
     MAX_DEP_CACHE_ENTRIES,
     StagedSubsetBuilder,
+    _payload_digest,
+    cargo_home_slot,
+    compute_dep_cache_key,
     lookup_test_reuse_pass,
     read_gate_pass,
     record_test_reuse_outcome,
@@ -170,6 +173,117 @@ class AffectedTestsSelectionTests(unittest.TestCase):
 
 
 class DepCacheAndStagedBuilderTests(unittest.TestCase):
+    def test_phase_one_reuses_only_registry_artifacts_across_disposable_builds(self) -> None:
+        # A copied cache payload can still yield a fully cold build. Observe Cargo's
+        # actual freshness verdict using the same offline store and pinned tools.
+        import tomllib
+        from _common import (
+            build_curated_host_tools, discover_offline_stores, prepare_readonly_cargo_home,
+            read_toolchain_spec,
+        )
+
+        stores = discover_offline_stores(REPO_ROOT, os.environ, require_python_deps=False, require_lvp=False)
+        lock = tomllib.loads((REPO_ROOT / "Cargo.lock").read_text())
+        version = next(p["version"] for p in lock["package"] if p["name"] == "unicode-ident")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            manifest = json.loads((REPO_ROOT / "tools/host-tools.json").read_text())
+            tools = [t for t in manifest["required"] if t["name"] in ("cargo", "rustc")]
+            (root / "tools.json").write_text(json.dumps({"required": tools}))
+            build_curated_host_tools(
+                root / "tools.json", root / "bin", toolchain_channel=read_toolchain_spec(REPO_ROOT)[0],
+                caller_env=os.environ,
+            )
+            for i in range(2):
+                job = root / str(i)
+                src, target = job / "src", job / "target"
+                (src / "src").mkdir(parents=True)
+                (src / "Cargo.toml").write_text(
+                    '[workspace]\nexclude=["local"]\n[package]\nname="demo"\nversion="0.1.0"\nedition="2024"\n'
+                    f'[dependencies]\nunicode-ident="={version}"\nlocal={{path="local"}}\n'
+                )
+                (src / "local/src").mkdir(parents=True)
+                (src / "local/Cargo.toml").write_text('[package]\nname="local"\nversion="0.1.0"\nedition="2024"\n')
+                (src / "local/src/lib.rs").write_text(f"pub const VALUE: i32 = {i};\n")
+                (src / "src/lib.rs").write_text("pub use local::VALUE;\n")
+                home = prepare_readonly_cargo_home(stores.cargo_home, job / "cargo-home")
+                with cargo_home_slot(cache, home) as slot:
+                    self.assertIsNotNone(slot)
+                    alias = slot.path
+                    env = {"PATH": str(root / "bin"), "HOME": str(job), "CARGO_HOME": str(alias),
+                           "CARGO_TARGET_DIR": str(target)}
+                    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=src, env=env,
+                                   check=True, capture_output=True)
+                    key = compute_dep_cache_key(src, host_digest="fixture", profile_kind="tests")
+                    self.assertEqual(try_restore_dep_cache(cache, key, target), bool(i))
+                    self.assertFalse(list((target / "debug/deps").glob("liblocal-*.rlib")))
+                    result = subprocess.run(
+                        ["cargo", "build", "--locked", "--offline", "--message-format=json"],
+                        cwd=src, env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    artifacts = [json.loads(line) for line in result.stdout.splitlines()]
+                    fresh = {a["target"]["name"]: a["fresh"] for a in artifacts if a["reason"] == "compiler-artifact"}
+                    self.assertEqual(fresh, {"unicode_ident": bool(i), "demo": False, "local": False})
+                    if not i:
+                        self.assertTrue(try_publish_dep_cache(cache, key, target, export_dir=src, env=env))
+
+    def test_only_one_build_owns_the_home_alias_and_leaves_no_writable_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            with cargo_home_slot(cache, first) as slot:
+                self.assertIsNotNone(slot)
+                alias = slot.path
+                (alias / "marker").touch()
+                with cargo_home_slot(cache, second) as busy:
+                    self.assertIsNone(busy)
+                self.assertEqual(alias.resolve(), first)
+            self.assertFalse(alias.is_symlink())
+            alias.symlink_to(first)  # Simulate a stopped worker leaving its alias.
+            with cargo_home_slot(cache, second) as stable:
+                self.assertEqual(stable.path, alias)
+                self.assertFalse((stable.path / "marker").exists())
+            self.assertTrue((first / "marker").is_file())
+            alias.mkdir()  # Never follow, reuse or delete an unexpected directory.
+            with cargo_home_slot(cache, second) as blocked:
+                self.assertIsNone(blocked)
+            self.assertTrue(alias.is_dir())
+
+    def test_surviving_compile_keeps_the_alias_lease_after_parent_exit(self) -> None:
+        import runpy
+
+        run = runpy.run_path(str(REPO_ROOT / "tools/gate"))["_run_parallel"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            home = root / "home"
+            home.mkdir()
+            with cargo_home_slot(cache, home) as slot:
+                self.assertIsNotNone(slot)
+                # Exercise the actual phase-1 dispatch, including close_fds.
+                probe = [sys.executable, "-c", (
+                    "import os, sys; "
+                    "assert os.path.samestat(os.fstat(int(sys.argv[1])), os.stat(sys.argv[2]))"
+                ), str(slot.fd), str(cache / "build-cargo-home.lock")]
+                result, = run([("build-tests", probe, root, {"CARGO_HOME": str(slot.path)}, None)],
+                              cargo_home=slot)
+                self.assertEqual(result[1], 0, result[2])
+                # Model a gate losing its last descriptor before the compiler
+                # exits. The child is held by stdin so no scheduling sleeps enter.
+                child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                         stdin=subprocess.PIPE, pass_fds=(slot.fd,))
+            with child:
+                with cargo_home_slot(cache, root / "next") as busy:
+                    self.assertIsNone(busy)
+                child.communicate(timeout=5)
+            with cargo_home_slot(cache, root / "next") as available:
+                self.assertIsNotNone(available)
+
     def test_sanitize_strips_workspace_crates_keeps_external_and_handles_locks_and_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -180,9 +294,15 @@ class DepCacheAndStagedBuilderTests(unittest.TestCase):
             (deps / "libtze_hud_scene-9999.rlib").write_text("ws", encoding="utf-8")
             (deps / "tze_hud_scene-9999.d").write_text("ws", encoding="utf-8")
 
+            win = Path("x86_64-pc-windows-gnu/debug/deps")
+            (src_target / win).mkdir(parents=True)
+            (src_target / win / "libserde-1234.rmeta").touch()
+            (src_target / win / "libtze_hud_scene-9999.rmeta").touch()
             san = tmp / "sanitized"
             copied = sanitize_target_dir_external_only(src_target, san, {"tze_hud_scene"})
-            self.assertEqual(copied, 1)
+            self.assertEqual(copied, 2)
+            self.assertTrue((san / win / "libserde-1234.rmeta").is_file())
+            self.assertFalse((san / win / "libtze_hud_scene-9999.rmeta").exists())
             self.assertTrue((san / "debug/deps/libserde-1234.rlib").is_file())
             self.assertFalse((san / "debug/deps/libtze_hud_scene-9999.rlib").exists())
             self.assertFalse((san / "debug/deps/tze_hud_scene-9999.d").exists())
@@ -193,7 +313,9 @@ class DepCacheAndStagedBuilderTests(unittest.TestCase):
             entry = dep_root / "k1"
             (entry / "target/debug/deps").mkdir(parents=True)
             (entry / "target/debug/deps/libserde-1.rlib").write_text("ext", encoding="utf-8")
-            (entry / ".manifest.json").write_text(json.dumps({"schema": 1, "key": "k1"}), encoding="utf-8")
+            (entry / ".manifest.json").write_text(json.dumps({
+                "schema": 2, "key": "k1", "payload_sha256": _payload_digest(entry / "target"),
+            }), encoding="utf-8")
             lock_path = dep_root / "k1.lock"
             fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o664)
             try:
@@ -203,9 +325,19 @@ class DepCacheAndStagedBuilderTests(unittest.TestCase):
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
 
+            # Unexpected objects in a cache slot must not prevent a cold gate.
+            (dep_root / "broken/target").mkdir(parents=True)
+            (dep_root / "broken.lock").mkdir()
+            self.assertFalse(try_restore_dep_cache(cache_dir, "broken", tmp / "restore-broken"))
+            self.assertFalse(try_publish_dep_cache(cache_dir, "broken", src_target, export_dir=tmp, env={}))
             # Once unlocked, restore succeeds; corrupt manifest self-heals to miss.
             self.assertTrue(try_restore_dep_cache(cache_dir, "k1", tmp / "restore-ok"))
             self.assertTrue((tmp / "restore-ok/debug/deps/libserde-1.rlib").is_file())
+            self.assertFalse(try_restore_dep_cache(cache_dir, "k1", tmp / "restore-ok"))
+            (entry / "target/debug/deps/libserde-1.rlib").write_text("bad")
+            self.assertFalse(try_restore_dep_cache(cache_dir, "k1", tmp / "restore-damaged"))
+            self.assertFalse((tmp / "restore-damaged").exists())
+            (entry / "target/debug/deps/libserde-1.rlib").write_text("ext")
             (entry / ".manifest.json").write_text("{corrupt", encoding="utf-8")
             self.assertFalse(try_restore_dep_cache(cache_dir, "k1", tmp / "restore-corrupt"))
             self.assertTrue(lock_path.exists(), "lockfiles must never be unlinked")

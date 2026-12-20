@@ -28,8 +28,10 @@ class RunTestsIntegrityTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in (
             "SKIP_GPU_TESTS", "TZE_HUD_SKIP_GPU_TESTS", "RUST_TEST_THREADS",
             "NEXTEST_RETRIES", "NEXTEST_TEST_THREADS", "NEXTEST_PROFILE",
-            "TZE_HUD_PERF_ASSERT", "TZE_HUD_TEST_BUDGET_SLACK",
+            "TZE_HUD_PERF_ASSERT", "TZE_HUD_TEST_BUDGET_SLACK", "TZE_HUD_SHARED_TARGET_GUARD",
         )}
+        # Synthetic projects run under an admitted parent in the real suite.
+        env["HOME"] = str(root)
         if env_overrides:
             env.update(env_overrides)
         return subprocess.run(
@@ -40,6 +42,51 @@ class RunTestsIntegrityTests(unittest.TestCase):
             text=True,
             close_fds=True,
         )
+
+    def test_adapter_sockets_under_deep_and_setgid_worker_scratch(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp)
+            long_path = root / ("worker_" * 16)
+            long_path.mkdir()
+            group_path = root / "group"
+            group_path.mkdir()
+            group_path.chmod(0o2750)
+            folder = root / ".claude/skills/user-test/tests"
+            folder.mkdir(parents=True)
+            (folder / "test_hook.py").write_text(
+                "import os, pathlib, socket, tempfile\n"
+                "def test_listener():\n"
+                "    with tempfile.TemporaryDirectory(prefix='hud-preflight-') as runtime:\n"
+                "        path = pathlib.Path(runtime) / 'tze-hud' / f'claude-{os.getpid()}.sock'\n"
+                "        path.parent.mkdir(mode=0o700)\n"
+                "        assert path.parent.stat().st_mode & 0o7777 == 0o700\n"
+                "        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:\n"
+                "            sock.bind(str(path))\n"
+            )
+            for scratch in (long_path, group_path):
+                with self.subTest(scratch=scratch):
+                    result = self._run(root, "--suite", "python-user-test", "-j", "1",
+                                       env_overrides={"TMPDIR": str(scratch)})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_partial_pytest_receipt_reports_the_shard_and_preserves_the_cause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "scripts/tests"
+            folder.mkdir(parents=True)
+            (folder / "test_partial.py").write_text(
+                "import os, pathlib, sys\n"
+                "def test_partial(capfd):\n"
+                "    pathlib.Path(sys.argv[1]).write_text('{')\n"
+                "    with capfd.disabled(): os.write(2, b'fixture disk full')\n"
+                "    os._exit(3)\n"
+            )
+            result = self._run(root, "--suite", "python-scripts-tests")
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr
+            self.assertIn("pytest shard 1/1 exited 3", output)
+            self.assertIn("fixture disk full", output)
+            self.assertNotIn("Traceback (most recent call last)", output)
 
     def test_gate_cannot_be_narrowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,14 +145,26 @@ class RunTestsIntegrityTests(unittest.TestCase):
             cargo.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys, os\n"
-                "assert '-p' in sys.argv and 'demo' in sys.argv\n"
                 "assert os.environ['CARGO_BUILD_JOBS'] == '1'\n"
+                "if sys.argv[1] == 'metadata':\n"
+                "    print('{}'); sys.exit(0)\n"
+                "if '--list-type' in sys.argv:\n"
+                "    assert '-p' in sys.argv and 'demo' in sys.argv and 'binaries-only' in sys.argv\n"
+                "    print('build-' + os.environ['RESULTS']); sys.exit(0)\n"
+                "def manifest(flag): return open(sys.argv[sys.argv.index(flag) + 1]).read().strip()\n"
+                "assert manifest('--binaries-metadata') == 'build-' + os.environ['RESULTS']\n"
+                "assert manifest('--cargo-metadata') == '{}'\n"
                 "if sys.argv[2] == 'list':\n"
                 "    cases = {t: {'filter-match': {'status': s}} for t, s in "
                 "[('a', 'matches'), ('b', 'matches'), ('other', 'mismatch')]}\n"
                 "    print(json.dumps({'rust-suites': {'demo': {'package-name': 'demo', "
                 "'binary-name': 'demo', 'testcases': cases}}}))\n"
                 "else:\n"
+                "    if os.environ['RESULTS'] == 'fail':\n"
+                "        print(json.dumps({'type': 'test', 'name': 'demo::demo$a', 'event': 'failed',\n"
+                "                          'stdout': 'root assertion failed\\n' + ('backtrace' * 600)}))\n"
+                "        print('Summary [0s] 2 tests run: 1 passed, 1 failed, 1 skipped', file=sys.stderr)\n"
+                "        sys.exit(100)\n"
                 "    for name in os.getenv('RESULTS', 'ab'):\n"
                 "        print(json.dumps({'type': 'test', 'name': 'demo::demo$'+name, 'event': 'ok'}))\n"
                 "    print('Summary [0s] 2 tests run: 2 passed, 1 skipped', file=sys.stderr)\n"
@@ -121,6 +180,10 @@ class RunTestsIntegrityTests(unittest.TestCase):
                         self.assertIn("mismatch", res.stderr)
                     else:
                         self.assertIn("2 passed, 0 skipped", res.stdout)
+
+            failed = self._run(root, "-j", "1", "-p", "demo", "a", "b", env_overrides={"PATH": path, "RESULTS": "fail"})
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("root assertion failed", failed.stderr)
 
     def test_passing_repo_emits_strict_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

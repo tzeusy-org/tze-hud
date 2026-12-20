@@ -596,8 +596,7 @@ async fn capture_windowed_frame_reads_back_the_built_frame() {
 /// Verify that forced software adapter selection uses a CPU and downlevel limits.
 #[tokio::test]
 async fn test_new_headless_with_force_software_env_var() {
-    if should_skip_gpu_tests() {
-        eprintln!("skipping GPU test: TZE_HUD_SKIP_GPU_TESTS=1");
+    if gpu::should_skip_gpu_tests() {
         return;
     }
     const SOFTWARE: &str = "HEADLESS_FORCE_SOFTWARE";
@@ -651,7 +650,7 @@ async fn test_new_headless_with_force_software_env_var() {
             assert_eq!(compositor.adapter_info().device_type, "Cpu");
             "Cpu"
         }
-        Err(CompositorError::NoAdapter) => "NoAdapter",
+        Err(CompositorError::NoAdapter) if !gpu_required() => "NoAdapter",
         Err(e) => panic!("unexpected error with HEADLESS_FORCE_SOFTWARE=1: {e}"),
     };
     println!("\n{PROOF}direct {outcome}");

@@ -14,9 +14,25 @@ fn tiny_rgba_1x1(pixel: [u8; 4]) -> Vec<u8> {
     pixel.to_vec()
 }
 
+#[tokio::test(start_paused = true)]
+async fn resource_upload_staggered_reservations_expire_independently() {
+    let (tx, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let mut limiter = UploadByteRateLimiter::with_limit(8).observe_waits(Some(tx));
+    limiter.acquire(3).await;
+    tokio::time::advance(Duration::from_millis(250)).await;
+    limiter.acquire(5).await;
+    tokio::time::advance(Duration::from_millis(750)).await;
+    // Only the first three bytes expired. The fourth needs another 250 ms.
+    limiter.acquire(4).await;
+    assert_eq!(waits.try_recv(), Ok(Duration::from_millis(250)));
+    assert!(waits.is_empty());
+}
+
 #[tokio::test]
 async fn test_resource_upload_backpressure_keeps_heartbeat_responsive() {
-    let service = setup_widget_service().await;
+    let mut service = HudSessionImpl::new(SceneGraph::new(800.0, 600.0), "test-key");
+    let (wait_tx, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    service.upload_waits = Some(wait_tx);
     service.state.lock().await.resource_store =
         tze_hud_resource::ResourceStore::new(tze_hud_resource::ResourceStoreConfig {
             upload_rate_limit_bytes_per_sec: 8,
@@ -27,7 +43,7 @@ async fn test_resource_upload_backpressure_keeps_heartbeat_responsive() {
         handshake(&mut client, "resource-heartbeat-backpressure", "test-key").await;
 
     let chunk_a = vec![0xAB; 8];
-    let chunk_b = vec![0xCD; 8];
+    let chunk_b = vec![0xCD; 16];
     let payload = [chunk_a.clone(), chunk_b.clone()].concat();
     let hash = blake3::hash(&payload).as_bytes().to_vec();
 
@@ -39,7 +55,7 @@ async fn test_resource_upload_backpressure_keeps_heartbeat_responsive() {
             resource_type: 1, // IMAGE_RGBA8
             total_size_bytes: payload.len() as u64,
             metadata: Some(ResourceMetadata {
-                width: 2,
+                width: 3,
                 height: 2,
                 ..ResourceMetadata::default()
             }),
@@ -49,35 +65,30 @@ async fn test_resource_upload_backpressure_keeps_heartbeat_responsive() {
     .await
     .unwrap();
 
-    let accepted = next_server_msg(&mut stream).await;
-    let upload_id = match &accepted.payload {
-        Some(ServerPayload::ResourceUploadAccepted(accepted)) => accepted.upload_id.clone(),
+    let upload_id = match next_server_msg(&mut stream).await.payload {
+        Some(ServerPayload::ResourceUploadAccepted(accepted)) => accepted.upload_id,
         other => panic!("expected ResourceUploadAccepted, got: {other:?}"),
     };
 
-    tx.send(ClientMessage {
-        sequence: 3,
-        timestamp_wall_us: now_wall_us(),
-        payload: Some(ClientPayload::ResourceUploadChunk(ResourceUploadChunk {
-            upload_id: upload_id.clone(),
-            chunk_index: 0,
-            data: chunk_a,
-        })),
-    })
-    .await
-    .unwrap();
+    // While waiting for real loopback I/O, a blocking task prevents Tokio
+    // from auto-advancing the paused clock. Its timeout is a hang guard.
+    let (release, hold) = std::sync::mpsc::channel();
+    let guard = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
+    tokio::time::pause();
 
-    tx.send(ClientMessage {
-        sequence: 4,
-        timestamp_wall_us: now_wall_us(),
-        payload: Some(ClientPayload::ResourceUploadChunk(ResourceUploadChunk {
-            upload_id: upload_id.clone(),
-            chunk_index: 1,
-            data: chunk_b,
-        })),
-    })
-    .await
-    .unwrap();
+    for (index, data) in [chunk_a, chunk_b].into_iter().enumerate() {
+        tx.send(ClientMessage {
+            sequence: 3 + index as u64,
+            timestamp_wall_us: now_wall_us(),
+            payload: Some(ClientPayload::ResourceUploadChunk(ResourceUploadChunk {
+                upload_id: upload_id.clone(),
+                chunk_index: index as u32,
+                data,
+            })),
+        })
+        .await
+        .unwrap();
+    }
 
     tx.send(ClientMessage {
         sequence: 5,
@@ -91,37 +102,49 @@ async fn test_resource_upload_backpressure_keeps_heartbeat_responsive() {
     .await
     .unwrap();
 
-    let heartbeat_ts = 4242u64;
-    tx.send(ClientMessage {
-        sequence: 6,
-        timestamp_wall_us: now_wall_us(),
-        payload: Some(ClientPayload::Heartbeat(Heartbeat {
-            timestamp_mono_us: heartbeat_ts,
-        })),
-    })
-    .await
-    .unwrap();
-
-    let heartbeat_echo = tokio::time::timeout(
-        tokio::time::Duration::from_millis(300),
-        next_server_msg(&mut stream),
-    )
-    .await
-    .expect("heartbeat should not be blocked by upload backpressure");
-
-    match &heartbeat_echo.payload {
-        Some(ServerPayload::Heartbeat(hb)) => {
-            assert_eq!(hb.timestamp_mono_us, heartbeat_ts);
+    // The first chunk exhausts the budget. The second spans two more
+    // windows. Exercise the real session loop during each worker wait.
+    for window in 0..2 {
+        tokio::select! {
+            delay = waits.recv() => assert_eq!(delay, Some(Duration::from_secs(1))),
+            msg = next_server_msg(&mut stream) => panic!("upload escaped the limiter: {:?}", msg.payload),
         }
-        other => panic!("expected Heartbeat echo, got: {other:?}"),
-    }
+        let started = tokio::time::Instant::now();
+        let heartbeat_ts = 4242 + window;
+        tx.send(ClientMessage {
+            sequence: 6 + window,
+            timestamp_wall_us: now_wall_us(),
+            payload: Some(ClientPayload::Heartbeat(Heartbeat {
+                timestamp_mono_us: heartbeat_ts,
+            })),
+        })
+        .await
+        .unwrap();
 
+        let echo = tokio::time::timeout(Duration::from_millis(300), next_server_msg(&mut stream))
+            .await
+            .expect("heartbeat should not be blocked by upload backpressure");
+        match echo.payload {
+            Some(ServerPayload::Heartbeat(hb)) => assert_eq!(hb.timestamp_mono_us, heartbeat_ts),
+            other => panic!("expected Heartbeat echo, got: {other:?}"),
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // Tokio rounds timer deadlines up to the next millisecond.
+        tokio::time::advance(Duration::from_millis(1_001)).await;
+    }
     let stored = tokio::time::timeout(
         tokio::time::Duration::from_secs(3),
         next_server_msg(&mut stream),
     )
     .await
     .expect("expected ResourceStored after backpressure interval");
+    assert!(
+        waits.is_empty(),
+        "two windows must release the second chunk"
+    );
+    tokio::time::resume();
+    release.send(()).unwrap();
+    guard.await.unwrap().expect("upload or heartbeat stalled");
 
     match &stored.payload {
         Some(ServerPayload::ResourceStored(stored)) => {
@@ -741,9 +764,8 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
     .await
     .unwrap();
 
-    let accepted = next_server_msg(&mut stream).await;
-    let upload_id = match &accepted.payload {
-        Some(ServerPayload::ResourceUploadAccepted(accepted)) => accepted.upload_id.clone(),
+    let upload_id = match next_server_msg(&mut stream).await.payload {
+        Some(ServerPayload::ResourceUploadAccepted(accepted)) => accepted.upload_id,
         other => panic!("expected ResourceUploadAccepted, got: {other:?}"),
     };
 
@@ -807,20 +829,23 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
 
     // All four default slots must be available after the failed chunk. The
     // fifth Start must still be rejected: cleanup does not relax admission.
+    let rgba_start = |pixel: [u8; 4]| ResourceUploadStart {
+        expected_hash: blake3::hash(&pixel).as_bytes().to_vec(),
+        resource_type: 1,
+        total_size_bytes: 4,
+        metadata: Some(ResourceMetadata {
+            width: 1,
+            height: 1,
+            ..Default::default()
+        }),
+        inline_data: Vec::new(),
+    };
     let start = |sequence, color| ClientMessage {
         sequence,
         timestamp_wall_us: now_wall_us(),
-        payload: Some(ClientPayload::ResourceUploadStart(ResourceUploadStart {
-            expected_hash: blake3::hash(&[color, 2, 3, 255]).as_bytes().to_vec(),
-            resource_type: 1,
-            total_size_bytes: 4,
-            metadata: Some(ResourceMetadata {
-                width: 1,
-                height: 1,
-                ..Default::default()
-            }),
-            inline_data: Vec::new(),
-        })),
+        payload: Some(ClientPayload::ResourceUploadStart(rgba_start([
+            color, 2, 3, 255,
+        ]))),
     };
     let mut recovered_after_chunk = 0;
     for offset in 0..5u8 {
@@ -891,32 +916,20 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
     // no late work may leave a pending store slot after the worker terminates.
     let (commands, command_rx) = tokio::sync::mpsc::channel(64);
     let (events, event_rx) = tokio::sync::mpsc::channel(1);
-    let late_id_bytes = tiny_rgba_1x1([99, 98, 97, 255]);
-    commands
-        .send(UploadWorkerCommand::Start {
-            request_sequence: 2,
-            capabilities: vec!["upload_resource".to_string()],
-            start: ResourceUploadStart {
-                expected_hash: blake3::hash(&late_id_bytes).as_bytes().to_vec(),
-                resource_type: 1,
-                total_size_bytes: 4,
-                metadata: Some(ResourceMetadata {
-                    width: 1,
-                    height: 1,
-                    ..Default::default()
-                }),
-                inline_data: Vec::new(),
-            },
-        })
-        .await
-        .unwrap();
+    let worker_start = |request_sequence, pixel| UploadWorkerCommand::Start {
+        request_sequence,
+        capabilities: vec!["upload_resource".to_string()],
+        start: rgba_start(pixel),
+    };
+    let late_pixel = [99, 98, 97, 255];
+    commands.send(worker_start(2, late_pixel)).await.unwrap();
     commands
         .send(UploadWorkerCommand::Chunk {
             request_sequence: 3,
             chunk: ResourceUploadChunk {
                 upload_id: vec![0; 16],
                 chunk_index: 0,
-                data: late_id_bytes,
+                data: late_pixel.to_vec(),
             },
         })
         .await
@@ -933,20 +946,20 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
         .unwrap();
     drop(commands);
     drop(event_rx);
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    let run_worker = |command_rx, events| {
         run_upload_worker(
             shared_state.clone(),
             "resource-chunk-error".to_string(),
             Default::default(),
             command_rx,
             events,
-            0,
+            UploadByteRateLimiter::with_limit(0),
             Default::default(),
-        ),
-    )
-    .await
-    .expect("closed event lane must not prevent worker termination");
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), run_worker(command_rx, events))
+        .await
+        .expect("closed event lane must not prevent worker termination");
     let (fresh_tx, fresh_init, mut fresh_stream) =
         handshake(&mut client, "resource-chunk-error", "test-key").await;
     let mut recovered_after_worker = 0;
@@ -995,45 +1008,27 @@ async fn test_resource_upload_chunk_error_aborts_inflight_tracking() {
     // reply. Closing that full lane must wake a blocked send and finish cleanup.
     let (commands, command_rx) = tokio::sync::mpsc::channel(64);
     let (events, event_rx) = tokio::sync::mpsc::channel(1);
-    let event_capacity = events.clone();
+    let store = shared_state.lock().await.resource_store.clone();
     for color in [70u8, 71] {
         commands
-            .send(UploadWorkerCommand::Start {
-                request_sequence: u64::from(color),
-                capabilities: vec!["upload_resource".to_string()],
-                start: ResourceUploadStart {
-                    expected_hash: blake3::hash(&[color, 2, 3, 255]).as_bytes().to_vec(),
-                    resource_type: 1,
-                    total_size_bytes: 4,
-                    metadata: Some(ResourceMetadata {
-                        width: 1,
-                        height: 1,
-                        ..Default::default()
-                    }),
-                    inline_data: Vec::new(),
-                },
-            })
+            .send(worker_start(u64::from(color), [color, 2, 3, 255]))
             .await
             .unwrap();
     }
-    drop(commands);
-    let worker = tokio::spawn(run_upload_worker(
-        shared_state.clone(),
-        "resource-chunk-error".to_string(),
-        Default::default(),
-        command_rx,
-        events,
-        0,
-        Default::default(),
-    ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while event_capacity.capacity() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
+    let worker = tokio::spawn(run_worker(command_rx, events));
+    // Reserving every slot waits until the worker takes both commands.
+    // Both uploads must be live with only one event delivered.
+    let slots = tokio::time::timeout(
+        Duration::from_secs(5),
+        commands.reserve_many(commands.max_capacity()),
+    )
     .await
-    .expect("actual accepted event must fill the worker lane");
-    assert_eq!(event_capacity.capacity(), 0);
+    .expect("worker must accept both commands")
+    .unwrap();
+    drop(slots);
+    drop(commands);
+    assert_eq!(event_rx.len(), 1);
+    assert_eq!(store.in_flight_count("resource-chunk-error").await, 2);
     drop(event_rx);
     tokio::time::timeout(Duration::from_secs(5), worker)
         .await

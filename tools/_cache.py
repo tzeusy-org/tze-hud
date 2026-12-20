@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -10,11 +11,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 
 MAX_DEP_CACHE_ENTRIES = 6
@@ -100,6 +102,60 @@ def invalidate_gate_pass(cache_dir: Path, tree_hash: str) -> None:
 # ── Layer 2: Content-addressed third-party dependency cache (dep-cache) ─────
 
 
+@contextmanager
+def _try_cache_lock(path: Path, kind: int) -> Iterator[int | None]:
+    """Unavailable cache state is always a miss, including a bad lock path."""
+    fd = None
+    try:
+        try:
+            fd = _open_lockfile(path)
+            fcntl.flock(fd, kind | fcntl.LOCK_NB)
+        except OSError:
+            yield None
+            return
+        yield fd
+    finally:
+        # A surviving compiler may still hold a duplicate after gate exit.
+        # LOCK_UN would release the lease for that process as well.
+        if fd is not None:
+            os.close(fd)
+
+
+@dataclass(frozen=True)
+class CargoHomeSlot:
+    path: Path
+    fd: int
+
+
+@contextmanager
+def cargo_home_slot(cache_dir: Path, private_home: Path) -> Iterator[CargoHomeSlot | None]:
+    """Lease a stable spelling of the private registry path during compilation.
+
+    Cargo fingerprints the lexical registry source path, even through symlinks.
+    Only the alias is stable. The configuration and mutable files live in the
+    gate's own temporary directory. A competing build stays cold and independent.
+    """
+    alias = cache_dir / "build-cargo-home"
+    with _try_cache_lock(cache_dir / "build-cargo-home.lock", fcntl.LOCK_EX) as fd:
+        if fd is None:
+            yield None
+            return
+        try:
+            # Under the lease a surviving symlink is crash residue. Never
+            # follow it, remove its target or replace a regular file/directory.
+            if alias.is_symlink():
+                alias.unlink()
+            alias.symlink_to(private_home, target_is_directory=True)
+        except OSError:
+            yield None
+            return
+        try:
+            yield CargoHomeSlot(alias, fd)
+        finally:
+            if alias.is_symlink() and alias.readlink() == private_home:
+                alias.unlink()
+
+
 def compute_dep_cache_key(
     export_dir: Path,
     *,
@@ -109,7 +165,7 @@ def compute_dep_cache_key(
 ) -> str:
     """Key dep-cache strictly on lockfile, manifests, toolchain, host tools, OS/arch, profile."""
     h = hashlib.sha256()
-    h.update(f"dep-cache-v1\0{os.uname().sysname}\0{os.uname().machine}\0{profile_kind}\0{extra_tag}\n".encode())
+    h.update(f"dep-cache-v2\0{os.uname().sysname}\0{os.uname().machine}\0{profile_kind}\0{extra_tag}\n".encode())
     h.update(f"host:{host_digest}\n".encode())
     key_files: list[Path] = []
     for rel in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml"):
@@ -131,7 +187,7 @@ def compute_dep_cache_key(
 def _external_and_workspace_crate_stems(export_dir: Path, env: Mapping[str, str]) -> tuple[set[str], set[str]]:
     """Return (external_allowlist_stems, workspace_stems) from full offline cargo metadata."""
     proc = subprocess.run(
-        ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
+        ["cargo", "metadata", "--locked", "--offline", "--all-features", "--format-version", "1"],
         cwd=str(export_dir),
         env=dict(env),
         stdout=subprocess.PIPE,
@@ -146,7 +202,8 @@ def _external_and_workspace_crate_stems(export_dir: Path, env: Mapping[str, str]
     ws_stems: set[str] = set()
     ext_stems: set[str] = set()
     for pkg in data.get("packages", []):
-        target_set = ws_stems if pkg.get("id") in ws_ids else ext_stems
+        # Local path dependencies may be excluded from workspace membership.
+        target_set = ws_stems if pkg.get("id") in ws_ids or not pkg.get("source") else ext_stems
         name = str(pkg["name"])
         target_set.add(name)
         target_set.add(name.replace("-", "_"))
@@ -186,27 +243,46 @@ def sanitize_target_dir_external_only(
 ) -> int:
     """Copy ONLY allowlisted external third-party dependency artifacts from src_target to dst_target."""
     copied = 0
-    debug_src = src_target / "debug"
-    if not debug_src.is_dir():
-        return 0
-    for sub in ("deps", "build", ".fingerprint"):
-        s_dir = debug_src / sub
-        if not s_dir.is_dir():
-            continue
-        d_dir = dst_target / "debug" / sub
-        d_dir.mkdir(parents=True, exist_ok=True)
-        for entry in sorted(s_dir.iterdir()):
-            if _is_workspace_artifact(entry.name, ws_stems):
+    # A Windows cross-check produces both host build tools and target crates.
+    for profile in ("debug", "x86_64-pc-windows-gnu/debug"):
+        for sub in ("deps", "build", ".fingerprint"):
+            s_dir = src_target / profile / sub
+            if not s_dir.is_dir():
                 continue
-            if external_allowlist is not None and not _matches_any_stem(entry.name, external_allowlist):
-                continue
-            dst = d_dir / entry.name
-            if entry.is_dir():
-                shutil.copytree(entry, dst, symlinks=True)
-            elif entry.is_file() or entry.is_symlink():
-                shutil.copy2(entry, dst, follow_symlinks=False)
-            copied += 1
+            d_dir = dst_target / profile / sub
+            d_dir.mkdir(parents=True, exist_ok=True)
+            for entry in sorted(s_dir.iterdir()):
+                if _is_workspace_artifact(entry.name, ws_stems):
+                    continue
+                if external_allowlist is not None and not _matches_any_stem(entry.name, external_allowlist):
+                    continue
+                dst = d_dir / entry.name
+                if entry.is_symlink():
+                    raise ValueError("unexpected symlink in dependency artifacts")
+                if entry.is_dir():
+                    shutil.copytree(entry, dst, symlinks=True)
+                elif entry.is_file():
+                    shutil.copy2(entry, dst, follow_symlinks=False)
+                else:
+                    raise ValueError("unexpected dependency artifact type")
+                copied += 1
     return copied
+
+
+def _payload_digest(root: Path) -> str:
+    """Bind copied names, permissions and bytes. No links to another build."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        mode = path.lstat().st_mode
+        digest.update(os.fsencode(path.relative_to(root)) + b"\0")
+        digest.update(mode.to_bytes(4, "little"))
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError("unexpected dependency cache file type")
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
 
 
 def try_restore_dep_cache(cache_dir: Path, key: str, target_dir: Path) -> bool:
@@ -216,38 +292,37 @@ def try_restore_dep_cache(cache_dir: Path, key: str, target_dir: Path) -> bool:
     lock_path = dep_root / f"{key}.lock"
     if not entry_dir.is_dir():
         return False
-    fd = _open_lockfile(lock_path)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with _try_cache_lock(lock_path, fcntl.LOCK_SH) as fd:
+        if fd is None:
             return False
         manifest = entry_dir / ".manifest.json"
         if not manifest.is_file():
             return False
         try:
             meta = json.loads(manifest.read_text(encoding="utf-8"))
-            if meta.get("schema") != 1 or meta.get("key") != key:
+            if meta.get("schema") != 2 or meta.get("key") != key:
                 return False
         except Exception:
             return False
 
         payload_dir = entry_dir / "target"
-        if not payload_dir.is_dir():
+        if not payload_dir.is_dir() or payload_dir.is_symlink():
+            return False
+        # Corrupt or partial copies must never enter Cargo's build directory.
+        if target_dir.exists() or target_dir.is_symlink():
             return False
         try:
-            shutil.copytree(payload_dir, target_dir, symlinks=True, dirs_exist_ok=True)
-            # Touch LRU timestamp marker
-            (entry_dir / ".atime").write_text(str(time.time()), encoding="utf-8")
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=target_dir.parent) as tmp:
+                staged = Path(tmp) / "target"
+                shutil.copytree(payload_dir, staged, symlinks=True)
+                if _payload_digest(staged) != meta.get("payload_sha256"):
+                    return False
+                (entry_dir / ".atime").write_text(str(time.time()), encoding="utf-8")
+                staged.rename(target_dir)
             return True
-        except Exception:
-            shutil.rmtree(target_dir, ignore_errors=True)
+        except (OSError, ValueError):
             return False
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def try_publish_dep_cache(
@@ -262,11 +337,8 @@ def try_publish_dep_cache(
     dep_root = cache_dir / "dep-cache"
     entry_dir = dep_root / key
     lock_path = dep_root / f"{key}.lock"
-    fd = _open_lockfile(lock_path)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with _try_cache_lock(lock_path, fcntl.LOCK_EX) as fd:
+        if fd is None:
             return False
 
         staging = dep_root / f".staging-{key}-{os.getpid()}"
@@ -282,7 +354,10 @@ def try_publish_dep_cache(
                 return False
             _atomic_write_json(
                 staging / ".manifest.json",
-                {"schema": 1, "key": key, "copied_entries": copied},
+                {
+                    "schema": 2, "key": key, "copied_entries": copied,
+                    "payload_sha256": _payload_digest(staging / "target"),
+                },
             )
             (staging / ".atime").write_text(str(time.time()), encoding="utf-8")
             if entry_dir.exists():
@@ -294,11 +369,6 @@ def try_publish_dep_cache(
 
         _evict_old_dep_cache_entries(dep_root, keep_key=key)
         return True
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def _evict_old_dep_cache_entries(dep_root: Path, *, keep_key: str) -> None:
@@ -318,17 +388,9 @@ def _evict_old_dep_cache_entries(dep_root: Path, *, keep_key: str) -> None:
     entries.sort(key=lambda item: item[0], reverse=True)
     for _, old_dir in entries[MAX_DEP_CACHE_ENTRIES - 1 :]:
         lock_path = dep_root / f"{old_dir.name}.lock"
-        fd = _open_lockfile(lock_path)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            shutil.rmtree(old_dir, ignore_errors=True)
-        except BlockingIOError:
-            pass
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+        with _try_cache_lock(lock_path, fcntl.LOCK_EX) as fd:
+            if fd is not None:
+                shutil.rmtree(old_dir, ignore_errors=True)
 
 
 # ── Layer 3: Hermetic per-check / per-test pass reuse & sticky FLAKY check ──

@@ -16,9 +16,7 @@ fn direct_handler_test_session(namespace: &str, capabilities: Vec<String>) -> St
         lease_correlation_cache: LeaseCorrelationCache::new(
             DEFAULT_LEASE_CORRELATION_CACHE_CAPACITY,
         ),
-        resource_upload_rate_limiter: UploadByteRateLimiter::with_limit(
-            tze_hud_resource::DEFAULT_UPLOAD_RATE_LIMIT_BYTES_PER_SEC,
-        ),
+        upload_rate_limit_bytes_per_sec: tze_hud_resource::DEFAULT_UPLOAD_RATE_LIMIT_BYTES_PER_SEC,
     }
 }
 

@@ -72,6 +72,13 @@ def tool(flow, operation, name, arguments, expect_error=False):
     )
 
 
+def arm(marker):
+    """Keep fixture state changes outside the measured MCP transactions."""
+    print(marker, flush=True)
+    if sys.stdin.readline() != marker + "\n":
+        raise RuntimeError(f"fixture did not arm {marker}")
+
+
 def main():
     record("tools_list", "tools/list", "tools/list", {})
     tool("discover", "hud_surfaces", "hud_surfaces", {})
@@ -153,7 +160,7 @@ def main():
     # full transaction and the bounded result text returned to the model.
     limit_error = transactions.pop()
     # Re-arm fixture scene work only after the prior default poll/ACK finished.
-    print("notification-choice-wait-start", flush=True)
+    arm("notification-choice-wait-start")
     waited = tool(
         "notification_choice_wait", "1_ask_answer", "hud_publish",
         {"surface": "zone:notification-area", "wait_ms": 30000, "ttl_ms": 0, "content": {
@@ -167,7 +174,7 @@ def main():
     # Label-only options: each answer is its label. ttl_ms equals the wait so
     # the card leaves with it; the fixture's scene clock is frozen, so the
     # returned expiry bytes are deterministic.
-    print("notification-choice-labels-start", flush=True)
+    arm("notification-choice-labels-start")
     labelled = tool(
         "notification_choice_labels", "1_ask_answer", "hud_publish",
         {"surface": "zone:notification-area", "wait_ms": 30000, "ttl_ms": 30000, "content": {
@@ -175,7 +182,7 @@ def main():
     )
     if labelled.get("action") != "Skip":
         raise RuntimeError(f"label-only choice did not return its label: {labelled}")
-    print("portal-ask-wait-start", flush=True)
+    arm("portal-ask-wait-start")
     portal_waited = tool(
         "portal_ask_wait",
         "1_ask_reply",

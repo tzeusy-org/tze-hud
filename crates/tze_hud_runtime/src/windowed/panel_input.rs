@@ -568,6 +568,7 @@ mod tests {
 
 #[cfg(test)]
 pub(super) mod panel_task_tests {
+    use crate::shell::control_panel::test_progress::wait;
     use crate::shell::control_panel::{
         ControlPanelDeps, ControlPanelHandle, PanelEvent, PanelKey, PauseControl, default_sections,
         spawn_control_panel,
@@ -588,6 +589,7 @@ pub(super) mod panel_task_tests {
         text: Option<String>,
         writes: Vec<String>,
         reads: usize,
+        read_started: Option<tokio::sync::oneshot::Sender<()>>,
         read_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
         fail: bool,
     }
@@ -651,6 +653,9 @@ pub(super) mod panel_task_tests {
                         let (gate, result) = {
                             let mut clipboard = clipboard.lock().unwrap();
                             clipboard.reads += 1;
+                            if let Some(started) = clipboard.read_started.take() {
+                                started.send(()).unwrap();
+                            }
                             (
                                 clipboard.read_gate.clone(),
                                 if clipboard.fail {
@@ -728,18 +733,9 @@ pub(super) mod panel_task_tests {
             self.state.safe_mode_atomic.load(Ordering::Acquire)
         }
 
-        /// Send `event` and wait until the task has handled it (a Refresh
-        /// round trip republishes nothing when the model is unchanged, so
-        /// poll the observable state instead).
         async fn send_and_wait(&self, event: PanelEvent, done: impl Fn(&Self) -> bool) {
             assert!(self.panel.send(event));
-            for _ in 0..200 {
-                if done(self) {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            panic!("panel never reached the expected state");
+            wait(&self.panel, "after input", || done(self)).await;
         }
 
         fn model(&self) -> Option<ControlPanelModel> {
@@ -1287,7 +1283,7 @@ pub(super) mod panel_task_tests {
         app.state.control_panel = Some(panel.clone());
 
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("panel opens on DISPLAY3", || panel.is_open()).await;
+        wait(&panel, "panel opens on DISPLAY3", || panel.is_open()).await;
         app.sync_panel_focus();
         app.push_focus_ring_owner();
         assert_eq!(app.state.keyboard_window, Some(0));
@@ -1324,7 +1320,7 @@ pub(super) mod panel_task_tests {
         assert!(app.panel_captures_cursor());
         assert!(!app.panel_wheel(120.0, None));
         assert!(app.panel_wheel(120.0, Some(0)));
-        wait("secondary wheel scrolls", || {
+        wait(&panel, "secondary wheel scrolls", || {
             panel.current_model().unwrap().scroll_px > 0.0
         })
         .await;
@@ -1333,7 +1329,7 @@ pub(super) mod panel_task_tests {
 
         *probe.0.lock().unwrap() = "DISPLAY1";
         app.handle_window_focus_with_foreground(Some(0), false, false);
-        wait("secondary lost focus", || {
+        wait(&panel, "secondary lost focus", || {
             panel.current_model().unwrap().notice.is_some()
         })
         .await;
@@ -1346,19 +1342,19 @@ pub(super) mod panel_task_tests {
             None,
             true,
         ));
-        wait("panel closed", || !panel.is_open()).await;
+        wait(&panel, "panel closed", || !panel.is_open()).await;
         // The task can publish the next opening before winit observes close.
         app.push_focus_ring_owner();
         assert_eq!(app.state.surface_ui.lock().unwrap().panel_display, None);
 
         for role in [ChordRole::Pause, ChordRole::Pairing, ChordRole::Panel] {
             panel.send(PanelEvent::Chord(role));
-            wait("reopen re-samples foreground", || panel.is_open()).await;
+            wait(&panel, "reopen re-samples foreground", || panel.is_open()).await;
             app.sync_panel_focus();
             assert_eq!(app.panel_display_name().as_deref(), Some("DISPLAY1"));
             assert_eq!(app.state.keyboard_window, None);
             panel.send(PanelEvent::Key(PanelKey::Escape));
-            wait("chord-opened panel closed", || !panel.is_open()).await;
+            wait(&panel, "chord-opened panel closed", || !panel.is_open()).await;
             app.sync_panel_focus();
         }
 
@@ -1373,12 +1369,15 @@ pub(super) mod panel_task_tests {
             TrayCommand::Pause,
         ] {
             panel.send(PanelEvent::Tray(command, visit.clone()));
-            wait("tray opens on its click monitor", || panel.is_open()).await;
+            wait(&panel, "tray opens on its click monitor", || {
+                panel.is_open()
+            })
+            .await;
             app.sync_panel_focus();
             assert_eq!(app.panel_display_name().as_deref(), Some("DISPLAY1"));
             assert_eq!(panel.opening().unwrap().1.tray, Some(visit.clone()));
             panel.send(PanelEvent::Key(PanelKey::Escape));
-            wait("tray-opened panel closed", || !panel.is_open()).await;
+            wait(&panel, "tray-opened panel closed", || !panel.is_open()).await;
             app.sync_panel_focus();
         }
         assert_eq!(
@@ -1398,7 +1397,7 @@ pub(super) mod panel_task_tests {
         let mut app = WinitApp { state: f.state };
         app.state.control_panel = Some(panel.clone());
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("panel opens", || panel.is_open()).await;
+        wait(&panel, "panel opens", || panel.is_open()).await;
         app.sync_panel_focus();
 
         let mut seen = 0;
@@ -1429,9 +1428,9 @@ pub(super) mod panel_task_tests {
         assert!(app.panel_left_button(true, None));
 
         panel.send(PanelEvent::Key(PanelKey::Escape));
-        wait("panel closes", || !panel.is_open()).await;
+        wait(&panel, "panel closes", || !panel.is_open()).await;
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("panel reopens", || panel.is_open()).await;
+        wait(&panel, "panel reopens", || panel.is_open()).await;
         let second = panel.model_if_changed(&mut seen).unwrap().unwrap();
         assert_ne!(first.visit, second.visit);
         assert_eq!(first.model, second.model);
@@ -1450,7 +1449,7 @@ pub(super) mod panel_task_tests {
         assert_eq!(app.state.panel_input.visit, Some(second.visit));
         panel.send_for_visit(first.visit, PanelEvent::Click(target));
         panel.send_for_visit(second.visit, PanelEvent::Text("current visit".into()));
-        wait("current visit handles input", || {
+        wait(&panel, "current visit handles input", || {
             panel.current_model().unwrap().query == "current visit"
         })
         .await;
@@ -1474,7 +1473,7 @@ pub(super) mod panel_task_tests {
         let mut app = WinitApp { state: f.state };
         app.state.control_panel = Some(panel.clone());
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("panel opens", || panel.is_open()).await;
+        wait(&panel, "panel opens", || panel.is_open()).await;
         let visit = panel.open_visit().unwrap();
         let geometry = tze_hud_compositor::estimate_control_panel_geometry(
             &Default::default(),
@@ -1519,7 +1518,7 @@ pub(super) mod panel_task_tests {
         // The global hide chord changes the scene only after the task has
         // drained the preceding events, even if a stale Escape closed it.
         panel.send(PanelEvent::Chord(ChordRole::Hide));
-        wait("the task drains the queued input", || {
+        wait(&panel, "the task drains the queued input", || {
             scene
                 .try_lock()
                 .is_ok_and(|scene| scene.owner_hidden().portals)
@@ -1535,7 +1534,7 @@ pub(super) mod panel_task_tests {
         assert_eq!(model.notice, None);
 
         assert!(app.panel_text(None, "current visit"));
-        wait("current input reaches the reopened panel", || {
+        wait(&panel, "current input reaches the reopened panel", || {
             panel
                 .current_model()
                 .is_some_and(|model| model.query == "current visit")
@@ -1909,13 +1908,10 @@ pub(super) mod panel_task_tests {
     /// A theme preview slower than the panel waits (a heavy restyle): the
     /// steps, Enter and Esc sent while it runs queue and apply in order,
     /// never dropped as a second edit of a busy row.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn edits_behind_a_slow_preview_apply_in_order() {
         use crate::shell::control_panel::row::{BoxFuture, Control, Edit, Row, Section};
-        use std::sync::Mutex;
-
-        #[derive(Clone, Default)]
-        struct SlowTheme(Arc<Mutex<Vec<Edit>>>);
+        struct SlowTheme(tokio::sync::mpsc::UnboundedSender<Edit>);
         impl Section for SlowTheme {
             fn id(&self) -> &'static str {
                 "look"
@@ -1941,16 +1937,16 @@ pub(super) mod panel_task_tests {
             fn apply<'a>(&'a self, _: &'a str, edit: Edit) -> BoxFuture<'a, Result<(), String>> {
                 Box::pin(async move {
                     if matches!(edit, Edit::Preview(_)) {
+                        // Cross the real 200 ms background handoff in virtual time.
                         tokio::time::sleep(Duration::from_millis(400)).await;
                     }
-                    self.0.lock().unwrap().push(edit);
+                    self.0.send(edit).unwrap();
                     Ok(())
                 })
             }
         }
-        let theme = SlowTheme::default();
-        let edits = Arc::clone(&theme.0);
-        let f = fixture_with(move |_| vec![Box::new(theme)]);
+        let (tx, mut edits) = tokio::sync::mpsc::unbounded_channel();
+        let f = fixture_with(move |_| vec![Box::new(SlowTheme(tx))]);
         f.send_and_wait(PanelEvent::Chord(ChordRole::Panel), |f| f.panel.is_open())
             .await;
         f.send_and_wait(PanelEvent::Key(PanelKey::Down), |f| {
@@ -1958,28 +1954,24 @@ pub(super) mod panel_task_tests {
                 .is_some_and(|m| m.focus == PanelFocus::Row("look.theme".into()))
         })
         .await;
-        let settled = |n: usize| {
-            let edits = Arc::clone(&edits);
-            async move {
-                for _ in 0..300 {
-                    if edits.lock().unwrap().len() >= n {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+        let mut expect = async |sequence: &[Edit]| {
+            for edit in sequence {
+                let next = tokio::time::timeout(Duration::from_secs(1), edits.recv())
+                    .await
+                    .unwrap();
+                assert_eq!(next.as_ref(), Some(edit));
             }
+            assert!(edits.is_empty());
         };
         assert!(f.panel.send(PanelEvent::Key(PanelKey::Right)));
         // Esc while the preview still runs.
         assert!(f.panel.send(PanelEvent::Key(PanelKey::Escape)));
-        settled(2).await;
-        assert_eq!(*edits.lock().unwrap(), [Edit::Preview(1), Edit::Revert]);
+        expect(&[Edit::Preview(1), Edit::Revert]).await;
         assert!(f.panel.is_open(), "the Esc reverted; it did not close");
 
         // Three steps and Enter while the first still runs: the waiting
         // steps merge into one restyle (key repeat), then Enter keeps what
         // the section shows, in order.
-        edits.lock().unwrap().clear();
         for key in [
             PanelKey::Right,
             PanelKey::Right,
@@ -1988,20 +1980,20 @@ pub(super) mod panel_task_tests {
         ] {
             assert!(f.panel.send(PanelEvent::Key(key)));
         }
-        settled(3).await;
-        assert_eq!(
-            *edits.lock().unwrap(),
-            [Edit::Preview(1), Edit::Preview(2), Edit::Keep]
-        );
+        expect(&[Edit::Preview(1), Edit::Preview(2), Edit::Keep]).await;
 
         // Steps then Esc while busy: the waiting steps are dropped.
-        edits.lock().unwrap().clear();
         for key in [PanelKey::Right, PanelKey::Right, PanelKey::Escape] {
             assert!(f.panel.send(PanelEvent::Key(key)));
         }
-        settled(2).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(*edits.lock().unwrap(), [Edit::Preview(1), Edit::Revert]);
+        expect(&[Edit::Preview(1), Edit::Revert]).await;
+        // A stray queued preview would finish within this virtual interval.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), edits.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(f.panel.applied_sent(), 4);
     }
 
     /// Every panel action logs one line with the row's old and new value,
@@ -2074,7 +2066,7 @@ pub(super) mod panel_task_tests {
         use winit::event::MouseButton::{Middle, Right};
         use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey, SmolStr};
 
-        struct TextRows(Arc<AtomicUsize>, Arc<Mutex<Vec<Edit>>>);
+        struct TextRows(Arc<Mutex<Vec<Edit>>>);
         impl Section for TextRows {
             fn id(&self) -> &'static str {
                 "text"
@@ -2105,19 +2097,15 @@ pub(super) mod panel_task_tests {
                 })
             }
             fn apply<'a>(&'a self, _: &'a str, edit: Edit) -> BoxFuture<'a, Result<(), String>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                self.1.lock().unwrap().push(edit);
+                self.0.lock().unwrap().push(edit);
                 Box::pin(async { Ok(()) })
             }
         }
-        let text_edits = Arc::new(AtomicUsize::new(0));
         let text_values = Arc::new(Mutex::new(Vec::new()));
+        let text_edits = || text_values.lock().unwrap().len();
         let f = fixture_with(|deps| {
             let mut sections = default_sections(deps);
-            sections.push(Box::new(TextRows(
-                Arc::clone(&text_edits),
-                Arc::clone(&text_values),
-            )));
+            sections.push(Box::new(TextRows(Arc::clone(&text_values))));
             sections
         });
         let panel = f.panel.clone();
@@ -2137,7 +2125,7 @@ pub(super) mod panel_task_tests {
         );
 
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("1", || panel.is_open()).await;
+        wait(&panel, "1", || panel.is_open()).await;
         let visit = panel.open_visit().unwrap();
         assert!(panel.accepts_text(visit, &PanelHitTarget::Search));
         assert!(panel.accepts_text(
@@ -2165,7 +2153,7 @@ pub(super) mod panel_task_tests {
                 assert!(app.panel_key_input(None, code, &logical, None, true));
                 assert!(app.panel_key_input(None, code, &logical, None, false));
                 query.push(character);
-                wait("query word", || {
+                wait(&panel, "query word", || {
                     panel.current_model().is_some_and(|m| m.query == query)
                 })
                 .await;
@@ -2179,7 +2167,7 @@ pub(super) mod panel_task_tests {
             let (code, logical) = letter("text");
             assert!(app.panel_key_input(None, code, &logical, None, true));
             assert!(app.panel_key_input(None, code, &logical, None, false));
-            wait("second query word", || {
+            wait(&panel, "second query word", || {
                 panel
                     .current_model()
                     .is_some_and(|m| m.query.ends_with("text"))
@@ -2191,7 +2179,7 @@ pub(super) mod panel_task_tests {
                 model.focus,
                 tze_hud_compositor::PanelFocus::Row("text.disclosure".into())
             );
-            assert_eq!(text_edits.load(Ordering::SeqCst), 0);
+            assert_eq!(text_edits(), 0);
 
             // Explicit keyboard selection gives Space its row action again.
             for named in [NamedKey::ArrowUp, NamedKey::ArrowDown, NamedKey::Space] {
@@ -2201,12 +2189,9 @@ pub(super) mod panel_task_tests {
                 assert!(app.panel_key_input(None, physical, &logical, None, true));
                 assert!(app.panel_key_input(None, physical, &logical, None, false));
             }
-            wait("explicit disclosure action", || {
-                text_edits.load(Ordering::SeqCst) == 1
-            })
-            .await;
+            wait(&panel, "explicit disclosure action", || text_edits() == 1).await;
             panel.send(PanelEvent::Key(PanelKey::Escape));
-            wait("search cleared", || {
+            wait(&panel, "search cleared", || {
                 panel.current_model().is_some_and(|m| m.query.is_empty())
             })
             .await;
@@ -2215,7 +2200,7 @@ pub(super) mod panel_task_tests {
         // A typed key searches; its release is swallowed too.
         assert!(app.panel_key_input(None, code, &logical, None, true));
         assert!(app.panel_key_input(None, code, &logical, None, false));
-        wait("2", || {
+        wait(&panel, "2", || {
             panel.current_model().is_some_and(|m| m.query == "c")
         })
         .await;
@@ -2228,7 +2213,7 @@ pub(super) mod panel_task_tests {
         );
         assert!(app.panel_key_input(None, packet.0, &packet.1, Some("é"), true));
         assert!(app.panel_key_input(None, packet.0, &packet.1, Some("é"), false));
-        wait("2b", || {
+        wait(&panel, "2b", || {
             panel.current_model().is_some_and(|m| m.query == "cé")
         })
         .await;
@@ -2238,7 +2223,7 @@ pub(super) mod panel_task_tests {
         );
         assert!(app.panel_key_input(None, backspace.0, &backspace.1, None, true));
         assert!(app.panel_key_input(None, backspace.0, &backspace.1, None, false));
-        wait("2c", || {
+        wait(&panel, "2c", || {
             panel.current_model().is_some_and(|m| m.query == "c")
         })
         .await;
@@ -2305,7 +2290,10 @@ pub(super) mod panel_task_tests {
         );
         assert!(app.panel_left_button(true, None));
         assert!(app.panel_left_button(false, None));
-        wait("3", || app.state.safe_mode_atomic.load(Ordering::Acquire)).await;
+        wait(&panel, "3", || {
+            app.state.safe_mode_atomic.load(Ordering::Acquire)
+        })
+        .await;
 
         // A release whose press went to the scene stays with the scene.
         assert!(!app.panel_left_button(false, None));
@@ -2338,12 +2326,12 @@ pub(super) mod panel_task_tests {
         );
         // Esc with a query clears it; a second Esc closes and resumes.
         assert!(app.panel_key_input(None, esc.0, &esc.1, None, true));
-        wait("4", || {
+        wait(&panel, "4", || {
             panel.current_model().is_some_and(|m| m.query.is_empty())
         })
         .await;
         assert!(app.panel_key_input(None, esc.0, &esc.1, None, true));
-        wait("5", || !panel.is_open()).await;
+        wait(&panel, "5", || !panel.is_open()).await;
         assert!(
             !app.state.safe_mode_atomic.load(Ordering::Acquire),
             "closing resumes"
@@ -2360,10 +2348,9 @@ pub(super) mod panel_task_tests {
 
         // Editing is local: the real key route changes the published field,
         // while clipboard operations and selection never apply its setting.
-        let applied_before = text_edits.load(Ordering::SeqCst);
-        text_values.lock().unwrap().clear();
+        let applied_before = text_edits();
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("editor open", || panel.is_open()).await;
+        wait(&panel, "editor open", || panel.is_open()).await;
         panel.send(PanelEvent::Click(PanelHitTarget::Row(
             "text.field".into(),
             PanelPart::Body,
@@ -2386,7 +2373,7 @@ pub(super) mod panel_task_tests {
                 _ => None,
             })
         };
-        wait("field selected", || {
+        wait(&panel, "field selected", || {
             field_value().is_some_and(|(_, c)| c.is_some_and(|c| c.cursor == 5 && c.anchor == 0))
         })
         .await;
@@ -2402,21 +2389,22 @@ pub(super) mod panel_task_tests {
             Key::Character("a".into()),
             ModifiersState::CONTROL,
         );
+        let before_copy = panel.clipboard_handled();
         key(
             &mut app,
             KeyCode::KeyC,
             Key::Character("c".into()),
             ModifiersState::CONTROL,
         );
-        wait("copy selected value", || {
-            clipboard
-                .lock()
-                .unwrap()
-                .writes
-                .last()
-                .is_some_and(|s| s == "value")
+        // The provider writes before the panel can accept the next shortcut.
+        wait(&panel, "copy selected value", || {
+            panel.clipboard_handled() == before_copy + 1
         })
         .await;
+        assert_eq!(
+            clipboard.lock().unwrap().writes.last().map(String::as_str),
+            Some("value")
+        );
         key(
             &mut app,
             KeyCode::ArrowRight,
@@ -2435,7 +2423,7 @@ pub(super) mod panel_task_tests {
             Key::Character("X".into()),
             ModifiersState::empty(),
         );
-        wait("replace shift selection", || {
+        wait(&panel, "replace shift selection", || {
             field_value().is_some_and(|(text, _)| text == "valuX")
         })
         .await;
@@ -2451,7 +2439,7 @@ pub(super) mod panel_task_tests {
             Key::Character("x".into()),
             ModifiersState::CONTROL,
         );
-        wait("cut selected value", || {
+        wait(&panel, "cut selected value", || {
             field_value().is_some_and(|(text, _)| text.is_empty())
         })
         .await;
@@ -2467,7 +2455,7 @@ pub(super) mod panel_task_tests {
             ModifiersState::CONTROL,
         );
         let pasted = "a👩‍💻e\u{301}z next line";
-        wait("paste into field", || {
+        wait(&panel, "paste into field", || {
             field_value().is_some_and(|(text, _)| text == pasted)
         })
         .await;
@@ -2485,7 +2473,7 @@ pub(super) mod panel_task_tests {
             Key::Character("x".into()),
             ModifiersState::CONTROL,
         );
-        wait("failed clipboard feedback", || panel.current_model().is_some_and(|m| {
+        wait(&panel, "failed clipboard feedback", || panel.current_model().is_some_and(|m| {
             matches!(m.body, PanelBody::Sections(ref sections) if sections.iter().flat_map(|s| &s.items).any(|i| i.id == "text.field" && i.detail_tone == PanelTone::Danger))
         })).await;
         assert_eq!(
@@ -2513,24 +2501,24 @@ pub(super) mod panel_task_tests {
             Key::Character("done".into()),
             ModifiersState::empty(),
         );
-        wait("replace home selection", || {
+        wait(&panel, "replace home selection", || {
             field_value().is_some_and(|(text, _)| text == "done")
         })
         .await;
-        assert_eq!(text_edits.load(Ordering::SeqCst), applied_before);
+        assert_eq!(text_edits(), applied_before);
         key(
             &mut app,
             KeyCode::Enter,
             Key::Named(NamedKey::Enter),
             ModifiersState::empty(),
         );
-        wait("explicit field save", || {
-            text_edits.load(Ordering::SeqCst) == applied_before + 1
+        wait(&panel, "explicit field save", || {
+            text_edits() == applied_before + 1
         })
         .await;
         assert_eq!(
-            *text_values.lock().unwrap(),
-            vec![Edit::Text("done".into())]
+            &text_values.lock().unwrap()[applied_before..],
+            &[Edit::Text("done".into())]
         );
 
         // A slow clipboard call cannot hold input or Esc. Closing and
@@ -2545,16 +2533,18 @@ pub(super) mod panel_task_tests {
             Key::Character("a".into()),
             ModifiersState::CONTROL,
         );
-        wait("field reselected", || {
+        wait(&panel, "field reselected", || {
             field_value().is_some_and(|(_, c)| c.is_some_and(|c| c.cursor != c.anchor))
         })
         .await;
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let reads = clipboard.lock().unwrap().reads;
-        let sent = panel.clipboard_sent();
+        let handled = panel.clipboard_handled();
+        let (started, reading) = tokio::sync::oneshot::channel();
         {
             let mut io = clipboard.lock().unwrap();
             io.read_gate = Some(Arc::clone(&gate));
+            io.read_started = Some(started);
             io.text = Some("stale clipboard".into());
         }
         key(
@@ -2563,17 +2553,18 @@ pub(super) mod panel_task_tests {
             Key::Character("v".into()),
             ModifiersState::CONTROL,
         );
-        wait("clipboard provider waiting", || {
-            clipboard.lock().unwrap().reads == reads + 1
-        })
-        .await;
+        tokio::time::timeout(Duration::from_secs(3), reading)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(clipboard.lock().unwrap().reads, reads + 1);
         key(
             &mut app,
             KeyCode::KeyX,
             Key::Character("local".into()),
             ModifiersState::empty(),
         );
-        wait("typing while clipboard waits", || {
+        wait(&panel, "typing while clipboard waits", || {
             field_value().is_some_and(|(text, _)| text == "local")
         })
         .await;
@@ -2586,21 +2577,21 @@ pub(super) mod panel_task_tests {
             );
         };
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("close with clipboard waiting", || !panel.is_open()).await;
+        wait(&panel, "close with clipboard waiting", || !panel.is_open()).await;
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("reopen before clipboard result", || panel.is_open()).await;
+        wait(&panel, "reopen before clipboard result", || panel.is_open()).await;
         panel.send(PanelEvent::Click(PanelHitTarget::Row(
             "text.field".into(),
             PanelPart::Body,
         )));
         ctrl(&mut app, KeyCode::KeyA, "a");
-        wait("reopened field selected", || {
+        wait(&panel, "reopened field selected", || {
             field_value().is_some_and(|(_, c)| c.is_some_and(|c| c.cursor != c.anchor))
         })
         .await;
         ctrl(&mut app, KeyCode::KeyV, "v");
         panel.send(PanelEvent::WindowFocus(false));
-        wait("duplicate drained while provider waits", || {
+        wait(&panel, "duplicate drained while provider waits", || {
             panel.current_model().is_some_and(|m| m.notice.is_some())
         })
         .await;
@@ -2611,19 +2602,16 @@ pub(super) mod panel_task_tests {
             changed.notify_one();
             clipboard.lock().unwrap().read_gate = None;
         }
-        wait("old clipboard completion queued", || {
-            panel.clipboard_sent() == sent + 1
+        wait(&panel, "old clipboard completion handled", || {
+            panel.clipboard_handled() == handled + 1
         })
         .await;
         panel.send(PanelEvent::WindowFocus(true));
-        wait("old completion drained", || {
+        wait(&panel, "old completion drained", || {
             panel.current_model().is_some_and(|m| m.notice.is_none())
         })
         .await;
-        assert!(
-            field_value().unwrap().0 == "value"
-                && text_edits.load(Ordering::SeqCst) == applied_before + 1
-        );
+        assert!(field_value().unwrap().0 == "value" && text_edits() == applied_before + 1);
 
         clipboard.lock().unwrap().text = Some(" ".into());
         panel.send(PanelEvent::Click(PanelHitTarget::Search));
@@ -2633,7 +2621,7 @@ pub(super) mod panel_task_tests {
             Key::Character("field".into()),
             ModifiersState::empty(),
         );
-        wait("search again", || {
+        wait(&panel, "search again", || {
             panel.current_model().is_some_and(|m| m.query == "field")
         })
         .await;
@@ -2643,7 +2631,7 @@ pub(super) mod panel_task_tests {
         );
         let reads = clipboard.lock().unwrap().reads;
         ctrl(&mut app, KeyCode::KeyV, "v");
-        wait("pasted into the search", || {
+        wait(&panel, "pasted into the search", || {
             panel.current_model().is_some_and(|m| m.query == "field ")
         })
         .await;
@@ -2651,17 +2639,17 @@ pub(super) mod panel_task_tests {
             clipboard.lock().unwrap().reads == reads + 1
                 && panel.current_model().unwrap().focus == PanelFocus::Row("text.field".into())
                 && field_value() == Some(("value".into(), None))
-                && text_edits.load(Ordering::SeqCst) == applied_before + 1
+                && text_edits() == applied_before + 1
         );
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("editor closed", || !panel.is_open()).await;
+        wait(&panel, "editor closed", || !panel.is_open()).await;
     }
 
     /// An edit that waits on something slow (an administrator prompt, a
     /// download) must not hold the human override: the row shows it is
     /// working, a second press does not start another, Esc still closes and
     /// resumes agents, and the outcome shows when the panel is reopened.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_edit_runs_beside_the_panel_and_esc_still_resumes() {
         use crate::shell::control_panel::Section;
         use crate::shell::control_panel::row::{BoxFuture, Control, Edit, Row};
@@ -2702,45 +2690,18 @@ pub(super) mod panel_task_tests {
             }
         }
 
-        let state = WindowedRuntimeState::new_headless();
-        let deps = ControlPanelDeps {
-            display_probe: Arc::new(crate::question_placement::Win32Probe),
-            display_layout: Arc::clone(&state.placement_layout),
-            clipboard: Default::default(),
-            scene: Arc::clone(&state.shared_state.lock().await.scene),
-            pause: PauseControl::new(
-                Arc::clone(&state.shared_state),
-                Arc::clone(&state.chrome_state),
-                Arc::clone(&state.safe_mode_atomic),
-                RenderWakeNotifier::default(),
-                Some(state.portal_projection_driver.portal_handle()),
-                state.wake.main_work_notifier(),
-            ),
-            chords: crate::shell::control_panel::chords::ChordControl::fixed(HudChords::default()),
-            pairing: None,
-            agents: None,
-            connect: None,
-            runtime: None,
-            appearance: None,
-            render_wake: RenderWakeNotifier::default(),
-            main_wake: RenderWakeNotifier::default(),
-        };
-        let (started, release) = (
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(tokio::sync::Notify::new()),
-        );
-        let mut sections = default_sections(&deps);
-        sections.push(Box::new(Slow {
-            started: Arc::clone(&started),
-            release: Arc::clone(&release),
-        }));
-        let panel = spawn_control_panel(
-            &tokio::runtime::Handle::current(),
-            deps,
-            sections,
-            state.shutdown.clone(),
-        );
-        let paused = || state.safe_mode_atomic.load(Ordering::Acquire);
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let f = fixture_with(|deps| {
+            let mut sections = default_sections(deps);
+            sections.push(Box::new(Slow {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }));
+            sections
+        });
+        let panel = &f.panel;
+        let paused = || f.paused();
         let detail_of = |id: &str| {
             let Some(PanelBody::Sections(cards)) = panel.current_model().map(|m| m.body) else {
                 return None;
@@ -2755,13 +2716,13 @@ pub(super) mod panel_task_tests {
         let go = PanelHitTarget::Row("slow.go".into(), PanelPart::Body);
 
         panel.send(PanelEvent::Chord(ChordRole::Pause));
-        wait("paused and open", || paused() && panel.is_open()).await;
+        wait(panel, "paused and open", || paused() && panel.is_open()).await;
         panel.send(PanelEvent::Click(PanelHitTarget::Row(
             "slow.wait".into(),
             PanelPart::Body,
         )));
         panel.send(PanelEvent::Click(go.clone()));
-        wait("working", || {
+        wait(panel, "working", || {
             detail().is_some_and(|d| d.starts_with("Working"))
         })
         .await;
@@ -2771,7 +2732,7 @@ pub(super) mod panel_task_tests {
         );
         panel.send(PanelEvent::Click(go));
         panel.send(PanelEvent::Key(PanelKey::Escape));
-        wait("closed and resumed while the edit runs", || {
+        wait(panel, "closed and resumed while the edit runs", || {
             !panel.is_open() && !paused()
         })
         .await;
@@ -2782,49 +2743,39 @@ pub(super) mod panel_task_tests {
         );
 
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("reopened, still working", || {
+        wait(panel, "reopened, still working", || {
             detail().is_some_and(|d| d.starts_with("Working"))
         })
         .await;
         release.notify_waiters();
-        wait("the outcome shows", || {
+        wait(panel, "the outcome shows", || {
             detail().as_deref() == Some("The prompt was declined")
         })
         .await;
-        wait("wait row finished", || panel.applied_sent() == 2).await;
+        wait(panel, "wait row finished", || panel.applied_sent() == 2).await;
 
         // A failure while the panel is closed shows when it reopens.
         panel.send(PanelEvent::Click(PanelHitTarget::Row(
             "slow.go".into(),
             PanelPart::Body,
         )));
-        wait("working again", || {
+        wait(panel, "working again", || {
             detail().is_some_and(|d| d.starts_with("Working"))
         })
         .await;
         panel.send(PanelEvent::Key(PanelKey::Escape));
-        wait("closed", || !panel.is_open()).await;
+        wait(panel, "closed", || !panel.is_open()).await;
         release.notify_one();
         // Events are handled in order: once the outcome is queued, the
         // reopen chord lands after it, on a closed panel.
-        wait("the outcome is queued", || panel.applied_sent() == 3).await;
+        wait(panel, "the outcome is queued", || panel.applied_sent() == 3).await;
         panel.send(PanelEvent::Chord(ChordRole::Panel));
-        wait("the closed-time failure shows", || {
+        wait(panel, "the closed-time failure shows", || {
             detail().as_deref() == Some("The prompt was declined")
         })
         .await;
         panel.send(PanelEvent::Key(PanelKey::Escape));
-        wait("closed", || !panel.is_open()).await;
-    }
-
-    async fn wait(what: &str, done: impl Fn() -> bool) {
-        for _ in 0..200 {
-            if done() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("panel never reached state {what}");
+        wait(panel, "closed", || !panel.is_open()).await;
     }
 
     /// A section that panics must not take the human override with it: a
@@ -2856,39 +2807,14 @@ pub(super) mod panel_task_tests {
             }
         }
 
-        let state = WindowedRuntimeState::new_headless();
-        let deps = ControlPanelDeps {
-            display_probe: Arc::new(crate::question_placement::Win32Probe),
-            display_layout: Arc::clone(&state.placement_layout),
-            clipboard: Default::default(),
-            scene: Arc::clone(&state.shared_state.lock().await.scene),
-            pause: PauseControl::new(
-                Arc::clone(&state.shared_state),
-                Arc::clone(&state.chrome_state),
-                Arc::clone(&state.safe_mode_atomic),
-                RenderWakeNotifier::default(),
-                Some(state.portal_projection_driver.portal_handle()),
-                state.wake.main_work_notifier(),
-            ),
-            chords: crate::shell::control_panel::chords::ChordControl::fixed(HudChords::default()),
-            pairing: None,
-            agents: None,
-            connect: None,
-            runtime: None,
-            appearance: None,
-            render_wake: RenderWakeNotifier::default(),
-            main_wake: RenderWakeNotifier::default(),
-        };
-        let mut sections = default_sections(&deps);
-        sections.push(Box::new(Broken { rows_panic: true }));
-        sections.push(Box::new(Broken { rows_panic: false }));
-        let panel = spawn_control_panel(
-            &tokio::runtime::Handle::current(),
-            deps,
-            sections,
-            state.shutdown.clone(),
-        );
-        let paused = || state.safe_mode_atomic.load(Ordering::Acquire);
+        let f = fixture_with(|deps| {
+            let mut sections = default_sections(deps);
+            sections.push(Box::new(Broken { rows_panic: true }));
+            sections.push(Box::new(Broken { rows_panic: false }));
+            sections
+        });
+        let panel = &f.panel;
+        let paused = || f.paused();
         let detail = |id: &str| {
             let Some(PanelBody::Sections(cards)) = panel.current_model().map(|m| m.body) else {
                 return None;
@@ -2901,7 +2827,7 @@ pub(super) mod panel_task_tests {
         };
 
         panel.send(PanelEvent::Chord(ChordRole::Pause));
-        wait("paused and open", || paused() && panel.is_open()).await;
+        wait(panel, "paused and open", || paused() && panel.is_open()).await;
         assert_eq!(
             detail("norows.unavailable")
                 .map(|(label, _)| label)
@@ -2911,7 +2837,7 @@ pub(super) mod panel_task_tests {
 
         let boom = PanelHitTarget::Row("noapply.boom".into(), PanelPart::Body);
         panel.send(PanelEvent::Click(boom));
-        wait("apply failure shown", || {
+        wait(panel, "apply failure shown", || {
             detail("noapply.boom").and_then(|(_, d)| d).as_deref()
                 == Some("This setting failed; see the HUD log")
         })
@@ -2919,7 +2845,10 @@ pub(super) mod panel_task_tests {
         assert!(panel.is_open() && paused(), "the panel and the pause stand");
 
         panel.send(PanelEvent::Key(PanelKey::Escape));
-        wait("closed and resumed", || !panel.is_open() && !paused()).await;
+        wait(panel, "closed and resumed", || {
+            !panel.is_open() && !paused()
+        })
+        .await;
     }
 
     /// REQ-safe-mode-single-004, 005, 006: multi-display paused panel captures
@@ -2983,7 +2912,7 @@ pub(super) mod panel_task_tests {
         ];
 
         panel.send(PanelEvent::Chord(ChordRole::Pause));
-        wait("paused on DISPLAY3", || {
+        wait(&panel, "paused on DISPLAY3", || {
             panel.is_open() && app.state.safe_mode_atomic.load(Ordering::Acquire)
         })
         .await;
@@ -3041,7 +2970,7 @@ pub(super) mod panel_task_tests {
         assert!(!cap(&mut app, 1450.0, 150.0));
 
         panel.send(PanelEvent::Key(PanelKey::Escape));
-        wait("resumed", || {
+        wait(&panel, "resumed", || {
             !panel.is_open() && !app.state.safe_mode_atomic.load(Ordering::Acquire)
         })
         .await;

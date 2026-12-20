@@ -449,7 +449,7 @@ cursor-only quiet path services ready/deferred images even if raw mouse motion f
 generations during primary or secondary presentation remain unread for the next turn,
 empty/invalidated images retire only the obligation, and unchanged content returns to quiescence.
 
-**Anchor:** [`building_an_idle_frame_leaves_the_idle_gate_inputs_unchanged`](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs)
+**Anchor:** [`gpu_building_an_idle_frame_leaves_the_idle_gate_inputs_unchanged`](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs)
 
 ## 10. Owner hiding changes the view, never state
 

@@ -14,11 +14,11 @@ stays within available host CPU, memory and GPU capacity. The coordinator
 explicitly selects **one target under HOME per checkout** (worktree), empty
 when first bound. That target belongs exclusively to that checkout: successive
 commits in the checkout reuse it warm; the guard refuses it to any other
-checkout. The target lock protects that target only; it does not reserve or
-exclude host-wide Cargo/GPU capacity. Unrelated running jobs alone do not block
-a guarded gate or its push. The guard chooses no target names, changes no
-source mtime, redirects no artifacts and deletes no caches; the coordinator
-deletes targets under the [retention rule](#retention). Existing test and
+checkout. The guard protects that target's source identity. The separate
+[Linux scheduler](parallel-tests.md) coordinates worker slots, target writers
+and GPU access for cooperating commands. Neither mechanism changes source
+mtimes or redirects the selected target. The coordinator deletes targets
+under the [retention rule](#retention). Existing test and
 performance evidence requirements remain unchanged; timings collected
 alongside unrelated work are contention-affected observations, not isolated
 benchmark evidence.
@@ -29,12 +29,14 @@ export TZE_HUD_SHARED_TARGET_GUARD=1
 export CARGO_TARGET_DIR="$TARGET_EPOCH"
 just check
 just clippy
-just --set py /path/to/existing/venv/bin/python3 ci
+just test --offline -p tze_hud_telemetry
 just pre-push
-git push
+just land
 ```
 
-Keep the same target and opt-in environment through the ordinary push. The
+Keep the same target and opt-in environment through local pre-push checks.
+The hermetic gate invoked by `just land` always builds its own exported tree
+with separate private targets. The
 effective pre-push hook selects its existing checks, which inherit this guard
 through `just pre-push-check`. A push whose existing selector needs no Cargo
 checks still takes that established fast path. Hook configuration, ref selection
@@ -42,16 +44,17 @@ and the hook lock are unchanged. The hook lock serializes hook runs; the target
 binding lock protects its target. Neither provides host-wide Cargo/GPU
 exclusion.
 
-Every Cargo command in the canonical `just` gates, including metadata and tool
-version probes, passes through `scripts/cargo_source_guard.py` when enabled.
+When enabled, local `just check`, `just clippy`, pre-push and the editable
+test runner pass their Cargo commands through `scripts/cargo_source_guard.py`.
+The affected planner reads workspace metadata before launching that runner.
 `cargo-deny` distinguishes a completed unsuccessful availability probe from guard
 refusal or abnormal child termination; only the completed probe retains its
 existing `SKIPPED` behavior. Cargo arguments,
 features, profiles, targets, nextest groups/retries, GPU controls, slack and
-timeouts remain those of the recipes. With the opt-in variable unset, recipes
-use bare Cargo and existing user defaults. Other nonempty opt-in values refuse.
-Direct Cargo, arbitrary scripts and GitHub workflow commands are outside this
-policy; all writers of a guarded target must cooperate.
+timeouts remain those of the recipes. An unset variable disables the source
+check. Linux resource admission applies independently. Other nonempty opt-in
+values refuse. Direct Cargo and arbitrary scripts are outside this policy.
+All writers of a guarded target must cooperate.
 
 ## Binding and supported inputs
 

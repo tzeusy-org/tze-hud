@@ -20,7 +20,9 @@ merge commits on `main`. Hosted GitHub Actions workflows are retired.
 
 Run `just --list` for the current recipes and `just --show <recipe>` for exact flags.
 Start with `just bootstrap --check`. Use `just check` for quick compilation,
-`just test <filter>` for targeted tests, `just gate` to judge a committed tree
+`just test -p <package> <filter>` or `just test --suite <suite> <filter>` for
+targeted tests, `just test-affected --print-only` to inspect the selection,
+`just gate` to judge a committed tree
 hermetically offline, and `just land` to integrate, squash, gate, and
 fast-forward push to `main`. Run `just gesture` separately for UI changes.
 
@@ -30,9 +32,11 @@ The toolchain is pinned in `rust-toolchain.toml` (Rust 1.88, matching the
 in every member crate.
 
 GPU tests: run `just test-gpu` (compositor render tests plus runtime
-`pixel_readback`, pinned to Mesa llvmpipe via `VK_ICD_FILENAMES`). GPU
-initialization is serialized per test process by test-only gates; separate
-processes are not coordinated. Every `just` recipe that builds a GPU device pins
+`pixel_readback`, pinned to Mesa llvmpipe via `VK_ICD_FILENAMES`). Nextest
+serializes the `gpu` group. On Linux, the gate, test runner and GPU test recipes
+also coordinate across worktrees sharing a home directory. Use private Cargo
+targets and [size each agent's workers](docs/development/parallel-tests.md).
+Direct Cargo commands bypass admission. The GPU test recipes pin
 llvmpipe when its ICD is installed (`lvp_icd.x86_64.json` or Mesa 25's
 `lvp_icd.json`). Don't run bare `cargo test -p tze_hud_compositor` on a host
 with a hardware Vulkan ICD (recorded hangs were NVIDIA driver threads).

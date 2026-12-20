@@ -196,54 +196,42 @@ mod calibration {
             .stderr(Stdio::piped())
             .spawn()
             .expect("launch token-footprint Python flow driver");
-        // Fixture-only barrier: a default (zero-wait) hud_input is sufficient
-        // after the real shared activation has queued its answer. Never race
-        // the producer or replace the answer with a synthetic PendingAction.
-        let readiness = choice_ready
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .map_err(|error| format!("choice activation was not ready: {error}"))
-            .and_then(|()| {
-                child
-                    .stdin
-                    .take()
-                    .expect("piped flow-driver stdin")
-                    .write_all(b"notification-choice-ready\n")
-                    .map_err(|error| format!("notify flow driver of choice activation: {error}"))
-            });
-        if let Err(error) = readiness {
+        // The zero-wait poll follows actual shared activation. Later waits
+        // start only after the producer acknowledges their specific phase.
+        let mut sync = || -> std::io::Result<()> {
+            choice_ready
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .map_err(std::io::Error::other)?;
+            let mut input = child.stdin.take().expect("piped flow-driver stdin");
+            input.write_all(b"notification-choice-ready\n")?;
+            let out = child.stdout.as_mut().expect("piped driver stdout");
+            for (marker, next) in [
+                ("notification-choice-wait-start\n", PortalPhase::ChoiceWait),
+                (
+                    "notification-choice-labels-start\n",
+                    PortalPhase::ChoiceLabels,
+                ),
+                ("portal-ask-wait-start\n", PortalPhase::AwaitAskWait),
+            ] {
+                let mut actual = vec![0; marker.len()];
+                out.read_exact(&mut actual)?;
+                if actual != marker.as_bytes() {
+                    return Err(std::io::Error::other("unexpected driver barrier"));
+                }
+                *producer.phase.lock().expect("calibration phase") = next;
+                producer.changed.notify_one();
+                input.write_all(marker.as_bytes())?;
+            }
+            Ok(())
+        };
+        if let Err(error) = sync() {
             let _ = child.kill();
             let output = child.wait_with_output().expect("reap failed flow driver");
-            panic!("{error}: {}", String::from_utf8_lossy(&output.stderr));
+            panic!(
+                "driver barrier: {error}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        // The driver reaches each fixture-only barrier after the previous
-        // flow is complete (old poll/ACK and error flow, then the one-call
-        // ask). Re-arm scene work only for the next ask.
-        for marker in [
-            &b"notification-choice-wait-start\n"[..],
-            &b"notification-choice-labels-start\n"[..],
-        ] {
-            let mut actual = vec![0; marker.len()];
-            child
-                .stdout
-                .as_mut()
-                .expect("piped driver stdout")
-                .read_exact(&mut actual)
-                .expect("read choice barrier");
-            assert_eq!(actual, marker, "driver choice barrier");
-            *producer.phase.lock().expect("calibration phase") = PortalPhase::ChoiceAllowed;
-            producer.changed.notify_one();
-        }
-        let portal_marker = b"portal-ask-wait-start\n";
-        let mut actual = vec![0; portal_marker.len()];
-        child
-            .stdout
-            .as_mut()
-            .expect("piped driver stdout")
-            .read_exact(&mut actual)
-            .expect("read portal-ask-wait barrier");
-        assert_eq!(actual, portal_marker, "driver portal-ask-wait barrier");
-        *producer.phase.lock().expect("calibration phase") = PortalPhase::AwaitAskWait;
-        producer.changed.notify_one();
         let output = child
             .wait_with_output()
             .expect("wait for Python flow driver");
@@ -483,10 +471,21 @@ mod calibration {
     enum PortalPhase {
         AwaitAttach,
         AwaitClear,
-        ChoiceAllowed,
+        ChoicePoll,
+        ChoiceWait,
+        ChoiceLabels,
         ChoiceActivated,
         AwaitAskWait,
         Done,
+    }
+
+    impl PortalPhase {
+        fn is_choice(self) -> bool {
+            matches!(
+                self,
+                Self::ChoicePoll | Self::ChoiceWait | Self::ChoiceLabels
+            )
+        }
     }
 
     // Fixture ordering only. Choice work still owns SharedState -> scene and
@@ -527,12 +526,9 @@ mod calibration {
                 // its already-snapshotted response. Never acquire the scene here.
                 let (injected, cleared) = {
                     let mut phase = phase.lock().expect("calibration phase");
-                    if matches!(
-                        *phase,
-                        PortalPhase::ChoiceAllowed
-                            | PortalPhase::ChoiceActivated
-                            | PortalPhase::Done
-                    ) {
+                    if phase.is_choice()
+                        || matches!(*phase, PortalPhase::ChoiceActivated | PortalPhase::Done)
+                    {
                         return;
                     }
                     let mut hub = portals.hub.lock().expect("calibration hub");
@@ -548,7 +544,7 @@ mod calibration {
                             (true, false)
                         }
                         PortalPhase::AwaitClear if hub.get(&key).is_none() => {
-                            *phase = PortalPhase::ChoiceAllowed;
+                            *phase = PortalPhase::ChoicePoll;
                             (false, true)
                         }
                         PortalPhase::AwaitAskWait if hub.get(&key).is_some() => {
@@ -574,16 +570,18 @@ mod calibration {
             })
         }
 
-        fn choice_work_pending(&self) -> bool {
-            *self.phase.lock().expect("calibration phase") == PortalPhase::ChoiceAllowed
-        }
-
         async fn step(&mut self, choice_work: impl std::future::Future<Output = bool>) -> bool {
-            if self.choice_work_pending() && choice_work.await {
-                *self.phase.lock().expect("calibration phase") = PortalPhase::ChoiceActivated;
-                return true;
+            let before = *self.phase.lock().expect("calibration phase");
+            if !before.is_choice() || !choice_work.await {
+                return false;
             }
-            false
+            // Activation can wake an HTTP waiter on a different thread. Its
+            // driver may already have armed the next request before we resume.
+            let mut phase = self.phase.lock().expect("calibration phase");
+            if *phase == before {
+                *phase = PortalPhase::ChoiceActivated;
+            }
+            true
         }
     }
 
@@ -603,12 +601,13 @@ mod calibration {
             .agent_id;
         let mut producer = FixtureProducer::new(portals.clone(), agent.clone());
         let changed = producer.changed.clone();
+        let rendered = changed.clone();
         let (server_task, addresses) = start_mcp_http_server_with_render_wake(
             scene,
             server_config(),
             shutdown.clone(),
             Some(portals.clone()),
-            Default::default(),
+            tze_hud_scene::render_wake::RenderWakeNotifier::new(move || rendered.notify_one()),
             producer.ingress_wake(),
             Default::default(),
         )
@@ -624,57 +623,50 @@ mod calibration {
                 .step(async {
                     let shared = runtime.shared_state().lock().await;
                     let mut scene = shared.scene.lock().await;
-                    // Do not shape earlier notifications while the independent
-                    // portal flow needs this scene lock. Wait for the choice itself.
-                    let choice_pending = scene
+                    let Some(id) = scene
                         .zone_registry
-                        .active_publishes
-                        .values()
-                        .flatten()
-                        .any(|record| {
-                            if record.publisher_namespace != agent {
-                                return false;
-                            }
-                            match &record.content {
-                                ZoneContent::Notification(notification) => {
-                                    notification.actions.iter().any(|action| {
-                                        matches!(action.callback_id.as_deref(), Some("c" | "Skip"))
-                                    })
-                                }
-                                _ => false,
-                            }
-                        });
-                    let wake = if choice_pending {
-                        // Exercise the production exact-live activation operation,
-                        // shared by pointer and keyboard. Never inject a PendingAction.
-                        runtime
-                            .compositor
-                            .populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
-                        let target = scene
-                            .overlay
-                            .zone_hit_regions
-                            .iter()
-                            .find(|region| {
-                                region.publisher_namespace == agent
-                                    && matches!(
-                                        &region.kind,
-                                        ZoneInteractionKind::Action { index: 2 }
-                                    )
-                            })
-                            .cloned();
-                        target.and_then(|region| scene.activate_notification(&region, 0))
-                    } else {
-                        None
+                        .active_for_zone("notification-area")
+                        .iter()
+                        .find_map(|record| {
+                            let ZoneContent::Notification(n) = &record.content else {
+                                return None;
+                            };
+                            let action = n.actions.get(2)?.callback_id.as_deref()?;
+                            (record.publisher_namespace == agent && matches!(action, "c" | "Skip"))
+                                .then_some(record.publication_id)
+                        })
+                    else {
+                        return false;
                     };
+                    // Use the compositor's exact live control and the normal
+                    // mutation owner's wake protocol, outside the scene lock.
+                    runtime
+                        .compositor
+                        .populate_zone_hit_regions(&mut scene, 1920.0, 1080.0);
+                    let target = scene
+                        .overlay
+                        .zone_hit_regions
+                        .iter()
+                        .find(|r| {
+                            r.publication_id == id
+                                && r.publisher_namespace == agent
+                                && matches!(r.kind, ZoneInteractionKind::Action { index: 2 })
+                        })
+                        .cloned()
+                        .expect("calibration choice hit region");
+                    let wake = scene.activate_notification(&target, 0);
+                    let wakes = scene.take_notification_wait_notifiers();
                     drop(scene);
                     drop(shared);
-                    if let Some(tze_hud_scene::graph::NotificationActivation::Callback(wake)) = wake
-                    {
-                        wake.notify();
-                        true
-                    } else {
-                        false
+                    for signal in wakes {
+                        signal.notify();
                     }
+                    let Some(tze_hud_scene::graph::NotificationActivation::Callback(wake)) = wake
+                    else {
+                        panic!("calibration activation failed")
+                    };
+                    wake.notify();
+                    true
                 })
                 .await;
             if activated && !choice_barrier_sent {
@@ -686,8 +678,6 @@ mod calibration {
             tokio::select! {
                 result = &mut python => break result?,
                 _ = changed.notified() => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(1)),
-                    if producer.choice_work_pending() => {}
             }
         };
         let output = build_output(driver_output);
@@ -770,7 +760,7 @@ mod calibration {
                         ingress.notify(); // Boot absence never means clear.
                         producer.step(async { work.fetch_add(1, Ordering::SeqCst); false }).await;
                         assert_eq!(work.load(Ordering::SeqCst), 0);
-                        assert!(!producer.choice_work_pending());
+                        assert!(!producer.phase.lock().unwrap().is_choice());
                         let foreign = call(address, "hud_publish", json!({"surface":"portal:foreign", "content":"other"})).await;
                         assert!(!foreign.0);
                         ingress.notify();
@@ -793,7 +783,7 @@ mod calibration {
                         producer.step(async { work.fetch_add(1, Ordering::SeqCst); false }).await;
                         assert_eq!(work.load(Ordering::SeqCst), 0, "foreign clear is not this portal clear");
                         assert!(!call(address, "hud_clear", json!({"surface":"portal:claude-main"})).await.0);
-                        assert!(producer.choice_work_pending());
+                        assert!(producer.phase.lock().unwrap().is_choice());
                         let before = {
                             let scene = scene.lock().await;
                             (scene.version, scene.leases.clone(), scene.zone_registry.active_publishes.len())
@@ -812,7 +802,7 @@ mod calibration {
                         ingress.notify();
                         assert!(portals.hub.lock().unwrap().get(&key).is_none());
                         assert!(!producer.step(async { panic!("no post-readiness scene work"); }).await);
-                        assert!(!producer.choice_work_pending());
+                        assert!(!producer.phase.lock().unwrap().is_choice());
                     } else {
                         let attached = call(address, "hud_publish", json!({"surface":"portal:claude-main", "content":"Tests pass. Ship it?", "status":"active", "expects_reply":true, "ttl_ms":120000})).await;
                         assert_eq!(attached, (false, json!({"ok":true,"reattached":false,"pending_input":0,"expires_in_ms":120000})));
@@ -864,6 +854,34 @@ mod calibration {
                 }
                 assert!(overlap_failures.is_empty(), "fixture must avoid controlled scene overlap for real MCP calls; failed rows: {overlap_failures:?}");
             }).await.expect("bounded calibration scheduling parent");
+        }
+
+        #[tokio::test]
+        async fn a_completed_choice_cannot_disarm_the_next_driver_request() {
+            use std::sync::Arc;
+            let portals = PortalHandle::new(
+                PortalHub::default(),
+                Arc::new(tze_hud_scene::SystemClock::new()),
+            );
+            let mut producer = FixtureProducer::new(portals, "fixture".into());
+            let phase = producer.phase.clone();
+            // The HTTP response may reach the driver before the activating
+            // task gets scheduled again, even within the same step.
+            for (current, next) in [
+                (PortalPhase::ChoiceWait, PortalPhase::ChoiceLabels),
+                (PortalPhase::ChoiceLabels, PortalPhase::AwaitAskWait),
+            ] {
+                *phase.lock().unwrap() = current;
+                assert!(
+                    producer
+                        .step(async {
+                            *phase.lock().unwrap() = next;
+                            true
+                        })
+                        .await
+                );
+                assert!(*phase.lock().unwrap() == next);
+            }
         }
 
         #[test]

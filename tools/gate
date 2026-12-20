@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -22,8 +23,10 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from _cache import (  # noqa: E402
+    CargoHomeSlot,
     FlakyTestError,
     NarrowingSpec,
+    cargo_home_slot,
     collect_closure_files,
     compute_dep_cache_key,
     compute_test_reuse_key,
@@ -44,12 +47,15 @@ from _common import (  # noqa: E402
     cache_root,
     check_submodules_in_tree,
     clean_git_env,
+    default_jobs,
     discover_offline_stores,
+    exclusive,
     git_common_dir,
     git_repo_root,
     prepare_readonly_cargo_home,
     read_toolchain_spec,
     run_git,
+    worker_slots,
 )
 
 
@@ -184,6 +190,7 @@ def _run_step(
     cwd: Path,
     env: dict[str, str],
     stdin_bytes: bytes | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[str, int, str, float]:
     t0 = time.monotonic()
     proc = subprocess.run(
@@ -191,6 +198,7 @@ def _run_step(
         cwd=str(cwd),
         env=env,
         input=stdin_bytes,
+        pass_fds=pass_fds,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         close_fds=True,
@@ -200,13 +208,26 @@ def _run_step(
     return name, proc.returncode, out, dt
 
 
-def _run_parallel(tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]]) -> list[tuple[str, int, str, float]]:
+def _run_parallel(
+    tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]],
+    *,
+    cargo_home: CargoHomeSlot | None = None,
+    jobs: int = 6,
+    pass_fds: tuple[int, ...] = (),
+) -> list[tuple[str, int, str, float]]:
     if not tasks:
         return []
     results: list[tuple[str, int, str, float]] = []
-    with ThreadPoolExecutor(max_workers=min(len(tasks), 6)) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(tasks), 6, jobs)) as pool:
         futs = [
-            pool.submit(_run_step, name, cmd, cwd=cwd, env=env, stdin_bytes=stdin_bytes)
+            pool.submit(
+                _run_step, name, cmd, cwd=cwd, env=env, stdin_bytes=stdin_bytes,
+                # Keep a dead gate's surviving compilers bound to their private
+                # home. Nothing from this lease reaches static checks or tests.
+                pass_fds=pass_fds + (
+                    (cargo_home.fd,) if cargo_home and env.get("CARGO_HOME") == str(cargo_home.path) else ()
+                ),
+            )
             for (name, cmd, cwd, env, stdin_bytes) in tasks
         ]
         for fut in futs:
@@ -407,7 +428,11 @@ def main(argv: list[str] | None = None) -> int:
         if submodules:
             raise GateError(f"git submodules are forbidden in gated trees: {', '.join(submodules)}")
 
-        with tempfile.TemporaryDirectory(prefix="tze-gate-") as tmp_root_str:
+        with (
+            tempfile.TemporaryDirectory(prefix="tze-gate-") as tmp_root_str,
+            ExitStack() as resources,
+            ExitStack() as build_slots,
+        ):
             tmp_root = Path(tmp_root_str)
             export_dir = tmp_root / "src"
             ephemeral_home = tmp_root / "home"
@@ -465,6 +490,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
 
+            # A gate retains its private targets through test execution.
+            # Queue large builds before allocating them, then recheck the pass
+            # marker in case another gate just finished this exact tree.
+            gate_fds = ()
+            if has_cargo:
+                gate_fds = resources.enter_context(exclusive("gate"))
+                if (
+                    not args.no_reuse
+                    and not non_default_limits
+                    and read_gate_pass(c_dir, tree_hash, host_tools.digest) is not None
+                ):
+                    print(f"gate: REUSED tree-pass {tree_hash[:12]} after admission")
+                    return 0
+
             # Build stripped, deterministic environment (no caller env, no cache root exposure).
             clean_env: dict[str, str] = {
                 "PATH": str(curated_bin),
@@ -499,29 +538,57 @@ def main(argv: list[str] | None = None) -> int:
 
             # Shared-host CPU job partitioning.
             cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-            test_jobs = max(1, cpus // 2)
-            lint_jobs = max(1, cpus // 4)
-            target_clippy = tmp_root / "target-clippy"
-            target_tests = tmp_root / "target-tests"
-            use_dep_cache = has_cargo and not args.no_dep_cache and not args.no_reuse
-            dep_key_clippy = ""
-            dep_key_tests = ""
-            hit_clippy_dep = False
-            hit_tests_dep = False
+            # Leave a quarter of an idle host available for targeted edits.
+            build_fds = ()
             if has_cargo:
-                dep_key_clippy = compute_dep_cache_key(
-                    export_dir, host_digest=host_tools.digest, profile_kind="clippy"
-                )
-                dep_key_tests = compute_dep_cache_key(
-                    export_dir, host_digest=host_tools.digest, profile_kind="tests"
-                )
-                if use_dep_cache:
-                    hit_clippy_dep = try_restore_dep_cache(c_dir, dep_key_clippy, target_clippy)
-                    if hit_clippy_dep:
-                        print(f"gate: dep-cache HIT clippy ({dep_key_clippy[:12]})")
-                    hit_tests_dep = try_restore_dep_cache(c_dir, dep_key_tests, target_tests)
-                    if hit_tests_dep:
-                        print(f"gate: dep-cache HIT tests ({dep_key_tests[:12]})")
+                grant = build_slots.enter_context(worker_slots(max(1, cpus * 3 // 4)))
+                cpus = grant.jobs
+                build_fds = grant.fds
+            lint_jobs = max(1, cpus // 4)
+            test_jobs = max(1, cpus - lint_jobs * (2 if stores.windows_gnu_installed else 1))
+            # Full targets can exhaust a memory-backed /tmp before tests
+            # even start. Only build output moves to disk. Keep the export
+            # away from the caller's Cargo config and HOME.
+            scratch = tmp_root
+            if has_cargo:
+                builds = Path.home() / ".cache/tze-hud/builds"
+                try:
+                    builds.mkdir(parents=True, exist_ok=True)
+                    scratch = Path(resources.enter_context(
+                        tempfile.TemporaryDirectory(prefix="gate-", dir=builds)
+                    ))
+                except OSError as exc:
+                    raise HostPrereqError(f"cannot allocate private gate targets: {exc}") from exc
+            target_clippy = scratch / "target-clippy"
+            target_tests = scratch / "target-tests"
+            targets_by_profile = {"clippy": target_clippy, "tests": target_tests}
+            if stores.windows_gnu_installed and (export_dir / "crates/tze_hud_runtime").is_dir():
+                targets_by_profile["clippy-windows-gnu"] = scratch / "target-clippy-win"
+
+            # Cargo fingerprints registry paths. A leased symlink lets phase 1
+            # reuse external crates without sharing a mutable Cargo home or target.
+            # Disposable targets have no next editor build to amortize
+            # incremental state. Keep line tables and the pinned profiles.
+            compile_env = dict(clean_env, CARGO_INCREMENTAL="0")
+            cache_misses = {}
+            slot = None
+            if has_cargo and not args.no_dep_cache and not args.no_reuse:
+                slot = build_slots.enter_context(cargo_home_slot(c_dir, ephemeral_cargo_home))
+                if slot is None:
+                    print("gate: dependency cache slot unavailable, building cold")
+                else:
+                    compile_env["CARGO_HOME"] = str(slot.path)
+                    for profile, target in targets_by_profile.items():
+                        key = compute_dep_cache_key(
+                            export_dir, host_digest=host_tools.digest, profile_kind=profile,
+                            extra_tag=f"{slot.path}\0{stores.cargo_home}\0incremental=0",
+                        )
+                        started = time.monotonic()
+                        hit = try_restore_dep_cache(c_dir, key, target)
+                        state = "HIT" if hit else "MISS"
+                        print(f"gate: dep-cache {state} {profile} ({key[:12]}) in {time.monotonic() - started:.1f}s")
+                        if not hit:
+                            cache_misses[profile] = key
 
             # ── Phase 1 (parallel) ───────────────────────────────────────────
             p1_tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]] = []
@@ -555,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
                     ("cargo-fmt", ["cargo", "fmt", "--all", "--check"], export_dir, clean_env, None)
                 )
 
-                clippy_env = dict(clean_env)
+                clippy_env = dict(compile_env)
                 clippy_env["CARGO_TARGET_DIR"] = str(target_clippy)
                 clippy_env["CARGO_BUILD_JOBS"] = str(lint_jobs)
                 clippy_cmd = [
@@ -571,9 +638,9 @@ def main(argv: list[str] | None = None) -> int:
                 clippy_cmd.extend(["--", "-D", "warnings"])
                 p1_tasks.append(("cargo-clippy", clippy_cmd, export_dir, clippy_env, None))
 
-                if stores.windows_gnu_installed and (export_dir / "crates/tze_hud_runtime").is_dir():
-                    win_clippy_env = dict(clean_env)
-                    win_clippy_env["CARGO_TARGET_DIR"] = str(tmp_root / "target-clippy-win")
+                if "clippy-windows-gnu" in targets_by_profile:
+                    win_clippy_env = dict(compile_env)
+                    win_clippy_env["CARGO_TARGET_DIR"] = str(targets_by_profile["clippy-windows-gnu"])
                     win_clippy_env["CARGO_BUILD_JOBS"] = str(lint_jobs)
                     win_clippy_env["CARGO_FEATURE_PURE"] = "1"
                     p1_tasks.append(
@@ -602,13 +669,14 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     )
 
-                build_env = dict(clean_env)
+                build_env = dict(compile_env)
                 build_env["CARGO_TARGET_DIR"] = str(target_tests)
                 build_env["CARGO_BUILD_JOBS"] = str(test_jobs)
                 has_integration = (export_dir / "tests/integration/Cargo.toml").is_file()
                 has_benchmark = (export_dir / "examples/benchmark/Cargo.toml").is_file()
-                # One Cargo writer. Capture exact binaries in the private phase-1
-                # target so phase 3 can list and execute without rebuilding.
+                # A single writer, with independent feature graphs. Workspace
+                # dev features (e.g. Tokio test-util) must not mask missing
+                # dependencies in integration or a production calibration build.
                 targets = {"rust-workspace": "--workspace --all-targets"}
                 if has_integration:
                     targets["rust-workspace"] += " --exclude integration --features tze_hud_runtime/dev-mode"
@@ -632,7 +700,10 @@ def main(argv: list[str] | None = None) -> int:
                 p1_tasks.append(("build-tests", ["bash", "-c", "; ".join(commands)], export_dir, build_env, None))
 
             print(f"gate: phase 1 ({len(p1_tasks)} parallel checks, commit={commit_oid[:12]})")
-            p1_results = _run_parallel(p1_tasks)
+            p1_results = _run_parallel(
+                p1_tasks, cargo_home=slot, jobs=cpus, pass_fds=gate_fds + build_fds
+            )
+            build_slots.close()  # No clone-local alias visible to guards or tests.
             p1_failed = [r for r in p1_results if r[1] != 0]
             for name, rc, out, dt in p1_results:
                 tag = "PASS" if rc == 0 else "FAIL"
@@ -643,16 +714,18 @@ def main(argv: list[str] | None = None) -> int:
                 invalidate_gate_pass(c_dir, tree_hash)
                 raise GateError(f"phase 1 failed: {', '.join(r[0] for r in p1_failed)}")
 
-            # Publish allowlist-sanitized external deps ONLY on cache miss (never re-copy on HIT!).
-            if use_dep_cache:
-                if not hit_clippy_dep:
-                    try_publish_dep_cache(
-                        c_dir, dep_key_clippy, target_clippy, export_dir=export_dir, env=clean_env
-                    )
-                if not hit_tests_dep:
-                    try_publish_dep_cache(
-                        c_dir, dep_key_tests, target_tests, export_dir=export_dir, env=clean_env
-                    )
+            for profile, key in cache_misses.items():
+                started = time.monotonic()
+                published = try_publish_dep_cache(
+                    c_dir, key, targets_by_profile[profile], export_dir=export_dir, env=clean_env
+                )
+                state = "PUBLISHED" if published else "NOT STORED"
+                print(f"gate: dep-cache {state} {profile} ({key[:12]}) in {time.monotonic() - started:.1f}s")
+
+            # Clippy outputs have no consumers after publication.
+            for target in targets_by_profile.values():
+                if target != target_tests and target.is_dir():
+                    shutil.rmtree(target)
 
             # ── Phase 2 (parallel static & structural guards) ────────────────
             p2_tasks: list[tuple[str, list[str], Path, dict[str, str], bytes | None]] = []
@@ -772,7 +845,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             print(f"gate: phase 2 ({len(p2_tasks)} parallel guards)")
-            p2_results = _run_parallel(p2_tasks)
+            with ExitStack() as static_slots:
+                jobs, fds = 6, ()
+                if has_cargo:
+                    grant = static_slots.enter_context(worker_slots(min(6, len(p2_tasks) or 1)))
+                    jobs, fds = grant.jobs, grant.fds
+                p2_results = _run_parallel(p2_tasks, jobs=jobs, pass_fds=gate_fds + fds)
             p2_failed = [r for r in p2_results if r[1] != 0]
             for name, rc, out, dt in p2_results:
                 tag = "PASS" if rc == 0 else "FAIL"
@@ -865,12 +943,22 @@ def main(argv: list[str] | None = None) -> int:
                 if args.budget_secs is not None:
                     cmd.extend(["--budget-secs", str(args.budget_secs)])
 
+                # Acquire outside the private HOME. No host state or lock
+                # paths need to enter the test environment.
+                test_fds = ()
+                if has_cargo:
+                    grant = resources.enter_context(worker_slots(default_jobs()))
+                    cmd.extend(["--jobs", str(grant.jobs)])
+                    test_fds = grant.fds
+                if has_gpu_crate:
+                    test_fds += resources.enter_context(exclusive("gpu"))
                 print("gate: phase 3 (tools/run-tests --gate)")
                 t_p3 = time.monotonic()
                 proc = subprocess.run(
                     cmd,
                     cwd=str(export_dir),
                     env=test_env,
+                    pass_fds=gate_fds + test_fds,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,

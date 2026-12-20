@@ -11,14 +11,20 @@ pub(crate) fn gpu_required() -> bool {
     std::env::var("TZE_HUD_REQUIRE_GPU").is_ok_and(|value| value.trim() == "1")
 }
 
-pub(crate) async fn new_gpu(width: u32, height: u32) -> Option<(Compositor, HeadlessSurface)> {
-    let required = gpu_required();
+pub(crate) fn should_skip_gpu_tests() -> bool {
     if std::env::var("TZE_HUD_SKIP_GPU_TESTS").is_ok_and(|value| value.trim() == "1") {
         assert!(
-            !required,
+            !gpu_required(),
             "TZE_HUD_REQUIRE_GPU=1 conflicts with TZE_HUD_SKIP_GPU_TESTS=1"
         );
         eprintln!("SKIPPED (no GPU): TZE_HUD_SKIP_GPU_TESTS=1");
+        return true;
+    }
+    false
+}
+
+pub(crate) async fn new_gpu(width: u32, height: u32) -> Option<(Compositor, HeadlessSurface)> {
+    if should_skip_gpu_tests() {
         return None;
     }
     let device = {
@@ -32,7 +38,7 @@ pub(crate) async fn new_gpu(width: u32, height: u32) -> Option<(Compositor, Head
         }
         Err(CompositorError::NoAdapter) => {
             assert!(
-                !required,
+                !gpu_required(),
                 "TZE_HUD_REQUIRE_GPU=1 but no wgpu adapter; check Mesa/llvmpipe setup"
             );
             eprintln!("SKIPPED (no GPU): no wgpu adapter");

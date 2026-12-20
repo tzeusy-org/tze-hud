@@ -805,59 +805,80 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
-    /// Typed input/widget behavior and real notification checkpoint coverage.
-    /// This parent reaches a GPU constructor and joins the existing GPU group.
-    #[tokio::test]
-    async fn render_scene_validates_typed_input_and_writes_a_real_png() {
-        let dir = std::env::temp_dir().join(format!(
-            "render-scene-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        let output = dir.join("widget.png");
-        let bundle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/widget_bundles/status-indicator");
-        let args = Args {
-            fixture: None,
+    fn scene_args(dir: &Path) -> Args {
+        Args {
+            fixture: Some(dir.join("scene.json")),
             system_card: None,
-            widget: Some(bundle),
+            widget: None,
             config: None,
-            params: json!({"status":"online","label":"PNG","reason":"offline authoring"}),
+            params: json!({}),
             theme: Some("tonal-glass".into()),
             tokens: None,
+            width: 1920,
+            height: 1080,
+            capture_at_ms: DEFAULT_SCENE_CAPTURE_MS,
+            drag_hover_at: None,
+            output: dir.join("scene.png"),
+        }
+    }
+
+    fn widget_args(dir: &Path) -> Args {
+        let bundle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/widget_bundles/status-indicator");
+        Args {
+            fixture: None,
+            widget: Some(bundle),
+            params: json!({"status":"online","label":"PNG","reason":"offline authoring"}),
             width: 252,
             height: 96,
             capture_at_ms: 0,
-            drag_hover_at: None,
-            output: output.clone(),
-        };
+            ..scene_args(dir)
+        }
+    }
+
+    fn card_args(dir: &Path) -> Args {
+        Args {
+            fixture: None,
+            system_card: Some(dir.join("pairing.json")),
+            width: 800,
+            height: 600,
+            capture_at_ms: 0,
+            ..scene_args(dir)
+        }
+    }
+
+    #[tokio::test]
+    async fn render_scene_rejects_invalid_dimensions_without_writing() {
+        let dir = tempdir().unwrap();
+        let args = widget_args(dir.path());
         for (width, height) in [(0, 1), (1, 0), (8193, 1), (8192, 8192)] {
             let bad = Args {
                 width,
                 height,
                 ..args.clone()
             };
-            assert!(execute(&bad).await.is_err());
-            assert!(!output.exists());
+            let err = execute(&bad).await.unwrap_err();
+            assert!(
+                err.to_string().starts_with("dimensions"),
+                "{width}x{height} failed with {err}"
+            );
+            assert!(!bad.output.exists());
         }
+    }
+
+    #[tokio::test]
+    async fn render_scene_rejects_invalid_themes_and_color_overrides() {
+        let dir = tempdir().unwrap();
+        let args = widget_args(dir.path());
         let bad = Args {
             theme: Some("missing-theme".into()),
             ..args.clone()
         };
         assert!(execute(&bad).await.is_err());
-        assert!(!output.exists());
-        let bad = Args {
-            params: json!({"status":"not-a-status"}),
-            ..args.clone()
-        };
-        assert!(execute(&bad).await.is_err());
-        assert!(!output.exists());
-        let tokens = dir.join("bad-tokens.toml");
+        assert!(!bad.output.exists());
+        let tokens = dir.path().join("bad-tokens.toml");
         fs::write(
             &tokens,
             "[design_tokens]\n\"color.primary\" = \"not-a-color\"\n",
@@ -865,25 +886,58 @@ mod tests {
         .unwrap();
         let bad = Args {
             tokens: Some(tokens),
+            ..args
+        };
+        assert!(execute(&bad).await.is_err());
+        assert!(!bad.output.exists());
+    }
+
+    #[tokio::test]
+    async fn render_scene_validates_typed_input_and_writes_a_real_png() {
+        let dir = tempdir().unwrap();
+        let args = widget_args(dir.path());
+        let bad = Args {
+            params: json!({"status":"not-a-status"}),
             ..args.clone()
         };
         assert!(execute(&bad).await.is_err());
-        assert!(!output.exists());
-        let fixture = dir.join("bad-fixture.json");
-        for body in [
-            "{",
-            r#"[{"zone":"subtitle","content":"x","unknown":true}]"#,
-            r#"[{"widget":"main-status","action":"launch"}]"#,
-        ] {
-            fs::write(&fixture, body).unwrap();
-            let bad = Args {
-                fixture: Some(fixture.clone()),
-                widget: None,
-                ..args.clone()
-            };
-            assert!(execute(&bad).await.is_err());
-            assert!(!output.exists());
-        }
+        assert!(!bad.output.exists());
+        let manifest = execute(&args).await.expect("typed widget must rasterize");
+        let bytes = fs::read(&args.output).unwrap();
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (252, 96));
+        assert!(decoded.pixels().any(|p| p[3] > 0));
+        assert_eq!(manifest["png_sha256"], hash(&bytes));
+        assert!(execute(&args).await.is_err());
+        assert_eq!(
+            fs::read(&args.output).unwrap(),
+            bytes,
+            "collision must retain original bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_scene_rasterizes_wide_widgets_on_the_cpu() {
+        let dir = tempdir().unwrap();
+        let wide_widget = Args {
+            width: 4096,
+            height: 1,
+            ..widget_args(dir.path())
+        };
+        execute(&wide_widget).await.unwrap();
+        assert_eq!(
+            image::open(&wide_widget.output)
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (4096, 1)
+        );
+    }
+
+    #[test]
+    fn render_scene_converts_widget_and_framebuffer_alpha_to_straight_rgba() {
         let alpha = straight_alpha(
             CapturedFrame {
                 width: 2,
@@ -894,72 +948,97 @@ mod tests {
         )
         .unwrap();
         assert_eq!(alpha.rgba, [0, 0, 0, 0, 0, 255, 0, 128]);
+        // The red pixel saturates with either transfer function. The midtone
+        // distinguishes unpremultiplication in linear light from sRGB bytes.
         let alpha = straight_alpha(
             CapturedFrame {
-                width: 1,
+                width: 2,
                 height: 1,
-                rgba: vec![188, 0, 0, 128],
+                rgba: vec![188, 0, 0, 128, 128, 0, 0, 128],
             },
             AlphaDomain::LinearFramebuffer,
         )
         .unwrap();
-        assert_eq!(alpha.rgba, [255, 0, 0, 128]);
-        let manifest = execute(&args).await.expect("typed widget must rasterize");
-        let bytes = fs::read(&output).unwrap();
-        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        assert_eq!(decoded.dimensions(), (252, 96));
-        assert!(decoded.pixels().any(|p| p[3] > 0));
-        assert_eq!(manifest["png_sha256"], hash(&bytes));
-        assert!(execute(&args).await.is_err());
-        assert_eq!(
-            fs::read(&output).unwrap(),
-            bytes,
-            "collision must retain original bytes"
-        );
+        assert_eq!(alpha.rgba, [255, 0, 0, 128, 175, 0, 0, 128]);
+    }
+
+    #[test]
+    fn render_scene_rejects_incompatible_input_modes() {
+        let dir = tempdir().unwrap();
+        let output = dir.path().join("scene.png");
+        let output = output.to_str().unwrap();
         assert!(
-            parse_args(["--fixture", "a", "--widget", "b", "--output", "c"].map(str::to_owned))
+            parse_args(["--fixture", "a", "--widget", "b", "--output", output].map(str::to_owned))
                 .is_err()
         );
         assert!(
-            parse_args(["--widget", "a", "--config", "b", "--output", "c"].map(str::to_owned))
+            parse_args(["--widget", "a", "--config", "b", "--output", output].map(str::to_owned))
                 .is_err()
         );
-        let card_path = dir.join("pairing.json");
-        for invalid in [
-            r#"{"kind":"unknown","title":"Pair","lines":["482913"]}"#,
-            r#"{"kind":"pairing","title":"Pair","lines":[]}"#,
-        ] {
-            fs::write(&card_path, invalid).unwrap();
-            let bad = Args {
-                fixture: None,
-                widget: None,
-                system_card: Some(card_path.clone()),
-                output: dir.join("bad-card.png"),
-                ..args.clone()
-            };
-            assert!(execute(&bad).await.is_err());
-            assert!(!bad.output.exists());
+    }
+
+    #[tokio::test]
+    async fn render_scene_rejects_invalid_fixtures_before_gpu_startup() {
+        let dir = tempdir().unwrap();
+        let args = scene_args(dir.path());
+        let fixture = args.fixture.as_ref().unwrap();
+        for body in ["{", r#"[{"zone":"subtitle","content":"x","unknown":true}]"#] {
+            fs::write(fixture, body).unwrap();
+            let err = execute(&args).await.unwrap_err();
+            assert!(err.is::<serde_json::Error>(), "{err}");
+            assert!(!args.output.exists());
         }
-        fs::write(&card_path,r#"{"kind":"pairing","title":"Pair an agent","lines":["482913","http://192.0.2.10:9090/pair","valid for 5 minutes"],"host":"hud-example"}"#).unwrap();
-        let card_args = Args {
-            fixture: None,
-            widget: None,
-            system_card: Some(card_path),
-            width: 800,
-            height: 600,
-            output: dir.join("pairing.png"),
-            ..args.clone()
+        fs::write(fixture, r#"[{"widget":"main-status","action":"launch"}]"#).unwrap();
+        let err = execute(&args).await.unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported fixture action"),
+            "{err}"
+        );
+        assert!(!args.output.exists());
+    }
+
+    #[tokio::test]
+    async fn render_scene_rejects_invalid_system_cards_before_gpu_startup() {
+        let dir = tempdir().unwrap();
+        let args = card_args(dir.path());
+        for (invalid, reason) in [
+            (
+                r#"{"kind":"unknown","title":"Pair","lines":["482913"]}"#,
+                "system-card kind",
+            ),
+            (
+                r#"{"kind":"pairing","title":"Pair","lines":[]}"#,
+                "synthetic code line",
+            ),
+        ] {
+            fs::write(args.system_card.as_ref().unwrap(), invalid).unwrap();
+            let err = execute(&args).await.unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert!(!args.output.exists());
+        }
+    }
+
+    #[test]
+    fn render_scene_rejects_nonfinite_and_out_of_bounds_hover_points() {
+        let dir = tempdir().unwrap();
+        let hover_args = Args {
+            drag_hover_at: Some([1500.0, 100.0]),
+            ..scene_args(dir.path())
         };
-        let card_manifest = execute(&card_args)
-            .await
-            .expect("owner-only card uses actual windowed GPU capture");
-        assert_eq!(card_manifest["owner_only_system_card"], true);
-        assert_eq!(card_manifest["messages_applied"], 0);
-        let card_png = image::open(&card_args.output).unwrap().to_rgba8();
-        assert_eq!(card_png.dimensions(), (800, 600));
-        assert!(card_png.pixels().any(|p| p[3] > 0));
+        validate_args(&hover_args).unwrap();
+        for point in [[f32::NAN, 0.0], [-1.0, 0.0], [1920.0, 100.0]] {
+            assert!(
+                validate_args(&Args {
+                    drag_hover_at: Some(point),
+                    ..hover_args.clone()
+                })
+                .is_err()
+            );
+        }
+    }
+
+    fn owner_status_args(dir: &Path, style: &str) -> (Args, String) {
+        let args = scene_args(dir);
         // Owner-only initial parameters must enter through config startup,
         // while agent fixture publications keep their existing typed surface.
         let config_path = dir.join("owner.toml");
@@ -976,36 +1055,35 @@ mod tests {
             .flat_map(|tab| &mut tab.widgets)
             .find(|widget| widget.instance_id.as_deref() == Some("main-status"))
             .unwrap();
-        status.initial_params.insert(
-            "theme".into(),
-            tze_hud_config::raw::AnyValue("minimal".into()),
-        );
+        status
+            .initial_params
+            .insert("theme".into(), tze_hud_config::raw::AnyValue(style.into()));
         let owner_text = toml::to_string(&owner_config).unwrap();
         fs::write(&config_path, &owner_text).unwrap();
-        let owner_fixture = dir.join("owner-status.json");
-        fs::write(&owner_fixture, r#"[{"widget":"main-status","params":{"status":"online","label":"PNG","reason":"owner config"}}]"#).unwrap();
         let owner_args = Args {
-            config: Some(config_path.clone()),
-            fixture: Some(owner_fixture),
-            widget: None,
+            config: Some(config_path),
             theme: None,
-            width: 1920,
-            height: 1080,
-            capture_at_ms: DEFAULT_SCENE_CAPTURE_MS,
-            output: dir.join("owner-minimal.png"),
-            ..args.clone()
+            output: dir.join(format!("owner-{style}.png")),
+            ..args
         };
+        (owner_args, owner_text)
+    }
+
+    #[test]
+    fn render_scene_applies_config_then_token_file_then_cli_theme() {
+        let dir = tempdir().unwrap();
+        let (owner_args, owner_text) = owner_status_args(dir.path(), "minimal");
         let (loaded, digest) = raw_config(&owner_args).unwrap();
         assert_eq!(digest, hash(owner_text.as_bytes()));
         assert_eq!(
             selected_theme_name(&loaded.design_tokens.unwrap().0),
             "blueprint"
         );
-        let token_override = dir.join("override.toml");
+        let token_override = dir.path().join("override.toml");
         fs::write(&token_override, "[design_tokens]\ntheme = 'classic'\n").unwrap();
         let override_args = Args {
             tokens: Some(token_override),
-            ..owner_args.clone()
+            ..owner_args
         };
         let (loaded, _) = raw_config(&override_args).unwrap();
         assert_eq!(
@@ -1021,25 +1099,81 @@ mod tests {
             selected_theme_name(&loaded.design_tokens.unwrap().0),
             "tonal-glass"
         );
+    }
+
+    #[test]
+    fn render_scene_rejects_invalid_or_oversized_owner_config() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("owner.toml");
+        let owner_args = Args {
+            config: Some(config_path.clone()),
+            theme: None,
+            ..scene_args(dir.path())
+        };
+        fs::write(&config_path, "[runtime]\nprofile = 'missing'\n").unwrap();
+        assert!(raw_config(&owner_args).is_err());
+        fs::write(&config_path, "x".repeat(MAX_INPUT + 1)).unwrap();
+        let err = raw_config(&owner_args).unwrap_err();
+        assert!(err.to_string().contains("input exceeds 1MiB"));
+    }
+
+    fn notification_fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.claude/skills/user-test/scripts/notification-full-gamut.json")
+    }
+
+    const TITLES: [&str; 4] = [
+        "Critical / Red-Black",
+        "Urgent / Amber-Black",
+        "Normal / Blue-Black",
+        "Low / Smoke Black",
+    ];
+
+    #[test]
+    fn render_scene_notification_fixture_has_four_titled_messages() {
+        let payloads: Vec<Value> =
+            serde_json::from_slice(&fs::read(notification_fixture()).unwrap()).unwrap();
+        assert_eq!(payloads.len(), 4);
+        for (payload, title) in payloads.iter().rev().zip(TITLES) {
+            assert_eq!(payload["zone"], "notification-area");
+            assert_eq!(payload["content"]["title"], title);
+            assert!(!payload["content"]["body"].as_str().unwrap().is_empty());
+        }
+    }
+
+    // Nextest serializes the render_scene_gpu_ cases with other GPU users.
+    #[tokio::test]
+    async fn render_scene_gpu_captures_owner_only_pairing_card() {
+        let dir = tempdir().unwrap();
+        let args = card_args(dir.path());
+        fs::write(
+            args.system_card.as_ref().unwrap(),
+            r#"{"kind":"pairing","title":"Pair an agent","lines":["482913","http://192.0.2.10:9090/pair","valid for 5 minutes"],"host":"hud-example"}"#,
+        ).unwrap();
+        let card_manifest = execute(&args)
+            .await
+            .expect("owner-only card uses actual windowed GPU capture");
+        assert_eq!(card_manifest["owner_only_system_card"], true);
+        assert_eq!(card_manifest["messages_applied"], 0);
+        let card_png = image::open(&args.output).unwrap().to_rgba8();
+        assert_eq!(card_png.dimensions(), (800, 600));
+        assert!(card_png.pixels().any(|p| p[3] > 0));
+    }
+
+    #[tokio::test]
+    async fn render_scene_gpu_applies_owner_status_style_at_startup() {
+        let dir = tempdir().unwrap();
+        let (owner_args, owner_text) = owner_status_args(dir.path(), "minimal");
+        let digest = hash(owner_text.as_bytes());
+        fs::write(
+            owner_args.fixture.as_ref().unwrap(),
+            r#"[{"widget":"main-status","params":{"status":"online","label":"PNG","reason":"owner config"}}]"#,
+        ).unwrap();
         let minimal_manifest = execute(&owner_args).await.unwrap();
         assert_eq!(minimal_manifest["config_sha256"], digest);
         assert_eq!(minimal_manifest["theme"], "blueprint");
         let minimal = image::open(&owner_args.output).unwrap().to_rgba8();
-        let status = owner_config
-            .tabs
-            .iter_mut()
-            .flat_map(|tab| &mut tab.widgets)
-            .find(|widget| widget.instance_id.as_deref() == Some("main-status"))
-            .unwrap();
-        status.initial_params.insert(
-            "theme".into(),
-            tze_hud_config::raw::AnyValue("system".into()),
-        );
-        fs::write(&config_path, toml::to_string(&owner_config).unwrap()).unwrap();
-        let system_args = Args {
-            output: dir.join("owner-system.png"),
-            ..owner_args.clone()
-        };
+        let (system_args, _) = owner_status_args(dir.path(), "system");
         let system_manifest = execute(&system_args).await.unwrap();
         assert_ne!(
             minimal_manifest["config_sha256"],
@@ -1054,56 +1188,40 @@ mod tests {
             changed > 10,
             "owner style must change actual status pixels through startup"
         );
-        for invalid in [
-            "[runtime]\nprofile = 'missing'\n".to_owned(),
-            "x".repeat(MAX_INPUT + 1),
-        ] {
-            fs::write(&config_path, invalid).unwrap();
-            assert!(raw_config(&owner_args).is_err());
-        }
-        // A background or portal grip cannot establish that the full-gamut
-        // payloads rendered. Pin the visible cards' title/body regions at the
-        // canonical 1920x1080 layout, without a font or antialiasing golden.
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.claude/skills/user-test/scripts/notification-full-gamut.json");
-        let payloads: Vec<Value> = serde_json::from_slice(&fs::read(&fixture).unwrap()).unwrap();
-        assert_eq!(payloads.len(), 4);
-        let titles = [
-            "Critical / Red-Black",
-            "Urgent / Amber-Black",
-            "Normal / Blue-Black",
-            "Low / Smoke Black",
-        ];
-        for (payload, title) in payloads.iter().rev().zip(titles) {
-            assert_eq!(payload["zone"], "notification-area");
-            assert_eq!(payload["content"]["title"], title);
-            assert!(!payload["content"]["body"].as_str().unwrap().is_empty());
-        }
-        let scene_args = Args {
-            fixture: Some(fixture),
-            widget: None,
-            params: json!({}),
-            width: 1920,
-            height: 1080,
+    }
+
+    #[tokio::test]
+    async fn render_scene_gpu_shows_notification_entrance_and_drag_hover() {
+        let dir = tempdir().unwrap();
+        let first_args = Args {
+            fixture: Some(notification_fixture()),
             capture_at_ms: 0,
-            output: dir.join("notification-initial.png"),
-            ..args.clone()
+            output: dir.path().join("notification-initial.png"),
+            ..scene_args(dir.path())
         };
-        let first_manifest = execute(&scene_args).await.unwrap();
-        let first_bytes = fs::read(&scene_args.output).unwrap();
+        let first_manifest = execute(&first_args).await.unwrap();
+        let first_bytes = fs::read(&first_args.output).unwrap();
         let first = image::load_from_memory(&first_bytes).unwrap().to_rgba8();
         let settled_args = Args {
             capture_at_ms: DEFAULT_SCENE_CAPTURE_MS,
-            output: dir.join("notification-settled.png"),
-            ..scene_args
+            output: dir.path().join("notification-settled.png"),
+            ..first_args
         };
         let settled_manifest = execute(&settled_args).await.unwrap();
         let settled_bytes = fs::read(&settled_args.output).unwrap();
         let settled = image::load_from_memory(&settled_bytes).unwrap().to_rgba8();
+        assert_eq!(first_manifest["capture_at_ms"], 0);
+        assert_eq!(settled_manifest["capture_at_ms"], DEFAULT_SCENE_CAPTURE_MS);
+        assert_eq!(settled_manifest["messages_applied"], 4);
+        assert_eq!(settled_manifest["png_sha256"], hash(&settled_bytes));
+        assert_eq!(first.dimensions(), (1920, 1080));
+        assert_eq!(settled.dimensions(), first.dimensions());
+        assert_visible_cards(&first, &settled);
+
         let hover_args = Args {
             drag_hover_at: Some([1500.0, 100.0]),
-            output: dir.join("notification-hover.png"),
-            ..settled_args.clone()
+            output: dir.path().join("notification-hover.png"),
+            ..settled_args
         };
         let hover_manifest = execute(&hover_args).await.unwrap();
         assert_eq!(hover_manifest["drag_handle_hovered"], true);
@@ -1116,21 +1234,12 @@ mod tests {
             grip_ink > 20,
             "actual rounded hover pill changes the grip row pixels"
         );
-        for point in [[f32::NAN, 0.0], [-1.0, 0.0], [1920.0, 100.0]] {
-            assert!(
-                validate_args(&Args {
-                    drag_hover_at: Some(point),
-                    ..hover_args.clone()
-                })
-                .is_err()
-            );
-        }
-        assert_eq!(first_manifest["capture_at_ms"], 0);
-        assert_eq!(settled_manifest["capture_at_ms"], DEFAULT_SCENE_CAPTURE_MS);
-        assert_eq!(settled_manifest["messages_applied"], 4);
-        assert_eq!(settled_manifest["png_sha256"], hash(&settled_bytes));
-        assert_eq!(first.dimensions(), (1920, 1080));
-        assert_eq!(settled.dimensions(), first.dimensions());
+    }
+
+    fn assert_visible_cards(first: &image::RgbaImage, settled: &image::RgbaImage) {
+        // A background or portal grip cannot establish that the full-gamut
+        // payloads rendered. Pin the visible cards' title/body regions at the
+        // canonical 1920x1080 layout, without a font or antialiasing golden.
         // Canonical notification area starts at (75%, 5.5%), below the
         // main-status badge, and is 30% tall (59.4..383.4 px). Tonal Glass
         // cards with a title and actions are 120px: `space.notification` (16)
@@ -1154,7 +1263,7 @@ mod tests {
             below_second, 0,
             "a card that does not fit the zone must not be drawn, even clipped"
         );
-        for (slot, title) in titles[..2].iter().enumerate() {
+        for (slot, title) in TITLES[..2].iter().enumerate() {
             let top = top_of(slot);
             for (line, from, to) in [("title", top + 16, top + 40), ("body", top + 40, top + 60)] {
                 let ink = |pixels: &image::RgbaImage| {
@@ -1164,7 +1273,7 @@ mod tests {
                         .count()
                 };
                 assert!(
-                    ink(&settled) > ink(&first) + 20,
+                    ink(settled) > ink(first) + 20,
                     "{title} {line} must contain visible foreground text after entrance"
                 );
             }
@@ -1177,27 +1286,16 @@ mod tests {
                 "{title} must paint its card interior, not just text or unrelated chrome"
             );
         }
-        // GPU fixture bounds must cover ordinary 4K, beyond downlevel's
-        // 2048 texture default, while CPU widget mode keeps its own bounds.
-        let wide_widget = Args {
-            width: 4096,
-            height: 1,
-            output: dir.join("wide-widget.png"),
-            ..args.clone()
-        };
-        execute(&wide_widget).await.unwrap();
-        assert_eq!(
-            image::open(&wide_widget.output)
-                .unwrap()
-                .to_rgba8()
-                .dimensions(),
-            (4096, 1)
-        );
+    }
+
+    #[tokio::test]
+    async fn render_scene_gpu_captures_4k_beyond_downlevel_texture_limits() {
+        let dir = tempdir().unwrap();
         let scene_4k = Args {
+            fixture: Some(notification_fixture()),
             width: 3840,
             height: 2160,
-            output: dir.join("notification-4k.png"),
-            ..settled_args.clone()
+            ..scene_args(dir.path())
         };
         let manifest_4k = execute(&scene_4k).await.expect("4K scene must capture");
         let pixels_4k = image::open(&scene_4k.output).unwrap().to_rgba8();
@@ -1209,6 +1307,5 @@ mod tests {
                 .unwrap()
                 >= 3840
         );
-        // The task controller retains this fixture directory as evidence.
     }
 }

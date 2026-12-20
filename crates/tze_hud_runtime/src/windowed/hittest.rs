@@ -939,14 +939,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn windowed_post_render_refresh_updates_drag_handles_before_snapshot() {
+    async fn gpu_windowed_post_render_refresh_updates_drag_handles_before_snapshot() {
         let _runtime_guard = crate::test_support::lock_headless_runtime().await;
         let mut compositor = match Compositor::new_headless(1920, 1080).await {
             Ok(compositor) => compositor,
-            Err(e) => {
-                eprintln!("skipping GPU-dependent drag-handle refresh test: {e}");
+            Err(tze_hud_compositor::CompositorError::NoAdapter)
+                if std::env::var("TZE_HUD_REQUIRE_GPU").as_deref() != Ok("1") =>
+            {
+                eprintln!("skipping GPU-dependent drag-handle refresh test: no adapter");
                 return;
             }
+            Err(e) => panic!("initialize drag-handle compositor: {e}"),
         };
         compositor.init_text_renderer(wgpu::TextureFormat::Rgba8UnormSrgb);
         let surface = HeadlessSurface::new(&compositor.device, 1920, 1080);

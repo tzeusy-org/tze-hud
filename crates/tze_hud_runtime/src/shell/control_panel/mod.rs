@@ -199,11 +199,8 @@ struct Shared {
     /// Wakes the winit loop when new geometry arrives, so the overlay's
     /// click-through state follows the panel's drawn rect.
     main_wake: RenderWakeNotifier,
-    /// Background edits whose outcome was queued (tests order on it).
     #[cfg(test)]
-    applied_sent: AtomicU64,
-    #[cfg(test)]
-    clipboard_sent: AtomicU64,
+    updates: tokio::sync::watch::Sender<test_progress::Updates>,
 }
 
 #[derive(Default)]
@@ -242,11 +239,6 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 impl ControlPanelHandle {
-    #[cfg(test)]
-    pub(crate) fn clipboard_sent(&self) -> u64 {
-        self.shared.clipboard_sent.load(Ordering::Acquire)
-    }
-
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn set_quit(&self, quit: crate::operator::handoff::Quit) {
         *write(&self.shared.quit) = Some(quit);
@@ -279,12 +271,6 @@ impl ControlPanelHandle {
 
     pub(crate) fn send_for_visit(&self, visit: NonZeroU64, event: PanelEvent) -> bool {
         self.shared.events.send((Some(visit), event)).is_ok()
-    }
-
-    /// How many background edits have queued their outcome.
-    #[cfg(test)]
-    pub(crate) fn applied_sent(&self) -> u64 {
-        self.shared.applied_sent.load(Ordering::SeqCst)
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -577,9 +563,7 @@ pub(crate) fn spawn_control_panel(
             render_wake: deps.render_wake.clone(),
             main_wake: deps.main_wake.clone(),
             #[cfg(test)]
-            applied_sent: AtomicU64::new(0),
-            #[cfg(test)]
-            clipboard_sent: AtomicU64::new(0),
+            updates: tokio::sync::watch::Sender::new(Default::default()),
         }),
     };
     let sections: Arc<[Box<dyn Section>]> = sections.into();
@@ -632,6 +616,9 @@ pub(crate) fn spawn_control_panel(
                             None
                         }
                     };
+                    // Even a no-op event can complete a test's round trip.
+                    #[cfg(test)]
+                    open.shared.updates.send_modify(|_| {});
                 }
                 // While open only: a closed panel costs nothing.
                 _ = refresh.tick(), if open.is_open() => {
@@ -725,7 +712,11 @@ impl PanelTask {
     async fn handle(&mut self, event: PanelEvent) {
         let mut effects = Vec::new();
         match event {
-            PanelEvent::Clipboard { id, result } => self.finish_clipboard(id, result),
+            PanelEvent::Clipboard { id, result } => {
+                self.finish_clipboard(id, result);
+                #[cfg(test)]
+                self.handle.shared.updates.send_modify(|u| u.clipboard += 1);
+            }
             PanelEvent::Applied { row, result } => {
                 self.busy.remove(&row);
                 self.applied(&row, result);
@@ -821,8 +812,6 @@ impl PanelTask {
             .await
             .unwrap_or_else(|_| Err("Clipboard operation failed".to_owned()));
             handle.send(PanelEvent::Clipboard { id, result });
-            #[cfg(test)]
-            handle.shared.clipboard_sent.fetch_add(1, Ordering::Release);
         });
     }
 
@@ -1075,7 +1064,7 @@ impl PanelTask {
                     let result = joined(run.await);
                     handle.send(PanelEvent::Applied { row, result });
                     #[cfg(test)]
-                    handle.shared.applied_sent.fetch_add(1, Ordering::SeqCst);
+                    handle.shared.updates.send_modify(|u| u.applied += 1);
                 });
             }
         }
@@ -1232,6 +1221,40 @@ fn reopen_hint(
         (Failed { .. }, Failed { .. }) => "Tray → Open panel".into(),
         (Failed { .. }, _) => format!("Open panel: {}", chords.pause),
         _ => format!("Open panel: {}", chords.panel),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_progress {
+    use super::ControlPanelHandle;
+
+    #[derive(Default)]
+    pub(super) struct Updates {
+        pub(super) applied: u64,
+        pub(super) clipboard: u64,
+    }
+
+    impl ControlPanelHandle {
+        pub(crate) fn clipboard_handled(&self) -> u64 {
+            self.shared.updates.borrow().clipboard
+        }
+
+        pub(crate) fn applied_sent(&self) -> u64 {
+            self.shared.updates.borrow().applied
+        }
+    }
+
+    /// Observe the event loop even when it deduplicates a model publish.
+    /// Subscribe before checking so simultaneous changes cannot be missed.
+    pub(crate) async fn wait(panel: &ControlPanelHandle, what: &str, done: impl Fn() -> bool) {
+        let mut updates = panel.shared.updates.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !done() {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("panel never reached state {what}"));
     }
 }
 

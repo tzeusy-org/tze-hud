@@ -36,12 +36,14 @@ CLI: `tools/gate [--no-dep-cache] [--no-reuse] [--timeout-secs N] [COMMIT]`
    - Use curated symlink-only `PATH` from `tools/host-tools.json`.
    - Enforce `rust-toolchain.toml` exact channel (`1.88`) and components (`rustfmt`, `clippy`).
 4. **Phased parallel execution & shared-host CPU budgeting:**
-   - Partition `CARGO_BUILD_JOBS` from the process CPU affinity mask (fallback to host CPU count): test builds get `max(1, N // 2)`, lint/clippy gets `max(1, N // 4)`, using separate `CARGO_TARGET_DIR` directories so concurrent Cargo processes never serialize on target locks.
+   - On Linux, [capacity admission](../../tools/_common.py) permits one full Cargo gate per home directory. Check the exact tree pass before queueing and again on admission. The landing lock remains separate and clone-local. Admission lives in the shared helper already extracted by older landing and watcher scripts.
+   - For N eligible CPUs, phase 1 requests `max(1, 3 * N // 4)` worker slots. Each Clippy build gets one quarter of the grant, rounded down with a minimum of one. Tests get the remainder with a minimum of one. Limit simultaneous commands to the grant and six at most. Phase 2 requests up to six slots. Phase 3 requests the runner default and reserves the GPU for the full test pass.
+   - Build with `CARGO_INCREMENTAL=0` in separate disposable targets under `~/.cache/tze-hud/builds/` to avoid filling memory-backed temporary storage. Remove lint targets before the later phases. The source export and test home remain private.
    - **Phase 1 (parallel):**
      - `shellcheck` on all tracked executable shell scripts (`tools/`, `scripts/`, `.githooks/`).
      - `cargo fmt --all --check`.
      - `cargo clippy --locked --offline --workspace --all-targets --features benchmark/headless -- -D warnings` (plus `windows-gnu` cross-target clippy on `tze_hud_runtime`, `tze_hud_compositor`, `tze_hud_config` when the target is installed).
-     - Test-binary pre-compilation using `cargo nextest list --locked --offline --list-type binaries-only` for the workspace (including headless benchmark and calibration tests) and integration. Store the binary manifests and locked Cargo metadata in the private test target for phase 3. Build the calibration executable there too.
+     - Test-binary pre-compilation using `cargo nextest list --locked --offline --list-type binaries-only` for the workspace (including headless benchmark and calibration tests) and integration. Keep workspace, integration and standalone calibration feature sets separate so one package's development dependencies cannot hide a missing feature in another build. Store the binary manifests, locked Cargo metadata and calibration executable in the private test target for phase 3.
      - Python syntax check (`py_compile`) across `tools/` and `scripts/`.
    - **Phase 2 (parallel, gated on Phase 1):**
      - Existing guards: `scripts/ci/check_untracked_evidence.sh`, `scripts/ci/check_host_identifiers.py`, `scripts/ci/check_current_references.py`, `scripts/ci/check_dev_mode_defaults.py`, `cargo machete`, `cargo deny --offline check licenses bans sources`.
@@ -63,6 +65,20 @@ and binary metadata to nextest for discovery and execution, then matches every
 successful JSON event against the selected package, binary and case. Only explicit
 filter exclusions may account for nextest's skipped count during local runs.
 
+An editable run also builds a fresh manifest per selected Rust suite. Discovery,
+GPU selection and execution use those same binaries. The runner evaluates the
+configured GPU filter with nextest for narrow selections. An unfiltered workspace
+run always takes the GPU lease. Test and dev-mode builds of the compositor check
+the assigned group before constructing a headless device under nextest. Use
+`cargo nextest show-config test-groups` for both workspace and integration after
+changing [the filter](../../.config/nextest.toml).
+
+Cargo metadata, compilation, discovery and execution share the suite timeout.
+The calibration pair and its baseline check also share one deadline. Admission
+waits are reported separately on stderr and excluded from the deadlines. On
+POSIX, the runner stops a timed-out command's process group, including Cargo
+launched by the source guard.
+
 - Enforces zero unrecognized/disabled/symlinked files under `tests/`.
 - Runs Rust workspace tests (`cargo nextest` with `VK_ICD_FILENAMES` pinned to llvmpipe, `HEADLESS_FORCE_SOFTWARE=1`, `TZE_HUD_REQUIRE_GPU=1`), `tests/integration`, `token_footprint_calibration` determinism check, and Python suites (pytest for user-test and scripts/tests, unittest discovery for scripts/ci, tools/tests, user-test-performance scripts and any top-level Python tests). The user-test workers compare ordered collections and execute disjoint slices. Each slice reconciles passed IDs and rejects skips and expected failures, including subtest failures.
 - Under `--gate`: refuses `--timeout-secs` above default (`300s` per suite), reconciles discovered tests against executed tests, prints advisory warning when wall-clock time exceeds 80% of budget (`60s` default), and emits exactly one `RUN_TESTS_SUMMARY:` line.
@@ -83,7 +99,9 @@ CLI: `tools/watch-main --remote <url-or-path> --state-dir <dir> [--min-free-mb N
 - **Affected tests (`tools/affected-tests` / `just test-affected [BASE]`):** Computes impacted workspace crates strictly from offline `cargo metadata` reverse-dependency closure plus a NUL-delimited base-to-worktree diff and untracked paths. Moves include both paths. Explicit cross-package test inputs supplement Cargo edges. An invalid base fails. The planner falls back to the whole workspace on root config, lockfile, toolchain, nextest, assets, or tooling changes.
 - **3-Layer Clone-Local Reuse (`tools/_cache.py` under `<git-common-dir>/tze-cache/`):**
   1. `gate-pass/<tree-hash>`: tree-level pass reuse; invalidated on failure or `FLAKY`.
-  2. `dep-cache/<key>`: allowlist-sanitized external third-party dependencies only (zero workspace artifacts), non-blocking `flock` (`LOCK_SH|LOCK_NB` hit, `LOCK_EX|LOCK_NB` publish, cold fallback if busy, never unlinking `.lock` files, bounded LRU eviction, self-healing on corruption). Bypassable with `--no-dep-cache` or `--no-reuse`.
+  2. `dep-cache/<key>` holds external dependency artifacts for three separate profiles (native Clippy, tests and Windows GNU Clippy when installed). Windows checks need both host tools and target artifacts. Cargo metadata supplies the allowlist and excludes all workspace and local path crates. Each restore verifies the names, modes and contents of a private copy against a SHA-256 manifest before installing it into an empty build. Corrupt entries fall back to a cold build. Readers take a nonblocking shared `flock`, writers take a nonblocking exclusive lock, and bounded LRU eviction preserves the lock files.
+     - Cargo fingerprints registry source paths. During compilation, an exclusive nonblocking lock leases one clone-local `build-cargo-home` symlink to the gate's temporary Cargo home. Only the path stays stable between builds. The gate releases the alias before running guards or tests, which use the private home directly. All workspace targets remain private.
+     - A busy alias, `--no-dep-cache` or `--no-reuse` bypasses dependency reads and writes. A logged hit confirms a verified restore. Cargo still decides artifact freshness, exercised by a [real offline build test](../../tools/tests/test_cache_and_affected.py).
   3. `test-reuse/<key>`: keyed on committed `(path, mode, content)`, harness files, `host-tools.json` digest, limits, and fixed env. Supports `# test-reuse: whole-tree` and `# test-reuse: inputs ...` with **mandatory physical isolation** (isolated directory view containing only keyed inputs so undeclared file reads fail with `ENOENT`), monotone staged subset builds (`StagedSubsetBuilder`), atomic `LOCK_EX` sticky `.fail` recording and loud `FLAKY` pass-after-fail abort (even under `--no-reuse`), separating host-prerequisite exit `2` before sticky failure recording.
 - **Modular local staging (`tools/stage` + `staging/synthetic-scenario.json`):** Supports `create`, `swap` (major-version compatibility verified at startup), `reset` (immutable snapshot SHA-256 verification, downward-only tier flow `prod -> uat -> dev`, new `lineage_id`), and scenario verbs `open`/`check`/`record`/`gate` replayed in Phase 2 of `tools/gate`.
 - **Semantic compatibility baselines (`compatibility/v0.1.0/` + `tools/check-compatibility`):** Single numeric `vMAJOR.MINOR.PATCH` workspace version with immutable SHA-256-pinned fixtures replayed in Phase 2 of `tools/gate` without re-serialization.

@@ -9,7 +9,7 @@ use tze_hud_input::{
 };
 
 use super::WinitApp;
-use super::lifecycle::{INTERACTION_LOCK_BUDGET, spin_acquire};
+use super::lifecycle::{INTERACTION_LOCK_BUDGET, input_event_time, spin_acquire};
 use crate::shell::{ChromeShortcut, ChromeTab, handle_shortcut};
 
 pub(super) enum ComposerTargetLookup {
@@ -1496,7 +1496,7 @@ impl WinitApp {
                     None => false,
                 }
             } else if let (true, Some(tile)) = (activate, focused) {
-                effect = ip.output_activate(tile, &mut scene, Instant::now());
+                effect = ip.output_activate(tile, &mut scene, input_event_time());
                 true
             } else if let Some((scroll, tile)) = scroll {
                 // Unmoved OUTPUT changes nothing, so no frame is drawn.

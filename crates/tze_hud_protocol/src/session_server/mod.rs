@@ -228,6 +228,8 @@ impl HudSession for HudSessionImpl {
         let render_wake = self.render_wake.clone();
         let publication_defaults = self.publication_defaults.clone();
         let degradation_notices = self.degradation_notices.clone();
+        #[cfg(test)]
+        let upload_waits = self.upload_waits.clone();
 
         // Create outbound channel
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<ServerMessage, Status>>(
@@ -335,8 +337,11 @@ impl HudSession for HudSessionImpl {
                     break 'active;
                 }
 
-                let upload_rate_limit_bytes_per_sec =
-                    session.resource_upload_rate_limiter.limit_bytes_per_second;
+                let limiter = upload::UploadByteRateLimiter::with_limit(
+                    session.upload_rate_limit_bytes_per_sec,
+                );
+                #[cfg(test)]
+                let limiter = limiter.observe_waits(upload_waits);
                 let (upload_command_tx, upload_command_rx) =
                     tokio::sync::mpsc::channel::<UploadWorkerCommand>(64);
                 let (upload_event_tx, mut upload_event_rx) =
@@ -347,7 +352,7 @@ impl HudSession for HudSessionImpl {
                     session.authorization.clone(),
                     upload_command_rx,
                     upload_event_tx,
-                    upload_rate_limit_bytes_per_sec,
+                    limiter,
                     render_wake.clone(),
                 ));
                 cleanup

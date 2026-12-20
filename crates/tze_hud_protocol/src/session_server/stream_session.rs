@@ -3,7 +3,6 @@
 //! This module contains `StreamSession` (all per-session fields).
 
 use super::lifecycle::SessionState;
-use super::upload::UploadByteRateLimiter;
 use crate::lease::LeaseCorrelationCache;
 use tze_hud_scene::types::SceneId;
 
@@ -43,8 +42,8 @@ pub(super) struct StreamSession {
     /// idempotent handling.
     pub(super) lease_correlation_cache: LeaseCorrelationCache,
 
-    /// Per-session upload-byte limiter for resident resource transport.
-    pub(super) resource_upload_rate_limiter: UploadByteRateLimiter,
+    /// Captured at handshake. The upload worker owns the sliding window.
+    pub(super) upload_rate_limit_bytes_per_sec: usize,
 }
 
 impl StreamSession {
