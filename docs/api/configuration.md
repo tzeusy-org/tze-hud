@@ -109,7 +109,16 @@ tokens or `space.s` leave its two dock text lines no room to draw.
 `dock.row.height` (default 52), `dock.caption.width` (default 136),
 `dock.roster.row.height` (default 42), `dock.mark.size` (default 15) and
 `color.session.1`..`color.session.8` are canonical tokens; the gaps use
-`space.s`. `[displays."<key>"] zones = ["dock"]` moves the column to that
+`space.s`. The session hues are one owner-signed palette, canonical and
+identical in every built-in theme (no theme overrides them): `#90E2E2`
+`#39C4DF` `#9BDBFD` `#A2A8FC` `#D5C7FF` `#CB9AE8` `#EEBFED` `#E592C8`, cyan
+to pink. They follow a rule, and values may be tuned only within it: each hue
+is at least 30° of OKLCH hue from every theme's `color.caution`,
+`color.error` and `color.success`; none equals a status, severity,
+`color.on_surface.variant` or `color.primary` value; and each keeps 3:1 or
+more on the dock pill (`color.surface.container.low` at `opacity.surface`)
+over any desktop from black to white. Amber stays reserved for "needs you".
+A config test enforces the rule. `[displays."<key>"] zones = ["dock"]` moves the column to that
 display like a zone (it stays on the primary when the key matches no
 monitor), but `dock` is not a zone: `hud_surfaces` never lists `zone:dock`.
 

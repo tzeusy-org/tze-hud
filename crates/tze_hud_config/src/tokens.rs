@@ -968,46 +968,47 @@ pub static CANONICAL_TOKENS: &[CanonicalToken] = &[
         description: "Content on an error container",
         default_value: "#FFDAD6",
     },
-    // Optional per-session dock hue swatches (alias existing palette roles until visual sign-off)
+    // Optional per-session dock hue swatches: one cyan-to-pink palette for
+    // every theme, held to the session-hue rule in docs/api/configuration.md.
     CanonicalToken {
         key: "color.session.1",
-        description: "Dock session hue slot 1 (aliases color.primary)",
-        default_value: "#8AB4FF",
+        description: "Dock session hue slot 1",
+        default_value: "#90E2E2",
     },
     CanonicalToken {
         key: "color.session.2",
-        description: "Dock session hue slot 2 (aliases color.success)",
-        default_value: "#7BD88F",
+        description: "Dock session hue slot 2",
+        default_value: "#39C4DF",
     },
     CanonicalToken {
         key: "color.session.3",
-        description: "Dock session hue slot 3 (aliases color.caution)",
-        default_value: "#F2C14E",
+        description: "Dock session hue slot 3",
+        default_value: "#9BDBFD",
     },
     CanonicalToken {
         key: "color.session.4",
-        description: "Dock session hue slot 4 (aliases color.error)",
-        default_value: "#FF8A80",
+        description: "Dock session hue slot 4",
+        default_value: "#A2A8FC",
     },
     CanonicalToken {
         key: "color.session.5",
-        description: "Dock session hue slot 5 (aliases color.on_primary.container)",
-        default_value: "#D6E3FF",
+        description: "Dock session hue slot 5",
+        default_value: "#D5C7FF",
     },
     CanonicalToken {
         key: "color.session.6",
-        description: "Dock session hue slot 6 (aliases color.on_caution.container)",
-        default_value: "#FFE7A8",
+        description: "Dock session hue slot 6",
+        default_value: "#CB9AE8",
     },
     CanonicalToken {
         key: "color.session.7",
-        description: "Dock session hue slot 7 (aliases color.on_error.container)",
-        default_value: "#FFDAD6",
+        description: "Dock session hue slot 7",
+        default_value: "#EEBFED",
     },
     CanonicalToken {
         key: "color.session.8",
-        description: "Dock session hue slot 8 (aliases color.on_surface.variant)",
-        default_value: "#A9B1BE",
+        description: "Dock session hue slot 8",
+        default_value: "#E592C8",
     },
     // State layers and focus
     CanonicalToken {
