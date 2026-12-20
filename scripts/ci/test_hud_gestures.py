@@ -1607,6 +1607,7 @@ class WindowsGuardTests(unittest.TestCase):
                     self.assertEqual("drawer" in selected, mode == "fullscreen")
                     self.assertEqual("reply-latency-poll" in selected, mode == "fullscreen")
                     self.assertNotIn("reply-latency-push", selected)
+                    self.assertNotIn("ten-session-load", selected)
                     self.assertEqual(len(selected), len(g.OVERLAY_SCENARIOS) if mode == "overlay" else 38)
                     # Real link handoffs can foreground a browser late, so they run
                     # after every other injecting scenario; MCP-only restart stays last.
@@ -2415,6 +2416,220 @@ class ReplyLatencyPushTests(unittest.TestCase):
         with mock.patch.object(g, "WINDOWS", True), contextlib.redirect_stderr(io.StringIO()), \
                 self.assertRaises(SystemExit) as failure:
             g.main(["--exe", "unused.exe", "--injector", "sendinput", "reply-latency-push"])
+        self.assertEqual(failure.exception.code, 2)
+
+
+class TenSessionLoadTests(unittest.TestCase):
+    """hud-ywji8.9: pure verification helpers and Tier-L registration for ten-session-load."""
+
+    def test_no_portal_covers_live_card(self) -> None:
+        card = {"s": "zone:notification-area", "key": "k1", "state": "shown", "display": 0,
+                "rect": {"x": 968, "y": 52, "w": 291, "h": 110}}
+        # Adjacent and partially overlapping portals on display 0 pass.
+        for portal_rect in ({"x": 0, "y": 0, "w": 960, "h": 600}, {"x": 240, "y": 0, "w": 850, "h": 600}):
+            g.check_no_portal_covers_live_card({
+                "portals": [{"s": "portal:a", "display": 0, "rect": portal_rect}],
+                "notifications": [card],
+            })
+        # Different display or exiting card passes when require_nonempty=False.
+        g.check_no_portal_covers_live_card({
+            "portals": [{"s": "portal:a", "display": 1, "rect": {"x": 0, "y": 0, "w": 1280, "h": 800}}],
+            "notifications": [card],
+        }, require_nonempty=False)
+        g.check_no_portal_covers_live_card({
+            "portals": [{"s": "portal:a", "display": 0, "rect": {"x": 0, "y": 0, "w": 1280, "h": 800}}],
+            "notifications": [{**card, "state": "exiting"}],
+        }, require_nonempty=False)
+        # Full containment, malformed/non-positive rects, and empty surfaces fail closed.
+        for label, status, pattern in (
+            ("full cover", {"portals": [{"s": "portal:a", "display": 0, "rect": {"x": 0, "y": 0, "w": 1280, "h": 800}}],
+                            "notifications": [card]}, "fully covers"),
+            ("bad portal rect", {"portals": [{"s": "portal:a", "display": 0, "rect": {"x": 0, "y": 0, "w": 0, "h": 400}}],
+                                 "notifications": [card]}, "malformed or non-positive portal rect"),
+            ("bad card rect", {"portals": [{"s": "portal:a", "display": 0, "rect": {"x": 0, "y": 0, "w": 900, "h": 400}}],
+                               "notifications": [{**card, "rect": None}]}, "malformed or non-positive live card rect"),
+            ("empty portals", {"portals": [], "notifications": [card]}, "expected visible portal"),
+            ("empty live cards", {"portals": [{"s": "portal:a", "display": 0, "rect": {"x": 0, "y": 0, "w": 900, "h": 400}}],
+                                  "notifications": [{**card, "state": "exiting"}]}, "expected visible portal"),
+        ):
+            with self.subTest(case=label), self.assertRaisesRegex(g.ScenarioFailed, pattern):
+                g.check_no_portal_covers_live_card(status)
+
+    def test_unanswered_cards_accounted(self) -> None:
+        base_status = {
+            "notifications": [
+                {"s": "zone:notification-area", "key": "c8", "state": "shown"},
+                {"s": "zone:notification-area", "key": "c9", "state": "shown"},
+            ],
+            "holdings": {
+                "state": "complete",
+                "omitted_records": 0,
+                "agents": [{"id": "gesture", "surfaces": [{"surface": "zone:notification-area", "count": 5}]}],
+            },
+            "dock": {
+                "roster": {
+                    "rows": [
+                        {"session": f"load-0{i}", "marks": ["waiting"] if i >= 5 else []}
+                        for i in range(10)
+                    ]
+                }
+            },
+        }
+        summary = g.check_unanswered_cards_accounted(
+            base_status,
+            live_expected_keys={"c5", "c6", "c7", "c8", "c9"},
+            displaced_keys={"c0", "c1", "c2", "c3", "c4"},
+            answered_keys=set(),
+            live_waiting_labels={f"load-0{i}" for i in range(5, 10)},
+            non_waiting_labels={f"load-0{i}" for i in range(5)},
+        )
+        self.assertEqual(summary["drawn"], ["c8", "c9"])
+        self.assertEqual(summary["retained_undrawn"], 3)
+        self.assertEqual(summary["held_count"], 5)
+
+        # Zero drawn cards when live unanswered cards exist fails closed.
+        none_drawn = copy.deepcopy(base_status)
+        none_drawn["notifications"] = []
+        with self.assertRaisesRegex(g.ScenarioFailed, "zero live notification cards drawn"):
+            g.check_unanswered_cards_accounted(
+                none_drawn, live_expected_keys={"c5", "c6", "c7", "c8", "c9"},
+                displaced_keys={"c0", "c1", "c2", "c3", "c4"}, answered_keys=set(),
+            )
+        # Silently dropped card (holdings count < expected) fails.
+        dropped = copy.deepcopy(base_status)
+        dropped["holdings"]["agents"][0]["surfaces"][0]["count"] = 4
+        with self.assertRaisesRegex(g.ScenarioFailed, "accounted in holdings"):
+            g.check_unanswered_cards_accounted(
+                dropped, live_expected_keys={"c5", "c6", "c7", "c8", "c9"},
+                displaced_keys={"c0", "c1", "c2", "c3", "c4"}, answered_keys=set(),
+            )
+        # Incomplete holdings diagnostic fails closed.
+        partial = copy.deepcopy(base_status)
+        partial["holdings"]["state"] = "partial"
+        with self.assertRaisesRegex(g.ScenarioFailed, "holdings diagnostic incomplete"):
+            g.check_unanswered_cards_accounted(
+                partial, live_expected_keys={"c5", "c6", "c7", "c8", "c9"},
+                displaced_keys={"c0", "c1", "c2", "c3", "c4"}, answered_keys=set(),
+            )
+        # Missing dock.roster fails closed when waiting labels are requested.
+        no_roster = copy.deepcopy(base_status)
+        no_roster["dock"] = {"rows": 10}
+        with self.assertRaisesRegex(g.ScenarioFailed, "dock.roster.rows missing"):
+            g.check_unanswered_cards_accounted(
+                no_roster, live_expected_keys={"c5", "c6", "c7", "c8", "c9"},
+                displaced_keys={"c0", "c1", "c2", "c3", "c4"}, answered_keys=set(),
+                live_waiting_labels={f"load-0{i}" for i in range(5, 10)},
+            )
+        # Missing expected session row in dock.roster.rows fails closed.
+        missing_row = copy.deepcopy(base_status)
+        missing_row["dock"]["roster"]["rows"].pop(0)
+        with self.assertRaisesRegex(g.ScenarioFailed, "missing from dock.roster"):
+            g.check_unanswered_cards_accounted(
+                missing_row, live_expected_keys={"c5", "c6", "c7", "c8", "c9"},
+                displaced_keys={"c0", "c1", "c2", "c3", "c4"}, answered_keys=set(),
+                live_waiting_labels={f"load-0{i}" for i in range(5, 10)},
+                non_waiting_labels={f"load-0{i}" for i in range(5)},
+            )
+        # Missing waiting mark on an unanswered session fails.
+        missing_wait = copy.deepcopy(base_status)
+        missing_wait["dock"]["roster"]["rows"][7]["marks"] = []
+        with self.assertRaisesRegex(g.ScenarioFailed, "waiting mark"):
+            g.check_unanswered_cards_accounted(
+                missing_wait, live_expected_keys={"c5", "c6", "c7", "c8", "c9"},
+                displaced_keys={"c0", "c1", "c2", "c3", "c4"}, answered_keys=set(),
+                live_waiting_labels={f"load-0{i}" for i in range(5, 10)},
+            )
+
+    def test_session_input_isolation(self) -> None:
+        # Mixed None (displaced) + str (portal) on load-00 verifies None-safe sorting.
+        expected = {
+            "load-00": [("displaced", "k0", None), ("portal", "portal:g-load-00", "hi-0")],
+            "load-01": [("portal", "portal:g-load-01", "hi-1")],
+            "load-02": [("card", "k2", "cb-2")],
+            "load-03": [],
+        }
+        received = {
+            "load-00": [
+                {"s": "portal:g-load-00", "text": "hi-0"},
+                {"s": "zone:notification-area", "key": "k0", "kind": "displaced"},
+            ],
+            "load-01": [{"s": "portal:g-load-01", "text": "hi-1"}],
+            "load-02": [{"s": "zone:notification-area", "key": "k2", "action": "cb-2"}],
+            "load-03": [],
+        }
+        g.check_session_input_isolation(received, expected)
+        # Cross-delivery into untouched session must fail.
+        leaked = copy.deepcopy(received)
+        leaked["load-03"].append({"s": "portal:g-load-01", "text": "hi-1"})
+        with self.assertRaisesRegex(g.ScenarioFailed, "isolation violated"):
+            g.check_session_input_isolation(leaked, expected)
+        # Swapped ownership must fail.
+        swapped = copy.deepcopy(received)
+        swapped["load-02"], swapped["load-03"] = swapped["load-03"], swapped["load-02"]
+        with self.assertRaisesRegex(g.ScenarioFailed, "isolation violated"):
+            g.check_session_input_isolation(swapped, expected)
+        # Displaced item on a wrong surface must fail.
+        wrong_surface = copy.deepcopy(received)
+        wrong_surface["load-00"][1]["s"] = "zone:other"
+        with self.assertRaisesRegex(g.ScenarioFailed, "isolation violated"):
+            g.check_session_input_isolation(wrong_surface, expected)
+
+    def test_ten_session_cost_and_tier_l_registration(self) -> None:
+        def sample(mono_us, cpu_us, main_w, comp_w, presents, *, gpu_sub=None, surf_acq=None, pid=4242):
+            return {
+                "pid": pid,
+                "cost": {
+                    "sample_monotonic_us": mono_us,
+                    "cpu_us": cpu_us,
+                    "working_set_bytes": 120 * 1024 * 1024,
+                    "private_bytes": 90 * 1024 * 1024,
+                    "threads": 12,
+                    "wakeups": {
+                        "main": main_w, "compositor": comp_w,
+                        "raw_mouse": 0, "excluded_os": 0, "excluded_sampler": 0,
+                    },
+                    "presents": {"total": presents, "by_display": {"PRIMARY": presents}},
+                    "gpu_submissions": presents if gpu_sub is None else gpu_sub,
+                    "surface_acquisitions": presents if surf_acq is None else surf_acq,
+                },
+            }
+
+        s0 = sample(10_000_000, 1_000_000, 100, 50, 200)
+        s1 = sample(12_500_000, 1_050_000, 102, 50, 200)
+        report = g.check_ten_session_cost(s0, s1, session_count=10)
+        self.assertEqual(report["presents_total"], 0)
+        self.assertEqual(report["combined_wakeups"], 2)
+        self.assertAlmostEqual(report["cpu_pct"], 2.0, places=2)
+        self.assertEqual(report["ceilings"]["presents_total"], 0)
+        self.assertEqual(report["ceilings"]["gpu_submissions"], 0)
+        self.assertEqual(report["ceilings"]["surface_acquisitions"], 0)
+        self.assertAlmostEqual(report["ceilings"]["combined_wakeups_per_s"], 7.0, places=2)
+
+        for label, bad_s0, bad_s1, pattern in (
+            ("non-dict payload", None, s1, "invalid cost_only payload type"),
+            ("missing pid", sample(10_000_000, 1_000_000, 100, 50, 200, pid=None), s1, "PID"),
+            ("bool pid", sample(10_000_000, 1_000_000, 100, 50, 200, pid=True),
+             sample(12_500_000, 1_050_000, 102, 50, 200, pid=True), "PID"),
+            ("pid changed", s0, sample(12_500_000, 1_050_000, 102, 50, 200, pid=9999), "PID"),
+            ("missing cpu_us", s0, sample(12_500_000, None, 102, 50, 200), "cpu_us"),
+            ("bool counter", sample(10_000_000, 1_000_000, True, 50, 200), s1, "non-negative int"),
+            ("negative counter", sample(10_000_000, 1_000_000, -1, 50, 200), s1, "non-negative int"),
+            ("backwards wakeup", s0, sample(12_500_000, 1_050_000, 99, 50, 200), "moved backwards"),
+            ("presents exceeded", s0, sample(12_500_000, 1_050_000, 100, 50, 201), "presents 1 > ceiling 0"),
+            ("gpu_submissions exceeded", s0, sample(12_500_000, 1_050_000, 100, 50, 200, gpu_sub=201), "gpu_submissions 1 > ceiling 0"),
+            ("surface_acquisitions exceeded", s0, sample(12_500_000, 1_050_000, 100, 50, 200, surf_acq=201), "surface_acquisitions 1 > ceiling 0"),
+            ("wakeups exceeded", s0, sample(12_500_000, 1_050_000, 130, 50, 200), "wakeups/s"),
+            ("cpu exceeded", s0, sample(12_500_000, 1_500_000, 100, 50, 200), "cpu_pct"),
+        ):
+            with self.subTest(case=label), self.assertRaisesRegex(g.ScenarioFailed, pattern):
+                g.check_ten_session_cost(bad_s0, bad_s1, session_count=10)
+
+        self.assertIn("ten-session-load", g.SCENARIOS)
+        self.assertIn("ten-session-load", g.TIER_L_ONLY)
+        self.assertNotIn("ten-session-load", g.TIER_W_ONLY)
+        with mock.patch.object(g, "WINDOWS", True), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as failure:
+            g.main(["--exe", "unused.exe", "--injector", "sendinput", "ten-session-load"])
         self.assertEqual(failure.exception.code, 2)
 
 

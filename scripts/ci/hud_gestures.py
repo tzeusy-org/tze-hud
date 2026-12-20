@@ -48,12 +48,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_idle_efficiency import WAKEUP_CEILING, ZERO_GPU_CEILING  # noqa: E402
 from windows_smoke import (  # noqa: E402  (sibling import; windows_smoke never imports this)
     RequestFailure,
     Smoke,
@@ -867,6 +868,9 @@ class Run:
 
     def status(self) -> dict:
         return json.loads(self.smoke.get("/admin/status?cpu=0")[1])
+
+    def cost_only(self) -> dict:
+        return json.loads(self.smoke.get("/admin/status?cost_only=1")[1])
 
     def scene(self) -> dict:
         """Wait for geometry only when using it. Ownership guards read status directly."""
@@ -5123,11 +5127,669 @@ def scenario_reply_latency_push(run: Run) -> None:
         (run.out / "reply-latency-push.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
 
 
+TEN_SESSION_COUNT = 10
+TEN_SESSION_STACK_DEPTH = 5
+TEN_SESSION_CARDS_TO_ANSWER = 3
+TEN_SESSION_PORTALS_TO_REPLY = 3
+TEN_SESSION_COST_SAMPLE_S = 2.5
+# Canonical idle ceilings from check_idle_efficiency.py (120 wakeups / 60s = 2.0/s,
+# 0 presents) plus explicit per-session allowances for N live sessions on Xvfb + llvmpipe.
+TEN_SESSION_WAKEUPS_PER_SESSION_PER_S = 0.5
+TEN_SESSION_PRESENTS_PER_SESSION = 0
+TEN_SESSION_BASE_CPU_PCT = 5.0
+TEN_SESSION_CPU_PCT_PER_SESSION = 1.0
+
+
+def _valid_positive_rect(rect: object) -> bool:
+    if not isinstance(rect, dict):
+        return False
+    for key in ("x", "y", "w", "h"):
+        val = rect.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return False
+    return float(rect["w"]) > 0.0 and float(rect["h"]) > 0.0
+
+
+def rect_contains(outer: dict, inner: dict) -> bool:
+    """True when `outer` completely covers (contains) non-empty `inner`."""
+    if not (_valid_positive_rect(outer) and _valid_positive_rect(inner)):
+        return False
+    ox, oy, ow, oh = float(outer["x"]), float(outer["y"]), float(outer["w"]), float(outer["h"])
+    ix, iy, iw, ih = float(inner["x"]), float(inner["y"]), float(inner["w"]), float(inner["h"])
+    return ox <= ix and oy <= iy and ox + ow >= ix + iw and oy + oh >= iy + ih
+
+
+def check_no_portal_covers_live_card(
+    status: dict,
+    *,
+    display: int = 0,
+    require_nonempty: bool = True,
+) -> None:
+    """Assert no visible portal rect on `display` fully covers any live notification card rect."""
+    portals = [
+        p for p in (status.get("portals") or [])
+        if isinstance(p, dict)
+        and (p.get("display") if p.get("display") is not None else 0) == display
+    ]
+    cards = [
+        c for c in (status.get("notifications") or [])
+        if isinstance(c, dict)
+        and (c.get("display") if c.get("display") is not None else 0) == display
+        and c.get("state") != "exiting"
+    ]
+    for portal in portals:
+        if not _valid_positive_rect(portal.get("rect")):
+            raise ScenarioFailed("malformed or non-positive portal rect on display", {
+                "display": display, "portal": portal.get("s"), "rect": portal.get("rect"),
+            })
+    for card in cards:
+        if not _valid_positive_rect(card.get("rect")):
+            raise ScenarioFailed("malformed or non-positive live card rect on display", {
+                "display": display, "card_key": card.get("key"), "rect": card.get("rect"),
+            })
+    if require_nonempty and (not portals or not cards):
+        raise ScenarioFailed("expected visible portal(s) and live card(s) on display", {
+            "display": display, "portal_count": len(portals), "card_count": len(cards),
+        })
+    for portal in portals:
+        for card in cards:
+            if rect_contains(portal["rect"], card["rect"]):
+                raise ScenarioFailed(
+                    "portal fully covers live notification card on primary display",
+                    {
+                        "display": display,
+                        "portal": portal.get("s"),
+                        "portal_rect": portal["rect"],
+                        "card_key": card.get("key"),
+                        "card_rect": card["rect"],
+                    },
+                )
+
+
+def check_unanswered_cards_accounted(
+    status: dict,
+    *,
+    live_expected_keys: set[str],
+    displaced_keys: set[str],
+    answered_keys: set[str],
+    live_waiting_labels: set[str] | None = None,
+    non_waiting_labels: set[str] | None = None,
+    zone: str = "zone:notification-area",
+) -> dict:
+    """Verify every unanswered live card is drawn or counted in runtime holdings/roster."""
+    if (live_expected_keys & displaced_keys) or (live_expected_keys & answered_keys) or (displaced_keys & answered_keys):
+        raise ScenarioFailed("card accounting sets overlap", {
+            "live": sorted(live_expected_keys),
+            "displaced": sorted(displaced_keys),
+            "answered": sorted(answered_keys),
+        })
+    drawn_keys = {
+        c["key"]
+        for c in (status.get("notifications") or [])
+        if isinstance(c, dict) and c.get("s") == zone and c.get("state") != "exiting" and isinstance(c.get("key"), str)
+    }
+    if live_expected_keys and not drawn_keys:
+        raise ScenarioFailed("zero live notification cards drawn while unanswered cards exist", {
+            "live_expected": sorted(live_expected_keys),
+            "notifications": status.get("notifications"),
+        })
+    unexpected_drawn = drawn_keys - live_expected_keys
+    if unexpected_drawn:
+        raise ScenarioFailed("unexpected or retired card drawn in notifications", {
+            "unexpected_drawn": sorted(unexpected_drawn),
+            "live_expected": sorted(live_expected_keys),
+        })
+    holdings = status.get("holdings")
+    if (not isinstance(holdings, dict)
+            or holdings.get("state") != "complete"
+            or holdings.get("omitted_records") != 0):
+        raise ScenarioFailed("holdings diagnostic incomplete for card accounting", {"holdings": holdings})
+    held_count = 0
+    for agent in holdings.get("agents") or []:
+        for row in agent.get("surfaces") or []:
+            if row.get("surface") == zone:
+                held_count += int(row.get("count") or 0)
+    if held_count != len(live_expected_keys) or held_count < len(drawn_keys):
+        raise ScenarioFailed("unanswered cards not fully accounted in holdings", {
+            "held_count": held_count,
+            "expected_live_count": len(live_expected_keys),
+            "drawn_keys": sorted(drawn_keys),
+            "live_expected_keys": sorted(live_expected_keys),
+        })
+    if live_waiting_labels is not None or non_waiting_labels is not None:
+        roster = ((status.get("dock") or {}).get("roster") or {}).get("rows")
+        if not isinstance(roster, list):
+            raise ScenarioFailed("dock.roster.rows missing for waiting-mark accounting", {
+                "dock": status.get("dock"),
+            })
+        by_label = {
+            r["session"]: r
+            for r in roster
+            if isinstance(r, dict) and isinstance(r.get("session"), str) and r["session"]
+        }
+        expected_labels = (live_waiting_labels or set()) | (non_waiting_labels or set())
+        missing_rows = sorted(expected_labels - by_label.keys())
+        if missing_rows:
+            raise ScenarioFailed("expected session rows missing from dock.roster", {
+                "missing_rows": missing_rows,
+                "roster_rows": roster,
+            })
+        if live_waiting_labels is not None:
+            missing_wait = sorted(
+                label for label in live_waiting_labels
+                if "waiting" not in (by_label[label].get("marks") or [])
+            )
+            if missing_wait:
+                raise ScenarioFailed("live unanswered sessions missing dock.roster waiting mark", {
+                    "missing_wait": missing_wait,
+                    "roster_rows": roster,
+                })
+        if non_waiting_labels is not None:
+            stale_wait = sorted(
+                label for label in non_waiting_labels
+                if "waiting" in (by_label[label].get("marks") or [])
+            )
+            if stale_wait:
+                raise ScenarioFailed("answered or displaced sessions still marked waiting", {
+                    "stale_wait": stale_wait,
+                    "roster_rows": roster,
+                })
+    return {
+        "drawn": sorted(drawn_keys),
+        "retained_undrawn": held_count - len(drawn_keys),
+        "held_count": held_count,
+        "displaced": sorted(displaced_keys),
+        "answered": sorted(answered_keys),
+    }
+
+
+def _normalize_input_item(item: dict) -> tuple[str, str, str | None]:
+    kind = item.get("kind")
+    surface = str(item.get("s") or "")
+    if kind == "displaced" and surface == "zone:notification-area":
+        return ("displaced", str(item.get("key") or ""), None)
+    if surface.startswith("portal:") and kind is None:
+        return ("portal", surface, item.get("text"))
+    if surface == "zone:notification-area" and kind is None and item.get("action") is not None:
+        return ("card", str(item.get("key") or ""), str(item.get("action")))
+    return (f"other:{kind}", surface, item.get("text") or item.get("action"))
+
+
+def _input_sort_key(entry: tuple[str, str, str | None]) -> tuple[str, str, str]:
+    return (entry[0], entry[1], "" if entry[2] is None else str(entry[2]))
+
+
+def check_session_input_isolation(
+    received_by_session: dict[str, list[dict]],
+    expected_by_session: dict[str, list[tuple[str, str, str | None]]],
+) -> None:
+    """Assert every card answer, portal reply, and displacement arrived ONLY at its owning session."""
+    mismatches: dict[str, dict] = {}
+    for label in sorted(received_by_session.keys() | expected_by_session.keys()):
+        got = sorted((_normalize_input_item(item) for item in received_by_session.get(label, [])), key=_input_sort_key)
+        want = sorted(expected_by_session.get(label, []), key=_input_sort_key)
+        if got != want:
+            mismatches[label] = {"expected": want, "received": got}
+    if mismatches:
+        raise ScenarioFailed("cross-session input isolation violated", {"mismatches": mismatches})
+
+
+def _nonneg_int(mapping: object, key: str, path: str) -> int:
+    if not isinstance(mapping, dict) or key not in mapping:
+        raise ScenarioFailed(f"malformed cost_only payload: missing {path}", {"mapping": mapping})
+    val = mapping[key]
+    if type(val) is not int or val < 0:
+        raise ScenarioFailed(f"malformed cost_only payload: {path} must be non-negative int", {"value": val})
+    return val
+
+
+def check_ten_session_cost(
+    s0: dict,
+    s1: dict,
+    *,
+    session_count: int = TEN_SESSION_COUNT,
+    require_cpu: bool = True,
+) -> dict:
+    """Validate settled ?cost_only=1 deltas against idle-check ceilings + per-session allowance."""
+    if not isinstance(s0, dict) or not isinstance(s1, dict):
+        raise ScenarioFailed("invalid cost_only payload type", {
+            "s0_type": type(s0).__name__, "s1_type": type(s1).__name__,
+        })
+    pid0, pid1 = s0.get("pid"), s1.get("pid")
+    if type(pid0) is not int or pid0 <= 0 or type(pid1) is not int or pid1 <= 0 or pid0 != pid1:
+        raise ScenarioFailed("HUD PID missing, invalid, or changed during cost sample", {
+            "s0_pid": pid0, "s1_pid": pid1,
+        })
+    c0, c1 = s0.get("cost"), s1.get("cost")
+    if not isinstance(c0, dict) or not isinstance(c1, dict):
+        raise ScenarioFailed("missing cost block in /admin/status?cost_only=1", {"c0": c0, "c1": c1})
+
+    m0 = _nonneg_int(c0, "sample_monotonic_us", "s0.cost.sample_monotonic_us")
+    m1 = _nonneg_int(c1, "sample_monotonic_us", "s1.cost.sample_monotonic_us")
+    dt_us = m1 - m0
+    if dt_us <= 0:
+        raise ScenarioFailed("cost sample_monotonic_us did not advance", {"dt_us": dt_us})
+    dt_s = dt_us / 1e6
+
+    cpu_pct: float | None = None
+    raw_cpu0, raw_cpu1 = c0.get("cpu_us"), c1.get("cpu_us")
+    if require_cpu or raw_cpu0 is not None or raw_cpu1 is not None:
+        cpu0 = _nonneg_int(c0, "cpu_us", "s0.cost.cpu_us")
+        cpu1 = _nonneg_int(c1, "cpu_us", "s1.cost.cpu_us")
+        d_cpu_us = cpu1 - cpu0
+        if d_cpu_us < 0:
+            raise ScenarioFailed("cost cpu_us moved backwards", {"c0": cpu0, "c1": cpu1})
+        cpu_pct = (d_cpu_us / dt_us) * 100.0
+
+    w0, w1 = c0.get("wakeups"), c1.get("wakeups")
+    if not isinstance(w0, dict) or not isinstance(w1, dict):
+        raise ScenarioFailed("malformed cost_only payload: missing wakeups block", {"w0": w0, "w1": w1})
+    dw: dict[str, int] = {}
+    for key in ("main", "compositor", "raw_mouse", "excluded_os", "excluded_sampler"):
+        v0 = _nonneg_int(w0, key, f"s0.cost.wakeups.{key}")
+        v1 = _nonneg_int(w1, key, f"s1.cost.wakeups.{key}")
+        delta = v1 - v0
+        if delta < 0:
+            raise ScenarioFailed(f"cost wakeups.{key} moved backwards", {"w0": v0, "w1": v1})
+        dw[key] = delta
+
+    p0, p1 = c0.get("presents"), c1.get("presents")
+    if not isinstance(p0, dict) or not isinstance(p1, dict):
+        raise ScenarioFailed("malformed cost_only payload: missing presents block", {"p0": p0, "p1": p1})
+    pres0 = _nonneg_int(p0, "total", "s0.cost.presents.total")
+    pres1 = _nonneg_int(p1, "total", "s1.cost.presents.total")
+    gsub0 = _nonneg_int(c0, "gpu_submissions", "s0.cost.gpu_submissions")
+    gsub1 = _nonneg_int(c1, "gpu_submissions", "s1.cost.gpu_submissions")
+    sacq0 = _nonneg_int(c0, "surface_acquisitions", "s0.cost.surface_acquisitions")
+    sacq1 = _nonneg_int(c1, "surface_acquisitions", "s1.cost.surface_acquisitions")
+    d_presents = pres1 - pres0
+    d_gpu_sub = gsub1 - gsub0
+    d_surf_acq = sacq1 - sacq0
+    if d_presents < 0 or d_gpu_sub < 0 or d_surf_acq < 0:
+        raise ScenarioFailed("cost GPU/present counter moved backwards", {
+            "d_presents": d_presents, "d_gpu_sub": d_gpu_sub, "d_surf_acq": d_surf_acq,
+        })
+
+    base_wakeup_rate = WAKEUP_CEILING / 60.0
+    wakeup_rate_ceiling = base_wakeup_rate + TEN_SESSION_WAKEUPS_PER_SESSION_PER_S * session_count
+    combined_wakeups = dw["main"] + dw["compositor"]
+    combined_wakeup_rate = combined_wakeups / dt_s
+    presents_ceiling = ZERO_GPU_CEILING + TEN_SESSION_PRESENTS_PER_SESSION * session_count
+    cpu_pct_ceiling = TEN_SESSION_BASE_CPU_PCT + TEN_SESSION_CPU_PCT_PER_SESSION * session_count
+
+    report = {
+        "session_count": session_count,
+        "seconds": round(dt_s, 3),
+        "cpu_pct": None if cpu_pct is None else round(cpu_pct, 2),
+        "working_set_bytes": c1.get("working_set_bytes"),
+        "private_bytes": c1.get("private_bytes"),
+        "threads": c1.get("threads"),
+        "wakeups": dw,
+        "combined_wakeups": combined_wakeups,
+        "combined_wakeups_per_s": round(combined_wakeup_rate, 2),
+        "presents_total": d_presents,
+        "gpu_submissions": d_gpu_sub,
+        "surface_acquisitions": d_surf_acq,
+        "ceilings": {
+            "base_wakeups_per_s": base_wakeup_rate,
+            "per_session_wakeups_per_s": TEN_SESSION_WAKEUPS_PER_SESSION_PER_S,
+            "combined_wakeups_per_s": wakeup_rate_ceiling,
+            "base_presents": ZERO_GPU_CEILING,
+            "per_session_presents": TEN_SESSION_PRESENTS_PER_SESSION,
+            "presents_total": presents_ceiling,
+            "gpu_submissions": ZERO_GPU_CEILING,
+            "surface_acquisitions": ZERO_GPU_CEILING,
+            "base_cpu_pct": TEN_SESSION_BASE_CPU_PCT,
+            "per_session_cpu_pct": TEN_SESSION_CPU_PCT_PER_SESSION,
+            "cpu_pct": cpu_pct_ceiling,
+        },
+    }
+    failures = []
+    if combined_wakeup_rate > wakeup_rate_ceiling:
+        failures.append(f"combined wakeups/s {combined_wakeup_rate:.2f} > ceiling {wakeup_rate_ceiling:.2f}")
+    if d_presents > presents_ceiling:
+        failures.append(f"presents {d_presents} > ceiling {presents_ceiling}")
+    if d_gpu_sub > ZERO_GPU_CEILING:
+        failures.append(f"gpu_submissions {d_gpu_sub} > ceiling {ZERO_GPU_CEILING}")
+    if d_surf_acq > ZERO_GPU_CEILING:
+        failures.append(f"surface_acquisitions {d_surf_acq} > ceiling {ZERO_GPU_CEILING}")
+    if cpu_pct is not None and cpu_pct > cpu_pct_ceiling:
+        failures.append(f"cpu_pct {cpu_pct:.2f}% > ceiling {cpu_pct_ceiling:.2f}%")
+    if failures:
+        raise ScenarioFailed("10-session cost exceeded ceiling: " + "; ".join(failures), report)
+    return report
+
+
+def _ensure_drawer_clears_notification_column(run: Run, surface: str) -> None:
+    """Position/narrow the drawer width-only when needed so it clears the notification column."""
+    st = run.scene()
+    displays = st.get("displays") or []
+    display_w = int(displays[0]["width"]) if displays and displays[0].get("width") else SCREEN[0]
+    notif_x = int(display_w * 0.75)
+    portal = portal_entry(st, surface)
+    if portal is None or not _valid_positive_rect(portal.get("rect")):
+        raise ScenarioFailed(f"{surface} missing valid rect", {"portal": portal})
+    rect = portal["rect"]
+    if rect["x"] + rect["w"] <= notif_x:
+        return
+
+    # If a prior scenario dragged the drawer right, pull its header back toward x=0 first.
+    if rect["x"] > 32:
+        hx, hy = resolve_target(st, f"{surface}/header")
+        target_x = max(1, hx - int(rect["x"]))
+        run.drag((hx, hy), (target_x, hy))
+        st = run.settle()
+        rect = portal_entry(st, surface)["rect"]
+        if rect["x"] + rect["w"] <= notif_x:
+            return
+
+    # Narrow width-only via Ctrl+Shift+Left (requires non-composer portal focus)
+    # so we never crush height if an earlier scenario already shrank the drawer.
+    run.click(f"{surface}/output")
+    run.expect(f"{surface} output focused for width resize", on(surface, lambda p: p["focus"] == "tile"))
+    for _ in range(32):
+        if rect["x"] + rect["w"] <= notif_x:
+            break
+        prev_w = rect["w"]
+        run.key("ctrl+shift+Left")
+        try:
+            st = run.expect(
+                f"{surface} narrowed toward notification column",
+                on(surface, lambda p, w=prev_w: p["rect"]["w"] < w),
+                timeout_s=1.5,
+            )
+        except ScenarioFailed:
+            st = run.scene()
+            rect = portal_entry(st, surface)["rect"]
+            break
+        rect = portal_entry(st, surface)["rect"]
+    run.settle()
+    if rect["x"] + rect["w"] > notif_x:
+        raise ScenarioFailed("drawer could not clear notification column on primary display", {
+            "surface": surface, "rect": rect, "notif_x": notif_x,
+        })
+
+
+def scenario_ten_session_load(run: Run) -> None:
+    """hud-ywji8.9 Tier L: 10 scoped stdio adapters under concurrent portal, card, and dock load.
+
+    Each adapter attaches a portal, publishes a question card and a dock
+    progress widget; the owner answers cards and replies to portals. Verifies
+    cross-session input isolation, unanswered card accounting, non-covering
+    portal geometry, and settled cost ceilings.
+    """
+    zone = "zone:notification-area"
+    labels = [f"load-{i:02d}" for i in range(TEN_SESSION_COUNT)]
+    portals = {label: f"portal:g-{label}" for label in labels}
+    card_keys = {label: f"g-card-{label}" for label in labels}
+    callbacks = {label: f"g-cb-{label}" for label in labels}
+    owner_by_card = {card_keys[label]: label for label in labels}
+    owner_by_portal = {portals[label]: label for label in labels}
+
+    with ExitStack() as stack:
+        adapters: dict[str, Callable[[str, dict], dict]] = {}
+        for label in labels:
+            env = stack.enter_context(stdio_environment(run, label))
+            _, tool_ok = stack.enter_context(stdio_adapter(env))
+            adapters[label] = tool_ok
+
+        run.glide(1, 1)  # keep newly arriving cards out from under the resting pointer
+
+        # Attach session 0's portal first and conditionally clear the top-right
+        # notification column on Xvfb's 1280x800 viewport without crushing height
+        # if a prior scenario already resized or moved the shared drawer.
+        first_label = labels[0]
+        first_portal = portals[first_label]
+        run.mark()
+        adapters[first_label]("hud_publish", {
+            "surface": first_portal,
+            "content": f"{first_label} ready",
+            "expects_reply": True,
+            "ttl_ms": 0,
+        })
+        run.expect(f"{first_portal} drawn", on(first_portal, lambda p: p["output"]["at_tail"]))
+        _ensure_drawer_clears_notification_column(run, first_portal)
+
+        # Attach the remaining 9 portals; the drawer must keep its bounds and
+        # never spawn a separate portal covering the notification column.
+        for label in labels[1:]:
+            adapters[label]("hud_publish", {
+                "surface": portals[label],
+                "content": f"{label} ready",
+                "expects_reply": True,
+                "ttl_ms": 0,
+            })
+
+        # Each of the 10 sessions publishes its own dock progress bar and question card.
+        for idx, label in enumerate(labels):
+            adapters[label]("hud_publish", {
+                "surface": "dock:progress-bar",
+                "ttl_ms": 60_000,
+                "params": {"label": f"Load {idx:02d}", "progress": round((idx + 1) / TEN_SESSION_COUNT, 2)},
+            })
+            run.mark()
+            adapters[label]("hud_publish", {
+                "surface": zone,
+                "key": card_keys[label],
+                "ttl_ms": 0,
+                "content": {
+                    "body": f"Question from {label}",
+                    "actions": [{"label": f"Pick {idx:02d}", "callback_id": callbacks[label]}],
+                },
+            })
+
+        # Verify all 10 scoped sessions and all 10 dock progress rows are live.
+        peak_status = run.expect(
+            "all 10 scoped sessions and dock rows live",
+            lambda st: (
+                set(labels).issubset({s.get("label") for s in (st.get("sessions") or []) if s.get("label")})
+                and (st.get("dock") or {}).get("rows") == TEN_SESSION_COUNT
+                and len(st.get("notifications") or []) >= 1
+            ),
+            timeout_s=10.0,
+        )
+        peak_status = run.settle()
+
+        # Stack depth is 5: publishing 10 question cards keeps the newest 5 live
+        # and displaces the oldest 5 with explicit `displaced` receipts.
+        displaced_labels = set(labels[: TEN_SESSION_COUNT - TEN_SESSION_STACK_DEPTH])
+        live_labels = set(labels[TEN_SESSION_COUNT - TEN_SESSION_STACK_DEPTH :])
+        displaced_keys = {card_keys[label] for label in displaced_labels}
+        live_keys = {card_keys[label] for label in live_labels}
+
+        check_no_portal_covers_live_card(peak_status)
+        peak_accounting = check_unanswered_cards_accounted(
+            peak_status,
+            live_expected_keys=live_keys,
+            displaced_keys=displaced_keys,
+            answered_keys=set(),
+            live_waiting_labels=live_labels,
+            non_waiting_labels=displaced_labels,
+            zone=zone,
+        )
+
+        # Owner answers 3 visible live cards via real mouse clicks.
+        answered_labels: list[str] = []
+        answered_keys: set[str] = set()
+        for step_idx in range(TEN_SESSION_CARDS_TO_ANSWER):
+            run.glide(1, 1)
+            ready = run.expect(
+                f"unguarded live card available for answer {step_idx + 1}",
+                lambda st: any(
+                    c.get("s") == zone
+                    and c.get("state") != "exiting"
+                    and not c.get("guarded")
+                    and c.get("key") in live_keys
+                    for c in (st.get("notifications") or [])
+                ),
+            )
+            check_no_portal_covers_live_card(ready)
+            target_card = next(
+                c for c in ready["notifications"]
+                if c.get("s") == zone and c.get("state") != "exiting"
+                and not c.get("guarded") and c.get("key") in live_keys
+            )
+            key = target_card["key"]
+            owner = owner_by_card[key]
+            run.click(f"{zone}/{key}/0")
+            run.expect(f"answered card {key} leaves stack", lambda st, k=key: notification_entry(st, k) is None)
+            live_keys.remove(key)
+            live_labels.remove(owner)
+            answered_keys.add(key)
+            answered_labels.append(owner)
+
+        post_answer_status = run.settle()
+        check_no_portal_covers_live_card(post_answer_status)
+        post_answer_accounting = check_unanswered_cards_accounted(
+            post_answer_status,
+            live_expected_keys=live_keys,
+            displaced_keys=displaced_keys,
+            answered_keys=answered_keys,
+            live_waiting_labels=live_labels,
+            non_waiting_labels=displaced_labels | set(answered_labels),
+            zone=zone,
+        )
+
+        # Owner replies to 3 distinct portals using real clicks, tab switching, and typing.
+        replied_portals: list[tuple[str, str, str]] = []  # (label, portal, reply_text)
+        seen_portals: set[str] = set()
+        for step_idx in range(TEN_SESSION_PORTALS_TO_REPLY):
+            if step_idx > 0:
+                prev_surface = replied_portals[-1][1]
+                run.key("ctrl+k")
+                switched = run.expect(
+                    f"Ctrl+K switches single drawer away from {prev_surface}",
+                    lambda st, prev=prev_surface: bool(
+                        (ps := st.get("portals") or [])
+                        and len(ps) == 1
+                        and ps[0].get("s") in owner_by_portal
+                        and ps[0].get("s") != prev
+                    ),
+                )
+                check_no_portal_covers_live_card(switched)
+                ps = switched.get("portals") or []
+                if len(ps) != 1:
+                    raise ScenarioFailed("expected exactly one visible drawer portal", {"portals": ps})
+                active_surface = ps[0]["s"]
+            else:
+                st_now = run.scene()
+                check_no_portal_covers_live_card(st_now)
+                ps = st_now.get("portals") or []
+                if len(ps) != 1:
+                    raise ScenarioFailed("expected exactly one visible drawer portal", {"portals": ps})
+                active_surface = ps[0]["s"]
+            if active_surface in seen_portals or active_surface not in owner_by_portal:
+                raise ScenarioFailed("expected a distinct load portal in drawer", {
+                    "active_surface": active_surface, "seen": sorted(seen_portals),
+                })
+            seen_portals.add(active_surface)
+            owner = owner_by_portal[active_surface]
+            run.click(f"{active_surface}/composer")
+            run.expect(f"{active_surface} composer focused", on(active_surface, lambda p: p["focus"] == "composer"))
+            reply_text = f"reply-{owner}-{step_idx}"
+            run.type(reply_text)
+            run.expect(
+                f"{active_surface} draft echoed",
+                on(active_surface, lambda p, n=len(reply_text): p["input"]["draft_chars"] == n),
+            )
+            run.key("Return")
+            run.expect(
+                f"{active_surface} draft submitted",
+                on(active_surface, lambda p: p["input"]["draft_chars"] == 0),
+            )
+            replied_portals.append((owner, active_surface, reply_text))
+
+        # Build exact per-session expectations and verify strict isolation across all 10 adapters.
+        expected_by_session: dict[str, list[tuple[str, str, str | None]]] = {label: [] for label in labels}
+        for label in displaced_labels:
+            expected_by_session[label].append(("displaced", card_keys[label], None))
+        for label in answered_labels:
+            expected_by_session[label].append(("card", card_keys[label], callbacks[label]))
+        for label, surface, text in replied_portals:
+            expected_by_session[label].append(("portal", surface, text))
+
+        received_by_session: dict[str, list[dict]] = {}
+        for label in labels:
+            want_n = len(expected_by_session[label])
+            items: list[dict] = []
+            deadline = time.monotonic() + (SETTLE_S if want_n else 0.0)
+            while True:
+                wait_ms = int(max(0.0, min(deadline - time.monotonic(), 1.0)) * 1000) if len(items) < want_n else 0
+                reply = adapters[label]("hud_input", {"wait_ms": wait_ms, "max_items": 20})
+                batch = reply.get("items") or []
+                if batch:
+                    adapters[label]("hud_input", {"ack": [i["id"] for i in batch]})
+                    items.extend(batch)
+                if len(items) >= want_n or time.monotonic() >= deadline:
+                    break
+            # Drain once more non-blocking to catch any late/duplicate/foreign delivery.
+            extra = adapters[label]("hud_input", {"wait_ms": 0, "max_items": 20}).get("items") or []
+            if extra:
+                adapters[label]("hud_input", {"ack": [i["id"] for i in extra]})
+                items.extend(extra)
+            received_by_session[label] = items
+
+        unscoped_stray = run.inputs(wait_ms=0)
+        if unscoped_stray:
+            raise ScenarioFailed("unscoped caller received scoped session input", {"items": unscoped_stray})
+        check_session_input_isolation(received_by_session, expected_by_session)
+
+        # Unfocus composer (stops caret blink), park pointer, observe writing-cue
+        # quiescence via /admin/status, settle, then sample ?cost_only=1.
+        run.key("Escape")
+        run.glide(1, 1)
+        run.expect(
+            "drawer composer unfocused and writing cues cleared before quiet cost sample",
+            lambda st: bool(st.get("portals")) and all(
+                p.get("focus") != "composer"
+                and (p.get("output") or {}).get("writing_caret") is False
+                and "⋯ writing" not in (p.get("header_text") or "")
+                for p in st["portals"]
+            ),
+            timeout_s=SETTLE_S,
+        )
+        settled_status = run.settle()
+        check_no_portal_covers_live_card(settled_status)
+
+        cost_before = run.cost_only()
+        time.sleep(TEN_SESSION_COST_SAMPLE_S)
+        cost_after = run.cost_only()
+        cost_report = check_ten_session_cost(cost_before, cost_after, session_count=TEN_SESSION_COUNT)
+
+        payload = {
+            "sessions": TEN_SESSION_COUNT,
+            "peak_card_accounting": peak_accounting,
+            "post_answer_card_accounting": post_answer_accounting,
+            "answered_cards": [card_keys[label] for label in answered_labels],
+            "replied_portals": [surface for _, surface, _ in replied_portals],
+            "cost": cost_report,
+        }
+        summary = (
+            f"ten-session-load: sessions={TEN_SESSION_COUNT} answered={len(answered_labels)} "
+            f"replied={len(replied_portals)} live_cards={post_answer_accounting['held_count']} "
+            f"wakeups/s={cost_report['combined_wakeups_per_s']:.2f} "
+            f"presents={cost_report['presents_total']} cpu={cost_report['cpu_pct']}%"
+        )
+        print(summary, flush=True)
+        run.timeline.append({"t": round(time.monotonic(), 3), "step": "ten-session-load", "ten_session_load": payload})
+        (run.out / "ten-session-load.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
+
+    # After ExitStack closes all 10 adapters (DELETE /mcp), verify clean teardown.
+    run.expect(
+        "all 10 load sessions and cards released on adapter exit",
+        lambda st: (
+            not (set(labels) & {s.get("label") for s in (st.get("sessions") or []) if s.get("label")})
+            and not any(c.get("key") in owner_by_card for c in (st.get("notifications") or []))
+        ),
+        timeout_s=5.0,
+    )
+
+
 # Windows only: they need Win32 foreground/edit-control access or global hotkeys.
 OVERLAY_SCENARIOS = ("tray", "go-to-session", "overlay-pointer", "tray-answer", "overlay-shell",
                      "overlay-topmost-drift")
 TIER_W_ONLY = {*OVERLAY_SCENARIOS, "no-focus-steal", "safe-mode", "capture-exclusion", "pairing-card-copy"}
-TIER_L_ONLY = {"reply-latency-push"}
+TIER_L_ONLY = {"reply-latency-push", "ten-session-load"}
 
 SCENARIOS: dict[str, Callable[[Run], None]] = {
     "output-anchor": scenario_output_anchor,          # 1
@@ -5165,6 +5827,7 @@ SCENARIOS: dict[str, Callable[[Run], None]] = {
     "unicode-typing": scenario_unicode_typing,
     "reply-latency-poll": scenario_reply_latency_poll,
     "reply-latency-push": scenario_reply_latency_push,
+    "ten-session-load": scenario_ten_session_load,
     "go-to-session": scenario_go_to_session,          # tier W, overlay only
     "no-focus-steal": scenario_no_focus_steal,        # 10 (tier W)
     "tray": scenario_tray,                            # tier W, overlay only
