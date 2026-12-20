@@ -24,7 +24,7 @@ Start with `just bootstrap --check`. Use `just check` for quick compilation,
 hermetically offline, and `just land` to integrate, squash, gate, and
 fast-forward push to `main`. Run `just gesture` separately for UI changes.
 
-The toolchain is pinned in `rust-toolchain.toml` (Rust 1.88, matching CI and the
+The toolchain is pinned in `rust-toolchain.toml` (Rust 1.88, matching the
 `glyphon 0.8.x` / `wgpu 24.x` co-pin). Workspace lint policy is declared in
 `[workspace.lints]` in the root `Cargo.toml` and inherited via `lints.workspace = true`
 in every member crate.
@@ -56,7 +56,7 @@ for decisions, outcomes, and standing progress on long-running work. Treat
 this as standing opt-in for deliberate HUD publication using the existing
 paired connection.
 Prefer a useful HUD element over another chat progress paragraph when the HUD
-is available; keep the final outcome and durable evidence in chat or the PR.
+is available; keep the final outcome and durable evidence in chat or the bead.
 The main session owns this presence. Subagents report through their parent
 unless explicitly delegated an existing element; they do not each create a
 status entry, notification stream or portal.
@@ -131,13 +131,26 @@ an accepted publish or runtime screenshot is not owner visual acceptance.
 `cp`, `mv` and `rm` may be aliased to `-i`; use `cp -f`, `mv -f`, `rm -f`
 (`-rf` for directories), `apt-get -y` and `HOMEBREW_NO_AUTO_UPDATE=1`.
 
-## Landing the Plane (Session Completion)
+## Landing and session completion
 
-Work is not complete until it is pushed: file follow-up beads, run the quality
-gates for what changed, update bead status, then `git pull --rebase`,
-`git push`, and confirm `git status` is up to date with origin. Never stop at
-"ready to push". `git pull --rebase` can stall 4–5 min while the
-post-checkout hook runs `bd import`; wait it out, do not abort or restart Dolt.
+1. Work on a non-main branch. Record follow-ups in Beads, run checks for the
+   change and review the complete diff against `origin/main`.
+2. Commit all intended files. The tip commit needs exactly one `Review:`
+   trailer in its final paragraph. Follow the [landing policy](docs/engineering/landing-policy.md)
+   for the format and requirement changes. Check the [engineering principles](docs/engineering/principles.md)
+   for changes requiring independent review.
+3. From the clean branch worktree run `just land`. It rebases, squashes,
+   runs the resulting commit's offline gate and pushes the verified commit
+   to `origin/main`. Let it handle concurrent updates. If it fails, resolve
+   the reported issue before trying again. Never bypass the gate.
+4. Fetch `origin/main` and verify the reported landing SHA with
+   `git merge-base --is-ancestor <landed-sha> origin/main`. Record the SHA
+   and test results on the bead. In a clean main checkout, sync with
+   `git pull --ff-only` and check `git status -sb`. Allow several minutes
+   for the checkout hook to run `bd import`. Leave Dolt running.
+5. Preserve receipts and unrelated work. Remove the clean worker worktree
+   with `git worktree remove <path>` and release its dedicated Cargo target
+   according to the [retention rule](docs/development/source-freshness.md#retention).
 
 ## Worker Isolation for Rust Code Changes
 
@@ -147,21 +160,26 @@ Use a worktree of this repo for isolated workers; don't switch branches in the m
 scripts/worktree-add.sh .worktrees/<name> -b <branch>
 ```
 
-Run `just pre-push` before pushing Rust/Cargo changes. `just bootstrap`
+If the wrapper's `/data` cache is unavailable, use
+`git worktree add .worktrees/<name> -b <branch> origin/main` and a dedicated
+Cargo target under HOME. Follow the [source freshness policy](docs/development/source-freshness.md).
+
+Run `just pre-push` before landing or pushing Rust/Cargo changes. `just bootstrap`
 (`--hooks-only` for just the hook, `--check` to report without writes) installs
 the guarded `.githooks/pre-push`: it checks each pushed ref against
 `origin/main`, skips proven docs-only pushes and refuses Rust heads that are not
 checked out. Its lock serializes hooks, not other Cargo processes.
-`git push --no-verify` needs the coordinator's explicit authorization.
+Manual use of `git push --no-verify` needs the coordinator's explicit authorization.
+Leave the verified push inside `tools/land` to the tool.
 
 ## Beads / Issue Tracking
 
-- Local `bd` CLI in this repo currently does not support `bd sync` (returns `unknown command "sync"`). End-of-session sync should use explicit git pull/rebase + push flow instead.
+- The local `bd` CLI has no `bd sync` command. Update bead status separately from Git landing.
 - `bd ready --json --limit 0` can omit open `feature` beads in this repo's default view; use explicit type filters (for example `bd ready --type feature --json --limit 0`) during coordinator dispatch so ready feature work isn't skipped.
-- `bd dep add <epic> <task> --type blocks` fails (`epics can only block other epics`). For epic PR review flow, create the `pr-review-task` bead independently (no `blocks` dep from epic), keep the epic blocked with `external_ref=gh-pr:<N>`, and resolve epic closure from PR merge state + dependent child status.
+- `bd dep add <epic> <task> --type blocks` fails (`epics can only block other epics`). For an existing epic PR review, create the `pr-review-task` bead independently (no `blocks` dep from epic), keep the epic blocked with `external_ref=gh-pr:<N>`, and verify the landed change on `origin/main` and dependent child status before closing the epic.
 - Worktree `.beads/dolt-server.port` can get corrupted (e.g., concatenated to `428893307` instead of `3307`) when a worktree is created while the port file is written. Symptom: `bd` commands fail with "database not found on Dolt server at 127.0.0.1:42889". Fix: `printf '3307' > <worktree>/.beads/dolt-server.port`.
 - If `bd` reports `database "hud" not found` after Dolt recovery, `bd bootstrap` may import into the SQL server's exposed `dolt` database rather than creating `hud`. Temporary recovery is `bd dolt set database dolt` plus `bd import .beads/issues.jsonl`; restore `.beads/metadata.json` before committing.
-- The local Beads Dolt store currently has no configured `origin`; `bd dolt push` fails with `remote 'origin' not found`. Session closeout should still run normal `git pull --rebase && git push`, but Beads DB pushes require configuring a Dolt remote first.
+- The local Beads Dolt store currently has no configured `origin`; `bd dolt push` fails with `remote 'origin' not found`. Git landing does not back up the Beads database.
 - `bd backup status` can report recent auto-backups while `bd backup sync` still fails with no destination configured; `.beads/backup/` is local-only and ignored by git, so treat this as local recovery state unless a backup destination is explicitly configured.
 - Beads coordination backup setup is documented in `docs/operations/beads-coordination-backup.md`; a real fix requires an operator-owned DoltHub/NAS/synced-repo destination, not a local `.beads/backup/` path.
 - `bd stats --json` hangs indefinitely (>5 min, observed 2026-06-12) while the Dolt server reports healthy and other bd queries return in <1s. Avoid it in scripts; derive counts from `bd list --json` instead, and kill any leaked `bd stats` process.
@@ -171,53 +189,53 @@ checked out. Its lock serializes hooks, not other Cargo processes.
 ## Git / GitHub Workflow
 
 - Size policy changes in [`scripts/ci/size_targets.toml`](scripts/ci/size_targets.toml)
-  require a citation to the owner's signed approval in the PR. Apply the
+  require a citation to the owner's signed approval in the commit and any PR. Apply the
   `owner-merge` hold to changes to the policy, ceilings, mappings or permanent
-  allowances. Cite the signed feature spec in the PR and the table for every
+  allowances. Cite the signed feature spec in the commit, any PR and the table for every
   feature allowance. The owner verifies the scope of permanent allowances.
 - Agents may land measured in-flight allowances under owner decision
   `hud-3n24e.32` for feature specs signed before **2026-11-26 17:38:19 UTC**,
   when #1714 merged. Add a new `[[inflight_allowances]]` entry for each
-  affected target in the feature PR. Cite both the signed spec and the owner
-  decision in the PR and entry, including the signing date or exact time.
+  affected target in the feature change. Cite both the signed spec and the owner
+  decision in the commit, any PR and entry, including the signing date or exact time.
   Match the measured positive growth against the tested base for each metric
   above its effective ceiling. The entry applies only to the landing that
   adds it. Preserve previous entries as evidence. An independent reviewer
   verifies the signature, scope and measured delta. Specs signed from the
   cutoff onward follow the ordinary size rule.
-- `main` takes no direct merges: the `main merge queue` ruleset requires every PR to land through the queue, so the older `gh pr merge <N> --squash [--delete-branch]` recipes no longer apply. Enqueue instead (CI / Build below) and confirm the landing with `gh pr view <N> --json state,mergedAt`.
-- `beads-pr-reviewer-worker`: automated reviewer threads (Copilot, Gemini) are left by bots and count toward `UNRESOLVED_COUNT`; they must be replied to and resolved before merge just like human threads.
-- `beads-pr-reviewer-worker`: the `list_review_threads.py` helper may return 0 threads even when threads exist; always verify with `evaluate_merge_readiness.py` or `gh api repos/.../pulls/<N>/comments` before treating unresolved count as zero.
-- A PR labelled `owner-merge` waits for the owner. Sessions and the fleet must
-  never enqueue or merge it. From this checkout, run
-  `python3 .claude/skills/hud-projection/scripts/hud_pr.py hold <N>` to hand it
-  to the owner, or run `release <N>` through the same script to return it to
-  the fleet. See [Held pull requests](.claude/skills/hud-projection/references/claude-code-hooks.md#held-pull-requests).
+- If a PR exists, address both human and bot review threads before landing.
+  Check for unresolved threads through GitHub. A PR labelled `owner-merge`
+  waits for the owner. Never use `just land` or GitHub to bypass an owner hold.
+  See [Held pull requests](.claude/skills/hud-projection/references/claude-code-hooks.md#held-pull-requests).
+
 - `.codex/skills` should remain a symlink to `../.claude/skills`; `.claude/skills` is the canonical tracked tree and currently strictly supersets the Codex mirror.
-- Run mechanical UI checks yourself before asking the owner (T13): `just gesture` (scenario names: `python3 scripts/ci/hud_gestures.py --list`), then the Windows tier: `gh workflow run windows.yml --ref <branch>` runs the same scenarios plus no-focus-steal and the safe-mode chord with real `SendInput` on a hosted VM (fullscreen, WARP; results in the step summary, evidence in the `gestures` artifact; it also runs on PRs touching rendered, input or portal paths). Scenarios in that step's `GESTURES_REQUIRED` fail `windows-build` (withholding `dev`, not merges); the rest are informational. Graduate a scenario only by citing 10 consecutive main runs where it PASSed; demote a flaking one at once, never retry it to green. Tier L launches its own HUD on a private Xvfb display, refuses to inject anywhere else, and writes `timeline.json`, status snapshots and frames to `test_results/gestures/<sha>/<time>-<pid>/`; parallel runs take distinct displays and ports. Ask the owner only about the T13 residual list in `docs/scope.md` (visual preference, owner hardware, network/install, time-based behaviour), with a link to the evidence. A scenario FAIL names the failing step and the last observed portal state; read that before the HUD log.
-- `test_results/` and `.handoff/` hold local execution receipts and are gitignored. Put durable evidence in PR descriptions and CI artifacts; never force-add files from either root. The same Git-index guard runs early in CI and `just ci`.
-- Tracked files never carry real host identifiers: tailnet addresses or MagicDNS names, private-key filenames, or the owner's host names (owner rule, 2026-11-08). Keep them in local config outside the repository, such as the per-host endpoint record under `~/.config/tze-hud/`. Fixtures use the synthetic CGNAT values listed in `scripts/ci/check_host_identifiers.py`, documentation-only IPv4 addresses or `example` names. That check (`just host-identifiers`, in `static checks`, `just ci` and pre-push) fails on any other CGNAT literal. Locally it also applies a literal denylist from `~/.config/tze-hud/host-identifiers.deny`, which CI never sees. It reports `path:line` only, never the value.
-- Preview merged `agent/*` branches with `bash scripts/prune-merged-branches.sh --dry-run`. The scheduled workflow's owner condition skips this organization. Only a local run can see local worktrees.
+- Run `just gesture` for mechanical UI checks on private Xvfb. List scenarios with
+  `python3 scripts/ci/hud_gestures.py --exe unused --list`. Inspect the failing
+  step and last portal state in `test_results/gestures/` before the HUD log.
+  Preserve failures. Ask the owner only about the remaining T13 checks in
+  [scope](docs/scope.md), with a link to evidence.
+- Keep local receipts in ignored `test_results/` and `.handoff/`. Never force-add
+  them. Record durable results in the bead or review.
 
-## CI / Build
+- Tracked files never carry real host identifiers: tailnet addresses or MagicDNS names, private-key filenames, or the owner's host names (owner rule, 2026-11-08). Keep them in local config outside the repository, such as the per-host endpoint record under `~/.config/tze-hud/`. Fixtures use the synthetic CGNAT values listed in `scripts/ci/check_host_identifiers.py`, documentation-only IPv4 addresses or `example` names. That check (`just host-identifiers`, also run by pre-push) fails on any other CGNAT literal. Locally it also applies a literal denylist from `~/.config/tze-hud/host-identifiers.deny`. It reports `path:line` only, never the value.
+- Preview merged branches locally with `bash scripts/prune-merged-branches.sh --dry-run`. Check worktrees before removing branches.
 
-- If an Actions workflow or check suite fails while all emitted jobs succeed, reconcile the exact attempt's jobs, suite check runs and annotations with its head-SHA workflow before changing gates. Keep required checks, aggregate conclusion and actual merge state separate; missing jobs are incomplete provider evidence, not a proven repository cause. Preserve the original failure and put the diagnosis and evidence limits in the PR description (observed in CI run 37655059228, attempt 1).
-- `main` merges go through the GitHub merge queue (ruleset `main merge queue`, squash). `gh pr merge <N> --squash --auto` fails here; enqueue with the GraphQL mutation once required checks are green: `PR_ID=$(gh pr view <N> --json id -q .id)`, then `gh api graphql -f query='mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position state}}}' -f id="$PR_ID"`. No approving review is required (empty `reviewDecision` is not a blocker); PRs land through the merge queue. A non-null `mergeQueueEntry` means it is queued. `gh pr view --json` has no `mergeQueueEntry` field; to re-check later, query `gh api graphql -f query='query{repository(owner:"tzeusy-org",name:"tze-hud"){pullRequest(number:<N>){state mergeQueueEntry{position state}}}}'` (entry `null` with state `MERGED` means it landed; `null` with state `OPEN` means it was dequeued, so check the merge-group run for the reason). Every required check in `ci.yml` must also trigger on `merge_group`; a required check name that no job emits blocks the queue forever, so update the ruleset whenever a required job is renamed or removed.
-- CI has three required checks (owner-approved 2026-11-01): `static checks` (no compilation), `cargo clippy` and `cargo test`. Add a step to an existing job before adding a job; every job draws on one shared hosted-runner pool. Targets are in `docs/scope.md` "Merge gate and testability".
-- Timing acceptance is nearest-rank p95 ≤360 seconds over the last 20
-  chronological natural first-attempt `main` merge-group runs, including
-  hosted-runner wait. The 360-second per-run target and first-attempt success
-  still apply. Follow `docs/scope.md` "Merge gate and testability" for cohort
-  selection, completeness and reporting.
-- Every job has a job-level `timeout-minutes` and every apt step its own (plus `$APT_OPTS` retries), so a stalled runner fails fast instead of timing out the merge queue.
+## Builds and Windows delivery
+
+- With the Windows GNU target installed, the gate runs Windows Clippy for
+  runtime, compositor and config. Check Windows app changes separately. Run native boot, install and gesture checks on Windows. See [Windows development](docs/development/windows.md).
+- `just build-windows` cross-builds the executable. To package and inspect a local
+  bundle, run `just release-build --target windows-gnu --output-dir <dir>`
+  followed by `just verify-release --release-dir <dir>`. Landing a commit
+  does not publish a signed GitHub release. Check the public release, tag
+  and uploaded executable and signature before reporting availability.
+  The retired Windows publishing workflow is tracked in `hud-dxv01`.
 
 - `tze_hud_protocol/build.rs` selects bundled protoc 31.1 through pinned `protoc-bin-vendored =3.2.0` and `prost-build =0.13.5`. Cargo fetches the tool; no apt/zip/choco protoc prerequisite or `PROTOC` override is needed. Native and cross-target builds choose the build-host binary, and unsupported hosts fail rather than falling back. The two retained protos regenerate into `OUT_DIR` during the ordinary build.
-- Quiescent-efficiency proof is emitted by the real constrained windowed runtime via `--quiescent-efficiency-emit`; keep its sampler deadline independent of `scheduled_main_deadline` so a normal winit resume cannot be counted as an excluded measurement wake. The canonical Windows CI harness is `scripts/ci/windows/run-quiescent-efficiency.ps1`: it enforces process affinity and validates an actual `overlay` artifact through `check_idle_efficiency.py` rather than accepting a host-side fixture.
-- Timing assertions in tests use `tze_hud_scene::perf_budget::test_budget(base)`: the reference budget times a fixed slack (default 20×, override with `TZE_HUD_TEST_BUDGET_SLACK`). p99 hard asserts stay gated behind `TZE_HUD_PERF_ASSERT=1` in the Linux timing job of `perf-budget.yml`. The headless `benchmark` example keeps its own CPU/GPU/upload factor vector because the weekly Windows and constrained-envelope gates (`perf-budget.yml`) normalize locked ceilings by it.
-- CI's clippy gate runs `cargo clippy --workspace --all-targets -- -D warnings`, so test, example, and bench code must be clippy-clean too. The `integration` package's headless test targets are gated by the integration step of the `cargo test` CI job.
-- FOOTGUN (bit 3 PRs in the 2026-07-04 coordinator session): the repo-root `tests/integration/` is a SEPARATE cargo package that crate-scoped runs do NOT compile. `cargo test -p tze_hud_scene`, `cargo clippy -p <crate>`, or a crate's own `cargo test` all PASS while a struct/field/signature change you made (e.g. adding a field to `ElementStoreEntry` or `WindowedRuntimeState`, changing `MarkdownCache::get`'s arity) leaves stale struct-literals/call-sites in `tests/integration/*.rs` — which then fail CI's `cargo clippy --workspace --all-targets` and integration step with `E0063`/`E0061`. ALWAYS validate a crate-level type change with `cargo clippy --workspace --all-targets -- -D warnings` (or `just clippy`) + `cargo check --workspace` before pushing, and grep `tests/integration/` for literals/calls of the symbol you changed. Note `--all-features` is NOT what CI runs (it pulls glib-sys/GStreamer sys deps the runners lack) — use `--workspace --all-targets` exactly. Related: on a repo where `main` advances under parallel branches, `git fetch && git rebase origin/main` + `cargo check --workspace` right before finalizing catches the same drift when a concurrent PR adds a field to a struct your branch constructs.
-- A total GitHub-hosted runner stall (every new run `queued`, jobs with empty `runner_name`, no self-hosted runners) is GitHub-side: an incident or the Actions spending limit. Surface it to the owner; it is not fixable from the repo.
-- Agents cannot bypass the `main merge queue` ruleset (`current_user_can_bypass: never`), so `gh pr merge --admin` is never an agent action. During a confirmed runner stall, ask the owner.
+- Quiescent-efficiency proof is emitted by the real constrained windowed runtime via `--quiescent-efficiency-emit`; keep its sampler deadline independent of `scheduled_main_deadline` so a normal winit resume cannot be counted as an excluded measurement wake. The canonical Windows harness is `scripts/ci/windows/run-quiescent-efficiency.ps1`: it enforces process affinity and validates an actual `overlay` artifact through `check_idle_efficiency.py` rather than accepting a host-side fixture.
+- Timing tests use `tze_hud_scene::perf_budget::test_budget(base)` with 20× slack by default (`TZE_HUD_TEST_BUDGET_SLACK`). Set `TZE_HUD_PERF_ASSERT=1` for hard p99 assertions. The headless benchmark normalizes CPU, GPU and upload ceilings separately.
+- `tests/integration/` is a separate Cargo package. After changing a shared type or signature, search it for callers and struct literals. Run `cargo check --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` to catch stale callers in tests, examples and benches. Adding `--all-features` pulls in extra GStreamer system dependencies.
+
 - Review rule: perf beads need an empirical re-run of the named payloads in release mode with timing assertions; wiring beads need grep-verified production call sites. Every caller of a changed shared symbol must build clean.
 
 ## Scene / Runtime
@@ -236,8 +254,8 @@ checked out. Its lock serializes hooks, not other Cargo processes.
 - Pixel-readback tests for display-relative canonical scenes must sample display-relative coordinates too; stale fixed 800x600-era samples can hit the clear background (`[63, 63, 89, 255]`) on the 1920x1080 runtime and look like z-order/contention failures.
 - Bound the focused runtime-lib gate: `timeout 180s cargo test -p tze_hud_runtime --lib`. A warm run takes seconds; a fresh worktree may compile for 1–2 minutes first.
 - Runtime widget cleanup contract: clearing/TTL expiry removes active publications, refreshes `WidgetInstance.current_params` from remaining publications/defaults, and the compositor only draws widgets with active publications; default params alone should not leave a visible stale widget.
-- Text-layout logic in `tze_hud_compositor` is CPU-testable WITHOUT a GPU (dodging the llvmpipe deadlock): cosmic-text/glyphon shaping (`FontSystem::new()` → `Buffer::set_text`/`shape_until_scroll` with `Shaping::Advanced`) is pure-CPU; only the wgpu render pass needs a GPU. So functions that consume shaped `Buffer`s — e.g. `compute_inline_backdrop_quads` (selection/inline-code backdrop geometry), and the composer wrap/caret measurements — can be unit-tested by shaping a `Buffer` in the test and asserting the returned geometry (`InlineBackdropQuad`s, line/caret byte↔x). Prefer this over the GPU `require_gpu!`/`render_frame_headless` path, which is CI-only. Note: with `Shaping::Advanced`, `LayoutGlyph::start`/`end` are byte offsets within their `BufferLine`; add the `BufferLine` base offset (`sum(line.text().len()+1)`) for full-text byte ranges when a draft has hard `\n`.
-- Shared local Cargo targets can supply another isolated checkout's types or test binaries; a passing count alone does not prove current-source execution. Use the opt-in [source-binding policy](docs/development/source-freshness.md) for every writer of a shared target under the coordinator's exclusive lease. Each checkout gets one HOME target, reused warm across its commits and refused to other checkouts; the coordinator deletes it when the bead's PR merges or closes, keeping receipts, per the [retention rule](docs/development/source-freshness.md#retention). Never touch source mtimes. The guard covers canonical `just` Cargo gates and their effective pre-push descendant when enabled; ordinary unset defaults and direct Cargo are outside that cooperative policy. The exact historical Cargo-internal cause remains unproved.
+- Text-layout logic in `tze_hud_compositor` is CPU-testable WITHOUT a GPU (dodging the llvmpipe deadlock): cosmic-text/glyphon shaping (`FontSystem::new()` → `Buffer::set_text`/`shape_until_scroll` with `Shaping::Advanced`) is pure-CPU; only the wgpu render pass needs a GPU. So functions that consume shaped `Buffer`s — e.g. `compute_inline_backdrop_quads` (selection/inline-code backdrop geometry), and the composer wrap/caret measurements — can be unit-tested by shaping a `Buffer` in the test and asserting the returned geometry (`InlineBackdropQuad`s, line/caret byte↔x). Prefer this over the GPU `require_gpu!`/`render_frame_headless` path. Note: with `Shaping::Advanced`, `LayoutGlyph::start`/`end` are byte offsets within their `BufferLine`; add the `BufferLine` base offset (`sum(line.text().len()+1)`) for full-text byte ranges when a draft has hard `\n`.
+- Shared local Cargo targets can supply another isolated checkout's types or test binaries; a passing count alone does not prove current-source execution. Use the opt-in [source-binding policy](docs/development/source-freshness.md) for every writer of a shared target under the coordinator's exclusive lease. Each checkout gets one HOME target, reused warm across its commits and refused to other checkouts; the coordinator deletes it after landing or closing the work, keeping receipts, per the [retention rule](docs/development/source-freshness.md#retention). Never touch source mtimes. The guard covers canonical `just` Cargo gates and their effective pre-push descendant when enabled; ordinary unset defaults and direct Cargo are outside that cooperative policy. The exact historical Cargo-internal cause remains unproved.
 
 ## Policy / Lease Governance
 
@@ -285,9 +303,9 @@ checked out. Its lock serializes hooks, not other Cargo processes.
 - `tze_hud_portal` owns `PortalHub`, resolved tokens and the pure scene-node renderer. MCP and `crates/tze_hud_runtime/src/portal.rs` share `PortalHandle`; `PortalDriver` applies native scene data directly. No resident adapter, external authority or portal protobuf round trip remains.
 - The MCP `tools/list` schemas are hand-written in `crates/tze_hud_mcp/src/schema.rs`; every byte is paid by every attached session. `schema::tests` pins them to the `*Params` structs (`deny_unknown_fields`) and to the byte budget, and `scripts/ci/check_token_footprint.py` gates model-visible tokens per flow against `docs/api.md`.
 - cargo-deny `[advisories].ignore` entries are per-advisory-ID and cannot be scoped to one crate instance: if an advisory hits both a direct dep and a build-time transitive (e.g. quick-xml RUSTSEC-2026-0194/0195 in our workspace AND inside winit's wayland-scanner), first bump the direct workspace dep to the patched version, then add the ID waiver documenting that the only remaining instance is the pinned transitive. Follow the existing documented-waiver style in deny.toml (id/reason/action). Verify with `cargo deny check advisories licenses` (fast, local, safe).
-- After the merge queue lands a PR whose branch is checked out in a `.worktrees/` worktree, clean up with `git worktree remove .worktrees/<dir> --force`, `git branch -D <branch>`, `git push origin --delete <branch>` (or leave `agent/*` branches to `delete-merged-branches.yml`).
-- Review trap (learned from PR #982→#988): when a PR claims an existing mechanism provides behavior "for free" (e.g. "new focusable nodes inherit the token-driven focus ring"), grep for actual CONSUMERS of that mechanism before accepting — `FocusRingUpdate`/`compute_ring` had zero consumers outside `tze_hud_input`, so the focus ring had never rendered anywhere and the claim was unverifiable-by-construction. Draw-list/CI green proves the tested seam only; a mechanism with no consumer renders nothing.
-- A PR with `mergeable: CONFLICTING` gets NO pull_request CI runs at all — `gh pr checks` says "no checks reported", and close/reopen + empty-commit pushes do NOT help (GitHub cannot build the merge ref, so the event produces no run, silently). When a PR shows zero checks, run `gh pr view <n> --json mergeable` FIRST; if CONFLICTING, rebase onto main and push — CI registers on the next buildable head. Common cause: parallel portal workers branching before sibling PRs merge (compositor/scene files are high-collision).
+
+- Review trap (learned from PR #982→#988): when a PR claims an existing mechanism provides behavior "for free" (e.g. "new focusable nodes inherit the token-driven focus ring"), grep for actual CONSUMERS of that mechanism before accepting — `FocusRingUpdate`/`compute_ring` had zero consumers outside `tze_hud_input`, so the focus ring had never rendered anywhere and the claim was unverifiable-by-construction. A passing draw-list test proves the tested seam only; a mechanism with no consumer renders nothing.
+
 - Coordinator shell hygiene: after `cd`-ing into a worker's `.worktrees/<dir>` for a one-off git operation, cd back IMMEDIATELY — the Bash working directory persists across calls, and later `git add/commit/status` will silently operate on the WORKER's in-progress index (this session: an AGENTS.md commit landed in a worker's mid-rebase staging area and had to be unwound). Prefer `git -C <path>` for one-offs instead of cd.
 - Compositor overlay-alpha tests: `render_frame_headless` ALWAYS uses the blending pipeline — the overlay REPLACE `clear_pipeline` path is hardcoded off in headless, so pixel readback CANNOT represent live Windows overlay alpha (overlapping quads blend instead of last-write-wins). Assert on the generated draw list (RectVertex colors / TexturedDrawCmd tint) for overlay-alpha behavior, not readback.
 - Whole-tile fade convention: every node FILL must scale its alpha by `Compositor::tile_effective_opacity` (drag boost × portal fade) — established #985/#1002 across flat backdrop, TextMarkdown bg, SolidColor, rounded SDF, StaticImage tint+placeholders. New fill code that omits it re-introduces the see-through/non-uniform-fade class. Deliberately NOT applied to HitRegion hover/press tints or the focus ring (interaction feedback, not tile body).

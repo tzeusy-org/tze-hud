@@ -394,7 +394,7 @@ def child_live(pid, identity):
 class AdapterProcess:
     """One real shipped entry or private same-loop injection, isolated fake HOME."""
     def __init__(self, home, *, host=None, config=".mcp.json", short=None, stall=None,
-                 runtime=None, mirror=False, hook_rescope=None, grace=None):
+                 runtime=None, mirror=False, hook_rescope=None, grace=None, presence_seconds=None):
         project = SCRIPTS.parents[3]
         self.home = home
         self.short = short
@@ -413,8 +413,10 @@ class AdapterProcess:
             self.env["HUD_HOST"] = host
         entry = json.loads((project / config).read_text())["mcpServers"]["tze-hud"]
         command = [entry["command"], *entry["args"]]
-        if short is not None or stall is not None or hook_rescope is not None or grace is not None:
+        if any(value is not None for value in (short, stall, hook_rescope, grace, presence_seconds)):
             inject = {} if grace is None else {"GRACE_SECONDS": grace}
+            if presence_seconds is not None:
+                inject["PRESENCE_SECONDS"] = presence_seconds
             if stall is not None:
                 inject["OUTPUT_STALL_SECONDS"] = stall
             if hook_rescope is not None:
@@ -1081,7 +1083,9 @@ def test_hook_lane_does_not_take_one_of_the_four_model_workers(hud):
     host, home = hud
     pair_for_adapter(host, home)
     with tempfile.TemporaryDirectory(prefix="hud-hook-") as runtime:
-        with AdapterProcess(home, host=host, runtime=runtime) as adapter:
+        # Test worker capacity. Keep the held hook alive across the four serial
+        # request waits even when process startup exceeds the normal one second.
+        with AdapterProcess(home, host=host, runtime=runtime, presence_seconds=20) as adapter:
             adapter.ready()
             ids = ["model-1", "model-2", "model-3", "model-4"]
             FakeHud.modes.update({request_id: "hold" for request_id in [*ids, None]})

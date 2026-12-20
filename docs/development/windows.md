@@ -491,3 +491,13 @@ hover at a display-relative point through the actual frame snapshot and runtime
 hover mirror. It injects no OS input, starts no listener and changes no owner
 settings. The manifest records the point and whether it resolved to a draggable
 element. Use real gesture checks separately to establish input behavior.
+
+## Windows executable icon
+
+Explorer reads the monitor and speech bubble from the executable itself.
+The live tray uses a separate stateful glyph in `assets/tray.svg`.
+
+To refresh the artwork in `app/tze_hud_app`, edit `tze_hud.svg` and export
+`tze_hud.ico` with transparent 32-bit images at 16, 20, 24, 32, 40, 48, 64,
+96, 128 and 256 pixels. Commit both files. The Windows resource compiler
+embeds the ICO alongside the DPI manifest through `tze_hud.rc`.

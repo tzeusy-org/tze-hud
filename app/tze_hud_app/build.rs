@@ -48,10 +48,9 @@ fn main() {
     // commit, checkout, and merge).
     println!("cargo::rerun-if-changed=../../.git/HEAD");
     println!("cargo::rerun-if-changed=../../.git/refs");
-    // embed-resource delegates to windres, which consumes an RC wrapper and
-    // then embeds the XML manifest it references. Track both inputs so a
-    // manifest-only edit cannot leave a stale Windows executable behind.
+    // Cargo cannot infer the icon and DPI manifest referenced by the RC file.
     println!("cargo::rerun-if-changed=tze_hud.rc");
+    println!("cargo::rerun-if-changed=tze_hud.ico");
     println!("cargo::rerun-if-changed=tze_hud.manifest");
     let sha = capture_git_sha(&["rev-parse", "--short", "HEAD"]);
     println!("cargo::rustc-env=TZE_HUD_GIT_SHA={sha}");
@@ -73,6 +72,6 @@ fn main() {
     if target_os == "windows" {
         embed_resource::compile("tze_hud.rc", embed_resource::NONE)
             .manifest_required()
-            .expect("failed to compile required Windows PerMonitorV2 DPI-awareness manifest");
+            .expect("failed to compile Windows app icon and PerMonitorV2 DPI manifest");
     }
 }
