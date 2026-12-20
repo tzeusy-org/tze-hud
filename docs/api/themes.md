@@ -154,8 +154,9 @@ value (limits: `color.on_surface.variant` on
 `color.surface.container`). Blueprint uses `0.04` with gray5 `#C5CBD3` as
 `color.on_surface.variant`: hovered muted text on
 `color.surface.container.highest` holds 4.84:1 and the hover step is a
-visible 1.36:1 (its limit is about `0.05`). The control panel draws the
-token as is, with no floor or boost, and exactly one hover layer under any
+visible 1.36:1 (its limit is about `0.05`). The control panel and the
+dock's Reply and close chips draw the token as is, with no floor or boost.
+The panel keeps exactly one hover layer under any
 pixel: a hovered part (Reset, a Choice arrow, a stepper button) tints itself
 and its row keeps only its focus ring. Blueprint's `color.primary` is its
 dark-theme text shade, blue5 `#8ABBFF`, at 4.5:1 or more on every container
