@@ -4,37 +4,30 @@
 
 **`hud_publish`** `{surface*, content | params, ttl_ms?, delay_ms?, key?, wait_ms?, status?, expects_reply?, display_name?}`
 
-For a one-shot notification with actions, add `wait_ms` (default 0, clamped to
-55000). The card is admitted and rendering wakes before the call waits; the
-absolute wait includes admission and `delay_ms`. An answer returns in this call
-as `action:"<callback_id>"`. A typed reply adds `text`, and a human × returns
-`action:"dismiss",kind:"dismiss"`.
-It is consumed only after the reply is encoded and needs no ACK. A cancelled
-call releases its reservation and leaves accepted input in the ordinary FIFO,
-with the same retained id on repeated `hud_input` polls. Other card answers and
-portal replies stay queued; a concurrent `hud_input` cannot steal the reserved
-answer. Acceptance uses the scene's monotonic clock: an answer accepted before
-this deadline stays reserved even if the request resumes later; a press at or
-after the deadline goes to ordinary input. HTTPS link presses do not fabricate
-a callback answer. Post-admission scene acquisition uses the remaining wait
-window, or 500 ms when that is longer; contention past it returns the existing
-bounded `INTERNAL` error with a `retry hud_input` hint, releasing the
-reservation without consuming input.
+For a notification with actions, `wait_ms` defaults to 0 and caps at 55000.
+Admission wakes rendering before waiting. Admission and `delay_ms` count toward
+the deadline. The call returns `action:"<callback_id>"` plus `text` for typed
+replies, or `action:"dismiss",kind:"dismiss"` for ×. HTTPS links send no answer.
 
-An unanswered card removed during the wait returns `gone:"expired"`,
-`"replaced"` (same key, active or pending), `"displaced"` (contention), or `"cleared"`.
-`gone:"expired"` is returned when the card is actually removed, which a press
-in progress can delay; after an ordinary reply, that press's answer arrives
-through `hud_input`. These endings
-never queue an additional displacement event: a trim during an armed wait
-returns `gone:"displaced"` and nothing reaches `hud_input`. If the wait ends while the card
-is still admitted, the reply has the ordinary shape with `expires_in_ms`
-recomputed at return; a later answer uses `hud_input` and ACK normally. Passing
-`wait_ms`, including 0, for a widget, a portal without `expects_reply:true`, or
-an action-less notification returns `INVALID_ARGUMENT` without publishing
-(portals return hint `wait_ms on a portal needs expects_reply:true`). Waiting
-counts as finite agent activity, with the same cancellation and idle semantics
-as a `hud_input` wait.
+The scene reserves answers accepted before its monotonic deadline even if
+the request resumes late. Later presses (including at the deadline) use
+ordinary input. Concurrent `hud_input` polls cannot take a reserved answer.
+Other cards and portal replies stay queued. Encoding consumes the answer
+without ACK. Cancellation releases it to the ordinary FIFO with a stable
+poll ID. After admission, scene acquisition has the longer of 500 ms or
+the remaining wait. On timeout it releases the reservation without consuming
+input and returns `INTERNAL` with the hint `retry hud_input`.
+
+Removal during the wait returns `gone:"expired"`, `"replaced"` (same key,
+active or pending), `"displaced"` (contention) or `"cleared"` without queuing
+a displacement event. A press can delay actual removal and thus expiry.
+If the card outlasts the wait, the ordinary receipt recomputes `expires_in_ms`
+at return. Collect later answers, including that press, via `hud_input` and ACK.
+
+Even `wait_ms:0` rejects widgets, action-less notifications and portals without
+`expects_reply:true` before publishing with `INVALID_ARGUMENT` (portal hint
+`wait_ms on a portal needs expects_reply:true`). Waiting counts as finite agent
+activity with the cancellation and idle semantics of a `hud_input` wait.
 
 For a portal publish with `expects_reply:true`, `wait_ms` (default 0, capped at
 `min(wait_ms, 55000, 50000)` = 50000 ms, leaving a 10 s margin inside the stdio
