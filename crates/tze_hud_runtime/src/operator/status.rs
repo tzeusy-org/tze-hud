@@ -654,6 +654,13 @@ impl StatusSource {
                 .as_ref()
                 .map_or(Value::Null, |a| a.os_prefs_json()),
         });
+        // The last live visual-only widget bundle reload from `<config_dir>/widgets/`:
+        // null, or {ok, error?, at_ms}.
+        status["widget_reload"] = self
+            .appearance
+            .as_ref()
+            .and_then(|a| a.widget_reload_status())
+            .map_or(Value::Null, |s| json!(s));
         status["owner_away"] = owner_away();
         if let Some(dock) = surfaces.dock {
             status["dock"] = dock;

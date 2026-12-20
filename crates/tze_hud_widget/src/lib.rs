@@ -35,6 +35,7 @@ pub mod manifest;
 pub mod runtime_registration;
 pub mod svg_bind;
 pub mod svg_ids;
+pub mod v2_loader;
 
 pub use error::BundleError;
 pub use geometry::{
@@ -45,3 +46,7 @@ pub use loader::{
     BundleScanResult, LoadedBundle, load_bundle_dir, load_bundle_dir_with_tokens, scan_bundle_dirs,
 };
 pub use runtime_registration::{RuntimeWidgetAssetError, register_runtime_widget_svg_asset};
+pub use v2_loader::{
+    MAX_BUNDLE_LAYERS, MAX_BUNDLE_MANIFEST_BYTES, MAX_BUNDLE_PARAMS, MAX_BUNDLE_SVG_BYTES,
+    MAX_BUNDLES_PER_ROOT,
+};

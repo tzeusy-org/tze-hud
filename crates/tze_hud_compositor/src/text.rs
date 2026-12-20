@@ -379,6 +379,8 @@ pub(crate) struct TextRasterizer {
     /// Grip menu text, replayed after its plate and before final system chrome.
     menu_renderer: TextRenderer,
     affordance_renderer: TextRenderer,
+    /// GPU widget layer text, prepared before `trim_atlas()` and replayed in the widget pass.
+    widget_renderer: TextRenderer,
     /// Content-addressed IDs of agent-uploaded fonts already loaded into
     /// `font_system`.  Used to skip redundant `load_font_data` calls (which
     /// would add duplicate entries to fontdb).
@@ -434,6 +436,7 @@ pub(crate) struct TextRasterizer {
     overlay_shape_cache: HashMap<[u8; 32], Vec<Buffer>>,
     menu_shape_cache: HashMap<[u8; 32], Vec<Buffer>>,
     affordance_shape_cache: HashMap<[u8; 32], Vec<Buffer>>,
+    widget_shape_cache: HashMap<[u8; 32], Vec<Buffer>>,
     /// Lazy system fallback faces for glyphs no loaded face covers
     /// (hud-ljhku.13, [`crate::fonts::SystemFallback`]).
     system_fallback: crate::fonts::SystemFallback,
@@ -448,6 +451,7 @@ enum TextLayer {
     Overlay,
     Menu,
     Affordance,
+    Widget,
 }
 
 /// Wrap policy for wrapped text (composer draft and every
@@ -906,6 +910,9 @@ impl TextRasterizer {
         let affordance_renderer =
             TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
 
+        let widget_renderer =
+            TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
+
         Self {
             font_system,
             swash_cache,
@@ -916,6 +923,7 @@ impl TextRasterizer {
             overlay_renderer,
             menu_renderer,
             affordance_renderer,
+            widget_renderer,
             loaded_font_ids: HashSet::new(),
             uploaded_fonts: Vec::new(),
             resolved_fonts,
@@ -927,6 +935,7 @@ impl TextRasterizer {
             overlay_shape_cache: HashMap::new(),
             menu_shape_cache: HashMap::new(),
             affordance_shape_cache: HashMap::new(),
+            widget_shape_cache: HashMap::new(),
             system_fallback: crate::fonts::SystemFallback::system(),
         }
     }
@@ -1334,6 +1343,15 @@ impl TextRasterizer {
         self.prepare_layer(TextLayer::Menu, device, queue, items)
     }
 
+    pub(crate) fn prepare_widget_text_items(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        items: &[TextItem],
+    ) -> Result<Vec<InlineBackdropQuad>, String> {
+        self.prepare_layer(TextLayer::Widget, device, queue, items)
+    }
+
     fn prepare_layer(
         &mut self,
         layer: TextLayer,
@@ -1357,6 +1375,7 @@ impl TextRasterizer {
             TextLayer::Overlay => &mut self.overlay_shape_cache,
             TextLayer::Menu => &mut self.menu_shape_cache,
             TextLayer::Affordance => &mut self.affordance_shape_cache,
+            TextLayer::Widget => &mut self.widget_shape_cache,
         });
         let mut rebuilt: HashMap<[u8; 32], Vec<Buffer>> = HashMap::new();
         let result =
@@ -1369,6 +1388,7 @@ impl TextRasterizer {
             TextLayer::Overlay => self.overlay_shape_cache = rebuilt,
             TextLayer::Menu => self.menu_shape_cache = rebuilt,
             TextLayer::Affordance => self.affordance_shape_cache = rebuilt,
+            TextLayer::Widget => self.widget_shape_cache = rebuilt,
         }
         result
     }
@@ -1548,6 +1568,7 @@ impl TextRasterizer {
             TextLayer::Overlay => &mut self.overlay_renderer,
             TextLayer::Menu => &mut self.menu_renderer,
             TextLayer::Affordance => &mut self.affordance_renderer,
+            TextLayer::Widget => &mut self.widget_renderer,
         };
         let prepare_result = renderer
             .prepare(
@@ -1860,6 +1881,7 @@ impl TextRasterizer {
         self.overlay_shape_cache.clear();
         self.menu_shape_cache.clear();
         self.affordance_shape_cache.clear();
+        self.widget_shape_cache.clear();
         self.truncation_cache.clear();
         true
     }
@@ -1931,6 +1953,15 @@ impl TextRasterizer {
         self.menu_renderer
             .render(&self.atlas, &self.viewport, render_pass)
             .map_err(|e| format!("glyphon menu render: {e:?}"))
+    }
+
+    pub(crate) fn render_widget_text_pass<'rp>(
+        &'rp self,
+        render_pass: &mut wgpu::RenderPass<'rp>,
+    ) -> Result<(), String> {
+        self.widget_renderer
+            .render(&self.atlas, &self.viewport, render_pass)
+            .map_err(|e| format!("glyphon widget render: {e:?}"))
     }
 
     /// Trim the atlas after the frame is presented.

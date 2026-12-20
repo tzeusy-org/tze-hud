@@ -2526,12 +2526,16 @@ pub enum WidgetParamType {
     Color,
     /// Enumerated string value from a declared allowed-values set.
     Enum,
+    /// Bounded array of finite IEEE 754 floats (at most 64 elements).
+    F32Series,
+    /// Bounded array of flat `{ label, value?, state? }` items (at most 16 elements).
+    Items,
 }
 
 /// A typed parameter value for a widget parameter.
 ///
 /// Invariants:
-/// - `F32` values MUST be finite (no NaN, no infinity).
+/// - `F32` / `F32Series` / `WidgetItem::value` MUST be finite (no NaN, no infinity).
 /// - `String` values MUST be at most 1024 UTF-8 bytes.
 /// - `Enum` values MUST match one of the `allowed_values` in the
 ///   corresponding `WidgetParamConstraints`.
@@ -2543,15 +2547,17 @@ pub enum WidgetParameterValue {
     /// RGBA color as 4x u8 in [0, 255].
     Color(Rgba),
     Enum(std::string::String),
+    F32Series(Vec<f32>),
+    Items(Vec<crate::WidgetItem>),
 }
 
 /// Constraints for a widget parameter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct WidgetParamConstraints {
-    /// Minimum value (f32 parameters only). None = unconstrained.
+    /// Minimum value (f32 / f32_series parameters only). None = unconstrained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f32_min: Option<f32>,
-    /// Maximum value (f32 parameters only). None = unconstrained.
+    /// Maximum value (f32 / f32_series parameters only). None = unconstrained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f32_max: Option<f32>,
     /// Whole numbers only (f32 parameters): a value with a fractional part is
@@ -2568,6 +2574,24 @@ pub struct WidgetParamConstraints {
     /// Allowed values for enum parameters. Empty = unconstrained.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enum_allowed_values: Vec<std::string::String>,
+    /// Maximum number of elements for `f32_series` (1..=64, default 64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_max_len: Option<u32>,
+    /// Maximum number of entries for `items` (1..=16, default 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_max_len: Option<u32>,
+    /// Maximum UTF-8 byte length for `items[].label` (1..=64, default 32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_label_max_bytes: Option<u32>,
+    /// Minimum finite value for `items[].value`. None = unconstrained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_value_min: Option<f32>,
+    /// Maximum finite value for `items[].value`. None = unconstrained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_value_max: Option<f32>,
+    /// Allowed values for `items[].state`. Empty = `state` must be omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_allowed_states: Vec<std::string::String>,
 }
 
 /// Who may write a widget parameter. Hidden values remain instance-local.
@@ -2642,6 +2666,28 @@ impl WidgetParameterDeclaration {
                 }
                 _ => "an enum string".into(),
             },
+            WidgetParamType::F32Series => {
+                let max = constraints
+                    .and_then(|c| c.series_max_len)
+                    .filter(|&n| n > 0)
+                    .unwrap_or(crate::WIDGET_F32_SERIES_MAX_LEN as u32);
+                match (
+                    constraints.and_then(|c| c.f32_min),
+                    constraints.and_then(|c| c.f32_max),
+                ) {
+                    (Some(lo), Some(hi)) => format!("series<={max} in {lo}..{hi}"),
+                    (Some(lo), None) => format!("series<={max} >= {lo}"),
+                    (None, Some(hi)) => format!("series<={max} <= {hi}"),
+                    (None, None) => format!("series<={max} finite floats"),
+                }
+            }
+            WidgetParamType::Items => {
+                let max = constraints
+                    .and_then(|c| c.items_max_len)
+                    .filter(|&n| n > 0)
+                    .unwrap_or(crate::WIDGET_ITEMS_MAX_LEN as u32);
+                format!("items<={max} ({{label,value?,state?}})")
+            }
         }
     }
 }
@@ -2655,6 +2701,15 @@ pub enum WidgetBindingMapping {
         below: f32,
         at_or_above: f32,
     },
+    /// f32 / reduced f32_series parameter: sorted multi-stop threshold output.
+    ThresholdStops {
+        below: std::string::String,
+        stops: Vec<crate::WidgetThresholdStop>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        series_reduce: Option<crate::WidgetSeriesReduce>,
+    },
+    /// f32 / f32_series parameter: safe closed transform + format pipeline.
+    Formatted(crate::WidgetFormatSpec),
     /// f32 parameter: maps [min, max] range to [attr_min, attr_max] via linear interpolation.
     Linear { attr_min: f32, attr_max: f32 },
     /// String and Color parameters: use the value as-is.
@@ -2724,6 +2779,12 @@ pub struct WidgetDefinition {
     pub description: std::string::String,
     pub parameter_schema: Vec<WidgetParameterDeclaration>,
     pub layers: Vec<WidgetSvgLayer>,
+    /// Additive GPU-native vector/text layers (rendered above SVG layers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_layers: Vec<crate::WidgetGpuLayer>,
+    /// Authored logical viewBox `(width, height)` for GPU-only or hybrid bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_box: Option<(f32, f32)>,
     pub default_geometry_policy: GeometryPolicy,
     pub default_rendering_policy: RenderingPolicy,
     pub default_contention_policy: ContentionPolicy,
@@ -2862,6 +2923,14 @@ pub struct WidgetRegistry {
     /// runtime at startup and config reload (hud-ljhku.13).
     #[serde(skip)]
     pub reduce_motion: bool,
+    /// Monotonic visual epoch bumped on live visual bundle reload so
+    /// compositors invalidate retained SVG render plans.
+    #[serde(skip)]
+    pub visual_epoch: u64,
+    /// Origin of every loaded widget bundle (standalone and dock-capable) for
+    /// strict origin-preservation checks on live visual hot-reload.
+    #[serde(skip)]
+    bundle_origins: HashMap<String, crate::dock::WidgetBundleOrigin>,
 }
 
 fn unit_zoom() -> f32 {
@@ -2879,6 +2948,8 @@ impl WidgetRegistry {
             natural_aspect_ratios: HashMap::new(),
             zoom: unit_zoom(),
             reduce_motion: false,
+            visual_epoch: 0,
+            bundle_origins: HashMap::new(),
         }
     }
 
@@ -2904,6 +2975,23 @@ impl WidgetRegistry {
     /// Register a widget definition. Overwrites any existing definition with the same id.
     pub fn register_definition(&mut self, def: WidgetDefinition) {
         self.definitions.insert(def.id.clone(), def);
+    }
+
+    /// Update only visual fields of an already-registered definition when its
+    /// `parameter_schema` is unchanged (live visual bundle reload).
+    pub fn update_definition_visuals(&mut self, incoming: &WidgetDefinition) -> bool {
+        let Some(existing) = self.definitions.get_mut(&incoming.id) else {
+            return false;
+        };
+        if existing.parameter_schema != incoming.parameter_schema {
+            return false;
+        }
+        existing.layers = incoming.layers.clone();
+        existing.gpu_layers = incoming.gpu_layers.clone();
+        existing.view_box = incoming.view_box;
+        existing.hover_behavior = incoming.hover_behavior.clone();
+        self.visual_epoch = self.visual_epoch.wrapping_add(1);
+        true
     }
 
     /// Register a widget instance. Overwrites any existing instance with the same instance_name.
@@ -2936,12 +3024,20 @@ impl WidgetRegistry {
             .map(|entry| &entry.origin)
     }
 
+    pub fn bundle_origin(&self, widget_type: &str) -> Option<&crate::dock::WidgetBundleOrigin> {
+        self.bundle_origins
+            .get(widget_type)
+            .or_else(|| self.dock_presentation_origin(widget_type))
+    }
+
     pub fn set_dock_presentation(
         &mut self,
         widget_type: &str,
         origin: crate::dock::WidgetBundleOrigin,
         presentation: Option<crate::dock::DockPresentation>,
     ) -> bool {
+        self.bundle_origins
+            .insert(widget_type.to_owned(), origin.clone());
         let Some(presentation) = presentation else {
             return self.dock_presentations.remove(widget_type).is_some();
         };
@@ -4154,6 +4250,8 @@ mod tests {
             description: "test".to_string(),
             parameter_schema: vec![],
             layers: vec![],
+            gpu_layers: vec![],
+            view_box: None,
             default_geometry_policy: rel(0.4, 0.4, 0.2, 0.1),
             default_rendering_policy: RenderingPolicy::default(),
             default_contention_policy: ContentionPolicy::LatestWins,

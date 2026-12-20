@@ -386,6 +386,8 @@ async fn drag_handle_regions_cover_visible_tile_zone_and_widget() {
             }),
         }],
         layers: vec![],
+        gpu_layers: Vec::new(),
+        view_box: None,
         default_geometry_policy: GeometryPolicy::Relative {
             x_pct: 0.20,
             y_pct: 0.55,

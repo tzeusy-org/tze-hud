@@ -316,6 +316,37 @@ pub fn resolve_binding_value(
             ),
             _ => None,
         },
+        WidgetBindingMapping::ThresholdStops {
+            below,
+            stops,
+            series_reduce,
+        } => {
+            let val = match (param_val, series_reduce) {
+                (WidgetParameterValue::F32(v), None) => Some(*v),
+                (WidgetParameterValue::F32Series(s), Some(r)) => {
+                    tze_hud_scene::reduce_f32_series(s, *r)
+                }
+                _ => None,
+            };
+            Some(
+                val.map_or(below.as_str(), |v| {
+                    tze_hud_scene::eval_threshold_stops(v, below, stops)
+                })
+                .to_string(),
+            )
+        }
+        WidgetBindingMapping::Formatted(spec) => match (param_val, spec.series_reduce) {
+            (WidgetParameterValue::F32(v), None) => {
+                Some(tze_hud_scene::format_widget_number(*v, spec))
+            }
+            (WidgetParameterValue::F32Series(s), Some(r)) => {
+                Some(tze_hud_scene::reduce_f32_series(s, r).map_or_else(
+                    || spec.empty_text.clone(),
+                    |v| tze_hud_scene::format_widget_number(v, spec),
+                ))
+            }
+            _ => None,
+        },
         WidgetBindingMapping::Linear { attr_min, attr_max } => {
             let f = match param_val {
                 WidgetParameterValue::F32(v) => *v,
@@ -381,7 +412,7 @@ pub fn bound_widget_svg(
             let value = if binding.target_attribute == "text-content" {
                 escape_text(&value)
             } else {
-                value
+                escape_attr(&value)
             };
             bound = apply_svg_attribute(
                 &bound,

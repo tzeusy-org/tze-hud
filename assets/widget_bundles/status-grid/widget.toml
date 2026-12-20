@@ -1,0 +1,63 @@
+name = "status-grid"
+version = "1.0.0"
+description = "Compact multi-item status grid"
+view_box = [240.0, 96.0]
+
+[[parameter_schema]]
+name = "items"
+type = "items"
+default = []
+
+[parameter_schema.constraints]
+items_max_len = 12
+item_label_max_bytes = 24
+item_allowed_states = ["ok", "active", "warn", "error", "muted"]
+
+[[gpu_layers]]
+kind = "grid"
+param = "items"
+columns = 2
+gap_dp = 4.0
+cell_radius_dp = 6.0
+show_labels = true
+color = "{{color.surface.container.low}}"
+default_color = "{{color.outline.variant}}"
+
+[gpu_layers.state_colors]
+ok = "{{color.success}}"
+active = "{{color.primary}}"
+warn = "{{color.caution}}"
+error = "{{color.error}}"
+muted = "{{color.outline.variant}}"
+
+[gpu_layers.bounds]
+x_pct = 0.02
+y_pct = 0.04
+width_pct = 0.96
+height_pct = 0.92
+
+[dock]
+view_box = [160.0, 52.0]
+
+[[dock.gpu_layers]]
+kind = "grid"
+param = "items"
+columns = 4
+gap_dp = 3.0
+cell_radius_dp = 4.0
+show_labels = false
+color = "{{color.surface.container.low}}"
+default_color = "{{color.outline.variant}}"
+
+[dock.gpu_layers.state_colors]
+ok = "{{color.success}}"
+active = "{{color.primary}}"
+warn = "{{color.caution}}"
+error = "{{color.error}}"
+muted = "{{color.outline.variant}}"
+
+[dock.gpu_layers.bounds]
+x_pct = 0.03
+y_pct = 0.06
+width_pct = 0.94
+height_pct = 0.88

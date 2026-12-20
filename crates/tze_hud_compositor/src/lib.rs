@@ -16,6 +16,7 @@ pub(crate) mod text;
 pub mod vector_primitives;
 pub mod vertical_flow;
 pub mod widget;
+pub(crate) mod widget_gpu;
 
 pub use display::{
     DisplayLayout, DisplayRect, FrameTarget, normalize_display_name, placed_zone_key,

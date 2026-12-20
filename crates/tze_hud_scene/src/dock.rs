@@ -39,6 +39,7 @@ pub struct DockMetrics {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockPresentation {
     pub layers: Vec<WidgetSvgLayer>,
+    pub gpu_layers: Vec<crate::WidgetGpuLayer>,
     pub width: f32,
     pub height: f32,
     pub hover_behavior: Option<WidgetHoverBehavior>,
@@ -65,12 +66,18 @@ impl DockPresentation {
             .collect();
         Self {
             layers,
+            gpu_layers: Vec::new(),
             width,
             height,
             hover_behavior,
             sources,
             builtin_countdown_layout: false,
         }
+    }
+
+    pub fn with_gpu_layers(mut self, gpu_layers: Vec<crate::WidgetGpuLayer>) -> Self {
+        self.gpu_layers = gpu_layers;
+        self
     }
 
     /// Only runtime-selected embedded countdown artwork uses the compact text

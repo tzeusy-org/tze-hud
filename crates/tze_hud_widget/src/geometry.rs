@@ -178,6 +178,8 @@ mod tests {
             description: String::new(),
             parameter_schema: Vec::new(),
             layers: Vec::new(),
+            gpu_layers: Vec::new(),
+            view_box: None,
             default_geometry_policy: rel(0.0, 0.0, 1.0, 1.0),
             default_rendering_policy: RenderingPolicy::default(),
             default_contention_policy: ContentionPolicy::LatestWins,

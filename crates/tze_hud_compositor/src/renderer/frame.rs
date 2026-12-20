@@ -33,6 +33,7 @@ pub(super) struct PreparedEncodeCache {
     key: PreparedKey,
     inputs: EncodeInputs,
     render_menu_text: bool,
+    render_widget_text: bool,
 }
 
 /// One display window's view of a [`WindowedFrameBuild`], in that window's
@@ -66,6 +67,7 @@ struct TargetView<'a> {
     system_card_rounded_rects: Cow<'a, [RoundedRectDrawCmd]>,
     panel_here: bool,
     widget_quads: [&'a [crate::widget::WidgetDrawQuad]; 2],
+    widget_gpu: [Option<&'a crate::widget_gpu::WidgetGpuDraws>; 2],
 }
 
 /// Final chrome already laid out in the chosen secondary's pixel space.
@@ -1208,11 +1210,19 @@ impl Compositor {
             self.glyphon_prepare_count = self.glyphon_prepare_count.wrapping_add(1);
             let render_menu_text =
                 self.prepare_menu_text(&tv.context_menu_text, tv.width, tv.height);
+            let widget_text: Vec<TextItem> = tv
+                .widget_gpu
+                .into_iter()
+                .flatten()
+                .flat_map(|g| g.text.iter().cloned())
+                .collect();
+            let render_widget_text = self.prepare_widget_text(&widget_text, tv.width, tv.height);
             let inputs = self.prepare_encode_inputs(geometry, (tv.width, tv.height));
             PreparedEncodeCache {
                 key,
                 inputs,
                 render_menu_text,
+                render_widget_text,
             }
         };
 
@@ -1236,8 +1246,16 @@ impl Compositor {
         // ── Image pass: draw textured quads on top of color geometry ─────────
         self.encode_image_pass(&mut encoder, view, &tv.textured_cmds, sw, sh, None);
 
-        // ── Widget pass: composite pre-synced textures above zone content ────
+        // ── Widget pass: composite pre-synced textures + GPU widget layers ──
         self.encode_widget_pass_prepared(&mut encoder, view, tv.widget_quads, sw, sh);
+        self.encode_widget_gpu_passes(
+            &mut encoder,
+            view,
+            tv.widget_gpu,
+            cached.render_widget_text,
+            sw,
+            sh,
+        );
         self.encode_rounded_rect_pass(&mut encoder, view, &tv.drag_highlight_cmds, sw, sh);
         self.encode_drag_handle_pass(&mut encoder, view, &tv.drag_handle_vertices);
 
@@ -1306,6 +1324,7 @@ impl Compositor {
         display: Option<&str>,
     ) -> TargetView<'a> {
         let (widget_quads, dock_captions, dock_marks) = build.widgets.for_target(target, display);
+        let widget_gpu = build.widgets.gpu_for_target(target, display);
         if target.primary && target.is_canvas(build.surf_w, build.surf_h) {
             let text_chrome = if dock_captions.is_empty() {
                 Cow::Borrowed(build.encode_sources.text_chrome.as_slice())
@@ -1362,6 +1381,7 @@ impl Compositor {
                 system_card_rounded_rects: Cow::Borrowed(&build.system_card_rounded_rects),
                 panel_here: build.panel_on_primary,
                 widget_quads,
+                widget_gpu,
             };
         }
         let (tw, th) = (target.width.max(1), target.height.max(1));
@@ -1500,6 +1520,7 @@ impl Compositor {
             }),
             panel_here,
             widget_quads,
+            widget_gpu,
         }
     }
 
@@ -1525,6 +1546,46 @@ impl Compositor {
         let mut pass = Self::begin_load_pass(encoder, view, "context_menu_text");
         if let Err(error) = tr.render_menu_text_pass(&mut pass) {
             tracing::warn!(%error, "context menu text render failed");
+        }
+    }
+
+    fn prepare_widget_text(&mut self, items: &[TextItem], width: u32, height: u32) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let Some(tr) = self.text_rasterizer.as_mut() else {
+            return false;
+        };
+        tr.update_viewport(&self.queue, width, height);
+        if let Err(error) = tr.prepare_widget_text_items(&self.device, &self.queue, items) {
+            tracing::warn!(%error, "widget GPU text prepare failed");
+            return false;
+        }
+        true
+    }
+
+    fn encode_widget_gpu_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        groups: [Option<&crate::widget_gpu::WidgetGpuDraws>; 2],
+        render_text: bool,
+        sw: f32,
+        sh: f32,
+    ) {
+        for g in groups.into_iter().flatten() {
+            if !g.rects.is_empty() {
+                self.encode_rounded_rect_pass(encoder, view, &g.rects, sw, sh);
+            }
+            if !g.vectors.is_empty() {
+                self.encode_vector_primitives_pass(encoder, view, &g.vectors, sw, sh);
+            }
+        }
+        if render_text && let Some(tr) = self.text_rasterizer.as_ref() {
+            let mut pass = Self::begin_load_pass(encoder, view, "widget_gpu_text");
+            if let Err(error) = tr.render_widget_text_pass(&mut pass) {
+                tracing::warn!(%error, "widget GPU text render failed");
+            }
         }
     }
 
@@ -1699,6 +1760,12 @@ impl Compositor {
                         entry.pixels_hash.hash(&mut hasher);
                     }
                 }
+            }
+        }
+        for (tag, gpu) in [(0xABu8, tv.widget_gpu[0]), (0xAC, tv.widget_gpu[1])] {
+            if let Some(g) = gpu {
+                tag.hash(&mut hasher);
+                g.hash_visible(w, h, &mut hasher);
             }
         }
         // Runtime hover proof has semantic identity as well as pixels. A new
@@ -1888,8 +1955,15 @@ impl Compositor {
         let (context_menu_cmds, context_menu_text) = self.collect_context_menu(scene, sw, sh);
         let render_menu_text = self.prepare_menu_text(&context_menu_text, surf_w, surf_h);
 
-        let (widget_quads, dock_captions, dock_marks) =
-            widgets.for_target(&FrameTarget::primary(surf_w, surf_h), None);
+        let primary_target = FrameTarget::primary(surf_w, surf_h);
+        let (widget_quads, dock_captions, dock_marks) = widgets.for_target(&primary_target, None);
+        let widget_gpu = widgets.gpu_for_target(&primary_target, None);
+        let widget_text: Vec<TextItem> = widget_gpu
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g.text.iter().cloned())
+            .collect();
+        let render_widget_text = self.prepare_widget_text(&widget_text, surf_w, surf_h);
         // Headless never uses overlay mode — pass false for the pipeline selector.
         let (mut encoder, encode_us, render_card_text, _) = self.encode_frame(
             &vertices,
@@ -1911,9 +1985,17 @@ impl Compositor {
         // ── Image pass: draw textured quads on top of color geometry ─────────
         self.encode_image_pass(&mut encoder, &frame.view, &textured_cmds, sw, sh, None);
 
-        // ── Widget pass: composite pre-synced textures above zone content ────
+        // ── Widget pass: composite pre-synced textures + GPU widget layers ──
         widgets.publish_geometry(self.widget_renderer.as_ref(), scene, None);
         self.encode_widget_pass_prepared(&mut encoder, &frame.view, widget_quads, sw, sh);
+        self.encode_widget_gpu_passes(
+            &mut encoder,
+            &frame.view,
+            widget_gpu,
+            render_widget_text,
+            sw,
+            sh,
+        );
         self.encode_rounded_rect_pass(&mut encoder, &frame.view, &drag_highlight_cmds, sw, sh);
         self.encode_drag_handle_pass(&mut encoder, &frame.view, &drag_handle_vertices);
 

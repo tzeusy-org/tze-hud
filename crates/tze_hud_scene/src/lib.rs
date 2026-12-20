@@ -28,6 +28,7 @@ pub mod timing;
 pub mod types;
 pub mod validation;
 pub mod widget_deadline;
+pub mod widget_v2;
 
 // ── v1 subsystem trait contracts ─────────────────────────────────────────────
 pub mod config;
@@ -74,6 +75,7 @@ pub use timing::{MonoUs, WallUs};
 pub use types::*;
 pub use validation::ValidationError;
 pub use widget_deadline::WidgetDeadline;
+pub use widget_v2::*;
 
 // ── Lease governance public API ───────────────────────────────────────────────
 pub use lease::degradation::DegradationLevel;

@@ -53,8 +53,15 @@ pub struct LoadedBundle {
 
 impl LoadedBundle {
     /// Common natural SVG viewBox aspect ratio (`width / height`) across all
-    /// default layers of this bundle, when every layer shares the same ratio.
+    /// default layers of this bundle, falling back to `view_box` for GPU-only bundles.
     pub fn natural_aspect_ratio(&self) -> Option<f32> {
+        if self.definition.layers.is_empty() {
+            return self
+                .definition
+                .view_box
+                .filter(|(w, h)| *w > 0.0 && *h > 0.0)
+                .map(|(w, h)| w / h);
+        }
         crate::geometry::layers_natural_aspect_ratio(
             &self.definition.layers,
             &self.svg_contents,
@@ -67,6 +74,9 @@ impl LoadedBundle {
     pub fn dock_authored_extent(&self) -> Option<(f32, f32)> {
         if let Some(dock) = &self.dock {
             return Some((dock.width, dock.height));
+        }
+        if self.definition.layers.is_empty() {
+            return self.definition.view_box;
         }
 
         let mut extents = self
@@ -83,6 +93,7 @@ impl LoadedBundle {
 #[derive(Clone, Debug)]
 pub struct LoadedDockPresentation {
     pub layers: Vec<WidgetSvgLayer>,
+    pub gpu_layers: Vec<tze_hud_scene::WidgetGpuLayer>,
     pub width: f32,
     pub height: f32,
     pub hover_behavior: Option<WidgetHoverBehavior>,
@@ -157,11 +168,22 @@ pub fn scan_bundle_dirs_with_diagnostics(
             }
         };
 
-        for (bundle_index, entry) in read_dir.flatten().enumerate() {
-            let path = entry.path();
+        let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        let mut root_bundles = 0usize;
+        for (bundle_index, path) in entries.into_iter().enumerate() {
             if !path.is_dir() {
                 continue; // skip non-directory entries
             }
+            if root_bundles >= crate::MAX_BUNDLES_PER_ROOT {
+                tracing::warn!(
+                    path = %root.display(),
+                    limit = crate::MAX_BUNDLES_PER_ROOT,
+                    "widget bundle root exceeded max bundles per root; skipping remainder"
+                );
+                break;
+            }
+            root_bundles += 1;
 
             let result = load_bundle_dir_with_tokens(&path, tokens);
             match &result {
@@ -300,7 +322,14 @@ fn load_bundle_dir_inner(
     path_str: &str,
     tokens: &HashMap<String, String>,
 ) -> Result<LoadedBundle, BundleError> {
-    let read = |name: &str| std::fs::read(dir.join(name));
+    let read = |name: &str| {
+        let limit = if name == "widget.toml" {
+            crate::MAX_BUNDLE_MANIFEST_BYTES
+        } else {
+            crate::MAX_BUNDLE_SVG_BYTES
+        };
+        crate::v2_loader::read_bundle_file_checked(dir, name, limit)
+    };
     load_bundle_inner(&read, path_str, tokens, WidgetBundleOrigin::directory(dir))
 }
 
@@ -362,7 +391,17 @@ fn load_bundle_inner(
 
     let description = raw.description.as_deref().unwrap_or("").to_string();
 
-    // Step 4: Parse parameter schema.
+    // Step 4: Parse parameter schema (bounded).
+    if raw.parameter_schema.len() > crate::MAX_BUNDLE_PARAMS {
+        return Err(BundleError::InvalidManifest {
+            path: path_str.to_string(),
+            detail: format!(
+                "parameter_schema has {} entries, exceeding limit {}",
+                raw.parameter_schema.len(),
+                crate::MAX_BUNDLE_PARAMS
+            ),
+        });
+    }
     let parameter_schema = parse_parameter_schema(&raw.parameter_schema, tokens, path_str, name)?;
 
     // Build a set of parameter names for binding validation.
@@ -399,7 +438,32 @@ fn load_bundle_inner(
         path_str,
     )?;
 
-    // Step 6: Load SVG files and resolve bindings.
+    // Step 6: Validate layer counts, view_box, SVG files, and GPU layers.
+    // Note: v1 manifests without `view_box` may omit layers (schema-only test manifests);
+    // v2 bundles declaring `view_box` must declare at least one SVG or GPU layer.
+    let total_layers = raw.layers.len() + raw.gpu_layers.len();
+    if total_layers == 0 && raw.view_box.is_some() {
+        return Err(BundleError::InvalidManifest {
+            path: path_str.to_string(),
+            detail: "bundle with view_box must declare at least one SVG or GPU layer".into(),
+        });
+    }
+    if total_layers > crate::MAX_BUNDLE_LAYERS {
+        return Err(BundleError::InvalidManifest {
+            path: path_str.to_string(),
+            detail: format!(
+                "bundle declares {total_layers} layers, exceeding limit {}",
+                crate::MAX_BUNDLE_LAYERS
+            ),
+        });
+    }
+    let view_box = crate::v2_loader::parse_view_box(raw.view_box, path_str, "bundle")?;
+    if raw.layers.is_empty() && !raw.gpu_layers.is_empty() && view_box.is_none() {
+        return Err(BundleError::InvalidManifest {
+            path: path_str.to_string(),
+            detail: "GPU-only bundle (layers = []) requires view_box = [width, height]".into(),
+        });
+    }
     let mut svg_contents: HashMap<String, Vec<u8>> = HashMap::new();
     let layers = load_layers(
         &raw.layers,
@@ -408,14 +472,55 @@ fn load_bundle_inner(
         &binding_validation_context,
         &mut svg_contents,
     )?;
+    if let Some((vw, vh)) = view_box
+        && !layers.is_empty()
+    {
+        for layer in &layers {
+            let Some((sw, sh)) = authored_svg_extent(&svg_contents[&layer.svg_file]) else {
+                return Err(BundleError::InvalidManifest {
+                    path: path_str.to_string(),
+                    detail: format!(
+                        "hybrid view_box requires finite SVG extent on layer '{}'",
+                        layer.svg_file
+                    ),
+                });
+            };
+            if (sw - vw).abs() > 1e-3 || (sh - vh).abs() > 1e-3 {
+                return Err(BundleError::InvalidManifest {
+                    path: path_str.to_string(),
+                    detail: format!(
+                        "view_box [{vw}, {vh}] does not match SVG '{}' extent [{sw}, {sh}]",
+                        layer.svg_file
+                    ),
+                });
+            }
+        }
+    }
+    let gpu_layers = crate::v2_loader::parse_gpu_layers(
+        &raw.gpu_layers,
+        &param_types,
+        tokens,
+        path_str,
+        "gpu_layers",
+    )?;
     let dock = raw
         .dock
         .as_ref()
         .map(|dock| {
-            if dock.layers.is_empty() {
+            let dock_total = dock.layers.len() + dock.gpu_layers.len();
+            if dock_total == 0 {
                 return Err(BundleError::InvalidManifest {
                     path: path_str.to_string(),
-                    detail: "dock needs at least one SVG layer".into(),
+                    detail: "dock needs at least one SVG or GPU layer".into(),
+                });
+            }
+            if dock_total > crate::MAX_BUNDLE_LAYERS {
+                return Err(BundleError::InvalidManifest {
+                    path: path_str.to_string(),
+                    detail: format!(
+                        "dock declares {dock_total} layers, exceeding limit {}",
+                        crate::MAX_BUNDLE_LAYERS
+                    ),
                 });
             }
             let default_files: HashSet<_> = layers.iter().map(|l| l.svg_file.as_str()).collect();
@@ -430,12 +535,21 @@ fn load_bundle_inner(
                     detail: "dock SVG filenames must differ from the default layers".into(),
                 });
             }
+            let dock_view_box =
+                crate::v2_loader::parse_view_box(dock.view_box, path_str, "dock")?;
             let dock_layers = load_layers(
                 &dock.layers,
                 read,
                 path_str,
                 &binding_validation_context,
                 &mut svg_contents,
+            )?;
+            let dock_gpu_layers = crate::v2_loader::parse_gpu_layers(
+                &dock.gpu_layers,
+                &param_types,
+                tokens,
+                path_str,
+                "dock.gpu_layers",
             )?;
             let mut extent = None;
             for layer in &dock_layers {
@@ -456,9 +570,30 @@ fn load_bundle_inner(
                 }
                 extent = Some(size);
             }
-            let (width, height) = extent.expect("nonempty dock layers were loaded");
+            let (width, height) = match (extent, dock_view_box) {
+                (Some((sw, sh)), Some((vw, vh))) => {
+                    if (sw - vw).abs() > 1e-3 || (sh - vh).abs() > 1e-3 {
+                        return Err(BundleError::InvalidManifest {
+                            path: path_str.to_string(),
+                            detail: format!(
+                                "dock view_box [{vw}, {vh}] does not match dock SVG extent [{sw}, {sh}]"
+                            ),
+                        });
+                    }
+                    (sw, sh)
+                }
+                (Some(s), None) | (None, Some(s)) => s,
+                (None, None) => {
+                    return Err(BundleError::InvalidManifest {
+                        path: path_str.to_string(),
+                        detail: "GPU-only dock presentation requires dock.view_box = [width, height]"
+                            .into(),
+                    });
+                }
+            };
             Ok(LoadedDockPresentation {
                 layers: dock_layers,
+                gpu_layers: dock_gpu_layers,
                 width,
                 height,
                 hover_behavior: parse_hover_behavior(
@@ -491,6 +626,8 @@ fn load_bundle_inner(
         description,
         parameter_schema,
         layers,
+        gpu_layers,
+        view_box,
         default_geometry_policy: default_geometry,
         default_rendering_policy: rendering_policy,
         default_contention_policy: contention_policy,
@@ -533,19 +670,22 @@ fn load_layers(
             })?;
 
         // Step 5a/5b: Read the SVG (missing file is a distinct error).
-        let svg_bytes = read(svg_file).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                BundleError::MissingSvg {
+        let svg_bytes = read(svg_file).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => BundleError::MissingSvg {
+                path: path_str.to_string(),
+                svg_file: svg_file.to_string(),
+            },
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput => {
+                BundleError::InvalidManifest {
                     path: path_str.to_string(),
-                    svg_file: svg_file.to_string(),
-                }
-            } else {
-                BundleError::SvgParseError {
-                    path: path_str.to_string(),
-                    svg_file: svg_file.to_string(),
-                    detail: format!("cannot read file: {e}"),
+                    detail: format!("invalid svg_file '{svg_file}': {e}"),
                 }
             }
+            _ => BundleError::SvgParseError {
+                path: path_str.to_string(),
+                svg_file: svg_file.to_string(),
+                detail: format!("cannot read file: {e}"),
+            },
         })?;
         // Step 5b-post/5c/5d: validate SVG + binding targets.
         let (resolved_svg, bindings) = validate_svg_layer_and_manifest_bindings(
@@ -752,12 +892,12 @@ fn parse_parameter_schema(
             BundleError::InvalidManifest {
                 path: path_str.to_string(),
                 detail: format!(
-                    "parameter '{name}': unknown type '{type_str}' (must be f32, string, color, enum, or deadline)"
+                    "parameter '{name}': unknown type '{type_str}' (must be f32, string, color, enum, deadline, f32_series, or items)"
                 ),
             }
         })?;
 
-        let default_value = parse_default_value(
+        let mut default_value = parse_default_value(
             raw_param.default.as_ref(),
             param_type,
             name,
@@ -765,6 +905,9 @@ fn parse_parameter_schema(
             path_str,
         )?;
 
+        if let Some(c) = raw_param.constraints.as_ref() {
+            crate::v2_loader::validate_v2_constraints(param_type, c, name, path_str)?;
+        }
         let constraints = raw_param.constraints.as_ref().map(|c| {
             let mut wc = WidgetParamConstraints::default();
             if let Some(v) = c.f32_min {
@@ -781,6 +924,12 @@ fn parse_parameter_schema(
             }
             wc.f32_integer = c.f32_integer;
             wc.deadline_counts_up = c.deadline_counts.as_deref() == Some("up");
+            wc.series_max_len = c.series_max_len;
+            wc.items_max_len = c.items_max_len;
+            wc.item_label_max_bytes = c.item_label_max_bytes;
+            wc.item_value_min = c.item_value_min.map(|v| v as f32);
+            wc.item_value_max = c.item_value_max.map(|v| v as f32);
+            wc.item_allowed_states = c.item_allowed_states.clone();
             wc
         });
         if let Some(counts) = raw_param
@@ -829,13 +978,28 @@ fn parse_parameter_schema(
                 });
             }
         };
-        params.push(WidgetParameterDeclaration {
+        let decl = WidgetParameterDeclaration {
             name: name.to_string(),
             audience,
             param_type,
-            default_value,
+            default_value: default_value.clone(),
             constraints,
-        });
+        };
+        if matches!(
+            param_type,
+            WidgetParamType::F32Series | WidgetParamType::Items
+        ) && let Err(e) = tze_hud_scene::SceneGraph::validate_widget_param_value(
+            bundle_name,
+            name,
+            &decl,
+            &mut default_value,
+        ) {
+            return Err(BundleError::InvalidManifest {
+                path: path_str.to_string(),
+                detail: format!("bundle '{bundle_name}', parameter '{name}' default invalid: {e}"),
+            });
+        }
+        params.push(decl);
     }
     Ok(params)
 }
@@ -847,6 +1011,8 @@ fn parse_param_type(s: &str) -> Option<WidgetParamType> {
         "string" => Some(WidgetParamType::String),
         "color" => Some(WidgetParamType::Color),
         "enum" => Some(WidgetParamType::Enum),
+        "f32_series" => Some(WidgetParamType::F32Series),
+        "items" => Some(WidgetParamType::Items),
         _ => None,
     }
 }
@@ -946,6 +1112,10 @@ fn parse_default_value(
             let s = raw.as_str().ok_or_else(type_err)?;
             Ok(WidgetParameterValue::Enum(s.to_string()))
         }
+        WidgetParamType::F32Series => {
+            crate::v2_loader::parse_f32_series_default(raw, name, path_str)
+        }
+        WidgetParamType::Items => crate::v2_loader::parse_items_default(raw, name, path_str),
     }
 }
 
@@ -1022,7 +1192,7 @@ fn parse_hover_behavior(
     }))
 }
 
-fn parse_normalized_rect(
+pub(crate) fn parse_normalized_rect(
     raw: &RawNormalizedRect,
     tokens: &HashMap<String, String>,
     path_str: &str,
@@ -1165,7 +1335,7 @@ fn resolve_bindings(
                 ),
             });
         }
-        if mapping_str == "threshold" && target_attribute != "opacity" {
+        if mapping_str == "threshold" && raw_b.stops.is_empty() && target_attribute != "opacity" {
             return Err(BundleError::BindingUnresolvable {
                 path: path_str.to_string(),
                 detail: format!(
@@ -1219,6 +1389,42 @@ fn parse_binding_mapping(
     let tokens = context.tokens;
     match mapping_str {
         "threshold" => {
+            if !raw_b.stops.is_empty() || raw_b.below.is_some() {
+                let raw_below = raw_b.below.as_ref().ok_or_else(|| {
+                    BundleError::BindingUnresolvable {
+                        path: path_str.to_string(),
+                        detail: format!(
+                            "layer '{svg_file}': multi-stop threshold '{param}' requires 'below'"
+                        ),
+                    }
+                })?;
+                let series_reduce = match (param_type, raw_b.series_reduce.as_deref()) {
+                    (WidgetParamType::F32, None) => None,
+                    (WidgetParamType::F32Series, Some(r)) => Some(
+                        crate::v2_loader::parse_series_reduce(r, path_str, svg_file)?,
+                    ),
+                    _ => {
+                        return Err(BundleError::BindingUnresolvable {
+                            path: path_str.to_string(),
+                            detail: format!(
+                                "layer '{svg_file}': multi-stop threshold '{param}' needs f32 or f32_series with series_reduce"
+                            ),
+                        });
+                    }
+                };
+                let (below, stops) = crate::v2_loader::parse_threshold_stops(
+                    &raw_b.stops,
+                    raw_below,
+                    tokens,
+                    path_str,
+                    svg_file,
+                )?;
+                return Ok(WidgetBindingMapping::ThresholdStops {
+                    below,
+                    stops,
+                    series_reduce,
+                });
+            }
             let threshold = raw_b
                 .threshold
                 .filter(|n| n.is_finite() && n.abs() <= f64::from(f32::MAX));
@@ -1242,6 +1448,32 @@ fn parse_binding_mapping(
                 below: below as f32,
                 at_or_above: at_or_above as f32,
             })
+        }
+        "format" => {
+            if !matches!(
+                param_type,
+                WidgetParamType::F32 | WidgetParamType::F32Series
+            ) {
+                return Err(BundleError::BindingUnresolvable {
+                    path: path_str.to_string(),
+                    detail: format!(
+                        "layer '{svg_file}': format binding '{param}' requires f32 or f32_series"
+                    ),
+                });
+            }
+            let spec = crate::v2_loader::parse_format_spec(
+                param_type,
+                raw_b.scale,
+                raw_b.offset,
+                raw_b.series_reduce.as_deref(),
+                raw_b.format.as_deref(),
+                raw_b.prefix.as_deref(),
+                raw_b.suffix.as_deref(),
+                raw_b.empty_text.as_deref(),
+                path_str,
+                svg_file,
+            )?;
+            Ok(WidgetBindingMapping::Formatted(spec))
         }
         "linear" => {
             if param_type != WidgetParamType::F32 {
@@ -1353,7 +1585,7 @@ fn resolve_number(
         })
 }
 
-fn resolve_manifest_tokens(
+pub(crate) fn resolve_manifest_tokens(
     text: &str,
     tokens: &HashMap<String, String>,
     path_str: &str,
@@ -1366,7 +1598,7 @@ fn resolve_manifest_tokens(
 }
 
 /// Parse `#RRGGBB` or `#RRGGBBAA` into a normalized color.
-fn parse_hex_color(text: &str) -> Option<tze_hud_scene::types::Rgba> {
+pub(crate) fn parse_hex_color(text: &str) -> Option<tze_hud_scene::types::Rgba> {
     let hex = text.strip_prefix('#')?;
     if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -1614,6 +1846,8 @@ mod tests {
                     },
                 }],
             }],
+            gpu_layers: vec![],
+            view_box: None,
             default_geometry_policy: GeometryPolicy::Relative {
                 x_pct: 0.0,
                 y_pct: 0.0,
@@ -1666,6 +1900,8 @@ mod tests {
                     },
                 }],
             }],
+            gpu_layers: vec![],
+            view_box: None,
             default_geometry_policy: GeometryPolicy::Relative {
                 x_pct: 0.0,
                 y_pct: 0.0,

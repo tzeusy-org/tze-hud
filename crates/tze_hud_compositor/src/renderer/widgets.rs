@@ -242,12 +242,16 @@ pub(super) struct DockTooltipPaint {
 #[derive(Default)]
 pub(super) struct WidgetDraws {
     primary: Vec<WidgetDrawQuad>,
+    primary_gpu: crate::widget_gpu::WidgetGpuDraws,
+    primary_gpu_bounds: Vec<(String, Rect)>,
     dock: Option<DockDraws>,
 }
 
 struct DockDraws {
     display: DisplayRect,
     quads: Vec<WidgetDrawQuad>,
+    gpu: crate::widget_gpu::WidgetGpuDraws,
+    gpu_bounds: Vec<(String, Rect)>,
     captions: Vec<TextItem>,
     marks: Vec<RoundedRectDrawCmd>,
     hover: Option<Arc<DockHoverFrame>>,
@@ -293,6 +297,20 @@ impl WidgetDraws {
             Some(dock) => ([primary, &dock.quads], &dock.captions, &dock.marks),
             None => ([primary, &[]], &[], &[]),
         }
+    }
+
+    pub(super) fn gpu_for_target(
+        &self,
+        target: &FrameTarget,
+        display: Option<&str>,
+    ) -> [Option<&crate::widget_gpu::WidgetGpuDraws>; 2] {
+        let primary = (target.primary && !self.primary_gpu.is_empty()).then_some(&self.primary_gpu);
+        let dock = self
+            .dock
+            .as_ref()
+            .filter(|dock| dock.matches(target, display) && !dock.gpu.is_empty())
+            .map(|dock| &dock.gpu);
+        [primary, dock]
     }
 
     pub(super) fn tooltip_for_target(
@@ -421,6 +439,58 @@ impl WidgetDraws {
                     pixels: *pixels.as_bytes(),
                 });
             }
+            for (instance_name, local_bounds) in &dock.gpu_bounds {
+                let Some(instance) = scene.widget_registry.instances.get(instance_name) else {
+                    continue;
+                };
+                let Some(def) = scene
+                    .widget_registry
+                    .get_definition(&instance.widget_type_name)
+                else {
+                    continue;
+                };
+                let presentation = scene.widget_dock_presentation(instance);
+                let behavior = match presentation {
+                    Some(p) => p.hover_behavior.as_ref(),
+                    None => def.hover_behavior.as_ref(),
+                };
+                let Some(behavior) = behavior.filter(|behavior| {
+                    def.parameter_schema.iter().any(|param| {
+                        param.name == behavior.visibility_param
+                            && param.audience == WidgetParamAudience::Runtime
+                    })
+                }) else {
+                    continue;
+                };
+                let DockWidgetSlot::Placed(scene_bounds) = scene.dock_widget_slot(instance_name)
+                else {
+                    continue;
+                };
+                let mut bounds = *local_bounds;
+                bounds.x += dock.display.rect.x;
+                bounds.y += dock.display.rect.y;
+                let trigger = behavior.trigger_rect;
+                let mut h = blake3::Hasher::new();
+                h.update(instance_name.as_bytes());
+                for f in [bounds.x, bounds.y, bounds.width, bounds.height] {
+                    h.update(&f.to_le_bytes());
+                }
+                h.update(&scene.widget_registry.visual_epoch.to_le_bytes());
+                runtime_targets.push(DockRuntimeHoverTarget {
+                    instance: instance.id,
+                    instance_name: instance_name.clone(),
+                    scene_bounds,
+                    bounds,
+                    trigger: Rect::new(
+                        bounds.x + bounds.width * trigger.x_pct,
+                        bounds.y + bounds.height * trigger.y_pct,
+                        bounds.width * trigger.width_pct,
+                        bounds.height * trigger.height_pct,
+                    ),
+                    behavior: behavior.clone(),
+                    pixels: *h.finalize().as_bytes(),
+                });
+            }
         }
         let mut captions = Vec::new();
         if scene.widgets_shown()
@@ -474,7 +544,10 @@ impl WidgetDraws {
         let geometry = &mut scene.overlay.widget_geometry;
         geometry.clear();
         let Some(wr) = wr else { return };
-        let mut publish = |quads: &[WidgetDrawQuad], display: Rect| {
+        let publish = |geometry: &mut Vec<tze_hud_scene::graph::overlay::WidgetGeometry>,
+                       quads: &[WidgetDrawQuad],
+                       gpu_bounds: &[(String, Rect)],
+                       display: Rect| {
             geometry.extend(quads.iter().filter_map(|quad| {
                 let (_, mut bounds) = wr.drawable_widget(quad, display.width, display.height)?;
                 bounds.x += display.x;
@@ -484,15 +557,28 @@ impl WidgetDraws {
                     bounds,
                 })
             }));
+            for (name, mut bounds) in gpu_bounds.iter().cloned() {
+                bounds.x += display.x;
+                bounds.y += display.y;
+                geometry.push(tze_hud_scene::graph::overlay::WidgetGeometry {
+                    instance_name: name,
+                    bounds,
+                });
+            }
         };
         if let Some(primary) = windowed_primary {
-            publish(&self.primary, target_rect(&primary));
+            publish(
+                geometry,
+                &self.primary,
+                &self.primary_gpu_bounds,
+                target_rect(&primary),
+            );
         }
         // Direct headless only submits its primary surface.
         if let Some(dock) = &self.dock
             && (windowed_primary.is_some() || dock.display.primary)
         {
-            publish(&dock.quads, dock.display.rect);
+            publish(geometry, &dock.quads, &dock.gpu_bounds, dock.display.rect);
         }
     }
 }
@@ -1162,6 +1248,8 @@ impl super::Compositor {
                 DockDraws {
                     display: display.clone(),
                     quads: Vec::new(),
+                    gpu: crate::widget_gpu::WidgetGpuDraws::default(),
+                    gpu_bounds: Vec::new(),
                     captions,
                     marks,
                     hover: None,
@@ -1169,6 +1257,32 @@ impl super::Compositor {
                 }
             });
         let countdowns_paused = self.safe_mode_overlay || scene.widget_time_paused();
+        let overlay_mode = self.overlay_mode;
+        let deg_level = self.degradation_policy.level;
+        let tokens = &self.token_map;
+        let gpu_color_fn = |rgba: tze_hud_scene::Rgba| -> [f32; 4] {
+            let mut color = rgba.to_array();
+            if deg_level >= DegradationLevel::Simplified && color[3] > 0.0 {
+                color[3] = 1.0;
+            }
+            if overlay_mode {
+                let a = color[3];
+                [
+                    super::token_colors::srgb_to_linear(
+                        super::token_colors::linear_to_srgb(color[0].clamp(0.0, 1.0)) * a,
+                    ),
+                    super::token_colors::srgb_to_linear(
+                        super::token_colors::linear_to_srgb(color[1].clamp(0.0, 1.0)) * a,
+                    ),
+                    super::token_colors::srgb_to_linear(
+                        super::token_colors::linear_to_srgb(color[2].clamp(0.0, 1.0)) * a,
+                    ),
+                    a,
+                ]
+            } else {
+                color
+            }
+        };
         let wr = match &mut self.widget_renderer {
             Some(r) => r,
             None => {
@@ -1184,6 +1298,9 @@ impl super::Compositor {
         };
         wr.begin_sync();
         let registry = &scene.widget_registry;
+        if wr.sync_visual_epoch(registry.visual_epoch) {
+            self.prepared_encode_cache = None;
+        }
         wr.retire_absent_dock_instances(registry);
         // Hidden by the owner: no raster or upload. Cached textures stay for
         // when they are shown again; transitions stop rather than tick frames
@@ -1206,6 +1323,7 @@ impl super::Compositor {
                 .is_none_or(Vec::is_empty)
             {
                 wr.remove_texture(name);
+                wr.remove_gpu_state(name);
                 continue;
             }
             let dock_bounds = match (scene.dock_widget_slot(name), dock.as_ref()) {
@@ -1224,12 +1342,14 @@ impl super::Compositor {
                 }
                 _ => {
                     wr.remove_texture(name);
+                    wr.remove_gpu_state(name);
                     continue;
                 }
             };
             visible.push((instance, dock_bounds));
         }
 
+        visible.sort_unstable_by(|a, b| a.0.instance_name.cmp(&b.0.instance_name));
         let mut draws = WidgetDraws {
             dock,
             ..Default::default()
@@ -1254,50 +1374,99 @@ impl super::Compositor {
                 continue;
             };
             let dock = scene.widget_dock_presentation(instance);
-            if wr.texture_entry(instance_name).is_some_and(|entry| {
-                !same_dock_presentation(entry.dock_presentation.as_ref(), dock)
-            }) {
-                // A denied source or texture admission must not draw the old
-                // presentation in place of the selected one.
-                wr.remove_texture(instance_name);
-            }
+            let selected_layers = dock.map_or(def.layers.as_slice(), |d| d.layers.as_slice());
+            let selected_gpu = dock.map_or(def.gpu_layers.as_slice(), |d| d.gpu_layers.as_slice());
+            let has_svg = !selected_layers.is_empty();
+            let has_gpu = !selected_gpu.is_empty();
 
-            // Dock slots are already scaled and snapped to physical pixels.
-            let (pw, ph) = if let Some(bounds) = dock_bounds {
-                (bounds.width as u32, bounds.height as u32)
+            // Resolve drawn bounds for GPU layers (and pixel size for SVG rasters).
+            let drawn_rect = if let Some(bounds) = dock_bounds {
+                bounds
             } else {
-                let Some(size) = tze_hud_widget::resolve_widget_pixel_size(
+                let Some(rect) = tze_hud_widget::resolve_widget_drawn_rect(
                     registry,
                     instance,
-                    self.width,
-                    self.height,
+                    width as f32,
+                    height as f32,
                 ) else {
                     wr.remove_texture(instance_name);
+                    wr.remove_gpu_state(instance_name);
                     continue;
                 };
-                size
+                rect
             };
+            let (pw, ph) = (
+                drawn_rect.width.round().max(0.0) as u32,
+                drawn_rect.height.round().max(0.0) as u32,
+            );
             if pw == 0 || ph == 0 {
                 continue;
             }
 
-            // Check if this instance needs an initial texture (no entry yet).
-            let needs_initial = wr.texture_entry(instance_name).is_none();
-
-            // Resolve animated or static params, applying degradation-aware snapping.
             let has_deadline = instance
                 .current_params
                 .values()
                 .any(|v| matches!(v, WidgetParameterValue::Deadline(_)));
             if has_deadline && dock_bounds.is_none() && !scene.widget_visible(instance) {
                 wr.remove_texture(instance_name);
+                wr.remove_gpu_state(instance_name);
                 continue;
             }
             if has_deadline && countdowns_paused {
-                // Leave the last pixels in place. Resume is an existing render
-                // event; no timer or repeated overdue repaint is needed.
                 if let Some(entry) = wr.texture_entry_mut(instance_name) {
                     entry.animation = None;
+                }
+                if let Some(state) = wr.gpu_state(instance_name)
+                    && state.animation.is_some()
+                {
+                    wr.gpu_state_mut(instance_name).animation = None;
+                }
+                // Retain last-rendered GPU visuals while paused instead of making them vanish.
+                if has_gpu {
+                    if !has_svg {
+                        if dock_bounds.is_some() {
+                            draws
+                                .dock
+                                .as_mut()
+                                .expect("placed dock display")
+                                .gpu_bounds
+                                .push((instance_name.clone(), drawn_rect));
+                        } else {
+                            draws
+                                .primary_gpu_bounds
+                                .push((instance_name.clone(), drawn_rect));
+                        }
+                    }
+                    let paused_params = wr
+                        .gpu_state(instance_name)
+                        .map(|s| &s.last_rendered_params)
+                        .or_else(|| {
+                            wr.texture_entry(instance_name)
+                                .map(|e| &e.last_rendered_params)
+                        })
+                        .unwrap_or(&instance.current_params);
+                    let authored_h = dock
+                        .map(|d| d.height)
+                        .or_else(|| def.view_box.map(|(_, h)| h));
+                    let gpu_scale = authored_h
+                        .filter(|h| *h > 0.0)
+                        .map_or(registry.zoom, |vh| drawn_rect.height / vh)
+                        .clamp(0.4, 4.0);
+                    let out = if dock_bounds.is_some() {
+                        &mut draws.dock.as_mut().expect("placed dock display").gpu
+                    } else {
+                        &mut draws.primary_gpu
+                    };
+                    crate::widget_gpu::compile_gpu_layers(
+                        selected_gpu,
+                        def,
+                        paused_params,
+                        drawn_rect,
+                        gpu_scale,
+                        tokens,
+                        gpu_color_fn,
+                        out,
+                    );
                 }
                 continue;
             }
@@ -1305,106 +1474,192 @@ impl super::Compositor {
                 .then(|| widget_params_at(&instance.current_params, scene.now_wall_us()));
             let current_params = projected.as_ref().unwrap_or(&instance.current_params);
 
-            // A published change on an already-visible widget starts a
-            // transition of the newest publication's `transition_ms`, from
-            // what is on screen now (so a retarget mid-flight is continuous).
-            // First appearance snaps. An instant publication cancels any older
-            // transition before resolving params, even if its target is unchanged.
             let transition_ms = registry
                 .active_publishes
                 .get(instance_name)
                 .and_then(|p| p.iter().max_by_key(|r| r.published_at_wall_us))
                 .map_or(0, |r| r.transition_ms);
-            if transition_ms == 0 || snap {
-                if let Some(entry) = wr.texture_entry_mut(instance_name) {
-                    entry.animation = None;
-                }
-            } else if let Some(entry) = wr.texture_entry(instance_name) {
-                let target = entry
-                    .animation
-                    .as_ref()
-                    .map_or(&entry.last_rendered_params, |a| &a.to_params);
-                let interpolated_change = current_params.iter().any(|(name, value)| {
-                    matches!(
-                        value,
-                        WidgetParameterValue::F32(_) | WidgetParameterValue::Color(_)
-                    ) && target.get(name).is_some_and(|old| old != value)
-                });
-                if interpolated_change {
-                    let from = entry.last_rendered_params.clone();
-                    wr.start_transition(
-                        instance_name,
-                        from,
-                        current_params.clone(),
-                        transition_ms,
-                        now_us,
-                    );
-                } else if let Some(animation) = wr
-                    .texture_entry_mut(instance_name)
-                    .and_then(|e| e.animation.as_mut())
-                {
-                    // Text and enums snap even during a running numeric
-                    // transition; changing countdown text never restarts it.
-                    animation.to_params.clone_from(current_params);
-                }
-            }
-            let (effective_params, still_animating) = wr.resolve_animated_params(
-                instance_name,
-                current_params,
-                degradation_level,
-                now_us,
-            );
 
-            let params_changed = wr
-                .texture_entry(instance_name)
-                .map(|e| e.last_rendered_params != effective_params)
-                .unwrap_or(false);
-
-            // The owner moved or resized it (control panel layout).
-            let resized = wr
-                .texture_entry(instance_name)
-                .is_some_and(|e| (e.width, e.height) != (pw, ph));
-
-            let dirty = needs_initial
-                || still_animating
-                || params_changed
-                || resized
-                || wr.restyled(
-                    &def.id,
-                    dock.map_or(def.layers.as_slice(), |dock| &dock.layers),
-                )
-                || wr
-                    .texture_entry(instance_name)
-                    .map(|e| e.dirty)
-                    .unwrap_or(false);
-
-            if dirty {
-                let uploaded = wr.rasterize_and_upload(
-                    &self.device,
-                    &self.queue,
-                    instance_name,
-                    def,
-                    dock_bounds.is_some() || dock.is_some() || scene.is_dock_widget(instance_name),
-                    dock,
-                    &effective_params,
-                    pw,
-                    ph,
-                );
-                // Record what params were rendered so we can detect future changes.
-                if let Some(entry) = wr.texture_entry_mut(instance_name) {
-                    entry.dock_raster_current = uploaded && entry.dock_pixels.is_some();
-                    if uploaded {
-                        entry.dock_presentation = dock.cloned();
-                    } else {
-                        // An older fallback texture may still draw, but an
-                        // unsuccessful current raster does not authorize hover.
-                        entry.clipped_compact_label = None;
+            let effective_params = if !has_svg && has_gpu {
+                // GPU-only fast path: zero SVG texture allocation and zero resvg work.
+                wr.remove_texture(instance_name);
+                if transition_ms == 0 || snap {
+                    if wr.gpu_state(instance_name).is_some() {
+                        wr.gpu_state_mut(instance_name).animation = None;
                     }
-                    entry.last_rendered_params = effective_params;
-                    entry.dirty = false;
+                } else if let Some(state) = wr.gpu_state(instance_name) {
+                    let target = state
+                        .animation
+                        .as_ref()
+                        .map_or(&state.last_rendered_params, |a| &a.to_params);
+                    let interpolated_change = current_params.iter().any(|(name, value)| {
+                        matches!(
+                            value,
+                            WidgetParameterValue::F32(_)
+                                | WidgetParameterValue::Color(_)
+                                | WidgetParameterValue::F32Series(_)
+                                | WidgetParameterValue::Items(_)
+                        ) && target.get(name).is_some_and(|old| old != value)
+                    });
+                    if interpolated_change {
+                        let from = state.last_rendered_params.clone();
+                        wr.gpu_state_mut(instance_name).animation =
+                            Some(crate::widget::WidgetAnimationState {
+                                start_us: now_us,
+                                duration_ms: transition_ms,
+                                from_params: from,
+                                to_params: current_params.clone(),
+                            });
+                    } else if let Some(anim) = wr.gpu_state_mut(instance_name).animation.as_mut() {
+                        anim.to_params.clone_from(current_params);
+                    }
                 }
+                let (effective, _) = wr.resolve_gpu_animated_params(
+                    instance_name,
+                    current_params,
+                    degradation_level,
+                    now_us,
+                );
+                wr.gpu_state_mut(instance_name).last_rendered_params = effective.clone();
+                if dock_bounds.is_some() {
+                    draws
+                        .dock
+                        .as_mut()
+                        .expect("placed dock display")
+                        .gpu_bounds
+                        .push((instance_name.clone(), drawn_rect));
+                } else {
+                    draws
+                        .primary_gpu_bounds
+                        .push((instance_name.clone(), drawn_rect));
+                }
+                effective
+            } else {
+                if wr.texture_entry(instance_name).is_some_and(|entry| {
+                    !same_dock_presentation(entry.dock_presentation.as_ref(), dock)
+                }) {
+                    wr.remove_texture(instance_name);
+                }
+                let needs_initial = wr.texture_entry(instance_name).is_none();
+                if transition_ms == 0 || snap {
+                    if let Some(entry) = wr.texture_entry_mut(instance_name) {
+                        entry.animation = None;
+                    }
+                } else if let Some(entry) = wr.texture_entry(instance_name) {
+                    let target = entry
+                        .animation
+                        .as_ref()
+                        .map_or(&entry.last_rendered_params, |a| &a.to_params);
+                    let interpolated_change = current_params.iter().any(|(name, value)| {
+                        matches!(
+                            value,
+                            WidgetParameterValue::F32(_)
+                                | WidgetParameterValue::Color(_)
+                                | WidgetParameterValue::F32Series(_)
+                                | WidgetParameterValue::Items(_)
+                        ) && target.get(name).is_some_and(|old| old != value)
+                    });
+                    if interpolated_change {
+                        let from = entry.last_rendered_params.clone();
+                        wr.start_transition(
+                            instance_name,
+                            from,
+                            current_params.clone(),
+                            transition_ms,
+                            now_us,
+                        );
+                    } else if let Some(animation) = wr
+                        .texture_entry_mut(instance_name)
+                        .and_then(|e| e.animation.as_mut())
+                    {
+                        animation.to_params.clone_from(current_params);
+                    }
+                }
+                let (effective_params, still_animating) = wr.resolve_animated_params(
+                    instance_name,
+                    current_params,
+                    degradation_level,
+                    now_us,
+                );
+                let svg_params_changed = wr.texture_entry(instance_name).is_some_and(|e| {
+                    if has_gpu {
+                        selected_layers.iter().any(|l| {
+                            l.bindings.iter().any(|b| {
+                                e.last_rendered_params.get(&b.param)
+                                    != effective_params.get(&b.param)
+                            })
+                        })
+                    } else {
+                        e.last_rendered_params != effective_params
+                    }
+                });
+                let resized = wr
+                    .texture_entry(instance_name)
+                    .is_some_and(|e| (e.width, e.height) != (pw, ph));
+                let dirty = needs_initial
+                    || svg_params_changed
+                    || (still_animating && !has_gpu)
+                    || resized
+                    || wr.restyled(&def.id, selected_layers)
+                    || wr.texture_entry(instance_name).is_some_and(|e| e.dirty);
+                if dirty {
+                    let uploaded = wr.rasterize_and_upload(
+                        &self.device,
+                        &self.queue,
+                        instance_name,
+                        def,
+                        dock_bounds.is_some()
+                            || dock.is_some()
+                            || scene.is_dock_widget(instance_name),
+                        dock,
+                        &effective_params,
+                        pw,
+                        ph,
+                    );
+                    if let Some(entry) = wr.texture_entry_mut(instance_name) {
+                        entry.dock_raster_current = uploaded && entry.dock_pixels.is_some();
+                        if uploaded {
+                            entry.dock_presentation = dock.cloned();
+                        } else {
+                            entry.clipped_compact_label = None;
+                        }
+                        entry.last_rendered_params = effective_params.clone();
+                        entry.dirty = false;
+                    }
+                } else if let Some(entry) = wr.texture_entry_mut(instance_name) {
+                    entry.last_rendered_params = effective_params.clone();
+                }
+                effective_params
+            };
+
+            if has_gpu {
+                let authored_h = dock
+                    .map(|d| d.height)
+                    .or_else(|| def.view_box.map(|(_, h)| h));
+                let gpu_scale = authored_h
+                    .filter(|h| *h > 0.0)
+                    .map_or(registry.zoom, |vh| drawn_rect.height / vh)
+                    .clamp(0.4, 4.0);
+                let out = if dock_bounds.is_some() {
+                    &mut draws.dock.as_mut().expect("placed dock display").gpu
+                } else {
+                    &mut draws.primary_gpu
+                };
+                crate::widget_gpu::compile_gpu_layers(
+                    selected_gpu,
+                    def,
+                    &effective_params,
+                    drawn_rect,
+                    gpu_scale,
+                    tokens,
+                    gpu_color_fn,
+                    out,
+                );
             }
         }
+        let active_names: std::collections::HashSet<String> =
+            registry.instances.keys().cloned().collect();
+        wr.prune_gpu_states(&active_names);
         wr.end_sync();
         draws.primary =
             wr.collect_registry_widget_quads(registry, width as f32, height as f32, registry_names);

@@ -109,6 +109,8 @@ pub(crate) fn level_widget(id: &str) -> WidgetDefinition {
             }),
         }],
         layers: vec![],
+        gpu_layers: Vec::new(),
+        view_box: None,
         default_geometry_policy: GeometryPolicy::Relative {
             x_pct: 0.0,
             y_pct: 0.0,

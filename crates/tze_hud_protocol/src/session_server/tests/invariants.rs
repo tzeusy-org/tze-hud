@@ -79,6 +79,8 @@ fn configure_lifetime_surfaces(scene: &mut SceneGraph) {
             constraints: None,
         }],
         layers: Vec::new(),
+        gpu_layers: Vec::new(),
+        view_box: None,
         default_geometry_policy: GeometryPolicy::Relative {
             x_pct: 0.0,
             y_pct: 0.0,

@@ -73,7 +73,7 @@ pub(super) const TILE_BG_DEFAULT: Rgba = Rgba {
 
 /// sRGB transfer: linear → sRGB (matches GPU hardware encoding on `*Srgb` surfaces).
 #[inline]
-pub(super) fn linear_to_srgb(c: f32) -> f32 {
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
     if c <= 0.0031308 {
         12.92 * c
     } else {
@@ -83,7 +83,7 @@ pub(super) fn linear_to_srgb(c: f32) -> f32 {
 
 /// sRGB transfer: sRGB → linear; the input crate's jump-to-latest default
 /// applies the same function.
-pub(super) use tze_hud_input::srgb_to_linear;
+pub(crate) use tze_hud_input::srgb_to_linear;
 
 /// Returns `true` if the zone name is an alert-banner zone.
 ///
@@ -170,7 +170,7 @@ pub(super) fn parse_hex_color(s: &str) -> Option<Rgba> {
 /// Look up a token key in the resolved token map and parse it as a color.
 /// Returns `None` if the key is absent or the value is not a valid hex color.
 #[inline]
-pub(super) fn resolve_token_color(token_map: &HashMap<String, String>, key: &str) -> Option<Rgba> {
+pub(crate) fn resolve_token_color(token_map: &HashMap<String, String>, key: &str) -> Option<Rgba> {
     token_map.get(key).and_then(|v| parse_hex_color(v))
 }
 
@@ -190,14 +190,14 @@ pub(super) fn scaled_token_f32(
 
 /// The canonical default of a numeric token in `tze_hud_config`'s
 /// `CANONICAL_TOKENS`, the one definition of every canonical default.
-pub(super) fn canonical_number(key: &str) -> f32 {
+pub(crate) fn canonical_number(key: &str) -> f32 {
     tze_hud_config::tokens::canonical_default(key)
         .and_then(|v| v.trim_end_matches("px").parse().ok())
         .unwrap_or_else(|| panic!("{key} has no numeric canonical default"))
 }
 
 /// The canonical default of a color token, parsed like a token value.
-pub(super) fn canonical_color(key: &str) -> Option<Rgba> {
+pub(crate) fn canonical_color(key: &str) -> Option<Rgba> {
     tze_hud_config::tokens::canonical_default(key).and_then(parse_hex_color)
 }
 

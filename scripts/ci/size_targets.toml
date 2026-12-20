@@ -383,6 +383,54 @@ approval = "hud-z2b6l.5 Spec #5 (Ephemeral Window-Anchored Callouts) owner-appro
 target = "tools"
 rust = 2
 
+[[allowances]]
+feature = "hud-z2b6l.3"
+approval = "hud-z2b6l.3 Spec #3 (Widget Bundles v2, owner-approved 2026-12-20T15:51:23Z) permanent size allowances owner-approved in chat 2026-12-20T17:09:01Z (measured against 0602a1e8, zero spare headroom)"
+target = "core"
+rust = 479
+rust_test = 167
+
+[[allowances]]
+feature = "hud-z2b6l.3"
+approval = "hud-z2b6l.3 Spec #3 (Widget Bundles v2, owner-approved 2026-12-20T15:51:23Z) permanent size allowances owner-approved in chat 2026-12-20T17:09:01Z (measured against 0602a1e8, zero spare headroom)"
+target = "config"
+rust = 35
+rust_test = 97
+
+[[allowances]]
+feature = "hud-z2b6l.3"
+approval = "hud-z2b6l.3 Spec #3 (Widget Bundles v2, owner-approved 2026-12-20T15:51:23Z) permanent size allowances owner-approved in chat 2026-12-20T17:09:01Z (measured against 0602a1e8, zero spare headroom)"
+target = "widget"
+rust = 785
+rust_test = 505
+
+[[allowances]]
+feature = "hud-z2b6l.3"
+approval = "hud-z2b6l.3 Spec #3 (Widget Bundles v2, owner-approved 2026-12-20T15:51:23Z) permanent size allowances owner-approved in chat 2026-12-20T17:09:01Z (measured against 0602a1e8, zero spare headroom)"
+target = "render"
+rust = 1382
+rust_test = 1002
+
+[[allowances]]
+feature = "hud-z2b6l.3"
+approval = "hud-z2b6l.3 Spec #3 (Widget Bundles v2, owner-approved 2026-12-20T15:51:23Z) permanent size allowances owner-approved in chat 2026-12-20T17:09:01Z (measured against 0602a1e8, zero spare headroom)"
+target = "ui_and_shell"
+rust = 238
+rust_test = 376
+
+[[allowances]]
+feature = "hud-z2b6l.3"
+approval = "hud-z2b6l.3 Spec #3 (Widget Bundles v2, owner-approved 2026-12-20T15:51:23Z) permanent size allowances owner-approved in chat 2026-12-20T17:09:01Z (measured against 0602a1e8, zero spare headroom)"
+target = "api"
+rust = 89
+rust_test = 330
+
+[[allowances]]
+feature = "hud-z2b6l.3"
+approval = "hud-z2b6l.3 Spec #3 (Widget Bundles v2, owner-approved 2026-12-20T15:51:23Z) permanent size allowances owner-approved in chat 2026-12-20T17:09:01Z (measured against 0602a1e8, zero spare headroom)"
+target = "tools"
+rust = 6
+
 # A new [[inflight_allowances]] entry records the feature, approval (signed
 # spec), signed_at (date or offset timestamp), decision (hud-3n24e.32), target
 # and positive line counts for the metrics above their ceilings. Section

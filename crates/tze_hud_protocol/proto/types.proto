@@ -94,6 +94,20 @@ message GeometryPolicyProto {
 
 // ─── Widget Types ─────────────────────────────────────────────────────────────
 
+message F32SeriesProto {
+  repeated float values = 1;
+}
+
+message WidgetItemProto {
+  string label = 1;
+  optional float value = 2;
+  optional string state = 3;
+}
+
+message WidgetItemsProto {
+  repeated WidgetItemProto items = 1;
+}
+
 // A typed parameter value (oneof carries exactly one variant).
 message WidgetParameterValueProto {
   string param_name = 1;
@@ -105,5 +119,7 @@ message WidgetParameterValueProto {
     // Relative integer milliseconds, 0..86400000; snapshotted at presentation.
     // For a count-up parameter: milliseconds since the start.
     int64 deadline_ms   = 6;
+    F32SeriesProto f32_series_value = 7;
+    WidgetItemsProto items_value = 8;
   }
 }

@@ -94,6 +94,17 @@ pub fn proto_to_widget_param_value(
         Value::StringValue(s) => WidgetParameterValue::String(s.clone()),
         Value::ColorValue(c) => WidgetParameterValue::Color(Rgba::new(c.r, c.g, c.b, c.a)),
         Value::EnumValue(e) => WidgetParameterValue::Enum(e.clone()),
+        Value::F32SeriesValue(s) => WidgetParameterValue::F32Series(s.values.clone()),
+        Value::ItemsValue(list) => WidgetParameterValue::Items(
+            list.items
+                .iter()
+                .map(|i| tze_hud_scene::WidgetItem {
+                    label: i.label.clone(),
+                    value: i.value,
+                    state: i.state.clone(),
+                })
+                .collect(),
+        ),
     };
     Some((p.param_name.clone(), value))
 }

@@ -71,6 +71,8 @@ fn scene(clock: &TestClock) -> SceneGraph {
             },
         ],
         layers: vec![],
+        gpu_layers: Vec::new(),
+        view_box: None,
         default_geometry_policy: GeometryPolicy::Relative {
             x_pct: 0.0,
             y_pct: 0.0,
@@ -7109,6 +7111,164 @@ async fn lock_aware_unlock_flushes_in_arrival_order_with_placement_and_trim() {
             (Some("displaced"), Some("url-1")),
             (Some("displaced"), Some("copy-1")),
         ]
+    );
+}
+
+#[tokio::test]
+async fn mcp_widget_v2_discovery_validation_and_dock_hint_cap() {
+    use tze_hud_scene::{
+        WidgetItem, WidgetParamAudience, WidgetParamConstraints, WidgetParamType,
+        WidgetParameterDeclaration, WidgetParameterValue,
+    };
+
+    let (server, _clock) = server();
+    {
+        let mut s = server.scene.lock().await;
+        let def = s.widget_registry.definitions.get_mut("gauge").unwrap();
+        def.parameter_schema.push(WidgetParameterDeclaration {
+            audience: WidgetParamAudience::Model,
+            name: "series".into(),
+            param_type: WidgetParamType::F32Series,
+            default_value: WidgetParameterValue::F32Series(vec![]),
+            constraints: Some(WidgetParamConstraints {
+                f32_min: Some(0.0),
+                f32_max: Some(100.0),
+                series_max_len: Some(64),
+                ..Default::default()
+            }),
+        });
+        def.parameter_schema.push(WidgetParameterDeclaration {
+            audience: WidgetParamAudience::Model,
+            name: "items".into(),
+            param_type: WidgetParamType::Items,
+            default_value: WidgetParameterValue::Items(vec![]),
+            constraints: Some(WidgetParamConstraints {
+                items_max_len: Some(8),
+                item_label_max_bytes: Some(16),
+                item_value_min: Some(0.0),
+                item_value_max: Some(100.0),
+                item_allowed_states: vec!["ok".into(), "warn".into()],
+                ..Default::default()
+            }),
+        });
+        def.parameter_schema.push(WidgetParameterDeclaration {
+            audience: WidgetParamAudience::Owner,
+            name: "hidden_accent".into(),
+            param_type: WidgetParamType::Color,
+            default_value: WidgetParameterValue::Color(Rgba::WHITE),
+            constraints: None,
+        });
+    }
+
+    // 1. hud_surfaces emits compact notation and hides owner-audience params.
+    let surfaces = call(&server, "hud_surfaces", json!({})).await;
+    let gauge_row = surfaces["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["s"] == "widget:gauge")
+        .expect("widget:gauge row");
+    let params = &gauge_row["params"];
+    assert_eq!(params["series"], json!("series<=64 0..100"));
+    assert_eq!(
+        params["items"],
+        json!("items<=8(label,value?,state:ok|warn)")
+    );
+    assert!(params.get("hidden_accent").is_none());
+
+    // 2. Valid MCP publish of f32_series and items succeeds.
+    let ok = call(
+        &server,
+        "hud_publish",
+        json!({
+            "surface": "widget:gauge",
+            "params": {
+                "series": [5, 12.5, 40.0],
+                "items": [{"label": "api", "value": 25.0, "state": "ok"}]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ok["ok"], json!(true), "valid v2 publish failed: {ok}");
+    {
+        let s = server.scene.lock().await;
+        let inst = &s.widget_registry.instances["gauge"];
+        assert_eq!(
+            inst.current_params["series"],
+            WidgetParameterValue::F32Series(vec![5.0, 12.5, 40.0])
+        );
+        assert_eq!(
+            inst.current_params["items"],
+            WidgetParameterValue::Items(vec![WidgetItem {
+                label: "api".into(),
+                value: Some(25.0),
+                state: Some("ok".into()),
+            }])
+        );
+    }
+
+    // 3. Invalid payloads (unknown key, out-of-range, undeclared state) return
+    //    WIDGET_PARAMETER_INVALID without clamping and keep prior state.
+    for bad in [
+        json!({"series": [150.0]}),
+        json!({"items": [{"label": "api", "bogus": 1}]}),
+        json!({"items": [{"label": "api", "state": "nope"}]}),
+    ] {
+        let err = call_err(
+            &server,
+            "hud_publish",
+            json!({ "surface": "widget:gauge", "params": bad }),
+        )
+        .await;
+        assert_eq!(err["code"], json!("WIDGET_PARAMETER_INVALID"), "got {err}");
+    }
+    {
+        let s = server.scene.lock().await;
+        assert_eq!(
+            s.widget_registry.instances["gauge"].current_params["series"],
+            WidgetParameterValue::F32Series(vec![5.0, 12.5, 40.0])
+        );
+    }
+
+    // 4. Dock widget v2 parameter error enforces WIDGET_PARAMETER_INVALID + <= 60-byte hint cap.
+    {
+        let mut s = server.scene.lock().await;
+        let display = tze_hud_scene::Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        s.set_dock_projection(
+            &["gauge".into()],
+            Some(tze_hud_scene::dock::DockProjection {
+                target: Some("DISPLAY1".into()),
+                layout: tze_hud_scene::dock::DockLayout::new(
+                    display,
+                    4,
+                    tze_hud_scene::dock::DockMetrics {
+                        row_height: 48.0,
+                        caption_width: 40.0,
+                        gap: 8.0,
+                    },
+                    [2.0],
+                ),
+                pixels_per_dp: 1.0,
+                aspect_ratios: vec![("gauge".into(), 2.0)],
+            }),
+            std::num::NonZeroU64::new(60_000).unwrap(),
+        );
+    }
+    let dock_err = call_err(
+        &server,
+        "hud_publish",
+        json!({
+            "surface": "dock:gauge",
+            "params": {"items": [{"label": "a", "unexpected_extra_key": 123}]}
+        }),
+    )
+    .await;
+    assert_eq!(dock_err["code"], json!("WIDGET_PARAMETER_INVALID"));
+    let hint = dock_err["hint"].as_str().unwrap();
+    assert!(
+        hint.len() <= 60,
+        "dock_param_error hint exceeded 60 bytes ({}): {hint:?}",
+        hint.len()
     );
 }
 

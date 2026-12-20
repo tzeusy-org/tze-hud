@@ -2436,3 +2436,164 @@ fn scheduled_widget_snapshots_at_late_apply_and_clear_cancels_only_its_publisher
         assert_eq!(scene.agent_holdings("a").widgets, 0);
     }
 }
+
+#[test]
+fn widget_v2_series_and_items_admission_validation_and_handoff() {
+    use crate::{
+        WidgetItem, WidgetParamConstraints, WidgetParamType, WidgetParameterDeclaration,
+        WidgetParameterValue,
+    };
+    let (mut scene, _tab, clock) = scene_with_gauge_and_clock(ContentionPolicy::LatestWins);
+    let def = scene.widget_registry.definitions.get_mut("gauge").unwrap();
+    def.parameter_schema.push(WidgetParameterDeclaration {
+        audience: Default::default(),
+        name: "series".into(),
+        param_type: WidgetParamType::F32Series,
+        default_value: WidgetParameterValue::F32Series(vec![]),
+        constraints: Some(WidgetParamConstraints {
+            f32_min: Some(0.0),
+            f32_max: Some(100.0),
+            series_max_len: Some(4),
+            ..Default::default()
+        }),
+    });
+    def.parameter_schema.push(WidgetParameterDeclaration {
+        audience: Default::default(),
+        name: "items".into(),
+        param_type: WidgetParamType::Items,
+        default_value: WidgetParameterValue::Items(vec![]),
+        constraints: Some(WidgetParamConstraints {
+            items_max_len: Some(2),
+            item_label_max_bytes: Some(8),
+            item_value_min: Some(0.0),
+            item_value_max: Some(10.0),
+            item_allowed_states: vec!["ok".into(), "warn".into()],
+            ..Default::default()
+        }),
+    });
+
+    let lease = scene.grant_lease("agent-v2", 60_000);
+    let series_val = WidgetParameterValue::F32Series(vec![10.0, 25.5, 80.0]);
+    let items_val = WidgetParameterValue::Items(vec![WidgetItem {
+        label: "build".into(),
+        value: Some(4.5),
+        state: Some("ok".into()),
+    }]);
+    scene
+        .publish_to_widget_for_lease(
+            "gauge",
+            HashMap::from([
+                ("series".into(), series_val.clone()),
+                ("items".into(), items_val.clone()),
+            ]),
+            "agent-v2",
+            None,
+            0,
+            Some(clock.now_us() + 30_000_000),
+            Some(lease),
+        )
+        .expect("valid v2 publish");
+    scene.refresh_widget_current_params("gauge");
+    assert_eq!(
+        scene.widget_registry.instances["gauge"].current_params["series"],
+        series_val
+    );
+    assert_eq!(
+        scene.widget_registry.instances["gauge"].current_params["items"],
+        items_val
+    );
+
+    // Partial republish preserves omitted v2 params.
+    scene
+        .publish_to_widget_for_lease(
+            "gauge",
+            HashMap::from([("label".into(), WidgetParameterValue::String("cpu".into()))]),
+            "agent-v2",
+            None,
+            0,
+            Some(clock.now_us() + 30_000_000),
+            Some(lease),
+        )
+        .expect("partial publish");
+    scene.refresh_widget_current_params("gauge");
+    assert_eq!(
+        scene.widget_registry.instances["gauge"].current_params["series"],
+        series_val
+    );
+
+    // Strict non-clamping rejection leaves prior values intact.
+    let invalid_cases = [
+        ("series", WidgetParameterValue::F32Series(vec![f32::NAN])),
+        ("series", WidgetParameterValue::F32Series(vec![101.0])),
+        (
+            "series",
+            WidgetParameterValue::F32Series(vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+        ),
+        (
+            "items",
+            WidgetParameterValue::Items(vec![WidgetItem {
+                label: "too-long-label".into(),
+                value: None,
+                state: Some("ok".into()),
+            }]),
+        ),
+        (
+            "items",
+            WidgetParameterValue::Items(vec![WidgetItem {
+                label: "a".into(),
+                value: Some(1.0),
+                state: Some("bogus".into()),
+            }]),
+        ),
+    ];
+    for (k, v) in invalid_cases {
+        assert!(
+            scene
+                .publish_to_widget_for_lease(
+                    "gauge",
+                    HashMap::from([(k.into(), v)]),
+                    "agent-v2",
+                    None,
+                    0,
+                    None,
+                    Some(lease),
+                )
+                .is_err(),
+            "invalid {k} must be rejected without clamping"
+        );
+    }
+    assert_eq!(
+        scene.widget_registry.instances["gauge"].current_params["series"],
+        series_val
+    );
+
+    // Restart handoff round-trip preserves v2 values and remaining expiry.
+    let owners = std::collections::HashSet::from(["agent-v2".to_string()]);
+    let blob = scene.handoff(&owners);
+    clock.advance(5_000);
+    let mut restored = SceneGraph::new_with_clock(1920.0, 1080.0, std::sync::Arc::new(clock));
+    let rtab = restored.create_tab("Main", 0).unwrap();
+    restored
+        .widget_registry
+        .register_definition(scene.widget_registry.definitions["gauge"].clone());
+    restored.widget_registry.register_instance(WidgetInstance {
+        id: SceneId::new(),
+        widget_type_name: "gauge".into(),
+        tab_id: rtab,
+        geometry_override: None,
+        contention_override: None,
+        instance_name: "gauge".into(),
+        current_params: HashMap::new(),
+        auto_clear_ms: None,
+    });
+    assert!(restored.restore_handoff(&owners, blob));
+    restored.refresh_widget_current_params("gauge");
+    assert_eq!(
+        restored.widget_registry.instances["gauge"].current_params["series"],
+        series_val
+    );
+    assert_eq!(
+        restored.widget_registry.instances["gauge"].current_params["items"],
+        items_val
+    );
+}

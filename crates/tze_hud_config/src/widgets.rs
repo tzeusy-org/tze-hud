@@ -389,13 +389,14 @@ fn validate_initial_params(
         }
 
         // Type check.
-        if coerce_toml_to_widget_value(raw_val, decl.param_type).is_none() {
+        let Some(mut coerced) = coerce_toml_to_widget_value(raw_val, decl.param_type) else {
             let type_name = match decl.param_type {
                 WidgetParamType::Deadline => decl.value_hint(),
                 WidgetParamType::F32 => "f32 (numeric)".into(),
                 WidgetParamType::String => "string".into(),
                 WidgetParamType::Color => "color (array of 4 integers [r, g, b, a])".into(),
                 WidgetParamType::Enum => "enum (string)".into(),
+                WidgetParamType::F32Series | WidgetParamType::Items => decl.value_hint(),
             };
             errors.push(ConfigError {
                 code: ConfigErrorCode::WidgetInvalidInitialParams,
@@ -407,6 +408,25 @@ fn validate_initial_params(
                      parameter {param_name:?} expects type {type_name}; \
                      the provided initial_params value has the wrong type"
                 ),
+            });
+            continue;
+        };
+
+        if matches!(
+            decl.param_type,
+            WidgetParamType::F32Series | WidgetParamType::Items
+        ) && let Err(error) = tze_hud_scene::SceneGraph::validate_widget_param_value(
+            widget_type,
+            param_name,
+            decl,
+            &mut coerced,
+        ) {
+            errors.push(ConfigError {
+                code: ConfigErrorCode::WidgetInvalidInitialParams,
+                field_path,
+                expected: decl.value_hint(),
+                got: format!("{raw_val:?}"),
+                hint: format!("tab {tab_name:?}, widget {widget_type:?}: {error}"),
             });
             continue;
         }
@@ -512,6 +532,52 @@ fn coerce_toml_to_widget_value(
             let s = val.as_str()?;
             Some(WidgetParameterValue::Enum(s.to_string()))
         }
+        WidgetParamType::F32Series => {
+            let arr = val.as_array()?;
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let f = match v {
+                    toml::Value::Float(f) => *f as f32,
+                    toml::Value::Integer(i) => *i as f32,
+                    _ => return None,
+                };
+                if !f.is_finite() {
+                    return None;
+                }
+                out.push(f);
+            }
+            Some(WidgetParameterValue::F32Series(out))
+        }
+        WidgetParamType::Items => {
+            let arr = val.as_array()?;
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let table = entry.as_table()?;
+                if table
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "label" | "value" | "state"))
+                {
+                    return None;
+                }
+                let label = table.get("label")?.as_str()?.to_string();
+                let value = match table.get("value") {
+                    None => None,
+                    Some(toml::Value::Float(f)) if (*f as f32).is_finite() => Some(*f as f32),
+                    Some(toml::Value::Integer(i)) => Some(*i as f32),
+                    _ => return None,
+                };
+                let state = match table.get("state") {
+                    None => None,
+                    Some(v) => Some(v.as_str()?.to_string()),
+                };
+                out.push(tze_hud_scene::WidgetItem {
+                    label,
+                    value,
+                    state,
+                });
+            }
+            Some(WidgetParameterValue::Items(out))
+        }
     }
 }
 
@@ -579,6 +645,8 @@ mod tests {
                 WidgetParameterValue::Color(tze_hud_scene::types::Rgba::new(0.0, 0.0, 0.0, 1.0))
             }
             WidgetParamType::Enum => WidgetParameterValue::Enum("info".to_string()),
+            WidgetParamType::F32Series => WidgetParameterValue::F32Series(Vec::new()),
+            WidgetParamType::Items => WidgetParameterValue::Items(Vec::new()),
         };
         WidgetParameterDeclaration {
             audience: Default::default(),
@@ -999,5 +1067,100 @@ mod tests {
         let val = toml::Value::Array(vec![toml::Value::Integer(255), toml::Value::Integer(128)]);
         let result = coerce_toml_to_widget_value(&val, WidgetParamType::Color);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn initial_params_v2_series_and_items_coerce_and_reject_invalid() {
+        let v2_type = LoadedWidgetType {
+            name: "v2-test".to_string(),
+            parameter_schema: vec![
+                WidgetParameterDeclaration {
+                    audience: Default::default(),
+                    name: "series".into(),
+                    param_type: WidgetParamType::F32Series,
+                    default_value: WidgetParameterValue::F32Series(vec![]),
+                    constraints: Some(WidgetParamConstraints {
+                        f32_min: Some(0.0),
+                        f32_max: Some(100.0),
+                        series_max_len: Some(4),
+                        ..Default::default()
+                    }),
+                },
+                WidgetParameterDeclaration {
+                    audience: Default::default(),
+                    name: "items".into(),
+                    param_type: WidgetParamType::Items,
+                    default_value: WidgetParameterValue::Items(vec![]),
+                    constraints: Some(WidgetParamConstraints {
+                        items_max_len: Some(2),
+                        item_label_max_bytes: Some(8),
+                        item_value_min: Some(0.0),
+                        item_value_max: Some(10.0),
+                        item_allowed_states: vec!["ok".into(), "warn".into()],
+                        ..Default::default()
+                    }),
+                },
+            ],
+            default_geometry_policy: GeometryPolicy::Relative {
+                x_pct: 0.0,
+                y_pct: 0.0,
+                width_pct: 0.2,
+                height_pct: 0.1,
+            },
+            default_contention_policy: ContentionPolicy::LatestWins,
+        };
+        let known: HashSet<String> = ["v2-test".to_string()].into();
+        let type_map = type_map_from(&[v2_type]);
+
+        // Valid initial_params.
+        let mut ok_params = HashMap::new();
+        ok_params.insert(
+            "series".into(),
+            AnyValue(toml::Value::Array(vec![
+                toml::Value::Integer(10),
+                toml::Value::Float(42.5),
+            ])),
+        );
+        let mut item_tbl = toml::map::Map::new();
+        item_tbl.insert("label".into(), toml::Value::String("api".into()));
+        item_tbl.insert("value".into(), toml::Value::Float(3.5));
+        item_tbl.insert("state".into(), toml::Value::String("ok".into()));
+        ok_params.insert(
+            "items".into(),
+            AnyValue(toml::Value::Array(vec![toml::Value::Table(item_tbl)])),
+        );
+        let raw_ok = make_config_with_tab_widgets(vec![RawTabWidget {
+            widget_type: Some("v2-test".into()),
+            initial_params: ok_params,
+            ..Default::default()
+        }]);
+        let mut errors = Vec::new();
+        validate_widget_instances(&raw_ok, &known, &type_map, &mut errors);
+        assert!(
+            errors.is_empty(),
+            "valid v2 initial_params rejected: {errors:?}"
+        );
+
+        // Invalid: out-of-range series value & unknown item key.
+        let mut bad_item = toml::map::Map::new();
+        bad_item.insert("label".into(), toml::Value::String("api".into()));
+        bad_item.insert("extra".into(), toml::Value::Boolean(true));
+        let mut bad_params = HashMap::new();
+        bad_params.insert(
+            "series".into(),
+            AnyValue(toml::Value::Array(vec![toml::Value::Float(150.0)])),
+        );
+        bad_params.insert(
+            "items".into(),
+            AnyValue(toml::Value::Array(vec![toml::Value::Table(bad_item)])),
+        );
+        let raw_bad = make_config_with_tab_widgets(vec![RawTabWidget {
+            widget_type: Some("v2-test".into()),
+            initial_params: bad_params,
+            ..Default::default()
+        }]);
+        let mut bad_errors = Vec::new();
+        validate_widget_instances(&raw_bad, &known, &type_map, &mut bad_errors);
+        assert_eq!(bad_errors.len(), 2, "expected 2 errors, got {bad_errors:?}");
     }
 }

@@ -304,11 +304,49 @@ impl tze_hud_scene::TextFit for TextFitMeasurer {
                 })
             })
             .collect();
-        if dock.is_some_and(|dock| dock.uses_builtin_countdown_layout()) {
+        let mut clipped = if layers.is_empty() {
+            Vec::new()
+        } else if dock.is_some_and(|dock| dock.uses_builtin_countdown_layout()) {
             crate::widget::compact_countdown_clipped(&layers, &constraints, params)
         } else {
             crate::widget::clipped_text_params(&layers, &constraints, params)
+        };
+        let gpu_layers = dock.map_or(def.gpu_layers.as_slice(), |d| d.gpu_layers.as_slice());
+        if !gpu_layers.is_empty()
+            && let Some(tokens) = state.tokens.as_ref()
+        {
+            let bounds = match scene.dock_widget_slot(widget) {
+                tze_hud_scene::dock::DockWidgetSlot::Placed(r) => Some(r),
+                _ => tze_hud_widget::resolve_widget_drawn_rect(
+                    &scene.widget_registry,
+                    instance,
+                    scene.display_area.width,
+                    scene.display_area.height,
+                ),
+            };
+            if let Some(bounds) = bounds {
+                let authored_h = dock
+                    .map(|d| d.height)
+                    .or_else(|| def.view_box.map(|(_, h)| h));
+                let scale = authored_h
+                    .filter(|h| *h > 0.0)
+                    .map_or(scene.widget_registry.zoom, |vh| bounds.height / vh)
+                    .clamp(0.4, 4.0);
+                let mut cards = state.cards.borrow_mut();
+                let fonts = cards.fallback_fonts(tokens);
+                let gpu_clipped = crate::widget_gpu::measure_gpu_clipped(
+                    gpu_layers, def, params, bounds, scale, tokens, fonts,
+                );
+                for (k, v) in gpu_clipped {
+                    if let Some((_, existing)) = clipped.iter_mut().find(|(ek, _)| *ek == k) {
+                        *existing = (*existing).min(v);
+                    } else {
+                        clipped.push((k, v));
+                    }
+                }
+            }
         }
+        clipped
     }
 
     fn status_bar(

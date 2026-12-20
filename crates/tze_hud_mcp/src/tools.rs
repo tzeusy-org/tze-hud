@@ -474,6 +474,27 @@ fn widget_params(definition: Option<&WidgetDefinition>) -> Value {
                 }
                 _ => "enum".into(),
             },
+            WidgetParamType::F32Series => {
+                let max = c
+                    .and_then(|c| c.series_max_len)
+                    .filter(|&n| n > 0)
+                    .unwrap_or(tze_hud_scene::WIDGET_F32_SERIES_MAX_LEN as u32);
+                match (c.and_then(|c| c.f32_min), c.and_then(|c| c.f32_max)) {
+                    (Some(lo), Some(hi)) => format!("series<={max} {lo}..{hi}"),
+                    _ => format!("series<={max}"),
+                }
+            }
+            WidgetParamType::Items => {
+                let max = c
+                    .and_then(|c| c.items_max_len)
+                    .filter(|&n| n > 0)
+                    .unwrap_or(tze_hud_scene::WIDGET_ITEMS_MAX_LEN as u32);
+                let states = c
+                    .filter(|c| !c.item_allowed_states.is_empty())
+                    .map(|c| format!(",state:{}", c.item_allowed_states.join("|")))
+                    .unwrap_or_default();
+                format!("items<={max}(label,value?{states})")
+            }
         };
         out.insert(d.name.clone(), json!(ty));
     }
@@ -2506,5 +2527,62 @@ fn json_to_widget_param_value(
                 .ok_or_else(|| bad(&decl.value_hint()))?
                 .to_string(),
         ),
+        WidgetParamType::F32Series => {
+            let arr = v.as_array().ok_or_else(|| bad(&decl.value_hint()))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                let n = elem.as_f64().ok_or_else(|| bad(&decl.value_hint()))?;
+                if !n.is_finite() || n.abs() > f64::from(f32::MAX) {
+                    return Err(bad(&decl.value_hint()));
+                }
+                out.push(n as f32);
+            }
+            WidgetParameterValue::F32Series(out)
+        }
+        WidgetParamType::Items => {
+            let arr = v.as_array().ok_or_else(|| bad(&decl.value_hint()))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                let obj = elem.as_object().ok_or_else(|| bad(&decl.value_hint()))?;
+                if let Some(unknown) = obj
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "label" | "value" | "state"))
+                {
+                    return Err(bad(&format!(
+                        "{}; unknown item field {unknown:?}",
+                        decl.value_hint()
+                    )));
+                }
+                let label = obj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad(&decl.value_hint()))?
+                    .to_string();
+                let value = match obj.get("value") {
+                    None | Some(Value::Null) => None,
+                    Some(val) => {
+                        let n = val.as_f64().ok_or_else(|| bad(&decl.value_hint()))?;
+                        if !n.is_finite() || n.abs() > f64::from(f32::MAX) {
+                            return Err(bad(&decl.value_hint()));
+                        }
+                        Some(n as f32)
+                    }
+                };
+                let state = match obj.get("state") {
+                    None | Some(Value::Null) => None,
+                    Some(val) => Some(
+                        val.as_str()
+                            .ok_or_else(|| bad(&decl.value_hint()))?
+                            .to_string(),
+                    ),
+                };
+                out.push(tze_hud_scene::WidgetItem {
+                    label,
+                    value,
+                    state,
+                });
+            }
+            WidgetParameterValue::Items(out)
+        }
     })
 }

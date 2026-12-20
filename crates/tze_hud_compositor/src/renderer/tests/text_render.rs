@@ -239,6 +239,8 @@ async fn font_sans_change_rerasterizes_published_widget_text() {
             svg_file: "label.svg".into(),
             bindings: vec![],
         }],
+        gpu_layers: Vec::new(),
+        view_box: None,
         default_geometry_policy: relative(0.0, 0.0, 1.0, 0.5),
         default_rendering_policy: RenderingPolicy::default(),
         default_contention_policy: ContentionPolicy::LatestWins,

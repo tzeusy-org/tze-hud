@@ -19,5 +19,8 @@ mod widget_raster_count;
 #[path = "../widget_transition.rs"]
 mod widget_transition;
 
+#[path = "../widget_v2_gpu.rs"]
+mod widget_v2_gpu;
+
 #[path = "../zone_rendering.rs"]
 mod zone_rendering;

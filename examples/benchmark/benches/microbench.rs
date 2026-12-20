@@ -546,6 +546,8 @@ fn multi_layer_gauge_definition(type_id: &str) -> WidgetDefinition {
                 ],
             },
         ],
+        gpu_layers: Vec::new(),
+        view_box: None,
         default_geometry_policy: GeometryPolicy::Relative {
             x_pct: 0.78,
             y_pct: 0.06,

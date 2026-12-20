@@ -62,6 +62,9 @@ const BUILTIN_BUNDLES: &[(&str, BundleFiles)] = &[
     builtin_bundle!("elapsed", ["card.svg"]),
     builtin_bundle!("kpi", ["card.svg"]),
     builtin_bundle!("stepper", ["card.svg"]),
+    builtin_bundle!("sparkline", []),
+    builtin_bundle!("segmented-bar", []),
+    builtin_bundle!("status-grid", []),
 ];
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -98,18 +101,26 @@ const BUILTIN_BUNDLES: &[(&str, BundleFiles)] = &[
 /// Includes owner-authored dock files under distinct names.
 pub(crate) type WidgetSvgAsset = (String, String, Vec<u8>);
 
-/// The on-disk bundle roots `[widget_bundles].paths` names, relative to
-/// `config_parent` (the working directory when `None`).
+/// The on-disk bundle roots `[widget_bundles].paths` names, plus optional
+/// `<config_dir>/widgets/` when present at startup (silent when absent).
 pub(crate) fn bundle_roots(
     raw: &RawConfig,
     config_parent: Option<&Path>,
 ) -> Vec<std::path::PathBuf> {
     let base = config_parent.unwrap_or_else(|| Path::new("."));
-    raw.widget_bundles
+    let mut roots: Vec<std::path::PathBuf> = raw
+        .widget_bundles
         .iter()
         .flat_map(|wb| wb.paths.iter())
         .map(|p| resolve_bundle_path(p, base))
-        .collect()
+        .collect();
+    if let Some(user_dir) = config_parent.map(|p| p.join("widgets"))
+        && user_dir.is_dir()
+        && !roots.iter().any(|r| r == &user_dir)
+    {
+        roots.push(user_dir);
+    }
+    roots
 }
 
 /// Every bundle: the on-disk ones under `roots`, then each built-in that no
@@ -168,6 +179,53 @@ pub(crate) fn reload_widget_bundles(
         .collect()
 }
 
+/// Strict rescan for live user bundle hot-reload: refuses if any on-disk
+/// bundle fails validation, returning a path-redacted error string.
+pub(crate) fn reload_widget_bundles_strict(
+    roots: &[std::path::PathBuf],
+    token_map: &HashMap<String, String>,
+) -> Result<Vec<LoadedBundle>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for result in scan_all_bundles(roots, token_map) {
+        match result {
+            BundleScanResult::Ok(bundle) if seen.insert(bundle.definition.id.clone()) => {
+                out.push(bundle);
+            }
+            BundleScanResult::Ok(_) => {}
+            BundleScanResult::Err(err) => {
+                return Err(format!(
+                    "widget bundle rejected ({}): {}",
+                    err.wire_code(),
+                    redact_bundle_error(&err)
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn redact_bundle_error(err: &tze_hud_widget::BundleError) -> String {
+    match err {
+        tze_hud_widget::BundleError::NoManifest { .. } => "missing widget.toml".into(),
+        tze_hud_widget::BundleError::InvalidManifest { detail, .. } => detail.clone(),
+        tze_hud_widget::BundleError::InvalidName { name, .. } => format!("invalid name '{name}'"),
+        tze_hud_widget::BundleError::DuplicateType { name, .. } => {
+            format!("duplicate widget type '{name}'")
+        }
+        tze_hud_widget::BundleError::MissingSvg { svg_file, .. } => {
+            format!("missing svg '{svg_file}'")
+        }
+        tze_hud_widget::BundleError::SvgParseError {
+            svg_file, detail, ..
+        } => format!("svg '{svg_file}': {detail}"),
+        tze_hud_widget::BundleError::BindingUnresolvable { detail, .. } => detail.clone(),
+        tze_hud_widget::BundleError::UnresolvedToken { token_key, .. } => {
+            format!("unresolved token '{token_key}'")
+        }
+    }
+}
+
 fn dock_presentation(
     loaded: LoadedDockPresentation,
     origin: &tze_hud_scene::dock::WidgetBundleOrigin,
@@ -179,7 +237,8 @@ fn dock_presentation(
         loaded.height,
         loaded.hover_behavior,
         svg_contents,
-    );
+    )
+    .with_gpu_layers(loaded.gpu_layers);
     if *origin == tze_hud_scene::dock::WidgetBundleOrigin::embedded("builtin:countdown") {
         presentation.with_builtin_countdown_layout()
     } else {
@@ -208,7 +267,8 @@ fn countdown_misfit(
 
 pub(crate) struct WidgetRestyle {
     assets: Vec<WidgetSvgAsset>,
-    alternates: Vec<(String, WidgetBundleOrigin, DockPresentation)>,
+    alternates: Vec<(String, WidgetBundleOrigin, Option<DockPresentation>)>,
+    visual_definitions: Vec<tze_hud_scene::types::WidgetDefinition>,
     natural_aspects: Vec<(String, Option<f32>)>,
     pub(crate) dock_extents: DockExtents,
     /// Refreshed dock alternates whose text cannot fit one row.
@@ -217,10 +277,13 @@ pub(crate) struct WidgetRestyle {
 
 impl WidgetRestyle {
     pub(crate) fn apply(self, scene: &mut SceneGraph) {
+        for def in self.visual_definitions {
+            scene.widget_registry.update_definition_visuals(&def);
+        }
         for (kind, origin, presentation) in self.alternates {
             scene
                 .widget_registry
-                .set_dock_presentation(&kind, origin, Some(presentation));
+                .set_dock_presentation(&kind, origin, presentation);
         }
         for (kind, ratio) in self.natural_aspects {
             match ratio {
@@ -241,49 +304,102 @@ impl WidgetRestyle {
     }
 }
 
+/// Validate strict visual-only hot-reload invariants before committing:
+/// no added/removed types, unchanged origins, and identical `parameter_schema`.
+pub(crate) fn validate_live_widget_reload(
+    scene: &SceneGraph,
+    bundles: &[LoadedBundle],
+) -> Result<(), String> {
+    let registry = &scene.widget_registry;
+    let incoming: HashMap<&str, &LoadedBundle> = bundles
+        .iter()
+        .map(|b| (b.definition.id.as_str(), b))
+        .collect();
+    for live_id in registry.definitions.keys() {
+        if !incoming.contains_key(live_id.as_str()) {
+            return Err(format!(
+                "widget type '{live_id}' was removed; restart required"
+            ));
+        }
+    }
+    for (&id, bundle) in &incoming {
+        let Some(live) = registry.get_definition(id) else {
+            return Err(format!("new widget type '{id}' added; restart required"));
+        };
+        if registry.bundle_origin(id) != Some(&bundle.origin) {
+            return Err(format!(
+                "widget type '{id}' changed bundle origin; restart required"
+            ));
+        }
+        if live.parameter_schema != bundle.definition.parameter_schema {
+            return Err(format!(
+                "widget type '{id}' changed parameter_schema; restart required"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Decide which bytes and alternate descriptors will be committed. Eligibility
 /// checks must use the same selection before any live asset or token changes.
 pub(crate) fn prepare_widget_restyle(
     scene: &SceneGraph,
     bundles: Vec<LoadedBundle>,
     mut dock_extents: DockExtents,
+    update_definitions: bool,
 ) -> WidgetRestyle {
     let mut assets = Vec::new();
     let mut alternates = Vec::new();
+    let mut visual_definitions = Vec::new();
     let mut natural_aspects = Vec::new();
     let mut row_misfits = Vec::new();
     for bundle in bundles {
         let widget_type = &bundle.definition.id;
         let registry = &scene.widget_registry;
+        let live_def = registry.get_definition(widget_type);
+        let same_origin_and_schema = registry.bundle_origin(widget_type) == Some(&bundle.origin)
+            && live_def
+                .is_some_and(|live| live.parameter_schema == bundle.definition.parameter_schema);
+        let same_svg_filenames = live_def.is_some_and(|live| {
+            live.layers.iter().map(|l| &l.svg_file).eq(bundle
+                .definition
+                .layers
+                .iter()
+                .map(|l| &l.svg_file))
+        });
+        let natural_from_bundle = bundle.natural_aspect_ratio();
+        let dock_authored = bundle.dock_authored_extent();
+        if same_origin_and_schema && (update_definitions || same_svg_filenames) {
+            visual_definitions.push(bundle.definition.clone());
+        }
+        let replace_layers = same_origin_and_schema && update_definitions;
+        let effective_layers = if replace_layers {
+            bundle.definition.layers.as_slice()
+        } else {
+            live_def.map_or(&[][..], |live| live.layers.as_slice())
+        };
         let incoming_dock = bundle.dock.filter(|dock| {
-            registry.dock_presentation_origin(widget_type) == Some(&bundle.origin)
-                && registry.get_definition(widget_type).is_some_and(|live| {
-                    let candidate = &bundle.definition.parameter_schema;
-                    let unchanged_schema = live.parameter_schema.len() == candidate.len()
-                        && live.parameter_schema.iter().zip(candidate).all(|(a, b)| {
-                            a.name == b.name
-                                && a.param_type == b.param_type
-                                && a.audience == b.audience
-                                && a.constraints == b.constraints
-                        });
-                    unchanged_schema
-                        && !live.layers.iter().any(|default| {
-                            dock.layers
-                                .iter()
-                                .any(|layer| layer.svg_file == default.svg_file)
-                        })
+            same_origin_and_schema
+                && !effective_layers.iter().any(|default| {
+                    dock.layers
+                        .iter()
+                        .any(|layer| layer.svg_file == default.svg_file)
                 })
         });
         let refresh_dock = incoming_dock.is_some();
         let retained_dock = registry.dock_presentation(widget_type);
+        let removed_dock = replace_layers && !refresh_dock && retained_dock.is_some();
         let selected_dock = if let Some(dock) = incoming_dock {
             let presentation = dock_presentation(dock, &bundle.origin, &bundle.svg_contents);
             if countdown_misfit(&presentation, &bundle.svg_contents) {
                 row_misfits.push(widget_type.clone());
             }
             let extent = Some((presentation.width, presentation.height));
-            alternates.push((widget_type.clone(), bundle.origin, presentation));
+            alternates.push((widget_type.clone(), bundle.origin, Some(presentation)));
             extent
+        } else if removed_dock {
+            alternates.push((widget_type.clone(), bundle.origin, None));
+            None
         } else {
             retained_dock.map(|dock| (dock.width, dock.height))
         };
@@ -291,22 +407,25 @@ pub(crate) fn prepare_widget_restyle(
         // Continue default-layer restyles while shielding live alternate
         // files from a fallback or incompatible manifest.
         if !refresh_dock {
+            let shield_dock = (!removed_dock).then_some(retained_dock).flatten();
             available.retain(|file, _| {
                 bundle
                     .definition
                     .layers
                     .iter()
                     .any(|layer| &layer.svg_file == file)
-                    && !retained_dock
+                    && !shield_dock
                         .is_some_and(|dock| dock.layers.iter().any(|layer| &layer.svg_file == file))
             });
         }
         if let Some(current) = dock_extents.get_mut(widget_type) {
             *current = selected_dock.or_else(|| {
+                if same_origin_and_schema && bundle.definition.layers.is_empty() {
+                    return dock_authored;
+                }
                 // The renderer keeps the live definition even when a fallback
                 // supplies bytes. Unreplaced layers retain their common extent.
-                let live = registry.get_definition(widget_type)?;
-                let mut extents = live.layers.iter().map(|layer| {
+                let mut extents = effective_layers.iter().map(|layer| {
                     available
                         .get(&layer.svg_file)
                         .map_or(*current, |bytes| authored_svg_extent(bytes))
@@ -315,12 +434,18 @@ pub(crate) fn prepare_widget_restyle(
                 extents.all(|next| next == Some(extent)).then_some(extent)
             });
         }
-        if let Some(live) = registry.get_definition(widget_type) {
-            let ratio = tze_hud_widget::layers_natural_aspect_ratio(
-                &live.layers,
-                &available,
-                registry.natural_aspect_ratios.get(widget_type).copied(),
-            );
+        if live_def.is_some() {
+            let ratio = if replace_layers
+                || (same_origin_and_schema && bundle.definition.layers.is_empty())
+            {
+                natural_from_bundle
+            } else {
+                tze_hud_widget::layers_natural_aspect_ratio(
+                    effective_layers,
+                    &available,
+                    registry.natural_aspect_ratios.get(widget_type).copied(),
+                )
+            };
             natural_aspects.push((widget_type.clone(), ratio));
         }
         assets.extend(
@@ -332,6 +457,7 @@ pub(crate) fn prepare_widget_restyle(
     WidgetRestyle {
         assets,
         alternates,
+        visual_definitions,
         natural_aspects,
         dock_extents,
         row_misfits,
@@ -613,6 +739,9 @@ mod tests {
             "gauge",
             "kpi",
             "progress-bar",
+            "segmented-bar",
+            "sparkline",
+            "status-grid",
             "status-indicator",
             "stepper",
         ];
@@ -829,8 +958,12 @@ mod tests {
         let mut tokens = default_tokens();
         tokens.insert("type.readout.line_height".into(), "40".into());
         // A restyle to the same tokens refreshes the live alternate and is refused.
-        let restyle =
-            prepare_widget_restyle(&live, reload_widget_bundles(&[], &tokens), HashMap::new());
+        let restyle = prepare_widget_restyle(
+            &live,
+            reload_widget_bundles(&[], &tokens),
+            HashMap::new(),
+            false,
+        );
         assert_eq!(restyle.row_misfits, ["countdown"]);
         assert!(
             raw.dock
@@ -873,15 +1006,19 @@ mod tests {
             None,
             "incoming manifest differs"
         );
-        let proposal =
-            prepare_widget_restyle(&scene, vec![fallback.clone()], startup.extents.clone());
+        let proposal = prepare_widget_restyle(
+            &scene,
+            vec![fallback.clone()],
+            startup.extents.clone(),
+            false,
+        );
         assert_eq!(proposal.dock_extents, startup.extents);
 
         // Now one actually refreshed live file has a new extent. The second
         // live filename remains installed at its old extent and must agree.
         fallback.svg_contents.insert(file, change);
         assert_eq!(fallback.dock_authored_extent(), Some((480.0, 50.0)));
-        let proposal = prepare_widget_restyle(&scene, vec![fallback], startup.extents);
+        let proposal = prepare_widget_restyle(&scene, vec![fallback], startup.extents, false);
         assert_eq!(proposal.dock_extents["progress-bar"], None);
         assert!(
             startup
@@ -1097,6 +1234,9 @@ height_pct = 1
                 "gauge",
                 "kpi",
                 "progress-bar",
+                "segmented-bar",
+                "sparkline",
+                "status-grid",
                 "status-indicator",
                 "stepper"
             ]
@@ -1106,6 +1246,124 @@ height_pct = 1
             gauge.description.starts_with("OVERRIDDEN"),
             "{}",
             gauge.description
+        );
+    }
+
+    #[test]
+    fn user_widgets_dir_precedence_silence_and_showcase_dock_boot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let explicit_dir = tmp.path().join("explicit");
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+
+        // 1. Absent <config_dir>/widgets/ produces zero warnings and boots all 3 showcase bundles
+        //    in standalone + dock config cleanly.
+        let raw_showcase: RawConfig = toml::from_str(
+            r#"
+            [dock]
+            accepts = ["sparkline", "segmented-bar", "status-grid"]
+            [[tabs]]
+            name = "Showcase"
+            [[tabs.widgets]]
+            widget_type = "sparkline"
+            instance_id = "cpu-spark"
+            [[tabs.widgets]]
+            widget_type = "segmented-bar"
+            instance_id = "build-seg"
+            [[tabs.widgets]]
+            widget_type = "status-grid"
+            instance_id = "svc-grid"
+        "#,
+        )
+        .unwrap();
+        let mut scene = SceneGraph::new(1920.0, 1080.0);
+        let startup = crate::scene_startup::run_scene_startup(
+            &raw_showcase,
+            Some(&cfg_dir),
+            &mut scene,
+            Default::default(),
+        )
+        .expect("showcase bundles must boot cleanly in standalone and dock");
+        assert!(
+            startup.startup_warnings.items().is_empty(),
+            "absent <config_dir>/widgets/ must produce zero warnings: {:?}",
+            startup.startup_warnings.items()
+        );
+        for inst in ["cpu-spark", "build-seg", "svc-grid"] {
+            assert!(scene.widget_registry.instances.contains_key(inst));
+        }
+
+        // 2. Present <config_dir>/widgets/ overrides BUILTIN_BUNDLES, and [widget_bundles].paths
+        //    overrides <config_dir>/widgets/.
+        let user_widgets = cfg_dir.join("widgets");
+        std::fs::create_dir_all(user_widgets.join("sparkline")).unwrap();
+        let builtin_spark = std::str::from_utf8(
+            BUILTIN_BUNDLES
+                .iter()
+                .find(|(n, _)| *n == "sparkline")
+                .unwrap()
+                .1[0]
+                .1,
+        )
+        .unwrap();
+        std::fs::write(
+            user_widgets.join("sparkline/widget.toml"),
+            builtin_spark.replace(
+                "GPU SDF time-series sparkline with live readout",
+                "USER_DIR_SPARKLINE",
+            ),
+        )
+        .unwrap();
+        let mut scene_user = SceneGraph::new(1920.0, 1080.0);
+        init_widget_registry(
+            &mut scene_user,
+            &RawConfig::default(),
+            Some(&cfg_dir),
+            &HashMap::new(),
+            &default_tokens(),
+        )
+        .unwrap();
+        assert_eq!(
+            scene_user
+                .widget_registry
+                .get_definition("sparkline")
+                .unwrap()
+                .description,
+            "USER_DIR_SPARKLINE"
+        );
+
+        std::fs::create_dir_all(explicit_dir.join("sparkline")).unwrap();
+        std::fs::write(
+            explicit_dir.join("sparkline/widget.toml"),
+            builtin_spark.replace(
+                "GPU SDF time-series sparkline with live readout",
+                "EXPLICIT_PATH_SPARKLINE",
+            ),
+        )
+        .unwrap();
+        let raw_explicit = RawConfig {
+            widget_bundles: Some(RawWidgetBundles {
+                paths: vec![explicit_dir.to_string_lossy().into_owned()],
+            }),
+            ..RawConfig::default()
+        };
+        let mut scene_explicit = SceneGraph::new(1920.0, 1080.0);
+        init_widget_registry(
+            &mut scene_explicit,
+            &raw_explicit,
+            Some(&cfg_dir),
+            &HashMap::new(),
+            &default_tokens(),
+        )
+        .unwrap();
+        assert_eq!(
+            scene_explicit
+                .widget_registry
+                .get_definition("sparkline")
+                .unwrap()
+                .description,
+            "EXPLICIT_PATH_SPARKLINE"
         );
     }
 }

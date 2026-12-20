@@ -357,3 +357,41 @@ invalid/non-finite numeric tokens reject the bundle. Hover delay must be an
 integer in the u32 range. The gauge defaults to 180 ms; agents continue to use
 only the existing model parameters.
 Hover rectangles retain the normalized bounds check after token resolution.
+
+## Widget bundles v2
+
+`widget.toml` manifests enforce strict schema validation (unknown fields and
+unsupported sections fail with `WIDGET_BUNDLE_INVALID_MANIFEST`), bounded file
+reads (`widget.toml <= 64 KiB`, SVG `<= 256 KiB`, `<= 16` layers, `<= 32`
+params, rejecting `..` segments and escaping symlinks), and backwards-compatible
+v2 extensions:
+
+- **Bounded collection parameters:** `type = "f32_series"` (`series_max_len`
+  `1..=64`, optional `f32_min`/`f32_max`) and `type = "items"` (`items_max_len`
+  `1..=16`, flat `{ label, value?, state? }` entries with optional
+  `item_label_max_bytes` `1..=64`, `item_value_min`/`item_value_max`, and
+  `item_allowed_states`). Both are supported in `initial_params`, MCP
+  `hud_publish`, gRPC `Publish`, and restart handoff; invalid, non-finite, or
+  out-of-range inputs fail closed with `WIDGET_PARAMETER_INVALID` without
+  clamping.
+- **GPU-native layers (`[[gpu_layers]]` / `[[dock.gpu_layers]]`):** `sparkline`,
+  `arc`, `bar_group` (`horizontal | vertical | segmented`), `grid`, and `text`.
+  GPU-only bundles (`layers = []`) require `view_box = [w, h]`; hybrid bundles
+  that specify `view_box` must match their SVG `viewBox`. Updating params that
+  only affect `[[gpu_layers]]` skips SVG substitution and `resvg` rasterization.
+  Rendered `text`/`bar_group`/`grid` labels ellipsize on grapheme boundaries and
+  populate `clipped` in `hud_publish`.
+- **Multi-stop thresholds & closed formatters:** `mapping = "threshold"`
+  supports `stops = [{ at, value }, ...]` (`1..=8` ascending stops) + `below`
+  for numeric, color, or `text-content` targets, and `[[gpu_layers]]` supports
+  `color_stops`. Safe numeric formatting (`scale`, `offset`, `series_reduce`,
+  `format = "raw|int|fixed1|fixed2|percent|compact_si"`, `prefix`, `suffix`,
+  `suffix_param`, `empty_text`) works on both SVG bindings and GPU `text`.
+- **User bundles & visual hot-reload:** `<config_dir>/widgets/` is scanned
+  automatically when present (silent when absent), ordered between
+  `[widget_bundles].paths` and built-ins (`sparkline`, `segmented-bar`,
+  `status-grid` ship embedded as opt-in GPU-only bundles, disabled in default
+  `production.toml`). Visual-only edits under `<config_dir>/widgets/` hot-reload
+  without restarting while preserving active publications; schema, origin, or
+  type-list changes are refused (keeping the last-good bundle) and reported in
+  `/admin/status` under `"widget_reload"`.

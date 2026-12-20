@@ -1369,9 +1369,43 @@ pub(crate) fn interpolate_param(
                 ca.a + (cb.a - ca.a) * t,
             ))
         }
+        (WidgetParameterValue::F32Series(a), WidgetParameterValue::F32Series(b))
+            if a.len() == b.len() =>
+        {
+            WidgetParameterValue::F32Series(
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| x + (y - x) * t)
+                    .collect(),
+            )
+        }
+        (WidgetParameterValue::Items(a), WidgetParameterValue::Items(b))
+            if a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.label == y.label) =>
+        {
+            WidgetParameterValue::Items(
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| tze_hud_scene::WidgetItem {
+                        label: y.label.clone(),
+                        value: match (x.value, y.value) {
+                            (Some(va), Some(vb)) => Some(va + (vb - va) * t),
+                            _ => y.value,
+                        },
+                        state: y.state.clone(),
+                    })
+                    .collect(),
+            )
+        }
         // String and enum snap to new value immediately
         _ => new.clone(),
     }
+}
+
+/// Per-instance animation/parameter state for GPU-only widgets (no SVG texture allocated).
+#[derive(Default)]
+pub(crate) struct GpuWidgetState {
+    pub last_rendered_params: HashMap<String, WidgetParameterValue>,
+    pub animation: Option<WidgetAnimationState>,
 }
 
 // ─── Widget texture cache ─────────────────────────────────────────────────────
@@ -2753,6 +2787,9 @@ pub struct WidgetRenderer {
 
     /// Per-instance texture cache keyed by instance_name.
     textures: HashMap<String, WidgetTextureEntry>,
+    /// Per-instance animation/parameter state for GPU-only widgets.
+    gpu_states: HashMap<String, GpuWidgetState>,
+    visual_epoch_seen: u64,
 
     /// Cumulative SVG rasterizations per instance (survives texture eviction).
     raster_counts: HashMap<String, WidgetRasterCount>,
@@ -2896,6 +2933,8 @@ impl WidgetRenderer {
             text_fit: None,
             svg_resident_allocation_ids: HashMap::new(),
             textures: HashMap::new(),
+            gpu_states: HashMap::new(),
+            visual_epoch_seen: 0,
             raster_counts: HashMap::new(),
             rasterized_last_sync: Vec::new(),
             #[cfg(any(test, feature = "dev-mode"))]
@@ -3107,6 +3146,9 @@ impl WidgetRenderer {
         for entry in self.textures.values_mut() {
             entry.animation = None;
         }
+        for state in self.gpu_states.values_mut() {
+            state.animation = None;
+        }
         self.snap_on_show = true;
     }
 
@@ -3119,6 +3161,67 @@ impl WidgetRenderer {
     /// report false, so the frame loop schedules no work for them.
     pub fn has_active_transition(&self) -> bool {
         self.textures.values().any(|e| e.animation.is_some())
+            || self.gpu_states.values().any(|s| s.animation.is_some())
+    }
+
+    pub(crate) fn sync_visual_epoch(&mut self, epoch: u64) -> bool {
+        if self.visual_epoch_seen == epoch {
+            return false;
+        }
+        self.visual_epoch_seen = epoch;
+        self.render_plans.clear();
+        for entry in self.textures.values_mut() {
+            entry.dirty = true;
+        }
+        true
+    }
+
+    pub(crate) fn gpu_state(&self, instance_name: &str) -> Option<&GpuWidgetState> {
+        self.gpu_states.get(instance_name)
+    }
+
+    pub(crate) fn gpu_state_mut(&mut self, instance_name: &str) -> &mut GpuWidgetState {
+        self.gpu_states
+            .entry(instance_name.to_string())
+            .or_default()
+    }
+
+    pub(crate) fn remove_gpu_state(&mut self, instance_name: &str) {
+        self.gpu_states.remove(instance_name);
+    }
+
+    pub(crate) fn prune_gpu_states(&mut self, active: &HashSet<String>) {
+        self.gpu_states.retain(|k, _| active.contains(k));
+    }
+
+    pub(crate) fn resolve_gpu_animated_params(
+        &mut self,
+        instance_name: &str,
+        current_params: &HashMap<String, WidgetParameterValue>,
+        degradation_level: DegradationLevel,
+        now_us: u64,
+    ) -> (HashMap<String, WidgetParameterValue>, bool) {
+        let Some(state) = self.gpu_states.get_mut(instance_name) else {
+            return (current_params.clone(), false);
+        };
+        let Some(anim) = &mut state.animation else {
+            return (current_params.clone(), false);
+        };
+        if now_us < anim.start_us {
+            anim.start_us = now_us;
+        }
+        let elapsed_ms = (now_us - anim.start_us) as f32 / 1000.0;
+        let t = compute_transition_t(elapsed_ms, anim.duration_ms as f32, degradation_level);
+        let mut result = anim.from_params.clone();
+        for (k, new_val) in &anim.to_params {
+            let old_val = anim.from_params.get(k).unwrap_or(new_val);
+            result.insert(k.clone(), interpolate_param(old_val, new_val, t));
+        }
+        let still = t < 1.0;
+        if !still {
+            state.animation = None;
+        }
+        (result, still)
     }
 
     /// Rasterize an SVG layer with parameter bindings applied and upload to GPU.

@@ -1,0 +1,96 @@
+name = "segmented-bar"
+version = "1.0.0"
+description = "Proportional multi-segment breakdown bar"
+view_box = [240.0, 56.0]
+
+[[parameter_schema]]
+name = "items"
+type = "items"
+default = []
+
+[parameter_schema.constraints]
+items_max_len = 8
+item_label_max_bytes = 24
+item_value_min = 0.0
+item_allowed_states = ["ok", "active", "warn", "error", "muted"]
+
+[[parameter_schema]]
+name = "label"
+type = "string"
+default = ""
+
+[parameter_schema.constraints]
+string_max_bytes = 32
+
+[[gpu_layers]]
+kind = "text"
+param = "label"
+font_role = "label"
+align = "left"
+color = "{{color.on_surface}}"
+
+[gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.08
+width_pct = 0.92
+height_pct = 0.34
+
+[[gpu_layers]]
+kind = "bar_group"
+orientation = "segmented"
+param = "items"
+track_color = "{{color.surface.container.low}}"
+radius_dp = 4.0
+gap_dp = 2.0
+show_labels = false
+
+[gpu_layers.state_colors]
+ok = "{{color.success}}"
+active = "{{color.primary}}"
+warn = "{{color.caution}}"
+error = "{{color.error}}"
+muted = "{{color.outline.variant}}"
+
+[gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.48
+width_pct = 0.92
+height_pct = 0.40
+
+[dock]
+view_box = [160.0, 52.0]
+
+[[dock.gpu_layers]]
+kind = "text"
+param = "label"
+font_role = "label"
+align = "left"
+color = "{{color.on_surface}}"
+
+[dock.gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.08
+width_pct = 0.92
+height_pct = 0.38
+
+[[dock.gpu_layers]]
+kind = "bar_group"
+orientation = "segmented"
+param = "items"
+track_color = "{{color.surface.container.low}}"
+radius_dp = 3.0
+gap_dp = 2.0
+show_labels = false
+
+[dock.gpu_layers.state_colors]
+ok = "{{color.success}}"
+active = "{{color.primary}}"
+warn = "{{color.caution}}"
+error = "{{color.error}}"
+muted = "{{color.outline.variant}}"
+
+[dock.gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.52
+width_pct = 0.92
+height_pct = 0.36

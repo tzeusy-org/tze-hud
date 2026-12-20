@@ -1,0 +1,126 @@
+name = "sparkline"
+version = "1.0.0"
+description = "GPU SDF time-series sparkline with live readout"
+view_box = [240.0, 72.0]
+
+[[parameter_schema]]
+name = "series"
+type = "f32_series"
+default = []
+
+[parameter_schema.constraints]
+series_max_len = 64
+
+[[parameter_schema]]
+name = "label"
+type = "string"
+default = ""
+
+[parameter_schema.constraints]
+string_max_bytes = 32
+
+[[parameter_schema]]
+name = "unit"
+audience = "model"
+type = "string"
+default = ""
+
+[parameter_schema.constraints]
+string_max_bytes = 8
+
+[[parameter_schema]]
+name = "color"
+audience = "owner"
+type = "color"
+default = "{{color.primary}}"
+
+[[gpu_layers]]
+kind = "text"
+param = "label"
+font_role = "label"
+align = "left"
+color = "{{color.on_surface}}"
+
+[gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.06
+width_pct = 0.56
+height_pct = 0.28
+
+[[gpu_layers]]
+kind = "text"
+param = "series"
+series_reduce = "last"
+format = "fixed1"
+suffix_param = "unit"
+font_role = "readout"
+align = "right"
+color = "{{color.on_surface}}"
+
+[gpu_layers.bounds]
+x_pct = 0.60
+y_pct = 0.06
+width_pct = 0.36
+height_pct = 0.28
+
+[[gpu_layers]]
+kind = "sparkline"
+param = "series"
+color = "param:color"
+track_color = "{{color.surface.container.low}}"
+stroke_width = 2.0
+area_fill = true
+end_dot = true
+
+[gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.38
+width_pct = 0.92
+height_pct = 0.56
+
+[dock]
+view_box = [160.0, 52.0]
+
+[[dock.gpu_layers]]
+kind = "text"
+param = "label"
+font_role = "label"
+align = "left"
+color = "{{color.on_surface}}"
+
+[dock.gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.06
+width_pct = 0.54
+height_pct = 0.34
+
+[[dock.gpu_layers]]
+kind = "text"
+param = "series"
+series_reduce = "last"
+format = "fixed1"
+suffix_param = "unit"
+font_role = "readout"
+align = "right"
+color = "{{color.on_surface}}"
+
+[dock.gpu_layers.bounds]
+x_pct = 0.58
+y_pct = 0.06
+width_pct = 0.38
+height_pct = 0.34
+
+[[dock.gpu_layers]]
+kind = "sparkline"
+param = "series"
+color = "param:color"
+track_color = "{{color.surface.container.low}}"
+stroke_width = 1.75
+area_fill = true
+end_dot = true
+
+[dock.gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.44
+width_pct = 0.92
+height_pct = 0.50

@@ -817,6 +817,8 @@ async fn test_ephemeral_widget_no_publish_result() {
                 constraints: None,
             }],
             layers: vec![],
+            gpu_layers: Vec::new(),
+            view_box: None,
             default_geometry_policy: GeometryPolicy::Relative {
                 x_pct: 0.0,
                 y_pct: 0.8,
@@ -930,5 +932,169 @@ async fn grpc_transition_ms_snaps_to_zero_while_os_reduces_motion() {
         let scene = scene_ref.lock().await;
         let pubs = &scene.widget_registry.active_publishes["gauge"];
         assert_eq!(pubs.last().unwrap().transition_ms, expected);
+    }
+}
+
+#[tokio::test]
+async fn grpc_widget_v2_series_and_items_round_trip_and_invalid_rejection() {
+    use crate::proto::widget_parameter_value_proto::Value as Param;
+    use crate::proto::{
+        F32SeriesProto, WidgetItemProto, WidgetItemsProto, WidgetParameterValueProto,
+    };
+    use tze_hud_scene::{
+        WidgetItem, WidgetParamConstraints, WidgetParamType, WidgetParameterDeclaration,
+        WidgetParameterValue,
+    };
+
+    let service = setup_widget_service().await;
+    let scene_ref = service.state.lock().await.scene.clone();
+    {
+        let mut s = scene_ref.lock().await;
+        let def = s.widget_registry.definitions.get_mut("gauge").unwrap();
+        def.parameter_schema.push(WidgetParameterDeclaration {
+            audience: Default::default(),
+            name: "series".into(),
+            param_type: WidgetParamType::F32Series,
+            default_value: WidgetParameterValue::F32Series(vec![]),
+            constraints: Some(WidgetParamConstraints {
+                f32_min: Some(0.0),
+                f32_max: Some(100.0),
+                series_max_len: Some(4),
+                ..Default::default()
+            }),
+        });
+        def.parameter_schema.push(WidgetParameterDeclaration {
+            audience: Default::default(),
+            name: "items".into(),
+            param_type: WidgetParamType::Items,
+            default_value: WidgetParameterValue::Items(vec![]),
+            constraints: Some(WidgetParamConstraints {
+                items_max_len: Some(2),
+                item_label_max_bytes: Some(12),
+                item_allowed_states: vec!["ok".into(), "warn".into()],
+                ..Default::default()
+            }),
+        });
+    }
+    let (mut client, _handle) = serve_test(service).await;
+    let (tx, _init, mut stream) = handshake(&mut client, "widget-agent", "test-key").await;
+
+    // Valid f32_series + items publish.
+    tx.send(ClientMessage {
+        sequence: 2,
+        timestamp_wall_us: now_wall_us(),
+        payload: Some(ClientPayload::Publish(Publish {
+            surface: "widget:gauge".into(),
+            params: vec![
+                WidgetParameterValueProto {
+                    param_name: "series".into(),
+                    value: Some(Param::F32SeriesValue(F32SeriesProto {
+                        values: vec![1.0, 25.5, 99.0],
+                    })),
+                },
+                WidgetParameterValueProto {
+                    param_name: "items".into(),
+                    value: Some(Param::ItemsValue(WidgetItemsProto {
+                        items: vec![WidgetItemProto {
+                            label: "build".into(),
+                            value: Some(3.0),
+                            state: Some("ok".into()),
+                        }],
+                    })),
+                },
+            ],
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let Some(ServerPayload::RequestResult(res)) = next_server_msg(&mut stream).await.payload else {
+        panic!("expected RequestResult");
+    };
+    assert!(
+        res.ok,
+        "valid v2 gRPC publish failed: {} {}",
+        res.code, res.hint
+    );
+    {
+        let s = scene_ref.lock().await;
+        let inst = &s.widget_registry.instances["gauge"];
+        assert_eq!(
+            inst.current_params["series"],
+            WidgetParameterValue::F32Series(vec![1.0, 25.5, 99.0])
+        );
+        assert_eq!(
+            inst.current_params["items"],
+            WidgetParameterValue::Items(vec![WidgetItem {
+                label: "build".into(),
+                value: Some(3.0),
+                state: Some("ok".into()),
+            }])
+        );
+    }
+
+    // Invalid NaN series must fail with WIDGET_PARAMETER_INVALID and preserve prior params.
+    tx.send(ClientMessage {
+        sequence: 3,
+        timestamp_wall_us: now_wall_us(),
+        payload: Some(ClientPayload::Publish(Publish {
+            surface: "widget:gauge".into(),
+            params: vec![WidgetParameterValueProto {
+                param_name: "series".into(),
+                value: Some(Param::F32SeriesValue(F32SeriesProto {
+                    values: vec![f32::NAN],
+                })),
+            }],
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let Some(ServerPayload::RequestResult(err_res)) = next_server_msg(&mut stream).await.payload
+    else {
+        panic!("expected RequestResult");
+    };
+    assert!(!err_res.ok);
+    assert_eq!(err_res.code, "WIDGET_PARAMETER_INVALID");
+
+    // Invalid items (oversized label & disallowed state) must also fail with WIDGET_PARAMETER_INVALID.
+    for (seq, item) in [
+        (
+            4u64,
+            WidgetItemProto {
+                label: "way-too-long-label-for-12b".into(),
+                value: None,
+                state: Some("ok".into()),
+            },
+        ),
+        (
+            5u64,
+            WidgetItemProto {
+                label: "ok".into(),
+                value: None,
+                state: Some("bogus".into()),
+            },
+        ),
+    ] {
+        tx.send(ClientMessage {
+            sequence: seq,
+            timestamp_wall_us: now_wall_us(),
+            payload: Some(ClientPayload::Publish(Publish {
+                surface: "widget:gauge".into(),
+                params: vec![WidgetParameterValueProto {
+                    param_name: "items".into(),
+                    value: Some(Param::ItemsValue(WidgetItemsProto { items: vec![item] })),
+                }],
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let Some(ServerPayload::RequestResult(r)) = next_server_msg(&mut stream).await.payload
+        else {
+            panic!("expected RequestResult");
+        };
+        assert!(!r.ok);
+        assert_eq!(r.code, "WIDGET_PARAMETER_INVALID");
     }
 }

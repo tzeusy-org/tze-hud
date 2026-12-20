@@ -116,6 +116,7 @@ pub struct Appearance {
     applying: Mutex<AppliedAppearance>,
     has_dock: bool,
     reload: std::sync::Mutex<Option<ReloadStatus>>,
+    widget_reload: std::sync::Mutex<Option<ReloadStatus>>,
     /// The `[design_tokens]` the config file holds, as far as this process
     /// knows: a reload that finds the same table is not an edit, so it never
     /// reverts a change the panel could not save.
@@ -186,6 +187,7 @@ impl Appearance {
             applying: Mutex::new(AppliedAppearance::default()),
             has_dock: false,
             reload: std::sync::Mutex::new(None),
+            widget_reload: std::sync::Mutex::new(None),
             #[cfg(test)]
             reloaded: None,
             newest_display: std::sync::Mutex::new(None),
@@ -400,6 +402,7 @@ impl Appearance {
                 &scene,
                 widget_bundles,
                 extents.unwrap_or_default(),
+                false,
             );
             if let Some(dock) = &mut applied.dock {
                 dock.config
@@ -481,6 +484,70 @@ impl Appearance {
         if let Some(done) = &self.reloaded {
             let _ = done.send((src.to_owned(), outcome.clone()));
         }
+        outcome
+    }
+
+    /// The last visual-only widget bundle reload outcome, for `/admin/status`.
+    pub(crate) fn widget_reload_status(&self) -> Option<ReloadStatus> {
+        self.widget_reload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hot-reload visual assets/layers from on-disk bundle roots while
+    /// enforcing unchanged type list, origins, and `parameter_schema`.
+    pub(crate) async fn reload_widgets(&self) -> Result<bool, String> {
+        let mut applied = self.applying.lock().await;
+        let resolved = (*self.live.resolved()).clone();
+        let roots = self.bundle_roots.clone();
+        let outcome: Result<bool, String> = async {
+            let bundles = tokio::task::spawn_blocking(move || {
+                crate::widget_startup::reload_widget_bundles_strict(&roots, &resolved)
+            })
+            .await
+            .map_err(|e| format!("Widget bundles could not be re-read: {e}"))??;
+            let mut scene = self.scene.lock().await;
+            crate::widget_startup::validate_live_widget_reload(&scene, &bundles)?;
+            let extents = applied.dock.as_ref().map(|d| d.extents.clone());
+            let widgets = crate::widget_startup::prepare_widget_restyle(
+                &scene,
+                bundles,
+                extents.unwrap_or_default(),
+                true,
+            );
+            let live_resolved = self.live.resolved();
+            let dock_display = applied.displays.dock.clone();
+            if let Some(dock) = &mut applied.dock {
+                dock.config
+                    .validate_bundles(
+                        live_resolved
+                            .get(tze_hud_config::dock::ROW_HEIGHT_TOKEN)
+                            .map(String::as_str),
+                        &widgets.dock_extents,
+                    )
+                    .and_then(|()| dock.config.validate_row_text(&widgets.row_misfits))
+                    .map_err(|error| error.to_string())?;
+                dock.extents.clone_from(&widgets.dock_extents);
+                dock.project(&mut scene, &live_resolved, dock_display.as_ref());
+            }
+            widgets.apply(&mut scene);
+            scene.version += 1;
+            self.live.compositor_wake.notify();
+            self.live.main_wake.notify();
+            Ok(true)
+        }
+        .await;
+        if let Err(error) = &outcome {
+            tracing::warn!(%error, "appearance: widget bundle reload refused; keeping last-good bundles");
+        }
+        *self.widget_reload.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReloadStatus {
+            ok: outcome.is_ok(),
+            error: outcome.as_ref().err().cloned(),
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+        });
         outcome
     }
 
@@ -614,8 +681,14 @@ pub(crate) mod watch {
         _watcher: notify::RecommendedWatcher,
     }
 
-    /// Start watching `config` for `appearance` on `rt`. `None` (logged)
-    /// when the OS refuses.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WatchEvent {
+        Config,
+        Widgets,
+    }
+
+    /// Start watching `config` (and `<config_dir>/widgets/` when present at startup)
+    /// for `appearance` on `rt`. `None` (logged) when the OS refuses.
     pub(crate) fn spawn(
         config: PathBuf,
         appearance: Arc<Appearance>,
@@ -623,13 +696,27 @@ pub(crate) mod watch {
     ) -> Option<ConfigWatch> {
         let dir = config.parent()?.to_path_buf();
         let name = config.file_name()?.to_owned();
-        let (tx, rx) = mpsc::channel::<()>();
+        let widgets_dir = dir.join("widgets");
+        let watch_widgets = widgets_dir.is_dir();
+        let widgets_dir_raw = widgets_dir.clone();
+        let widgets_dir_canon = watch_widgets
+            .then(|| std::fs::canonicalize(&widgets_dir).ok())
+            .flatten();
+        let (tx, rx) = mpsc::channel::<WatchEvent>();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event
-                    && event.paths.iter().any(|p| p.file_name() == Some(&name))
-                {
-                    let _ = tx.send(());
+                if let Ok(event) = event {
+                    if event.paths.iter().any(|p| p.file_name() == Some(&name)) {
+                        let _ = tx.send(WatchEvent::Config);
+                    }
+                    if watch_widgets
+                        && event.paths.iter().any(|p| {
+                            p.starts_with(&widgets_dir_raw)
+                                || widgets_dir_canon.as_ref().is_some_and(|c| p.starts_with(c))
+                        })
+                    {
+                        let _ = tx.send(WatchEvent::Widgets);
+                    }
                 }
             })
             .inspect_err(|error| tracing::warn!(%error, "appearance: cannot watch the config"))
@@ -637,6 +724,13 @@ pub(crate) mod watch {
         if let Err(error) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
             tracing::warn!(%error, dir = %dir.display(), "appearance: cannot watch the config");
             return None;
+        }
+        if watch_widgets {
+            if let Err(error) = watcher.watch(&widgets_dir, RecursiveMode::Recursive) {
+                tracing::warn!(%error, dir = %widgets_dir.display(), "appearance: cannot watch user widgets dir");
+            } else {
+                tracing::info!(dir = %widgets_dir.display(), "appearance: watching user widgets dir for visual edits");
+            }
         }
         std::thread::Builder::new()
             .name("hud-config-watch".into())
@@ -651,28 +745,39 @@ pub(crate) mod watch {
     /// watcher is dropped.
     fn run(
         config: &Path,
-        events: &mpsc::Receiver<()>,
+        events: &mpsc::Receiver<WatchEvent>,
         appearance: &Appearance,
         rt: &tokio::runtime::Handle,
     ) {
-        while events.recv().is_ok() {
+        while let Ok(first_ev) = events.recv() {
+            let mut saw_config = first_ev == WatchEvent::Config;
+            let mut saw_widgets = first_ev == WatchEvent::Widgets;
             let first = std::time::Instant::now();
-            while first.elapsed() < MAX_DELAY && events.recv_timeout(DEBOUNCE).is_ok() {}
-            for attempt in 1..=READ_TRIES {
-                match std::fs::read_to_string(config) {
-                    Ok(src) => {
-                        let _ = rt.block_on(appearance.reload_from(&src));
-                        break;
-                    }
-                    // Mid-replace or deleted: try again shortly, then wait
-                    // for the next event.
-                    Err(error) => {
-                        tracing::debug!(%error, attempt, "appearance: config not readable");
-                        if attempt < READ_TRIES {
-                            std::thread::sleep(DEBOUNCE);
+            while first.elapsed() < MAX_DELAY {
+                match events.recv_timeout(DEBOUNCE) {
+                    Ok(WatchEvent::Config) => saw_config = true,
+                    Ok(WatchEvent::Widgets) => saw_widgets = true,
+                    Err(_) => break,
+                }
+            }
+            if saw_config {
+                for attempt in 1..=READ_TRIES {
+                    match std::fs::read_to_string(config) {
+                        Ok(src) => {
+                            let _ = rt.block_on(appearance.reload_from(&src));
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, attempt, "appearance: config not readable");
+                            if attempt < READ_TRIES {
+                                std::thread::sleep(DEBOUNCE);
+                            }
                         }
                     }
                 }
+            }
+            if saw_widgets {
+                let _ = rt.block_on(appearance.reload_widgets());
             }
         }
     }
@@ -1160,5 +1265,247 @@ mod tests {
         replacement.persist(&config).unwrap();
         assert_eq!(applied(&second), Ok(false));
         assert!(appearance.live.if_changed(&mut seen).is_none());
+    }
+
+    /// Visual-only edits under `<config_dir>/widgets/` hot-reload cleanly, update
+    /// `visual_epoch` while preserving active params, and refuse schema/origin/broken edits
+    /// while recording path-redacted `widget_reload_status`.
+    #[tokio::test]
+    async fn visual_only_widget_reload_updates_live_and_refuses_schema_or_origin_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let widgets_dir = dir.path().join("widgets");
+        let custom_dir = widgets_dir.join("my-spark");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let base_toml = r#"
+name = "my-spark"
+version = "1.0.0"
+description = "v1 visual"
+view_box = [240.0, 72.0]
+[[parameter_schema]]
+name = "series"
+type = "f32_series"
+default = []
+[[gpu_layers]]
+kind = "sparkline"
+param = "series"
+stroke_width = 2.0
+color = "{{color.primary}}"
+[gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.1
+width_pct = 0.92
+height_pct = 0.8
+"#;
+        std::fs::write(custom_dir.join("widget.toml"), base_toml).unwrap();
+
+        let raw: tze_hud_config::raw::RawConfig = toml::from_str(
+            r#"
+            [[tabs]]
+            name = "Main"
+            [[tabs.widgets]]
+            widget_type = "my-spark"
+            instance_id = "s1"
+        "#,
+        )
+        .unwrap();
+        let mut scene = SceneGraph::new(1920.0, 1080.0);
+        let _startup = crate::scene_startup::run_scene_startup(
+            &raw,
+            Some(dir.path()),
+            &mut scene,
+            Default::default(),
+        )
+        .unwrap();
+        let lease = scene.grant_lease("agent-1", 60_000);
+        let published = tze_hud_scene::WidgetParameterValue::F32Series(vec![1.0, 2.0, 3.0]);
+        scene
+            .publish_to_widget_for_lease(
+                "s1",
+                HashMap::from([("series".into(), published.clone())]),
+                "agent-1",
+                None,
+                0,
+                None,
+                Some(lease),
+            )
+            .unwrap();
+        let initial_epoch = scene.widget_registry.visual_epoch;
+
+        let roots = crate::widget_startup::bundle_roots(&raw, Some(dir.path()));
+        let scene_arc = Arc::new(Mutex::new(scene));
+        let empty = DesignTokenMap::new();
+        let appearance = Appearance::new(
+            Arc::new(LiveTokens::new(
+                empty.clone(),
+                resolve_config_tokens(&empty),
+                RenderWakeNotifier::default(),
+                RenderWakeNotifier::default(),
+            )),
+            Arc::clone(&scene_arc),
+            Some(dir.path().to_path_buf()),
+            roots,
+            OsPreferences::default,
+        );
+
+        // 1. Visual-only edit (stroke_width 2.0 -> 4.0) succeeds and preserves published series.
+        std::fs::write(
+            custom_dir.join("widget.toml"),
+            base_toml.replace("stroke_width = 2.0", "stroke_width = 4.0"),
+        )
+        .unwrap();
+        assert_eq!(appearance.reload_widgets().await, Ok(true));
+        assert!(appearance.widget_reload_status().unwrap().ok);
+        {
+            let s = scene_arc.lock().await;
+            assert!(s.widget_registry.visual_epoch > initial_epoch);
+            let def = s.widget_registry.get_definition("my-spark").unwrap();
+            assert!(matches!(
+                def.gpu_layers[0].kind,
+                tze_hud_scene::WidgetGpuLayerKind::Sparkline { stroke_width, .. }
+                if (stroke_width - 4.0).abs() < 1e-4
+            ));
+            assert_eq!(
+                s.widget_registry.instances["s1"].current_params["series"],
+                published
+            );
+        }
+
+        // 2. Schema mutation (adding a param) is refused, keeping last-good stroke_width = 4.0.
+        let schema_edit = format!(
+            "{base_toml}\n[[parameter_schema]]\nname = \"extra\"\ntype = \"f32\"\ndefault = 0.0\n"
+        );
+        std::fs::write(custom_dir.join("widget.toml"), schema_edit).unwrap();
+        assert!(appearance.reload_widgets().await.is_err());
+        let st = appearance.widget_reload_status().unwrap();
+        assert!(!st.ok);
+        assert!(st.error.as_deref().is_some_and(
+            |e| e.contains("parameter_schema") && !e.contains(dir.path().to_str().unwrap())
+        ));
+        {
+            let s = scene_arc.lock().await;
+            let def = s.widget_registry.get_definition("my-spark").unwrap();
+            assert!(matches!(
+                def.gpu_layers[0].kind,
+                tze_hud_scene::WidgetGpuLayerKind::Sparkline { stroke_width, .. }
+                if (stroke_width - 4.0).abs() < 1e-4
+            ));
+        }
+
+        // 3. Adding a live override for a built-in type (origin switch) is refused.
+        std::fs::write(
+            custom_dir.join("widget.toml"),
+            base_toml.replace("stroke_width = 2.0", "stroke_width = 4.0"),
+        )
+        .unwrap();
+        let override_spark = widgets_dir.join("sparkline");
+        std::fs::create_dir_all(&override_spark).unwrap();
+        std::fs::write(
+            override_spark.join("widget.toml"),
+            include_bytes!("../../../assets/widget_bundles/sparkline/widget.toml"),
+        )
+        .unwrap();
+        let err = appearance.reload_widgets().await.unwrap_err();
+        assert!(
+            err.contains("origin"),
+            "expected origin refusal, got: {err}"
+        );
+    }
+
+    /// Watching a config directory whose `widgets/` subdir is absent triggers zero
+    /// idle widget reloads, and a live edit under a watched `widgets/` subdir triggers
+    /// one debounced reload even when the config path traverses a symlink.
+    #[test]
+    fn watched_widgets_dir_delivers_live_edits_and_stays_silent_when_idle() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let idle_dir = tempfile::tempdir().unwrap();
+        let idle_cfg = idle_dir.path().join("tze_hud.toml");
+        std::fs::write(&idle_cfg, "[runtime]\nfps = 60\n").unwrap();
+        let idle_app = Arc::new(appearance(SceneGraph::new(800.0, 600.0)));
+        let _idle_watch =
+            watch::spawn(idle_cfg, Arc::clone(&idle_app), rt.handle().clone()).expect("watch");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(idle_app.widget_reload_status().is_none());
+
+        let real_dir = tempfile::tempdir().unwrap();
+        let widgets_dir = real_dir.path().join("widgets/my-watch");
+        std::fs::create_dir_all(&widgets_dir).unwrap();
+        let cfg_real = real_dir.path().join("tze_hud.toml");
+        std::fs::write(&cfg_real, "[runtime]\nfps = 60\n").unwrap();
+        let base_toml = r#"
+name = "my-watch"
+version = "1.0.0"
+view_box = [200.0, 60.0]
+[[parameter_schema]]
+name = "series"
+type = "f32_series"
+default = []
+[[gpu_layers]]
+kind = "sparkline"
+param = "series"
+stroke_width = 2.0
+color = "{{color.primary}}"
+[gpu_layers.bounds]
+x_pct = 0.04
+y_pct = 0.1
+width_pct = 0.92
+height_pct = 0.8
+"#;
+        std::fs::write(widgets_dir.join("widget.toml"), base_toml).unwrap();
+        let link_parent = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let watched_cfg = {
+            let link = link_parent.path().join("cfg-link");
+            std::os::unix::fs::symlink(real_dir.path(), &link).unwrap();
+            link.join("tze_hud.toml")
+        };
+        #[cfg(not(unix))]
+        let watched_cfg = cfg_real.clone();
+
+        let raw = tze_hud_config::raw::RawConfig::default();
+        let mut scene = SceneGraph::new(800.0, 600.0);
+        crate::scene_startup::run_scene_startup(
+            &raw,
+            watched_cfg.parent(),
+            &mut scene,
+            Default::default(),
+        )
+        .unwrap();
+        let roots = crate::widget_startup::bundle_roots(&raw, watched_cfg.parent());
+        let scene_arc = Arc::new(Mutex::new(scene));
+        let empty = DesignTokenMap::new();
+        let app = Arc::new(Appearance::new(
+            Arc::new(LiveTokens::new(
+                empty.clone(),
+                resolve_config_tokens(&empty),
+                RenderWakeNotifier::default(),
+                RenderWakeNotifier::default(),
+            )),
+            Arc::clone(&scene_arc),
+            watched_cfg.parent().map(std::path::Path::to_path_buf),
+            roots,
+            OsPreferences::default,
+        ));
+        let _w = watch::spawn(watched_cfg, Arc::clone(&app), rt.handle().clone()).expect("watch");
+        std::fs::write(
+            widgets_dir.join("widget.toml"),
+            base_toml.replace("stroke_width = 2.0", "stroke_width = 5.0"),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(st) = app.widget_reload_status() {
+                assert!(st.ok, "live watch reload failed: {:?}", st.error);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for widgets/ live watcher reload"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }

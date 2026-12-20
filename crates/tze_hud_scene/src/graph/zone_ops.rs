@@ -91,7 +91,7 @@ impl SceneGraph {
         Ok(value as f32)
     }
 
-    fn validate_widget_param_value(
+    pub fn validate_widget_param_value(
         widget_name: &str,
         param_name: &str,
         decl: &crate::types::WidgetParameterDeclaration,
@@ -154,6 +154,90 @@ impl SceneGraph {
                         "must be one of {}",
                         constraints.enum_allowed_values.join("|")
                     )));
+                }
+                Ok(())
+            }
+            (WidgetParamType::F32Series, WidgetParameterValue::F32Series(values)) => {
+                let max_len = constraints
+                    .series_max_len
+                    .filter(|&n| n > 0)
+                    .map_or(crate::WIDGET_F32_SERIES_MAX_LEN, |n| {
+                        (n as usize).min(crate::WIDGET_F32_SERIES_MAX_LEN)
+                    });
+                if values.len() > max_len {
+                    return Err(invalid(format!(
+                        "series length {} exceeds max_len {max_len}",
+                        values.len()
+                    )));
+                }
+                for (i, &v) in values.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(invalid(format!("series[{i}] must be finite")));
+                    }
+                    if let Some(min) = constraints.f32_min
+                        && v < min
+                    {
+                        return Err(invalid(format!("series[{i}] {v} < min {min}")));
+                    }
+                    if let Some(max) = constraints.f32_max
+                        && v > max
+                    {
+                        return Err(invalid(format!("series[{i}] {v} > max {max}")));
+                    }
+                }
+                Ok(())
+            }
+            (WidgetParamType::Items, WidgetParameterValue::Items(items)) => {
+                let max_items = constraints
+                    .items_max_len
+                    .filter(|&n| n > 0)
+                    .map_or(crate::WIDGET_ITEMS_MAX_LEN, |n| {
+                        (n as usize).min(crate::WIDGET_ITEMS_MAX_LEN)
+                    });
+                let max_label = constraints
+                    .item_label_max_bytes
+                    .filter(|&n| n > 0)
+                    .map_or(crate::WIDGET_ITEM_LABEL_DEFAULT_MAX_BYTES, |n| {
+                        (n as usize).min(crate::WIDGET_ITEM_LABEL_MAX_BYTES)
+                    });
+                if items.len() > max_items {
+                    return Err(invalid(format!(
+                        "items length {} exceeds max_len {max_items}",
+                        items.len()
+                    )));
+                }
+                for (i, item) in items.iter().enumerate() {
+                    if item.label.len() > max_label {
+                        return Err(invalid(format!(
+                            "items[{i}].label exceeds {max_label} UTF-8 bytes"
+                        )));
+                    }
+                    if let Some(v) = item.value {
+                        if !v.is_finite() {
+                            return Err(invalid(format!("items[{i}].value must be finite")));
+                        }
+                        if let Some(min) = constraints.item_value_min
+                            && v < min
+                        {
+                            return Err(invalid(format!("items[{i}].value {v} < min {min}")));
+                        }
+                        if let Some(max) = constraints.item_value_max
+                            && v > max
+                        {
+                            return Err(invalid(format!("items[{i}].value {v} > max {max}")));
+                        }
+                    }
+                    if let Some(st) = &item.state {
+                        if constraints.item_allowed_states.is_empty() {
+                            return Err(invalid(format!("items[{i}].state is not allowed")));
+                        }
+                        if !constraints.item_allowed_states.contains(st) {
+                            return Err(invalid(format!(
+                                "items[{i}].state must be one of {}",
+                                constraints.item_allowed_states.join("|")
+                            )));
+                        }
+                    }
                 }
                 Ok(())
             }
