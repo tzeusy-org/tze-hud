@@ -5,6 +5,7 @@
 //! startup/render work outside the idle result without resetting live counters.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
@@ -70,9 +71,11 @@ impl RuntimeWakeupSource {
 pub struct IdleEfficiencyCounters {
     main_sources: [AtomicU64; RuntimeWakeupSource::COUNT],
     compositor_sources: [AtomicU64; RuntimeWakeupSource::COUNT],
+    raw_mouse_wakeups: AtomicU64,
     gpu_queue_submissions: AtomicU64,
     surface_acquisitions: AtomicU64,
     presents: AtomicU64,
+    presents_by_display: Mutex<BTreeMap<String, u64>>,
     /// Microseconds after process start of the last present (0 = none yet).
     last_present_us: AtomicU64,
     #[cfg(test)]
@@ -88,6 +91,32 @@ impl IdleEfficiencyCounters {
 
     pub fn record_compositor_wakeup(&self, source: RuntimeWakeupSource) {
         self.compositor_sources[source.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_raw_mouse_wakeup(&self) {
+        self.raw_mouse_wakeups.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_display_present(&self, display_key: &str) {
+        let mut map = self
+            .presents_by_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(display_key.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub(crate) fn cost_snapshot(&self) -> (IdleEfficiencySnapshot, u64, BTreeMap<String, u64>) {
+        let by_display = self
+            .presents_by_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (
+            self.snapshot(),
+            self.raw_mouse_wakeups.load(Ordering::Relaxed),
+            by_display,
+        )
     }
 
     pub fn record_gpu_submission(&self) {

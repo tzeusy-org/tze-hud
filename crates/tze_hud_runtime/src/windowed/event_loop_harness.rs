@@ -4285,7 +4285,7 @@ mod tests {
         runtime
             .events
             .app
-            .maybe_present_frame_with_secondaries(|| None, |_| (false, vec![secondary], vec![]));
+            .maybe_present_frame_with_secondaries(|| None, |_| (vec![], vec![secondary], vec![]));
         assert!(runtime.events.app.state.deferred_present);
         wake.notify_main(crate::idle_efficiency::RuntimeWakeupSource::OperatorCapture);
         wake.take_main_source();
@@ -4296,10 +4296,10 @@ mod tests {
             wake.take_main_source(),
             crate::idle_efficiency::RuntimeWakeupSource::FrameReady
         );
-        runtime
-            .events
-            .app
-            .maybe_present_frame_with_secondaries(|| None, |_| (true, vec![], vec![]));
+        runtime.events.app.maybe_present_frame_with_secondaries(
+            || None,
+            |_| (vec!["DISPLAY2".into()], vec![], vec![]),
+        );
         assert!(!runtime.events.app.state.deferred_present);
         assert_eq!(wake.counters().snapshot(), primary_counters);
         let sender = runtime
@@ -4315,7 +4315,7 @@ mod tests {
             || None,
             |_| {
                 sender.send(true).unwrap();
-                (true, vec![], vec![])
+                (vec!["DISPLAY2".into()], vec![], vec![])
             },
         );
         assert!(
@@ -7362,7 +7362,7 @@ mod tests {
             .unwrap();
         harness.app.maybe_present_frame_with_secondaries(
             || Some((success, ids)),
-            |_| (false, Vec::new(), Vec::new()),
+            |_| (Vec::new(), Vec::new(), Vec::new()),
         );
     }
 
@@ -13671,5 +13671,114 @@ mod tests {
         harness.tick();
         let row = &harness.scene().dock_roster_view().unwrap().rows[0];
         assert_eq!((row.mark, row.progress), (None, None));
+    }
+
+    /// R5.2: secondary-only presents count individually by stable `displays[].key`
+    /// while leaving legacy primary counters fixed, empty/deferred work contributes
+    /// zero, disconnect/reconnect retains counts, and raw-mouse wakes stay separate
+    /// from `wakeups.main`.
+    #[test]
+    fn cost_counters_track_per_display_presents_and_raw_mouse_separately() {
+        let mut harness = HeadlessEventLoopHarness::new();
+        let counters = harness.app.state.wake.counters().clone();
+        let send_ready = |h: &HeadlessEventLoopHarness| {
+            h.app
+                .state
+                .frame_ready_tx
+                .as_ref()
+                .unwrap()
+                .send(true)
+                .unwrap();
+        };
+
+        // Without primary_monitor (e.g. WindowMode::Fullscreen), primary presents
+        // still count under fallback key "PRIMARY" and presents.total.
+        assert!(harness.app.state.primary_monitor.is_none());
+        send_ready(&harness);
+        harness.app.maybe_present_frame_with_secondaries(
+            || Some((true, vec![])),
+            |_| (vec![], vec![], vec![]),
+        );
+        let (snap, _, by_display) = counters.cost_snapshot();
+        assert_eq!(snap.presents, 1);
+        assert_eq!(by_display.get("PRIMARY"), Some(&1));
+        assert_eq!(by_display.values().sum::<u64>(), 1);
+
+        let display = |name: &str, x: f32, primary: bool, key: &str| {
+            (
+                tze_hud_compositor::DisplayRect {
+                    name: name.into(),
+                    rect: tze_hud_scene::Rect::new(x, 0.0, 1920.0, 1080.0),
+                    primary,
+                },
+                key.to_owned(),
+            )
+        };
+        let topology = |include_a: bool| {
+            let mut list = vec![display("DISPLAY1", 0.0, true, "PRIMARY-KEY")];
+            if include_a {
+                list.push(display("DISPLAY2", 1920.0, false, "DEL-A"));
+            }
+            list.push(display("DISPLAY3", 3840.0, false, "DEL-B"));
+            list
+        };
+        harness.set_display_topology(topology(true));
+
+        // Two secondaries present while primary skips -> each +1, total +2, legacy primary stays 1.
+        send_ready(&harness);
+        harness.app.maybe_present_frame_with_secondaries(
+            || None,
+            |_| (vec!["DEL-A".into(), "DEL-B".into()], vec![], vec![]),
+        );
+        let (snap, raw_mouse, by_display) = counters.cost_snapshot();
+        assert_eq!(snap.presents, 1, "legacy primary count stays fixed");
+        assert_eq!(raw_mouse, 0);
+        assert_eq!(by_display.get("DEL-A"), Some(&1));
+        assert_eq!(by_display.get("DEL-B"), Some(&1));
+        assert_eq!(by_display.values().sum::<u64>(), 3);
+
+        // Empty and deferred-encoding attempts contribute zero.
+        send_ready(&harness);
+        harness.app.maybe_present_frame_with_secondaries(
+            || Some((false, vec![])),
+            |_| (vec![], vec![], vec![]),
+        );
+        send_ready(&harness);
+        harness
+            .app
+            .maybe_present_frame_with_secondaries(|| None, |_| (vec![], vec![], vec![]));
+        assert_eq!(counters.cost_snapshot().2.values().sum::<u64>(), 3);
+
+        // Primary present increments both legacy primary and by_display[PRIMARY-KEY].
+        send_ready(&harness);
+        harness.app.maybe_present_frame_with_secondaries(
+            || Some((true, vec![])),
+            |_| (vec![], vec![], vec![]),
+        );
+        let (snap, _, by_display) = counters.cost_snapshot();
+        assert_eq!(snap.presents, 2);
+        assert_eq!(by_display.get("PRIMARY-KEY"), Some(&1));
+        assert_eq!(by_display.values().sum::<u64>(), 4);
+
+        // Disconnect and reconnect DEL-A: its count is retained across the process lifetime.
+        harness.set_display_topology(topology(false));
+        assert_eq!(counters.cost_snapshot().2.get("DEL-A"), Some(&1));
+        harness.set_display_topology(topology(true));
+        send_ready(&harness);
+        harness.app.maybe_present_frame_with_secondaries(
+            || None,
+            |_| (vec!["DEL-A".into()], vec![], vec![]),
+        );
+        let (_, _, by_display) = counters.cost_snapshot();
+        assert_eq!(by_display.get("DEL-A"), Some(&2));
+        assert_eq!(by_display.values().sum::<u64>(), 5);
+
+        // Raw mouse motion increments wakeups.raw_mouse without inflating wakeups.main.
+        let main_before = counters.snapshot().main_loop_wakeups;
+        harness.app.on_raw_mouse_motion();
+        harness.app.on_raw_mouse_motion();
+        let (snap, raw_mouse, _) = counters.cost_snapshot();
+        assert_eq!(raw_mouse, 2);
+        assert_eq!(snap.main_loop_wakeups, main_before);
     }
 }

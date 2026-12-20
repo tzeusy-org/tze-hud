@@ -38,6 +38,10 @@ be prolonged by hold; clear, expiry, replace, dismiss, and hiding prune focus/fe
 Admin `holdings`/`warnings` are content-free, nonblocking snapshots behind `admin_guard` (separate from
 `hud_surfaces`/agent snapshots): they never renew, apply, or sweep content, advance portal liveness,
 consume input, or wake rendering; omissions are explicit and due records stay `cleanup_due` until cleanup.
+Admin `GET /admin/status?cost_only=1` reads monotonic cost counters and OS process/DXGI/timer metrics
+directly without sleeping, locking scene/hub, running `WINDOW_STATE_PROBE`, spawning blocking tasks, or
+waking rendering; per-display presents count primary and secondary successes individually by stable
+`displays[].key` across disconnect/reconnect while `raw_mouse` wakes stay separate from `wakeups.main`.
 
 **Anchor:** [`poc_zone_notification_ttl_disappears_unattended`](../tests/integration/poc_acceptance.rs)
 

@@ -746,9 +746,9 @@ pub(super) fn scale_change_target<'a>(
         })
 }
 
-/// Final swapchain outcomes: successful secondary present and deferred encodes.
+/// Final swapchain outcomes: stable display keys that presented and deferred encodes.
 pub(super) type SecondaryPresentation = (
-    bool,
+    Vec<String>,
     Vec<tze_hud_compositor::surface::PresentAvailability>,
     Vec<tze_hud_scene::SceneId>,
 );
@@ -1861,13 +1861,7 @@ impl super::WinitApp {
             zones.sort();
             zones
         };
-        let key_of = |name: &str| -> String {
-            self.state
-                .display_keys
-                .iter()
-                .find(|m| m.name == name)
-                .map_or_else(|| name.to_string(), |m| m.key.key.clone())
-        };
+        let key_of = |name: &str| self.display_key_for_name(name);
         let mut status = vec![crate::operator::status::DisplayStatus {
             key: key_of(&primary.name),
             name: primary.name.clone(),
@@ -2036,17 +2030,34 @@ impl super::WinitApp {
             .notify_compositor(crate::idle_efficiency::RuntimeWakeupSource::Resize);
     }
 
+    /// Stable `displays[].key` for an OS display name (falls back to `name`).
+    pub(super) fn display_key_for_name(&self, name: &str) -> String {
+        self.state
+            .display_keys
+            .iter()
+            .find(|m| m.name == name)
+            .map_or_else(|| name.to_string(), |m| m.key.key.clone())
+    }
+
+    /// Stable `displays[].key` of the primary monitor, if known.
+    pub(super) fn primary_display_key(&self) -> Option<String> {
+        self.state
+            .primary_monitor
+            .as_ref()
+            .map(|p| self.display_key_for_name(&p.name))
+    }
+
     /// Present every secondary's pending frame (main thread).
     pub(super) fn present_secondaries(&self) -> SecondaryPresentation {
         use tze_hud_compositor::surface::PendingPresent;
-        let mut presented = false;
+        let mut presented = Vec::new();
         let mut deferred = Vec::new();
         let mut cards = Vec::new();
         for display in &self.state.secondaries {
             let (status, ids) = display.surface.present_pending_texture_with_cards();
             match status {
                 PendingPresent::Presented => {
-                    presented = true;
+                    presented.push(self.display_key_for_name(&display.spec.name));
                     cards.extend(ids);
                 }
                 PendingPresent::Empty => {}

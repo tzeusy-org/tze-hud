@@ -244,9 +244,14 @@ static WINDOW_STATE_PROBE: Mutex<Option<WindowStateProbe>> = Mutex::new(None);
 
 /// The window thread installs a probe holding weak window references. The HTTP
 /// thread only reads native state; any repair is queued back to the window thread.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn set_window_state_probe(probe: WindowStateProbe) {
     *WINDOW_STATE_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(probe);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_window_state_probe() {
+    *WINDOW_STATE_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// One overlaid display for `/admin/status`; its list index is the
@@ -384,39 +389,137 @@ pub(crate) fn process_start() -> Instant {
     *PROCESS_START.get_or_init(Instant::now)
 }
 
+/// Active compositor adapter identity used to match DXGI video memory queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GpuAdapterIdentity {
+    pub luid: Option<(u32, i32)>,
+    pub vendor: u32,
+    pub device: u32,
+}
+
+static GPU_ADAPTER: Mutex<Option<GpuAdapterIdentity>> = Mutex::new(None);
+
+/// Record the active compositor adapter identity for DXGI VRAM matching.
+pub(crate) fn set_gpu_adapter(info: &tze_hud_compositor::CompositorAdapterInfo) {
+    *GPU_ADAPTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuAdapterIdentity {
+        luid: None,
+        vendor: info.vendor,
+        device: info.device,
+    });
+}
+
+#[cfg(any(target_os = "windows", test))]
+type DxgiCandidate = ((u32, i32), u32, u32);
+
+/// Match the active compositor adapter against enumerated DXGI adapters.
+/// Prefers an exact LUID match; otherwise requires a unique non-zero PCI
+/// vendor+device match. Never falls back to an arbitrary adapter.
+#[cfg(any(target_os = "windows", test))]
+fn match_dxgi_adapter(target: GpuAdapterIdentity, candidates: &[DxgiCandidate]) -> Option<usize> {
+    let unique = |pred: &dyn Fn(&DxgiCandidate) -> bool| {
+        let mut it = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| pred(c))
+            .map(|(i, _)| i);
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    };
+    if let Some(luid) = target.luid {
+        return unique(&|(cand_luid, _, _)| *cand_luid == luid);
+    }
+    if target.vendor == 0 || target.device == 0 {
+        return None;
+    }
+    unique(&|(_, v, d)| *v == target.vendor && *d == target.device)
+}
+
+#[derive(Default)]
+struct ProcessCost {
+    working_set_bytes: Option<u64>,
+    private_bytes: Option<u64>,
+    gpu_local_bytes: Option<u64>,
+    threads: Option<u32>,
+    timer_resolution_us: Option<u32>,
+}
+
 /// CPU seconds (user + kernel) consumed by this process so far.
 fn process_cpu_secs() -> Option<f64> {
-    imp::process_cpu_secs()
+    imp::process_cpu_us().map(|us| us as f64 / 1e6)
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    pub(super) fn process_cpu_secs() -> Option<f64> {
-        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-        // Fields after the parenthesised comm: state is field 3, utime 14, stime 15.
-        let rest = &stat[stat.rfind(')')? + 2..];
-        let mut f = rest.split_whitespace();
-        let utime: f64 = f.nth(11)?.parse().ok()?;
-        let stime: f64 = f.next()?.parse().ok()?;
-        // SAFETY: sysconf has no preconditions.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        (hz > 0).then(|| (utime + stime) / hz as f64)
+    use super::ProcessCost;
+
+    pub(super) fn process_cpu_us() -> Option<u64> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid out-pointer; `CLOCK_PROCESS_CPUTIME_ID` is standard on Linux.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        (rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0)
+            .then(|| (ts.tv_sec as u64).saturating_mul(1_000_000) + (ts.tv_nsec as u64) / 1_000)
+    }
+
+    pub(super) fn process_cost() -> ProcessCost {
+        let kb = |l: &str| {
+            l.split_whitespace()
+                .nth(1)?
+                .parse::<u64>()
+                .ok()
+                .map(|k| k.saturating_mul(1024))
+        };
+        let mut cost = ProcessCost::default();
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return cost;
+        };
+        let mut vm_data = None;
+        for line in status.lines() {
+            if line.starts_with("VmRSS:") {
+                cost.working_set_bytes = kb(line);
+            } else if line.starts_with("RssAnon:") {
+                cost.private_bytes = kb(line);
+            } else if line.starts_with("VmData:") {
+                vm_data = kb(line);
+            } else if line.starts_with("Threads:") {
+                cost.threads = line.split_whitespace().nth(1).and_then(|v| v.parse().ok());
+            }
+        }
+        cost.private_bytes = cost.private_bytes.or(vm_data);
+        cost
     }
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use super::{GPU_ADAPTER, ProcessCost, match_dxgi_adapter};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory1,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
+    };
+    use windows::core::Interface;
 
-    fn secs(t: FILETIME) -> f64 {
-        // 100 ns units.
-        ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryTimerResolution(min: *mut u32, max: *mut u32, cur: *mut u32) -> i32;
     }
 
-    pub(super) fn process_cpu_secs() -> Option<f64> {
-        let (mut created, mut exited) = (FILETIME::default(), FILETIME::default());
-        let (mut kernel, mut user) = (FILETIME::default(), FILETIME::default());
+    pub(super) fn process_cpu_us() -> Option<u64> {
+        let raw = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        let (mut created, mut exited, mut kernel, mut user) = Default::default();
         // SAFETY: the pseudo-handle is always valid and the out-pointers are live locals.
         unsafe {
             GetProcessTimes(
@@ -428,14 +531,119 @@ mod imp {
             )
         }
         .ok()?;
-        Some(secs(kernel) + secs(user))
+        Some(raw(kernel).saturating_add(raw(user)) / 10)
+    }
+
+    fn memory_bytes() -> (Option<u64>, Option<u64>) {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `pmc.cb` matches `PROCESS_MEMORY_COUNTERS_EX`.
+        let ok = unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+                pmc.cb,
+            )
+        }
+        .is_ok();
+        if ok {
+            (
+                Some(pmc.WorkingSetSize as u64),
+                Some(pmc.PrivateUsage as u64),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    fn thread_count() -> Option<u32> {
+        struct OwnedHandle(HANDLE);
+        impl Drop for OwnedHandle {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` came from `CreateToolhelp32Snapshot`.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+        // SAFETY: snapshot handle is closed by `OwnedHandle`.
+        let snap = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?);
+        let pid = unsafe { GetCurrentProcessId() };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `entry.dwSize` is initialized and `snap.0` is valid.
+        if unsafe { Process32FirstW(snap.0, &mut entry) }.is_err() {
+            return None;
+        }
+        loop {
+            if entry.th32ProcessID == pid {
+                return Some(entry.cntThreads);
+            }
+            if unsafe { Process32NextW(snap.0, &mut entry) }.is_err() {
+                return None;
+            }
+        }
+    }
+
+    fn timer_resolution_us() -> Option<u32> {
+        let (mut min, mut max, mut cur) = (0_u32, 0_u32, 0_u32);
+        // SAFETY: out-pointers are valid locals.
+        let status = unsafe { NtQueryTimerResolution(&mut min, &mut max, &mut cur) };
+        (status >= 0 && cur > 0).then(|| cur.saturating_add(5) / 10)
+    }
+
+    fn gpu_local_bytes() -> Option<u64> {
+        let target = (*GPU_ADAPTER.lock().unwrap_or_else(|e| e.into_inner()))?;
+        // SAFETY: DXGI factory creation has no preconditions.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let (mut adapters, mut candidates) = (Vec::new(), Vec::new());
+        for i in 0_u32.. {
+            // SAFETY: `i` enumerates adapters until `DXGI_ERROR_NOT_FOUND`.
+            match unsafe { factory.EnumAdapters1(i) } {
+                Ok(adapter) => {
+                    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+                    candidates.push((
+                        (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+                        desc.VendorId,
+                        desc.DeviceId,
+                    ));
+                    adapters.push(adapter);
+                }
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(_) => return None,
+            }
+        }
+        let idx = match_dxgi_adapter(target, &candidates)?;
+        let adapter3: IDXGIAdapter3 = adapters[idx].cast().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `adapter3` is valid and `info` is a live out-pointer.
+        unsafe { adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+            .ok()?;
+        Some(info.CurrentUsage)
+    }
+
+    pub(super) fn process_cost() -> ProcessCost {
+        let (working_set_bytes, private_bytes) = memory_bytes();
+        ProcessCost {
+            working_set_bytes,
+            private_bytes,
+            gpu_local_bytes: gpu_local_bytes(),
+            threads: thread_count(),
+            timer_resolution_us: timer_resolution_us(),
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod imp {
-    pub fn process_cpu_secs() -> Option<f64> {
+    use super::ProcessCost;
+    pub(super) fn process_cpu_us() -> Option<u64> {
         None
+    }
+    pub(super) fn process_cost() -> ProcessCost {
+        ProcessCost::default()
     }
 }
 
@@ -665,7 +873,65 @@ impl StatusSource {
         if let Some(dock) = surfaces.dock {
             status["dock"] = dock;
         }
+        status["cost"] = self.render_cost().1;
         status
+    }
+
+    /// Lightweight non-waking cost snapshot for `GET /admin/status?cost_only=1`.
+    /// Reads only atomics and OS process metrics — no sleep, no scene/hub lock,
+    /// no `WINDOW_STATE_PROBE`, no `spawn_blocking`.
+    pub(crate) fn render_cost_only(&self) -> Value {
+        let build = BUILD_INFO.get();
+        let (sample_monotonic_us, cost) = self.render_cost();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "sha": build.map_or("unknown", |b| b.sha.as_str()),
+            "pid": std::process::id(),
+            "uptime_s": sample_monotonic_us / 1_000_000,
+            "cost": cost,
+        })
+    }
+
+    fn render_cost(&self) -> (u64, Value) {
+        let (snap, raw_mouse, by_display) = self.presents.as_deref().map_or_else(
+            || (Default::default(), 0, std::collections::BTreeMap::new()),
+            IdleEfficiencyCounters::cost_snapshot,
+        );
+        let presents_total = by_display
+            .values()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+        let proc_cost = imp::process_cost();
+        let fine_timer_active = crate::windowed::fine_timer_active();
+        let cpu_us = imp::process_cpu_us();
+        let sample_monotonic_us =
+            u64::try_from(process_start().elapsed().as_micros()).unwrap_or(u64::MAX);
+        let cost = json!({
+            "sample_monotonic_us": sample_monotonic_us,
+            "cpu_us": cpu_us,
+            "working_set_bytes": proc_cost.working_set_bytes,
+            "private_bytes": proc_cost.private_bytes,
+            "gpu_local_bytes": proc_cost.gpu_local_bytes,
+            "threads": proc_cost.threads,
+            "fine_timer_active": fine_timer_active,
+            "timer_resolution_us": proc_cost.timer_resolution_us,
+            "wakeups": {
+                "main": snap.main_loop_wakeups,
+                "compositor": snap.compositor_loop_wakeups,
+                "raw_mouse": raw_mouse,
+                "excluded_os": snap.excluded_operating_system_wakeups,
+                "excluded_sampler": snap.excluded_sampler_wakeups,
+                "by_source": snap.sources,
+            },
+            "presents": {
+                "total": presents_total,
+                "by_display": by_display,
+            },
+            "gpu_submissions": snap.gpu_queue_submissions,
+            "surface_acquisitions": snap.surface_acquisitions,
+            "publish_to_present_ms": Value::Null,
+        });
+        (sample_monotonic_us, cost)
     }
 }
 
@@ -833,5 +1099,58 @@ mod tests {
             .unwrap();
         assert!(row.detail.unwrap().contains("use the tray icon's Pause"));
         set_hotkey(pause, HotkeyStatus::NotApplicable);
+    }
+
+    #[test]
+    fn dxgi_adapter_matching_is_strict_and_never_falls_back() {
+        let candidates = [
+            ((10, 0), 0x8086, 0x9a49),
+            ((20, 0), 0x10de, 0x2684),
+            ((30, 0), 0x10de, 0x2684),
+        ];
+        // Exact LUID disambiguates identical dual GPUs.
+        let by_luid = GpuAdapterIdentity {
+            luid: Some((30, 0)),
+            vendor: 0x10de,
+            device: 0x2684,
+        };
+        assert_eq!(match_dxgi_adapter(by_luid, &candidates), Some(2));
+        // Unique PCI vendor+device matches cleanly.
+        let unique_pci = GpuAdapterIdentity {
+            luid: None,
+            vendor: 0x8086,
+            device: 0x9a49,
+        };
+        assert_eq!(match_dxgi_adapter(unique_pci, &candidates), Some(0));
+        // Ambiguous duplicate PCI without LUID returns None (no arbitrary fallback).
+        let dup_pci = GpuAdapterIdentity {
+            luid: None,
+            vendor: 0x10de,
+            device: 0x2684,
+        };
+        assert_eq!(match_dxgi_adapter(dup_pci, &candidates), None);
+        // Zero or unmatched vendor/device returns None.
+        assert_eq!(
+            match_dxgi_adapter(
+                GpuAdapterIdentity {
+                    luid: None,
+                    vendor: 0,
+                    device: 0
+                },
+                &candidates
+            ),
+            None
+        );
+        assert_eq!(
+            match_dxgi_adapter(
+                GpuAdapterIdentity {
+                    luid: None,
+                    vendor: 0x1002,
+                    device: 0x744c
+                },
+                &candidates
+            ),
+            None
+        );
     }
 }

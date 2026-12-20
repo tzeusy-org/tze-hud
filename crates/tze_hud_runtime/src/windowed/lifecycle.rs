@@ -2807,7 +2807,11 @@ impl WinitApp {
             if ready {
                 let _ = self.state.frame_ready_rx.borrow_and_update();
             }
-            let (secondary_presented, mut deferred, mut cards) = present_secondaries(self);
+            let (secondary_keys, mut deferred, mut cards) = present_secondaries(self);
+            let secondary_presented = !secondary_keys.is_empty();
+            for key in &secondary_keys {
+                self.state.wake.counters().record_display_present(key);
+            }
             self.state.deferred_present = false;
             let mut primary_presented = false;
             if let Some((presented, primary_cards)) = present_primary() {
@@ -2818,6 +2822,10 @@ impl WinitApp {
                     primary_presented = true;
                     cards.extend(primary_cards);
                     self.state.wake.counters().record_present();
+                    let key = self
+                        .primary_display_key()
+                        .unwrap_or_else(|| "PRIMARY".to_owned());
+                    self.state.wake.counters().record_display_present(&key);
                     if let Some(measurement) = self.state.quiescent_efficiency.as_mut() {
                         measurement.record_first_present(Instant::now());
                     }

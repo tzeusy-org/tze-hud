@@ -39,6 +39,22 @@ use crate::widget_hover::WidgetHoverTracker;
 use crate::widget_runtime_registration::process_pending_widget_svgs;
 use crate::window::{HitRegion, WindowMode};
 
+/// Active [`FramePacingTimerGuard`] instances holding `timeBeginPeriod(1)`.
+#[cfg(windows)]
+static FINE_TIMER_GUARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the HUD's frame-pacing guard currently holds `timeBeginPeriod(1)`.
+pub(crate) fn fine_timer_active() -> bool {
+    #[cfg(windows)]
+    {
+        FINE_TIMER_GUARDS.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// RAII guard raising Windows timer resolution to 1 ms (`timeBeginPeriod(1)`) while pacing frames.
 #[cfg(windows)]
 struct FramePacingTimerGuard {
@@ -75,7 +91,9 @@ impl FramePacingTimerGuard {
             // the standard media/compositor resolution. Returns TIMERR_NOERROR
             // (0) on success.
             let ok = unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0;
-            if !ok {
+            if ok {
+                FINE_TIMER_GUARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
                 tracing::warn!(
                     "timeBeginPeriod(1) failed; frame pacing keeps the default \
                      ~15.6ms Windows timer resolution"
@@ -98,6 +116,7 @@ impl Drop for FramePacingTimerGuard {
             unsafe {
                 let _ = windows::Win32::Media::timeEndPeriod(1);
             }
+            FINE_TIMER_GUARDS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -1661,6 +1680,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
         self.state.composer_visual_layout = Arc::clone(&compositor.composer_visual_layout);
         self.state.notification_reply_visual_layout =
             Arc::clone(&compositor.notification_reply_visual_layout);
+        crate::operator::status::set_gpu_adapter(compositor.adapter_info());
 
         if let Some(config) = cfg.quiescent_efficiency.clone() {
             self.state.quiescent_efficiency = Some(WindowedQuiescentEfficiencyRunState::new(

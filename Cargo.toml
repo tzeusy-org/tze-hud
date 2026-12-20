@@ -120,7 +120,9 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Graphics_Dxgi",
     # timeBeginPeriod/timeEndPeriod for compositor frame-pacing timer resolution.
     "Win32_Media",
     # HKCU Run + App Paths keys for per-user install (operator::install);

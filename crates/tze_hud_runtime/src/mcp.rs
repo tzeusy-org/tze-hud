@@ -792,12 +792,16 @@ async fn handle_admin(
         return denied;
     }
     match which {
-        AdminRoute::Status => Response::json(
-            admin
-                .render(query_param(&req.query, "cpu") != Some("0"))
-                .await
-                .to_string(),
-        ),
+        AdminRoute::Status => {
+            let body = if query_param(&req.query, "cost_only") == Some("1") {
+                admin.render_cost_only()
+            } else {
+                admin
+                    .render(query_param(&req.query, "cpu") != Some("0"))
+                    .await
+            };
+            Response::json(body.to_string())
+        }
         AdminRoute::Screenshot => match &admin.capture {
             None => crate::operator::screenshot::ScreenshotError::Unavailable(
                 "this runtime has no display to capture",
@@ -1464,6 +1468,118 @@ mod tests {
         }
     }
 
+    /// R5.1: `?cost_only=1` requires admin, skips the 2s sleep, skips
+    /// `WINDOW_STATE_PROBE`, skips scene/hub locks, and does not wake or present.
+    #[allow(clippy::await_holding_lock)] // Intentionally holds hub lock to prove ?cost_only=1 never touches it.
+    #[tokio::test(start_paused = true)]
+    async fn admin_status_cost_only_is_non_waking_and_skips_probes() {
+        let (_logs, mut src) = admin_source();
+        let scene = Arc::new(Mutex::new(SceneGraph::new(1920.0, 1080.0)));
+        let portals = tze_hud_mcp::PortalHandle::new(
+            tze_hud_portal::PortalHub::new(Default::default()),
+            Arc::new(tze_hud_scene::clock::TestClock::new(1_000)),
+        );
+        let counters = Arc::new(crate::idle_efficiency::IdleEfficiencyCounters::default());
+        counters.record_present();
+        counters.record_display_present("PRIMARY");
+        src.scene = Some(Arc::clone(&scene));
+        src.portals = Some(portals.clone());
+        src.presents = Some(Arc::clone(&counters));
+        // Non-admin and unauthenticated are rejected.
+        assert_eq!(
+            handle_admin(
+                crate::http::AdminRoute::Status,
+                &admin_get("/admin/status?cost_only=1", Some("star-psk")),
+                &src,
+            )
+            .await
+            .status,
+            403
+        );
+        assert_eq!(
+            handle_admin(
+                crate::http::AdminRoute::Status,
+                &admin_get("/admin/status?cost_only=1", None),
+                &src,
+            )
+            .await
+            .status,
+            401
+        );
+
+        // Hold both scene and portal hub locks AND install a probe that must not run
+        // on this test thread (scoped by thread id so parallel tests cannot race it).
+        struct ClearProbe;
+        impl Drop for ClearProbe {
+            fn drop(&mut self) {
+                crate::operator::status::clear_window_state_probe();
+            }
+        }
+        let this_thread = std::thread::current().id();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_flag = Arc::clone(&probe_calls);
+        crate::operator::status::set_window_state_probe(Arc::new(move || {
+            if std::thread::current().id() == this_thread {
+                probe_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Default::default()
+        }));
+        let _clear_probe = ClearProbe;
+        let _scene_guard = scene.lock().await;
+        let _hub_guard = portals.hub.lock().unwrap();
+        let before = counters.snapshot();
+        let idle_before = counters.idle_since_ms();
+
+        let started = tokio::time::Instant::now();
+        let r0 = handle_admin(
+            crate::http::AdminRoute::Status,
+            &admin_get("/admin/status?cost_only=1", Some("root-psk")),
+            &src,
+        )
+        .await;
+        let waited = started.elapsed();
+        assert_eq!(r0.status, 200);
+        assert_eq!(waited, std::time::Duration::ZERO);
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(counters.snapshot(), before);
+        assert!(counters.idle_since_ms() >= idle_before);
+
+        let v0: serde_json::Value = serde_json::from_slice(&r0.body).unwrap();
+        let keys: std::collections::BTreeSet<&str> =
+            v0.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from(["cost", "pid", "sha", "uptime_s", "version"])
+        );
+        let c0 = &v0["cost"];
+        assert!(c0["sample_monotonic_us"].is_u64());
+        assert_eq!(c0["presents"]["total"], 1);
+        assert_eq!(c0["presents"]["by_display"]["PRIMARY"], 1);
+        assert!(c0["publish_to_present_ms"].is_null());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(c0["cpu_us"].is_u64());
+            assert!(c0["working_set_bytes"].as_u64().unwrap() > 0);
+            assert!(c0["threads"].as_u64().unwrap() >= 1);
+            assert!(c0["gpu_local_bytes"].is_null());
+            assert!(c0["timer_resolution_us"].is_null());
+            assert_eq!(c0["fine_timer_active"], false);
+        }
+
+        // Second snapshot is monotonic.
+        let r1 = handle_admin(
+            crate::http::AdminRoute::Status,
+            &admin_get("/admin/status?cost_only=1", Some("root-psk")),
+            &src,
+        )
+        .await;
+        let v1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+        assert!(
+            v1["cost"]["sample_monotonic_us"].as_u64().unwrap()
+                >= c0["sample_monotonic_us"].as_u64().unwrap()
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn admin_status_has_every_key_and_no_secrets() {
         let raw_legacy = r"  \\.\dIsPlAy6  ";
@@ -1513,8 +1629,27 @@ mod tests {
             "last_restart",
             "config_reload",
             "os_prefs",
+            "cost",
         ] {
             assert!(v.get(key).is_some(), "missing {key}: {text}");
+        }
+        let cost = &v["cost"];
+        for key in [
+            "sample_monotonic_us",
+            "cpu_us",
+            "working_set_bytes",
+            "private_bytes",
+            "gpu_local_bytes",
+            "threads",
+            "fine_timer_active",
+            "timer_resolution_us",
+            "wakeups",
+            "presents",
+            "gpu_submissions",
+            "surface_acquisitions",
+            "publish_to_present_ms",
+        ] {
+            assert!(cost.get(key).is_some(), "missing cost.{key}: {text}");
         }
         assert_eq!(
             v["agents"],

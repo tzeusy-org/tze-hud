@@ -459,6 +459,7 @@ impl WinitApp {
     /// is delivered even while the overlay is click-through). Queue a cursor
     /// check for this turn when armed; a no-op otherwise.
     pub(super) fn on_raw_mouse_motion(&mut self) {
+        self.state.wake.counters().record_raw_mouse_wakeup();
         if self.state.cursor_entry.listening {
             self.state.cursor_entry.tick = true;
         }

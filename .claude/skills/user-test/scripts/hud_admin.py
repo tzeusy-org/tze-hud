@@ -2,6 +2,7 @@
 """Operator calls on the HUD's MCP port; the PSK comes from the paired file.
 
   hud_admin.py status
+  hud_admin.py cost [--seconds N] [--benchmark] [--allow-busy] [--json]
   hud_admin.py doctor
   hud_admin.py logs [--tail 200]
   hud_admin.py screenshot [-o hud.png] [--display N | --all]
@@ -21,6 +22,7 @@ import re
 import select
 import signal
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -518,6 +520,35 @@ def screenshot(args) -> tuple[int, bytes]:
     return 200, "".join(f"wrote {p}\n" for p in written).encode()
 
 
+def cost(args) -> tuple[int, bytes]:
+    if not (0 < args.seconds < float("inf")): raise hud_env.HudEnvError("--seconds must be a positive finite number")
+    raws = []
+    for i in range(2):
+        if i: time.sleep(args.seconds)
+        st, raw = call("/admin/status?cost_only=1", host=args.host)
+        if st != 200: return st, raw
+        raws.append(raw)
+    try:
+        d0, d1 = json.loads(raws[0]), json.loads(raws[1])
+        c0, c1 = d0["cost"], d1["cost"]
+        dt_us = c1["sample_monotonic_us"] - c0["sample_monotonic_us"]
+        if d0["pid"] != d1["pid"] or dt_us <= 0: raise hud_env.HudEnvError("HUD restarted or clock did not advance during sample")
+        dt, cpu = dt_us / 1e6, (None if c0["cpu_us"] is None or c1["cpu_us"] is None else (c1["cpu_us"] - c0["cpu_us"]) / dt_us * 100.0)
+        w0, w1, p0, p1 = c0["wakeups"], c1["wakeups"], c0["presents"], c1["presents"]
+        dd = lambda a, b: {k: b.get(k, 0) - a.get(k, 0) for k in a.keys() | b.keys()}
+        dw = {k: w1[k] - w0[k] for k in ("main", "compositor", "raw_mouse", "excluded_os", "excluded_sampler")}
+        dp, src_d = dd(p0["by_display"], p1["by_display"]), dd(w0["by_source"], w1["by_source"])
+        total_p, gpu_sub, surf_acq = p1["total"] - p0["total"], c1["gpu_submissions"] - c0["gpu_submissions"], c1["surface_acquisitions"] - c0["surface_acquisitions"]
+    except (KeyError, TypeError, ValueError, AttributeError): raise hud_env.HudEnvError("malformed /admin/status?cost_only=1 payload") from None
+    if any(v < 0 for v in (*dw.values(), *dp.values(), *src_d.values(), total_p, gpu_sub, surf_acq)) or (cpu is not None and cpu < 0): raise hud_env.HudEnvError("cost counters moved backwards during sample")
+    by_src = {k: v for k, v in src_d.items() if v > 0}
+    if args.json: return 200, (json.dumps({"pid": d1["pid"], "seconds": round(dt, 3), "cpu_pct": None if cpu is None else round(cpu, 2), "working_set_bytes": c1["working_set_bytes"], "private_bytes": c1["private_bytes"], "gpu_local_bytes": c1["gpu_local_bytes"], "threads": c1["threads"], "fine_timer_active": c1["fine_timer_active"], "timer_resolution_us": c1["timer_resolution_us"], "wakeups": {**dw, "by_source": by_src}, "presents": {"total": total_p, "by_display": dp}, "gpu_submissions": gpu_sub, "surface_acquisitions": surf_acq}, indent=2) + "\n").encode()
+    mb = lambda v, na="n/a": f"{v / 1048576:.1f} MiB" if isinstance(v, int) else na
+    tmr = f"{c1['timer_resolution_us']} us" if c1["timer_resolution_us"] is not None else "n/a"
+    by_d, src_s = ", ".join(f"{k}={v}" for k, v in sorted(dp.items())) or "none", (" sources=" + ",".join(f"{k}={v}" for k, v in sorted(by_src.items()))) if by_src else ""
+    return 200, f"HUD cost ({dt:.2f}s, pid {d1['pid']}):\n  CPU: {'n/a' if cpu is None else f'{cpu:.2f}%'} | Memory: ws={mb(c1['working_set_bytes'])} priv={mb(c1['private_bytes'])} gpu={mb(c1['gpu_local_bytes'], 'not reported by driver')} | Threads: {c1['threads'] if c1['threads'] is not None else 'n/a'}\n  Timer: fine={c1['fine_timer_active']} os_res={tmr}\n  Wakeups/s: main={dw['main'] / dt:.2f} comp={dw['compositor'] / dt:.2f} raw_mouse={dw['raw_mouse'] / dt:.2f}{src_s}\n  Presents: total={total_p} ({total_p / dt:.2f}/s) [{by_d}]\n".encode()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--host", help="HUD host (default: HUD_HOST)")
@@ -525,6 +556,9 @@ def main(argv=None) -> int:
     sub.add_parser("status")
     sub.add_parser("doctor", help="bounded read-only tailnet/admin/dev-commit diagnosis")
     sub.add_parser("restart")
+    cost_p = sub.add_parser("cost", help="sample runtime cost passively (?cost_only=1) or run --benchmark")
+    for flag, kw in (("--seconds", {"type": float, "default": 10.0}), ("--benchmark", {"action": "store_true"}), ("--allow-busy", {"action": "store_true"}), ("--json", {"action": "store_true"})):
+        cost_p.add_argument(flag, **kw)
     logs = sub.add_parser("logs")
     logs.add_argument("--tail", type=int, default=100)
     shot = sub.add_parser("screenshot")
@@ -538,10 +572,21 @@ def main(argv=None) -> int:
 
     if args.cmd == "doctor":
         return doctor(args.host)
+    if args.cmd == "cost" and args.benchmark:
+        bench = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../scripts/hud_cost_bench.py"))
+        proc = subprocess.Popen([sys.executable, bench, "--seconds", str(args.seconds), *(["--host", args.host] if args.host else []), *(["--allow-busy"] if args.allow_busy else []), *(["--json"] if args.json else [])])
+        while True:
+            try: return proc.wait()
+            except KeyboardInterrupt:
+                if proc.poll() is None and os.name != "nt":
+                    try: proc.send_signal(signal.SIGINT)
+                    except ProcessLookupError: pass
 
     try:
         if args.cmd == "status":
             status, data = call("/admin/status", host=args.host)
+        elif args.cmd == "cost":
+            status, data = cost(args)
         elif args.cmd == "logs":
             status, data = call(f"/admin/logs?tail={args.tail}", host=args.host)
         elif args.cmd == "screenshot":

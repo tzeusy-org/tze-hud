@@ -73,8 +73,11 @@ selection, pairing files, and the stdio adapter.
    content is live. Open the PNG and confirm the requested content. Record any
    clipping or unexpected placement. Let test content expire after capture.
 
-5. **Logs.** On failure, run `python3 "$ADMIN" logs --tail 200` and check
+5. **Logs and cost.** On failure, run `python3 "$ADMIN" logs --tail 200` and check
    `python3 "$ADMIN" status` for `last_update`, `last_restart`, and `safe_mode`.
+   Run `python3 "$ADMIN" cost [--seconds N]` for a read-only passive cost
+   sample (`?cost_only=1`, safe during live work); pass `--benchmark` to run
+   the four-row synthetic benchmark (`scripts/hud_cost_bench.py`) on an idle HUD.
    Share only the relevant, redacted evidence. For a connection failure, run the
    bounded read-only `python3 "$ADMIN" doctor`.
    [Windows diagnostics](../../../docs/operations/windows-install.md) documents

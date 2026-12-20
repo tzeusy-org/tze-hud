@@ -172,6 +172,23 @@ agents until one is paired.
   ([Windows preferences](themes.md)); `null` without a config.
   `GET /admin/status?cpu=0` answers at once with `cpu_pct_2s` null instead of
   sampling CPU for 2 s, for harnesses that poll status.
+  `GET /admin/status` also includes a content-free `cost` block, and
+  `GET /admin/status?cost_only=1` (implying `cpu=0`) returns only
+  `{version, sha, pid, uptime_s, cost}` directly from atomics and OS queries,
+  skipping `WINDOW_STATE_PROBE`, `spawn_blocking` firewall/surface probes, and
+  scene/hub locks so cost sampling never wakes the renderer or disturbs live
+  sessions. `cost` carries `sample_monotonic_us`, `cpu_us`,
+  `working_set_bytes`, `private_bytes`, `gpu_local_bytes` (DXGI local VRAM on
+  the matched active adapter, else `null`), `threads`, `fine_timer_active`
+  (whether `FramePacingTimerGuard` holds `timeBeginPeriod(1)`),
+  `timer_resolution_us` (Windows `NtQueryTimerResolution` in microseconds, else
+  `null`), `wakeups` (`{main, compositor, raw_mouse, excluded_os,
+  excluded_sampler, by_source}` with zero-count keys omitted and `raw_mouse`
+  separate from `main`), `presents` (`{total, by_display}` summing actual
+  primary + secondary presents keyed by stable `displays[].key` for process
+  lifetime while top-level `frames_presented` and `idle_since_ms` stay
+  primary-only), `gpu_submissions`, `surface_acquisitions`, and
+  `publish_to_present_ms` (`null` until latency histograms land).
   The additive `holdings` and `warnings` fields contain **admin-only,
   content-free diagnostics**. They do not extend `hud_surfaces` or ordinary
   agent discovery. Published text, notification titles/actions/keys, widget
