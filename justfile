@@ -219,7 +219,7 @@ test-python:
 
 # Tier-L gesture checks (local only, not in `ci`): builds the Linux HUD and drives it
 # on a private Xvfb display with XTEST input; `python3 scripts/ci/hud_gestures.py --list`
-# names the scenarios. Needs Xvfb, xdotool, libxkbcommon-x11-0, libxcb-xkb1 and
+# names the scenarios. Needs Xvfb, xdotool, xmodmap, libxkbcommon-x11-0, libxcb-xkb1 and
 # mesa-vulkan-drivers. Artifacts land in test_results/gestures/<sha>/.
 gesture *scenarios:
     {{build}} build -q --profile release-dev -p tze_hud_app

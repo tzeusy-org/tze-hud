@@ -851,10 +851,12 @@ class GuardTests(unittest.TestCase):
             raise g.Refused("guard says no")
 
         injector = g.XTest(":91", refuse)
+        injector._unicode_keycodes["é"] = 97
         with mock.patch.object(g.subprocess, "run") as run:
             for act in (lambda: injector.move_abs(1, 2), lambda: injector.click(), lambda: injector.key("Tab"),
                         lambda: injector.key_state("shift", True), lambda: injector.type("x"),
-                        lambda: injector.button(True)):
+                        lambda: injector.type_unicode("é"), lambda: injector.type_unicode(""),
+                        lambda: injector.restore_unicode_keymap(), lambda: injector.button(True)):
                 with self.assertRaises(g.Refused):
                     act()
             run.assert_not_called()
@@ -864,6 +866,102 @@ class GuardTests(unittest.TestCase):
         with mock.patch.object(g.subprocess, "run") as run:
             injector.click()
         self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], ":91")
+
+    def test_type_unicode_maps_distinct_unused_keycodes_and_reuses_them(self) -> None:
+        pke = "\n".join([
+            "keycode   8 =",
+            "keycode   9 = Escape NoSymbol Escape",
+            "keycode  97 =",
+            "keycode 103 = NoSymbol NoSymbol",
+            "keycode 120 =",
+            "keycode 132 =",
+            "keycode 149 =",
+        ]) + "\n"
+        guards = 0
+
+        def guard() -> None:
+            nonlocal guards
+            guards += 1
+
+        injector = g.XTest(":91", guard)
+        calls: list[tuple[list[str], str | None, str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), kwargs.get("input"), kwargs["env"]["DISPLAY"]))
+            stdout = pke if cmd == ["xmodmap", "-pke"] else ""
+            return g.subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        with mock.patch.object(g.subprocess, "run", side_effect=fake_run):
+            injector.type_unicode("héllo ✓ 你好🚀é")
+            # Reusing already-mapped characters does not touch xmodmap again.
+            injector.type_unicode("é你好")
+            injector.restore_unicode_keymap()
+            injector.restore_unicode_keymap()  # No-op once restored.
+
+        self.assertEqual([cmd for cmd, _, _ in calls], [
+            ["xmodmap", "-pke"],
+            ["xmodmap", "-"],
+            ["xdotool", "type", "--delay", "30", "--", "héllo ✓ 你好🚀é"],
+            ["xdotool", "type", "--delay", "30", "--", "é你好"],
+            ["xmodmap", "-"],
+        ])
+        self.assertTrue(all(display == ":91" for _, _, display in calls))
+        self.assertEqual(calls[1][1], (
+            "keycode 97 = U00E9 U00E9\n"
+            "keycode 103 = U2713 U2713\n"
+            "keycode 120 = U4F60 U4F60\n"
+            "keycode 132 = U597D U597D\n"
+            "keycode 149 = U1F680 U1F680\n"
+        ))
+        self.assertEqual(calls[4][1], (
+            "keycode 97 =\n"
+            "keycode 103 =\n"
+            "keycode 120 =\n"
+            "keycode 132 =\n"
+            "keycode 149 =\n"
+        ))
+        self.assertEqual(guards, 5)
+        self.assertEqual(injector.calls, 2)
+
+    def test_type_unicode_ascii_and_empty_skip_xmodmap(self) -> None:
+        guards = 0
+
+        def guard() -> None:
+            nonlocal guards
+            guards += 1
+
+        injector = g.XTest(":91", guard)
+        with mock.patch.object(g.subprocess, "run") as run:
+            injector.type_unicode("")
+            injector.type_unicode("-plain ascii!")
+        self.assertEqual(guards, 2)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["xdotool", "type", "--delay", "30", "--", "-plain ascii!"])
+
+    def test_type_unicode_error_paths_do_not_corrupt_state(self) -> None:
+        injector = g.XTest(":91", lambda: None)
+        pke_short = "keycode   8 =\nkeycode  97 =\n"
+        with mock.patch.object(
+            g.subprocess,
+            "run",
+            return_value=g.subprocess.CompletedProcess(["xmodmap", "-pke"], 0, stdout=pke_short, stderr=""),
+        ) as run:
+            with self.assertRaisesRegex(RuntimeError, "not enough unused X11 keycodes"):
+                injector.type_unicode("é✓")
+        run.assert_called_once()
+        self.assertEqual(injector._unicode_keycodes, {})
+
+        def fail_apply(cmd, **kwargs):
+            if cmd == ["xmodmap", "-pke"]:
+                return g.subprocess.CompletedProcess(cmd, 0, stdout="keycode 97 =\nkeycode 103 =\n", stderr="")
+            raise g.subprocess.CalledProcessError(1, cmd, stderr="xmodmap failed")
+
+        with mock.patch.object(g.subprocess, "run", side_effect=fail_apply) as run:
+            with self.assertRaises(g.subprocess.CalledProcessError):
+                injector.type_unicode("é✓")
+        self.assertEqual([c.args[0] for c in run.call_args_list], [["xmodmap", "-pke"], ["xmodmap", "-"]])
+        self.assertEqual(injector._unicode_keycodes, {})
+        self.assertEqual(injector.calls, 0)
 
     def test_dead_xvfb_refuses_before_reading_status(self) -> None:
         run = g.Run(exe=Path("tze_hud"), out=Path("."), display=":91")

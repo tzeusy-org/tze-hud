@@ -26,7 +26,7 @@ the log tail on failure, and `timeline.json`. The Linux restart table measures
 visibility and scoped ownership at reconnect, before republishing. A click
 checks answer routing. Signed updates require a separate installed-build run.
 
-Stdlib only (plus `xdotool`, `Xvfb` and optional `ffmpeg` for tier L).
+Stdlib only (plus `xdotool`, `xmodmap`, `Xvfb` and optional `ffmpeg` for tier L).
 """
 
 from __future__ import annotations
@@ -277,16 +277,45 @@ class XTest:
         self.guard = guard
         self.authority = authority
         self.calls = 0
+        self._unicode_keycodes: dict[str, int] = {}
 
-    def _run(self, *args: object) -> None:
-        self.guard()
+    def _x11_env(self) -> tuple[dict[str, str], dict[str, object]]:
         env = dict(os.environ, DISPLAY=self.display)
-        opts = {}
+        opts: dict[str, object] = {}
         if self.authority is not None:
             env["XAUTHORITY"] = str(self.authority)
             opts["timeout"] = 2
+        return env, opts
+
+    def _run(self, *args: object) -> None:
+        self.guard()
+        env, opts = self._x11_env()
         subprocess.run(["xdotool", *map(str, args)], env=env, check=True, capture_output=True, **opts)
         self.calls += 1  # logged, never an assertion
+
+    def _xmodmap(self, *args: str, input_text: str | None = None) -> str:
+        self.guard()
+        env, opts = self._x11_env()
+        if input_text is not None:
+            opts["input"] = input_text
+        proc = subprocess.run(
+            ["xmodmap", *args], env=env, check=True, capture_output=True, text=True, **opts,
+        )
+        return proc.stdout
+
+    def _unused_keycodes(self) -> list[int]:
+        """Unmapped X11 keycodes (>8) on this private Xvfb, excluding our own."""
+        used = set(self._unicode_keycodes.values())
+        unused: list[int] = []
+        for line in self._xmodmap("-pke").splitlines():
+            match = re.fullmatch(r"\s*keycode\s+(\d+)\s*=(.*)", line)
+            if not match:
+                continue
+            keycode = int(match.group(1))
+            rhs = match.group(2).strip()
+            if keycode > 8 and keycode not in used and (not rhs or all(tok == "NoSymbol" for tok in rhs.split())):
+                unused.append(keycode)
+        return unused
 
     def move_abs(self, x: int, y: int) -> None:
         self._run("mousemove", x, y)
@@ -306,6 +335,44 @@ class XTest:
 
     def type(self, text: str) -> None:
         self._run("type", "--delay", 30, text)
+
+    def type_unicode(self, text: str) -> None:
+        """Type Unicode text without xdotool's racy single-keycode remap/clear.
+
+        `xdotool type` otherwise reuses one scratch keycode (8) per unmapped
+        character and clears it back to NoSymbol immediately after release.
+        Under CPU load `winit` handles `XkbMapNotify` by querying the live
+        keymap after that clear or overwrite, dropping or mis-decoding the
+        character. Pre-mapping each distinct non-ASCII character onto its own
+        unused keycode keeps the keymap stable through event delivery.
+        """
+        if not text:
+            self.guard()
+            return
+        needed = list(dict.fromkeys(ch for ch in text if not ch.isascii() and ch not in self._unicode_keycodes))
+        if needed:
+            unused = self._unused_keycodes()
+            if len(unused) < len(needed):
+                raise RuntimeError(
+                    f"not enough unused X11 keycodes on {self.display} for {len(needed)} "
+                    f"new Unicode char(s); only {len(unused)} available"
+                )
+            assignments = list(zip(needed, unused))
+            script = "".join(
+                f"keycode {keycode} = U{ord(ch):04X} U{ord(ch):04X}\n"
+                for ch, keycode in assignments
+            )
+            self._xmodmap("-", input_text=script)
+            self._unicode_keycodes.update(assignments)
+        self._run("type", "--delay", 30, "--", text)
+
+    def restore_unicode_keymap(self) -> None:
+        """Clear keycodes allocated by `type_unicode` after delivery has settled."""
+        if not self._unicode_keycodes:
+            return
+        script = "".join(f"keycode {keycode} =\n" for keycode in self._unicode_keycodes.values())
+        self._xmodmap("-", input_text=script)
+        self._unicode_keycodes.clear()
 
 
 # ── Owned processes ──────────────────────────────────────────────────────────
@@ -3793,7 +3860,7 @@ def scenario_unicode_typing(run: Run) -> None:
     run.expect("composer focused", on(s, lambda p: p["focus"] == "composer"))
     text = "héllo ✓ 你好"
     run.mark()
-    getattr(run.inj, "type_unicode", run.inj.type)(text)
+    run.inj.type_unicode(text)
     run.step(f"type {len(text)} chars as Unicode")
     run.expect("Unicode draft", on(s, lambda p: p["input"]["draft_chars"] == len(text)))
     run.key("Return")
@@ -5911,6 +5978,11 @@ def run_scenarios(run: Run, names: list[str]) -> list[dict]:
                                   last={"items": [i.get("text") for i in stray]})
             except (AssertionError, RequestFailure) as err:
                 result.setdefault("cleanup", str(err))
+            if isinstance(run.inj, XTest):
+                try:
+                    run.inj.restore_unicode_keymap()
+                except (Refused, subprocess.SubprocessError, OSError) as err:
+                    result.setdefault("cleanup", str(err))
         result["artifacts"] = f"{name}.*" if explicit else str(run.out / name) + ".*"
         results.append(result)
         line = f"{result['outcome']}  {name} ({result['seconds']}s)"
