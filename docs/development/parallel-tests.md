@@ -140,6 +140,16 @@ permissions the adapter checks. The large Cargo targets stay on disk.
 - After dispatching a large Markdown miss, use `wait_for_worker` before
   checking the cache and rendering hit-only frames. It observes the
   requested worker epoch. An inline parse has no worker to wait for.
+- In a worker test, wait for completion of the exact operation. A file watcher
+  can deliver the previous event twice. A restart can publish its result
+  before it releases the busy flag. Check the source and outcome for reloads
+  and use `Busy::observed` for the worker exit when testing a retry.
+- For the load harness, run
+  `just test --offline -p widget_publish_load_harness wait_for_expected_acks`.
+  The paused clock checks both arrival orders for the last reply, closure
+  while a reply is outstanding and a partial response before the deadline.
+  Register the wake before inspecting state and check the count again
+  before reporting a missing reply.
 
 The shared gate checks session removal while the scene clock is frozen.
 To measure the original one-second bound on a quiet Linux host, run the

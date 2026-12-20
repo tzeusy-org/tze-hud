@@ -392,6 +392,8 @@ type Spawner = dyn Fn(&ChildSpec) -> io::Result<Box<dyn ChildProc>> + Send + Syn
 #[derive(Clone, Default)]
 pub struct Busy {
     active: Arc<AtomicBool>,
+    #[cfg(test)]
+    finished: Option<std::sync::mpsc::Sender<bool>>,
     pub(super) live: Arc<OnceLock<Live>>,
 }
 
@@ -493,7 +495,7 @@ impl RestartHandle {
         let guard = self.0.busy.try_acquire().ok_or(RestartError::Busy)?;
         self.0.in_flight.store(true, Ordering::Release);
         let mut inflight = InFlight(Arc::clone(&self.0), Some(guard));
-        std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("restart".into())
             .spawn(move || {
                 let inner = &inflight.0;
@@ -516,8 +518,10 @@ impl RestartHandle {
                     guard.keep();
                 }
             })
-            .map(|_| ())
-            .map_err(|_| RestartError::Unavailable)
+            .map_err(|_| RestartError::Unavailable)?;
+        #[cfg(test)]
+        self.0.busy.track(_worker);
+        Ok(())
     }
 
     /// `last_restart` for `/admin/status`: `null` until a restart finishes.
@@ -544,6 +548,8 @@ enum GateState {
 #[derive(Clone)]
 pub struct BindGate {
     tx: Arc<tokio::sync::watch::Sender<GateState>>,
+    #[cfg(test)]
+    progress: Option<std::sync::mpsc::Sender<tests::GateStep>>,
     quit: Arc<OnceLock<Quit>>,
     live: Arc<OnceLock<Live>>,
 }
@@ -558,6 +564,8 @@ impl BindGate {
     pub fn closed() -> Self {
         Self {
             tx: Arc::new(tokio::sync::watch::channel(GateState::Closed).0),
+            #[cfg(test)]
+            progress: None,
             quit: Arc::new(OnceLock::new()),
             live: Arc::default(),
         }
@@ -589,7 +597,10 @@ impl BindGate {
             match *rx.borrow_and_update() {
                 GateState::Open => return true,
                 GateState::Failed => return false,
-                GateState::Closed => {}
+                GateState::Closed => {
+                    #[cfg(test)]
+                    self.report(tests::GateStep::Waiting);
+                }
             }
             if rx.changed().await.is_err() {
                 return false;
@@ -604,6 +615,7 @@ pub async fn retry_bind<T>(
     window: Duration,
     mut attempt: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
+    use tokio::time::Instant;
     let deadline = Instant::now() + window;
     loop {
         match attempt() {
@@ -848,9 +860,65 @@ fn receive(spec: &ChildSpec, live: Option<&Live>) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::{atomic::AtomicUsize, mpsc};
+
+    const GUARD: Duration = Duration::from_secs(5);
+
+    impl Busy {
+        /// Wait for the real worker, including guard drops during unwinding.
+        pub(crate) fn observed() -> (Self, Box<dyn Fn() -> bool>) {
+            let (tx, rx) = mpsc::channel();
+            let finished = move || rx.recv_timeout(GUARD).expect("worker exit");
+            let busy = Self {
+                finished: Some(tx),
+                ..Default::default()
+            };
+            (busy, Box::new(finished))
+        }
+
+        pub(in crate::operator) fn track(&self, worker: std::thread::JoinHandle<()>) {
+            if let Some(tx) = self.finished.clone() {
+                std::thread::spawn(move || {
+                    let _ = tx.send(worker.join().is_ok());
+                });
+            }
+        }
+    }
+
+    pub(crate) fn parked() -> (Box<Spawner>, impl Fn()) {
+        let (tx, rx) = mpsc::channel();
+        let rx = Mutex::new(rx);
+        let spawn = move |_: &ChildSpec| {
+            rx.lock().unwrap().recv_timeout(GUARD).unwrap();
+            Err(io::Error::other("controlled spawn failure"))
+        };
+        (Box::new(spawn), move || tx.send(()).unwrap())
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum GateStep {
+        Waiting,
+        Rejected(io::ErrorKind),
+    }
+
+    impl BindGate {
+        pub(crate) fn observed() -> (Self, impl Fn() -> GateStep) {
+            let (tx, rx) = mpsc::channel();
+            let gate = Self {
+                progress: Some(tx),
+                ..Self::closed()
+            };
+            (gate, move || rx.recv_timeout(GUARD).expect("gate progress"))
+        }
+
+        pub(crate) fn report(&self, step: GateStep) {
+            if let Some(tx) = &self.progress {
+                let _ = tx.send(step);
+            }
+        }
+    }
 
     #[test]
     fn paused_transfer_can_carry_a_failure_and_accept_legacy_packets() {
@@ -905,11 +973,14 @@ mod tests {
             move |spec| {
                 let exited = Arc::new(Mutex::new(None));
                 match behaviour {
-                    Behaviour::Ready | Behaviour::WrongNonce | Behaviour::StrayThenReady => {
-                        let mut spec = spec.clone();
-                        if matches!(behaviour, Behaviour::WrongNonce) {
-                            spec.nonce = "wrongnonce".into();
-                        }
+                    Behaviour::WrongNonce => {
+                        // Queue the wrong report before the deadline check.
+                        let mut wrong = spec.clone();
+                        wrong.nonce = "wrongnonce".into();
+                        report_ready(&wrong)?;
+                    }
+                    Behaviour::Ready | Behaviour::StrayThenReady => {
+                        let spec = spec.clone();
                         let stray = matches!(behaviour, Behaviour::StrayThenReady);
                         std::thread::spawn(move || {
                             if stray {
@@ -991,7 +1062,7 @@ mod tests {
                         killed: k,
                     }))
                 },
-                if exited { SHORT } else { Duration::ZERO },
+                if exited { GUARD } else { Duration::ZERO },
                 || shutdowns += 1,
             );
             if exited {
@@ -1024,6 +1095,20 @@ mod tests {
         );
         assert!(matches!(r, Err(HandoffError::Timeout(_))));
 
+        let line = ready_line(&Ready {
+            transfer: false,
+            update_failure: false,
+            version: "test".into(),
+            sha: "test".into(),
+            pid: 42,
+            nonce: spec.nonce.clone(),
+        });
+        let stray = line.replace(&spec.nonce, "wrongnonce");
+        assert!(matches!(
+            parse_ready_line(&stray, &spec),
+            Err(BadReady("wrong nonce"))
+        ));
+
         // Both the shorter attempt and the one-second connection cap bound
         // all fragments together. Progress cannot refresh either deadline.
         for timeout in [SHORT, HANDOFF_TIMEOUT] {
@@ -1047,14 +1132,6 @@ mod tests {
             assert_eq!(clock.get(), start + budget);
 
             // Even a complete, correct READY received at the cutoff is late.
-            let line = ready_line(&Ready {
-                transfer: false,
-                update_failure: false,
-                version: "test".into(),
-                sha: "test".into(),
-                pid: 42,
-                nonce: spec.nonce.clone(),
-            });
             clock.set(start);
             let reads = Cell::new(0);
             let r = read_ready_with(
@@ -1147,83 +1224,53 @@ mod tests {
 
     #[test]
     fn restart_is_single_flight_and_failure_leaves_it_retryable() {
-        const RETRY_FINISHED: &str = "restart retry spawn completed";
-        let spawn_calls = Arc::new(AtomicUsize::new(0));
-        let s = Arc::clone(&spawn_calls);
-        let quit_calls = Arc::new(AtomicUsize::new(0));
-        let q = Arc::clone(&quit_calls);
-        let h = RestartHandle::with_spawner(
-            Box::new(move |_| {
-                if s.fetch_add(1, Ordering::SeqCst) == 1 {
-                    return Err(io::Error::other(RETRY_FINISHED));
-                }
-                Ok(Box::<Fake>::default())
-            }),
-            Arc::new(move || {
-                q.fetch_add(1, Ordering::SeqCst);
-            }),
-            SHORT,
-            Busy::default(),
-        );
-        assert_eq!(h.last_json(), Value::Null);
-        h.request().unwrap();
-        assert_eq!(h.request(), Err(RestartError::Busy));
-        let check_failure = |handle: &RestartHandle, expected: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !handle.last_json()["error"]
-                .as_str()
-                .is_some_and(|e| e.contains(expected))
-            {
-                assert!(Instant::now() < deadline, "missing {expected}");
-                std::thread::sleep(POLL_STEP);
+        for panic in [false, true] {
+            let (busy, finished) = Busy::observed();
+            let (release, blocked) = mpsc::channel();
+            let blocked = Mutex::new(blocked);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let h = RestartHandle::with_spawner(
+                Box::new(move |_| {
+                    if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        blocked.lock().unwrap().recv_timeout(GUARD).unwrap();
+                        assert!(!panic, "controlled restart spawner panic");
+                        return Ok(Box::<Fake>::default());
+                    }
+                    Err(io::Error::other("retry reached spawner"))
+                }),
+                Arc::new(|| panic!("failed restart must not quit")),
+                Duration::ZERO,
+                busy,
+            );
+            assert_eq!(h.last_json(), Value::Null);
+            h.request().unwrap();
+            assert!(h.in_flight());
+            assert_eq!(h.request(), Err(RestartError::Busy));
+            release.send(()).unwrap();
+            assert_eq!(finished(), !panic);
+            assert!(!h.in_flight());
+            if panic {
+                assert_eq!(h.last_json(), Value::Null);
+            } else {
+                assert_eq!(h.last_json()["ok"], false);
+                let timeout = HandoffError::Timeout(Duration::ZERO);
+                assert_eq!(h.last_json()["error"], timeout.to_string());
             }
-            assert_eq!(handle.last_json()["ok"], false);
-            assert_eq!(quit_calls.load(Ordering::SeqCst), 0);
-        };
-        check_failure(&h, "did not report ready");
-        h.request().unwrap();
-        check_failure(&h, RETRY_FINISHED);
-        assert_eq!(spawn_calls.load(Ordering::SeqCst), 2);
 
-        // Panic inside the actual restart worker, with its BusyGuard held.
-        // A distinct retry result proves completion, rather than a stale result.
-        const AFTER_PANIC: &str = "restart after panic spawn completed";
-        let panic_entries = Arc::new(AtomicUsize::new(0));
-        let entries = Arc::clone(&panic_entries);
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let q = Arc::clone(&quit_calls);
-        let panicking = RestartHandle::with_spawner(
-            Box::new(move |_| {
-                let entry = entries.fetch_add(1, Ordering::SeqCst);
-                if entry == 0 {
-                    entered_tx.send(()).unwrap();
-                    panic!("controlled restart spawner panic");
-                }
-                assert_eq!(entry, 1, "unexpected extra restart worker");
-                Err(io::Error::other(AFTER_PANIC))
-            }),
-            Arc::new(move || {
-                q.fetch_add(1, Ordering::SeqCst);
-            }),
-            SHORT,
-            Busy::default(),
-        );
-        assert_eq!(panicking.last_json(), Value::Null);
-        panicking.request().unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match panicking.request() {
-                Ok(()) => break,
-                Err(RestartError::Busy) => {
-                    assert!(Instant::now() < deadline, "panic left restart busy");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("retry could not start: {error:?}"),
-            }
+            h.request().unwrap();
+            assert!(finished());
+            assert!(!h.in_flight());
+            let result = h.last_json();
+            assert_eq!(result["ok"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("retry reached spawner")
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
-        check_failure(&panicking, AFTER_PANIC);
-        assert_eq!(panic_entries.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -1334,7 +1381,7 @@ mod tests {
         assert!(!child.gate().wait().await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn gate_opens_fails_and_retry_bind_gives_up() {
         let gate = BindGate::closed();
         let quits = Arc::new(AtomicUsize::new(0));
@@ -1342,13 +1389,11 @@ mod tests {
         gate.install_quit(Arc::new(move || {
             q.fetch_add(1, Ordering::SeqCst);
         }));
-        let waiter = tokio::spawn({
-            let g = gate.clone();
-            async move { g.wait().await }
-        });
-        tokio::task::yield_now().await;
+        let mut waiter = std::pin::pin!(gate.wait());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
         gate.open();
-        assert!(waiter.await.unwrap());
+        assert!(tokio::time::timeout(GUARD, waiter).await.unwrap());
 
         let failed = BindGate::closed();
         let fq = Arc::clone(&quits);
@@ -1356,7 +1401,7 @@ mod tests {
             fq.fetch_add(10, Ordering::SeqCst);
         }));
         failed.fail("test");
-        assert!(!failed.wait().await);
+        assert!(!tokio::time::timeout(GUARD, failed.wait()).await.unwrap());
         assert_eq!(
             quits.load(Ordering::SeqCst),
             10,
@@ -1374,10 +1419,14 @@ mod tests {
         })
         .await;
         assert_eq!(ok.unwrap(), 3);
-        let err = retry_bind(Duration::from_millis(150), || -> io::Result<()> {
-            Err(io::Error::other("busy"))
-        })
-        .await;
-        assert!(err.is_err());
+        let start = tokio::time::Instant::now();
+        let mut retries = Vec::new();
+        let err = retry_bind(SHORT, || -> io::Result<()> {
+            retries.push(start.elapsed().as_millis());
+            Err(io::ErrorKind::AddrInUse.into())
+        });
+        let error = tokio::time::timeout(GUARD, err).await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(retries, [0, 100, 200]);
     }
 }

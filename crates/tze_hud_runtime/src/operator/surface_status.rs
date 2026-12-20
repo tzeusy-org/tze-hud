@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tze_hud_compositor::markdown_node_tail_cursor_color;
@@ -13,9 +14,13 @@ use tze_hud_scene::{
     TextMarkdownNode, ZoneInteractionKind,
 };
 
-/// Reads all admin-only UI blocks together; a busy scene yields null geometry blocks.
+/// All geometry shares one 100 ms scene lock budget and is null on contention.
 #[derive(Clone)]
-pub struct SurfaceProbe(Arc<dyn Fn() -> SurfaceSnapshot + Send + Sync>);
+pub struct SurfaceProbe {
+    scene: SceneRef,
+    ui: UiHandle,
+    link_launches: Arc<AtomicU64>,
+}
 
 #[derive(Default)]
 pub(crate) struct SurfaceSnapshot {
@@ -27,17 +32,10 @@ pub(crate) struct SurfaceSnapshot {
     /// The overlaid display showing the open control panel.
     pub(crate) panel_display: Option<String>,
     pub(crate) window_activations: u64,
-    /// The pointer shape the runtime last applied, or `None` while the app
-    /// beneath the overlay owns the pointer.
+    /// Last applied shape, or `None` while the underlying app owns the pointer.
     pub(crate) cursor: Option<&'static str>,
     /// The pressed link's local feedback: `opening`, `opened` or `failed`.
     pub(crate) link_feedback: Option<&'static str>,
-}
-
-impl SurfaceProbe {
-    pub(crate) fn read(&self) -> SurfaceSnapshot {
-        (self.0)()
-    }
 }
 
 impl std::fmt::Debug for SurfaceProbe {
@@ -80,6 +78,7 @@ pub(crate) struct ReadingUi {
 
 /// The main thread's [`UiMirror`], written each settle.
 pub(crate) type UiHandle = Arc<StdMutex<UiMirror>>;
+type SceneRef = Arc<tokio::sync::Mutex<SceneGraph>>;
 
 /// The admin name of a link feedback state (never the URL).
 pub(crate) fn link_feedback_name(state: tze_hud_scene::LinkFeedbackState) -> &'static str {
@@ -106,45 +105,46 @@ pub(crate) fn cursor_name(cursor: tze_hud_input::PortalCursor) -> &'static str {
     }
 }
 
-/// The status probe for one runtime: reads `scene` (only the scene lock, as
-/// the compositor does, waiting up to 100 ms) and the main thread's `ui`.
-pub(crate) fn probe(
-    scene: Arc<tokio::sync::Mutex<SceneGraph>>,
-    ui: UiHandle,
-    link_launches: Arc<AtomicU64>,
-) -> SurfaceProbe {
-    SurfaceProbe(Arc::new(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-        loop {
-            if let Ok(scene) = scene.try_lock() {
-                let ui = ui.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let displays = crate::operator::status::display_rects();
-                return SurfaceSnapshot {
-                    portals: portals_json(&scene, &ui, &displays),
-                    notifications: notifications_json(&scene, &displays),
-                    widgets: widgets_json(&scene, &ui, &displays),
-                    dock: dock_json(&scene),
-                    panel_display: ui.panel_display,
-                    link_launches: link_launches.load(Ordering::Relaxed),
-                    window_activations: ui.window_activations,
-                    cursor: ui.cursor,
-                    link_feedback: ui.link_feedback,
-                };
-            }
-            if std::time::Instant::now() >= deadline {
-                let ui = ui.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                return SurfaceSnapshot {
-                    link_launches: link_launches.load(Ordering::Relaxed),
-                    panel_display: ui.panel_display,
-                    window_activations: ui.window_activations,
-                    cursor: ui.cursor,
-                    link_feedback: ui.link_feedback,
-                    ..Default::default()
-                };
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+pub(crate) fn probe(scene: SceneRef, ui: UiHandle, link_launches: Arc<AtomicU64>) -> SurfaceProbe {
+    SurfaceProbe {
+        scene,
+        ui,
+        link_launches,
+    }
+}
+
+impl SurfaceProbe {
+    pub(crate) fn read(&self) -> SurfaceSnapshot {
+        self.sample(Instant::now, std::thread::sleep)
+    }
+
+    fn sample(
+        &self,
+        mut now: impl FnMut() -> Instant,
+        mut wait: impl FnMut(Duration),
+    ) -> SurfaceSnapshot {
+        let deadline = now() + Duration::from_millis(100);
+        let mut scene = self.scene.try_lock().ok();
+        while scene.is_none() && now() < deadline {
+            wait(Duration::from_millis(2));
+            scene = self.scene.try_lock().ok();
         }
-    }))
+        let ui = self.ui.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut snapshot = SurfaceSnapshot::default();
+        if let Some(scene) = &scene {
+            let displays = crate::operator::status::display_rects();
+            snapshot.portals = portals_json(scene, &ui, &displays);
+            snapshot.notifications = notifications_json(scene, &displays);
+            snapshot.widgets = widgets_json(scene, &ui, &displays);
+            snapshot.dock = dock_json(scene);
+        }
+        snapshot.panel_display = ui.panel_display;
+        snapshot.link_launches = self.link_launches.load(Ordering::Relaxed);
+        snapshot.window_activations = ui.window_activations;
+        snapshot.cursor = ui.cursor;
+        snapshot.link_feedback = ui.link_feedback;
+        snapshot
+    }
 }
 
 fn rect_json(r: Rect) -> Value {
@@ -574,6 +574,22 @@ mod tests {
             PortalHub::default(),
             Arc::new(clock.clone()),
         ))
+    }
+
+    fn read_contended(probe: &SurfaceProbe, first_ms: u64) -> SurfaceSnapshot {
+        let _held = probe.scene.try_lock().unwrap();
+        let start = Instant::now();
+        // One deadline, then retries starting at 0 or 1 ms to cover both
+        // the last millisecond before expiry and the exact 100 ms cutoff.
+        let mut ticks = std::iter::once(0).chain((first_ms..=101).step_by(2));
+        let mut waits = Vec::new();
+        let snapshot = probe.sample(
+            || start + Duration::from_millis(ticks.next().expect("extra scene acquisition")),
+            |delay| waits.push(delay),
+        );
+        assert_eq!(ticks.next(), None);
+        assert_eq!(waits, [Duration::from_millis(2); 50]);
+        snapshot
     }
 
     fn publish(driver: &PortalDriver, key: &PortalKey, text: &str, now: u64) {
@@ -1057,11 +1073,9 @@ instance_id = "dock"
         };
         let (mut scene, _, _, _) = portal_scene();
         let displays = [Rect::new(0.0, 0.0, 1920.0, 1080.0)];
+        let mut ui = UiMirror::default();
         assert_eq!(notifications_json(&scene, &displays), json!([]));
-        assert_eq!(
-            widgets_json(&scene, &UiMirror::default(), &displays),
-            json!([])
-        );
+        assert_eq!(widgets_json(&scene, &ui, &displays), json!([]));
         scene.register_zone(ZoneDefinition {
             id: SceneId::new(),
             name: "notification-area".into(),
@@ -1202,7 +1216,7 @@ instance_id = "dock"
             auto_clear_ms: None,
         });
         assert_eq!(
-            widgets_json(&scene, &UiMirror::default(), &displays),
+            widgets_json(&scene, &ui, &displays),
             json!([]),
             "registry instance without a drawn quad"
         );
@@ -1210,7 +1224,6 @@ instance_id = "dock"
             instance_name: "test".into(),
             bounds: Rect::new(40.0, 20.0, 320.0, 100.0),
         });
-        let mut ui = UiMirror::default();
         for (value, visible) in [(0.0, false), (0.499, false), (0.5, true), (1.0, true)] {
             scene
                 .widget_registry
@@ -1252,27 +1265,15 @@ instance_id = "dock"
             assert_eq!(observation.read().widgets.as_array().unwrap().len(), 1);
             assert_eq!(scene.try_lock().unwrap().version, version);
         }
-        let _held = scene.try_lock().unwrap();
-        let started = std::time::Instant::now();
-        let unavailable = observation.read();
-        assert!(
-            unavailable.portals.is_null()
-                && unavailable.notifications.is_null()
-                && unavailable.widgets.is_null()
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "one 100ms acquisition for all blocks"
-        );
-        assert_eq!(
-            unavailable.link_launches, 7,
-            "scene contention must not reset the monotonic counter"
-        );
+        let unavailable = read_contended(&observation, 0);
+        assert!(unavailable.portals.is_null());
+        assert!(unavailable.notifications.is_null());
+        assert!(unavailable.widgets.is_null());
+        assert!(unavailable.dock.is_none());
+        assert_eq!(unavailable.link_launches, 7);
     }
 
-    /// R11.1: every applied shape has its admin name; the probe reports the
-    /// main thread's value even under scene contention, and `null` before the
-    /// windowed runtime writes one.
+    /// R11.1: applied cursor names survive scene contention.
     #[test]
     fn reports_the_applied_cursor_by_name() {
         use tze_hud_input::PortalCursor as C;
@@ -1291,13 +1292,12 @@ instance_id = "dock"
         }
         assert_eq!(SurfaceSnapshot::default().cursor, None, "before start");
         let scene = Arc::new(tokio::sync::Mutex::new(SceneGraph::new(800.0, 600.0)));
-        let ui = Arc::new(StdMutex::new(UiMirror::default()));
-        let observation = probe(scene.clone(), ui.clone(), Arc::new(AtomicU64::new(0)));
+        let ui = UiHandle::default();
+        let observation = probe(scene, ui.clone(), Default::default());
         assert_eq!(observation.read().cursor, None);
         ui.lock().unwrap().cursor = Some("hand");
         assert_eq!(observation.read().cursor, Some("hand"));
-        let _held = scene.try_lock().unwrap();
-        assert_eq!(observation.read().cursor, Some("hand"), "scene contention");
+        assert_eq!(read_contended(&observation, 1).cursor, Some("hand"));
     }
 
     /// R3.2: link feedback is reported by state name only, never the URL.
@@ -1309,8 +1309,8 @@ instance_id = "dock"
             ["opening", "opened", "failed"]
         );
         let scene = Arc::new(tokio::sync::Mutex::new(SceneGraph::new(800.0, 600.0)));
-        let ui = Arc::new(StdMutex::new(UiMirror::default()));
-        let observation = probe(scene, ui.clone(), Arc::new(AtomicU64::new(0)));
+        let ui = UiHandle::default();
+        let observation = probe(scene, ui.clone(), Default::default());
         assert_eq!(observation.read().link_feedback, None);
         ui.lock().unwrap().link_feedback = Some("opened");
         assert_eq!(observation.read().link_feedback, Some("opened"));

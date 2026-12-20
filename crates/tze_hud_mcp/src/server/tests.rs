@@ -6487,7 +6487,7 @@ async fn elapsed_timer_runs_from_one_publish() {
 /// waiter): under load such a holder is preempted for milliseconds, and the
 /// call used to fail at once with "input state busy". A holder past the
 /// bounded grace still fails the call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_poll_outlasts_a_transient_scene_or_hub_holder() {
     use std::{
         future::Future,
@@ -6544,7 +6544,7 @@ async fn a_poll_outlasts_a_transient_scene_or_hub_holder() {
     drop(held);
     assert_eq!(err["code"], "INTERNAL");
     assert_eq!(err["hint"], "input state busy; retry hud_input");
-    assert!(started.elapsed() >= std::time::Duration::from_millis(500));
+    assert_eq!(started.elapsed(), std::time::Duration::from_millis(500));
 }
 
 /// A question that takes the owner's 15 s answer window (no `ttl_ms`).

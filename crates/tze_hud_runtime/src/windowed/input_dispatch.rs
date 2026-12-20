@@ -34,12 +34,14 @@ pub(super) fn normalize_mouse_wheel_delta(
 ///
 /// Uses process-relative time so values are comparable within a session.
 pub(super) fn nanoseconds_since_start() -> u64 {
-    // Use std::time::Instant for monotonic timing.
-    // We store the process start time lazily and subtract.
+    timestamp_with(Instant::now)
+}
+
+fn timestamp_with(now: impl FnOnce() -> Instant) -> u64 {
     use std::sync::OnceLock;
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
-    start.elapsed().as_nanos() as u64
+    now().duration_since(*start).as_nanos() as u64
 }
 
 /// Map a winit `PhysicalKey` to the DOM `KeyboardEvent.code`-style string
@@ -166,10 +168,16 @@ mod tests {
 
     #[test]
     fn nanoseconds_since_start_is_monotonic() {
-        let t1 = nanoseconds_since_start();
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let t2 = nanoseconds_since_start();
-        assert!(t2 > t1, "timestamps must be monotonically increasing");
+        let first = nanoseconds_since_start();
+        let at = Instant::now();
+        let same = timestamp_with(|| at);
+        assert!(same >= first);
+        assert!(nanoseconds_since_start() >= same);
+        assert_eq!(timestamp_with(|| at), same);
+        assert_eq!(
+            timestamp_with(|| at + std::time::Duration::from_nanos(7)),
+            same + 7
+        );
     }
 
     // Non-Windows (`WheelLines::Fixed`) keeps today's 40 px per notch.

@@ -569,10 +569,12 @@ impl UpdateHandle {
             inner: Arc::clone(inner),
             guard: Some(guard),
         };
-        std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("update".into())
             .spawn(move || job.run(release))
             .map_err(|_| UpdateError::Unavailable)?;
+        #[cfg(test)]
+        inner.busy.track(_worker);
         Ok(Outcome::Started { sha })
     }
 
@@ -994,11 +996,10 @@ pub(crate) mod tests {
             let _ = fs::remove_file(&old);
             Ok(Box::new(Fake(Some("exit 3".into()))))
         });
-        let toasts = &rig.toasts;
         assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
-        wait_until("rollback failure", || !toasts.lock().unwrap().is_empty());
+        assert!((rig.finished)());
         assert_eq!(
-            *toasts.lock().unwrap(),
+            *rig.toasts.lock().unwrap(),
             ["Update failed; reinstall tze_hud"]
         );
         assert_eq!(handle.last_json()["error"], Step::Rollback.hint());
@@ -1006,38 +1007,32 @@ pub(crate) mod tests {
 
     #[test]
     fn update_and_restart_exclude_each_other_through_one_busy_flag() {
-        use super::handoff::{RestartError, RestartHandle};
-        // The update's spawner parks until released, holding the flag.
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Mutex::new(release_rx);
-        let rig = rig(
-            "shared_busy",
-            Box::new(move |_| {
-                let _ = release_rx.lock().unwrap().recv();
-                Err(io::Error::other("no spawn"))
-            }),
-        );
+        use super::handoff::{RestartError, RestartHandle, tests::parked};
+        let (spawn, release_update) = parked();
+        let rig = rig("shared_busy", spawn);
         let update = &rig.handle;
-        let busy = &update.0.busy;
+        let (spawn, release_restart) = parked();
         let restart = RestartHandle::with_spawner(
-            Box::new(|_| Ok(Box::new(Fake(None)))),
-            Arc::new(|| {}),
-            Duration::from_millis(400),
-            busy.clone(),
+            spawn,
+            Arc::new(|| panic!("failed restart must not quit")),
+            Duration::ZERO,
+            update.0.busy.clone(),
         );
-        // Update running: restart is refused.
-        assert!(matches!(update.request("dev"), Ok(Outcome::Started { .. })));
-        assert_eq!(restart.request(), Err(RestartError::Busy));
-        release_tx.send(()).unwrap();
-        wait_until("update finished", || busy.try_acquire().is_some());
-
-        // Restart running (its silent child times out after 400 ms): update is refused.
+        // Hold each worker until the other request is refused.
+        let run_update = || {
+            assert!(matches!(update.request("dev"), Ok(Outcome::Started { .. })));
+            assert_eq!(restart.request(), Err(RestartError::Busy));
+            release_update();
+            assert!((rig.finished)());
+        };
+        run_update();
         restart.request().unwrap();
         assert_eq!(update.request("dev"), Err(UpdateError::Busy));
-        wait_until("restart finished", || !restart.last_json().is_null());
-        // Both flags were released by their guards.
-        assert!(matches!(update.request("dev"), Ok(Outcome::Started { .. })));
-        let _ = release_tx.send(());
+        release_restart();
+        assert!((rig.finished)());
+        assert_eq!(restart.last_json()["ok"], false);
+        run_update();
+        assert!(update.0.busy.try_acquire().is_some());
     }
 
     struct Fake(Option<String>);
@@ -1052,6 +1047,7 @@ pub(crate) mod tests {
         handle: UpdateHandle,
         paths: InstallPaths,
         toasts: Arc<Mutex<Vec<String>>>,
+        finished: Box<dyn Fn() -> bool>,
         _server: Server,
     }
 
@@ -1060,6 +1056,7 @@ pub(crate) mod tests {
         let paths = installed(tag);
         let toasts = Arc::new(Mutex::new(Vec::new()));
         let t = Arc::clone(&toasts);
+        let (busy, finished) = Busy::observed();
         let handle = UpdateHandle::with_parts(
             cfg(&server.base),
             TEST_KEY.to_owned(),
@@ -1069,14 +1066,15 @@ pub(crate) mod tests {
             "dev-oldsha1".into(),
             spawn,
             Arc::new(|| {}),
-            Duration::from_millis(300),
+            Duration::from_secs(5),
             Box::new(move |s| t.lock().unwrap().push(s)),
-            Busy::default(),
+            busy,
         );
         Rig {
             handle,
             paths,
             toasts,
+            finished,
             _server: server,
         }
     }
@@ -1085,14 +1083,6 @@ pub(crate) mod tests {
         let mut handle = rig("panel", Box::new(|_| unreachable!())).handle;
         Arc::get_mut(&mut handle.0).unwrap().cfg.curl = PathBuf::new();
         handle
-    }
-
-    fn wait_until(what: &str, cond: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !cond() {
-            assert!(Instant::now() < deadline, "timed out: {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 
     #[test]
@@ -1117,7 +1107,8 @@ pub(crate) mod tests {
         let rig = rig("locked", Box::new(|_| unreachable!()));
         fs::create_dir(&rig.paths.old_exe).unwrap();
         rig.handle.request("dev").unwrap();
-        wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
+        assert!((rig.finished)());
+        assert!(rig.handle.0.busy.try_acquire().is_some());
         assert_eq!(rig.handle.last_json()["ok"], false);
         assert!(!staged_paths(&rig.paths).0.exists());
         assert_eq!(fs::read(&rig.paths.exe).unwrap(), OLD_EXE);
@@ -1134,7 +1125,7 @@ pub(crate) mod tests {
             rig.handle.request("dev"),
             Ok(Outcome::Started { sha: SHA_A.into() })
         );
-        wait_until("rollback", || !rig.toasts.lock().unwrap().is_empty());
+        assert!((rig.finished)());
         assert_eq!(
             *rig.toasts.lock().unwrap(),
             ["Update failed; still on dev-oldsha1"]
@@ -1148,9 +1139,12 @@ pub(crate) mod tests {
                 Step::Handoff.hint()
             );
         }
-        wait_until("cleanup", || rig.handle.0.busy.try_acquire().is_some());
-        // Not wedged: another attempt is admitted (and fails the same way).
-        assert_ne!(rig.handle.request("dev"), Err(UpdateError::Busy));
+        assert!(matches!(
+            rig.handle.request("dev"),
+            Ok(Outcome::Started { .. })
+        ));
+        assert!((rig.finished)());
+        assert_eq!(rig.toasts.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -1160,21 +1154,20 @@ pub(crate) mod tests {
         let rig = rig(
             "handle_ok",
             Box::new(|spec| {
-                let spec = spec.clone();
-                std::thread::spawn(move || handoff::report_ready(&spec).unwrap());
+                handoff::report_ready(spec)?;
                 Ok(Box::new(Fake(None)))
             }),
         );
         let paths = rig.paths;
         let mut handle = rig.handle;
         let inner = Arc::get_mut(&mut handle.0).unwrap();
-        inner.timeout = Duration::from_secs(5);
         inner.quit = Arc::new(move || {
             q.fetch_add(1, Ordering::SeqCst);
         });
         assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
-        wait_until("handoff", || quits.load(Ordering::SeqCst) == 1);
-        wait_until("last_update", || handle.last_json()["ok"] == true);
+        assert!((rig.finished)());
+        assert_eq!(quits.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.last_json()["ok"], true);
         assert_eq!(handle.last_json()["sha"], SHA_A);
         assert_eq!(fs::read(&paths.exe).unwrap(), PAYLOAD);
         assert_eq!(fs::read(&paths.old_exe).unwrap(), OLD_EXE);
@@ -1255,13 +1248,13 @@ pub(crate) mod tests {
         let mut handle = rig.handle;
         let paths = rig.paths;
         Arc::get_mut(&mut handle.0).unwrap().notify = Box::new(|_| panic!("toast sink panics"));
-        let probe = handle.0.busy.clone();
-        assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
-        wait_until("busy cleared by unwinding", || {
-            probe.try_acquire().is_some()
-        });
-        assert_eq!(fs::read(&paths.exe).unwrap(), OLD_EXE);
-        assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
+        for _ in 0..2 {
+            assert!(matches!(handle.request("dev"), Ok(Outcome::Started { .. })));
+            assert!(!(rig.finished)());
+            assert_eq!(handle.last_json()["error"], Step::Handoff.hint());
+            assert_eq!(fs::read(&paths.exe).unwrap(), OLD_EXE);
+            assert!(handle.0.busy.try_acquire().is_some());
+        }
     }
 
     #[test]

@@ -99,6 +99,9 @@ pub(crate) struct ReloadStatus {
     pub at_ms: u64,
 }
 
+#[cfg(test)]
+type ReloadEvent = (String, Result<bool, String>);
+
 /// Applies `[design_tokens]` tables to the running HUD. Public only so
 /// [`crate::mcp::McpServerConfig`] can name it; it is built inside the
 /// runtime, and other crates pass `None`.
@@ -117,8 +120,8 @@ pub struct Appearance {
     /// knows: a reload that finds the same table is not an edit, so it never
     /// reverts a change the panel could not save.
     file_table: std::sync::Mutex<DesignTokenMap>,
-    /// File reloads attempted, changed or not.
-    reloads: AtomicU64,
+    #[cfg(test)]
+    reloaded: Option<std::sync::mpsc::Sender<ReloadEvent>>,
     /// Latest ordered report from the window thread, awaiting application.
     newest_display: std::sync::Mutex<Option<DisplayReport>>,
     /// Reads the Windows preferences on each restyle ("Show animations",
@@ -183,7 +186,8 @@ impl Appearance {
             applying: Mutex::new(AppliedAppearance::default()),
             has_dock: false,
             reload: std::sync::Mutex::new(None),
-            reloads: AtomicU64::new(0),
+            #[cfg(test)]
+            reloaded: None,
             newest_display: std::sync::Mutex::new(None),
         }
     }
@@ -473,9 +477,10 @@ impl Appearance {
                 });
             }
         }
-        // Counted once the outcome is published, so a test that sees the
-        // count rise also sees its effect.
-        self.reloads.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        if let Some(done) = &self.reloaded {
+            let _ = done.send((src.to_owned(), outcome.clone()));
+        }
         outcome
     }
 
@@ -513,12 +518,6 @@ impl Appearance {
                 }
             }
         }
-    }
-
-    /// File reloads attempted so far.
-    #[cfg(test)]
-    pub(crate) fn reloads(&self) -> u64 {
-        self.reloads.load(Ordering::Acquire)
     }
 
     /// The last file reload that changed something or failed; `None` until
@@ -1112,6 +1111,8 @@ mod tests {
     /// same table again applies nothing.
     #[test]
     fn the_watched_file_applies_edits() {
+        use std::io::Write;
+
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1120,43 +1121,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("tze_hud.toml");
         std::fs::write(&config, "# mine\n[runtime]\nfps = 60\n").unwrap();
-        let appearance = Arc::new(appearance(SceneGraph::new(800.0, 600.0)));
+        let (done, reloads) = std::sync::mpsc::channel();
+        let mut appearance = appearance(SceneGraph::new(800.0, 600.0));
+        appearance.reloaded = Some(done);
+        let appearance = Arc::new(appearance);
         let _watch = watch::spawn(config.clone(), Arc::clone(&appearance), rt.handle().clone())
             .expect("watch");
-        let mut seen = 0;
-        let applied = |seen: &mut u64| {
+        let applied = |expected: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                if appearance.live.if_changed(seen).is_some() {
-                    return true;
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("missing file edit");
+                let (src, result) = reloads
+                    .recv_timeout(remaining)
+                    .expect("config not reloaded");
+                if src == expected {
+                    return result;
                 }
-                if std::time::Instant::now() > deadline {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                // A duplicate notification for the previous contents cannot
+                // prove that the watcher has processed this edit.
+                assert_eq!(result, Ok(false), "unexpected change for {src:?}");
             }
         };
 
-        std::fs::write(
-            &config,
-            "# mine\n[runtime]\nfps = 60\n[design_tokens]\ntheme = \"blueprint\"\n",
-        )
-        .unwrap();
-        assert!(applied(&mut seen), "applied");
+        let first = "# mine\n[runtime]\nfps = 60\n[design_tokens]\ntheme = \"blueprint\"\n";
+        std::fs::write(&config, first).unwrap();
+        assert_eq!(applied(first), Ok(true));
+        let mut seen = 0;
+        assert!(appearance.live.if_changed(&mut seen).is_some());
+        assert_eq!(seen, 1);
         assert_eq!(appearance.live.table(), table(&[("theme", "blueprint")]));
 
-        // A runtime-only edit: the table is unchanged, so nothing applies.
-        let reloads = appearance.reloads();
-        std::fs::write(
-            &config,
-            "# mine\n[runtime]\nfps = 30\n[design_tokens]\ntheme = \"blueprint\"\n",
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while appearance.reloads() == reloads {
-            assert!(std::time::Instant::now() < deadline, "the edit was read");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        // A runtime-only edit via rename leaves the live tokens untouched.
+        let second = first.replace("fps = 60", "fps = 30");
+        let mut replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        replacement.write_all(second.as_bytes()).unwrap();
+        replacement.persist(&config).unwrap();
+        assert_eq!(applied(&second), Ok(false));
         assert!(appearance.live.if_changed(&mut seen).is_none());
     }
 }

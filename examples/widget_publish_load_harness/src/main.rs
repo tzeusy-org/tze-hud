@@ -13,7 +13,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant as TokioInstant, sleep, sleep_until, timeout};
+use tokio::time::{Instant as TokioInstant, sleep_until, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tze_hud_protocol::proto::WidgetParameterValueProto;
 use tze_hud_protocol::proto::session as session_proto;
@@ -438,16 +438,13 @@ async fn main() -> Result<(), DynError> {
     }
 
     let send_done = Instant::now();
-    let expected_acks = {
-        let stats = run_state.stats.lock().await;
-        stats.request_count
-    };
+    let expected_acks = run_state.stats.lock().await.request_count;
     let ack_drain_outcome = wait_for_expected_acks(
         &run_state,
         expected_acks,
         Duration::from_secs_f64(cli.timeout_s),
     )
-    .await?;
+    .await;
     let aggregate_ack_drain_time_us = elapsed_us(send_done, Instant::now());
 
     let close = session_proto::ClientMessage {
@@ -758,24 +755,15 @@ async fn wait_for_response_drain_shutdown(handle: &mut JoinHandle<()>) -> Option
 }
 
 async fn record_stream_terminal(run_state: &RunState, warning: String) {
-    {
-        let mut stream_terminal = run_state.stream_terminal.lock().await;
-        *stream_terminal = Some(warning.clone());
-    }
-    {
-        let mut stats = run_state.stats.lock().await;
-        stats.warnings.push(warning);
-    }
+    *run_state.stream_terminal.lock().await = Some(warning.clone());
+    run_state.stats.lock().await.warnings.push(warning);
     run_state.ack_notify.notify_waiters();
 }
 
 async fn apply_server_message(message: &session_proto::ServerMessage, run_state: &RunState) {
     if let Some(ServerPayload::RequestResult(result)) = &message.payload {
         run_state.ack_count.fetch_add(1, Ordering::Relaxed);
-        let rtt_start = {
-            let mut inflight = run_state.inflight.lock().await;
-            inflight.remove(&result.seq)
-        };
+        let rtt_start = run_state.inflight.lock().await.remove(&result.seq);
 
         let mut stats = run_state.stats.lock().await;
         stats.payload_bytes_in += message.encoded_len() as u64;
@@ -805,33 +793,35 @@ async fn apply_server_message(message: &session_proto::ServerMessage, run_state:
 }
 
 async fn wait_for_expected_acks(
-    run_state: &Arc<RunState>,
+    run_state: &RunState,
     expected_acks: u64,
     timeout_dur: Duration,
-) -> Result<AckDrainOutcome, DynError> {
+) -> AckDrainOutcome {
     let deadline = TokioInstant::now() + timeout_dur;
-
-    loop {
-        if run_state.ack_count.load(Ordering::Relaxed) >= expected_acks {
-            return Ok(AckDrainOutcome::Complete);
+    let complete = || run_state.ack_count.load(Ordering::Relaxed) >= expected_acks;
+    let stopped = loop {
+        // notify_waiters covers futures created before the notification,
+        // including a final ACK arriving while we check the stream.
+        let changed = run_state.ack_notify.notified();
+        if complete() {
+            return AckDrainOutcome::Complete;
         }
-        {
-            let stream_terminal = run_state.stream_terminal.lock().await;
-            if stream_terminal.is_some() {
-                return Ok(AckDrainOutcome::StreamEnded);
-            }
+        if run_state.stream_terminal.lock().await.is_some() {
+            break AckDrainOutcome::StreamEnded;
         }
-
-        let now = TokioInstant::now();
-        if now >= deadline {
-            return Ok(AckDrainOutcome::DeadlineExceeded);
+        if TokioInstant::now() >= deadline {
+            break AckDrainOutcome::DeadlineExceeded;
         }
-
-        let remaining = deadline.saturating_duration_since(now);
         tokio::select! {
-            _ = run_state.ack_notify.notified() => {}
-            _ = sleep(remaining.min(Duration::from_millis(25))) => {}
+            () = changed => {}
+            () = sleep_until(deadline) => {}
         }
+    };
+    // The last ACK may have arrived while we waited for the stream lock.
+    if complete() {
+        AckDrainOutcome::Complete
+    } else {
+        stopped
     }
 }
 
@@ -1054,43 +1044,84 @@ mod tests {
         }));
     }
 
-    #[tokio::test]
-    async fn wait_for_expected_acks_completes_after_concurrent_update() {
-        let run_state = Arc::new(RunState::default());
-        let updater_state = Arc::clone(&run_state);
-        tokio::spawn(async move {
-            sleep(Duration::from_millis(5)).await;
-            updater_state.ack_count.store(3, Ordering::Relaxed);
-            updater_state.ack_notify.notify_waiters();
-        });
-
-        let outcome = wait_for_expected_acks(&run_state, 3, Duration::from_millis(200))
-            .await
-            .expect("wait should not fail");
-
-        assert_eq!(outcome, AckDrainOutcome::Complete);
+    fn successful_ack(seq: u64) -> session_proto::ServerMessage {
+        session_proto::ServerMessage {
+            payload: Some(ServerPayload::RequestResult(session_proto::RequestResult {
+                seq,
+                ok: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
     }
 
-    #[tokio::test]
-    async fn wait_for_expected_acks_uses_bounded_deadline() {
-        let run_state = Arc::new(RunState::default());
-        {
-            let mut stats = run_state.stats.lock().await;
-            stats.request_count = 3;
-            run_state.ack_count.store(1, Ordering::Relaxed);
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_expected_acks_completes_after_concurrent_update() {
+        // The final ACK can precede EOF or expiry while the stream check
+        // is blocked. It can also arrive after the drain parks on Notify.
+        let budget = Duration::from_millis(200);
+        for (during_check, closed, delay) in [
+            (false, false, Duration::ZERO),
+            (true, false, Duration::ZERO),
+            (true, true, Duration::ZERO),
+            (true, false, budget),
+        ] {
+            let run_state = RunState::default();
+            run_state.ack_count.store(2, Ordering::Relaxed);
+            run_state.inflight.lock().await.insert(3, Instant::now());
+            let held = during_check.then(|| run_state.stream_terminal.try_lock().unwrap());
+            let start = TokioInstant::now();
+            let (outcome, ()) = tokio::join!(
+                biased;
+                wait_for_expected_acks(&run_state, 3, budget),
+                async {
+                    apply_server_message(&successful_ack(3), &run_state).await;
+                    if let Some(mut stream) = held {
+                        if closed {
+                            *stream = Some("EOF after final ACK".into());
+                        }
+                        if !delay.is_zero() {
+                            tokio::time::advance(delay).await;
+                        }
+                    }
+                }
+            );
+            assert_eq!(outcome, AckDrainOutcome::Complete);
+            assert_eq!(start.elapsed(), delay, "during check: {during_check}");
         }
+    }
 
-        let started = Instant::now();
-        let outcome = wait_for_expected_acks(&run_state, 3, Duration::from_millis(20))
-            .await
-            .expect("wait should not fail");
-
-        assert_eq!(outcome, AckDrainOutcome::DeadlineExceeded);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "ack wait must be bounded, elapsed={:?}",
-            started.elapsed()
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_expected_acks_wakes_on_terminal_stream() {
+        let state = RunState::default();
+        let start = TokioInstant::now();
+        let (outcome, ()) = tokio::join!(
+            biased;
+            wait_for_expected_acks(&state, 1, Duration::from_secs(1)),
+            record_stream_terminal(&state, "closed".into())
         );
+        assert_eq!(outcome, AckDrainOutcome::StreamEnded);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_expected_acks_uses_bounded_deadline() {
+        let run_state = RunState::default();
+        run_state.stats.lock().await.request_count = 3;
+        run_state.ack_count.store(1, Ordering::Relaxed);
+        run_state.inflight.lock().await.insert(2, Instant::now());
+        let started = TokioInstant::now();
+        let budget = Duration::from_millis(20);
+        let (outcome, ()) = tokio::join!(
+            biased;
+            wait_for_expected_acks(&run_state, 3, budget),
+            async {
+                tokio::time::advance(budget / 2).await;
+                apply_server_message(&successful_ack(2), &run_state).await;
+            }
+        );
+        assert_eq!(outcome, AckDrainOutcome::DeadlineExceeded);
+        assert_eq!(started.elapsed(), budget);
     }
 
     #[test]

@@ -341,18 +341,15 @@ mod tests {
             .ends_with(r"config\tze_hud.toml")
         );
         // Restarting… persists across reopen and shows again on retry after a failed restart.
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let rx = Arc::new(Mutex::new(rx));
-        let restart = crate::operator::handoff::RestartHandle::with_spawner(
-            Box::new(move |_| {
-                let _ = rx.lock().unwrap().recv();
-                Err(std::io::Error::other("bad config"))
-            }),
+        use crate::operator::handoff::{Busy, RestartHandle, tests::parked};
+        let (busy, finished) = Busy::observed();
+        let (spawn, release) = parked();
+        control.restart = Some(RestartHandle::with_spawner(
+            spawn,
             Arc::new(|| {}),
-            std::time::Duration::from_secs(1),
-            Default::default(),
-        );
-        control.restart = Some(restart.clone());
+            std::time::Duration::ZERO,
+            busy,
+        ));
         let sec = SystemSection::new(Some(control.clone()));
         let rrow = || {
             sec.rows_for(&control, false)
@@ -360,32 +357,18 @@ mod tests {
                 .find(|r| r.id == SystemSection::RESTART)
                 .unwrap()
         };
-        let wait_done = async |r: &crate::operator::handoff::RestartHandle| {
-            while r.in_flight() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        };
-        sec.apply(SystemSection::RESTART, Edit::Activate)
-            .await
-            .unwrap();
-        assert!(rrow().detail.as_deref() == Some("Restarting…") && rrow().waiting);
-        sec.opened();
-        assert_eq!(rrow().detail.as_deref(), Some("Restarting…"));
-        tx.send(()).unwrap();
-        wait_done(&restart).await;
-        assert!(
-            rrow()
-                .detail
-                .as_deref()
-                .unwrap()
-                .starts_with("Last restart failed:")
-        );
-        sec.apply(SystemSection::RESTART, Edit::Activate)
-            .await
-            .unwrap();
-        assert_eq!(rrow().detail.as_deref(), Some("Restarting…"));
-        tx.send(()).unwrap();
-        wait_done(&restart).await;
+        for _ in 0..2 {
+            sec.apply(SystemSection::RESTART, Edit::Activate)
+                .await
+                .unwrap();
+            assert!(rrow().detail.as_deref() == Some("Restarting…") && rrow().waiting);
+            sec.opened();
+            assert_eq!(rrow().detail.as_deref(), Some("Restarting…"));
+            release();
+            assert!(finished());
+            let detail = rrow().detail.unwrap();
+            assert!(detail.starts_with("Last restart failed:"));
+        }
     }
 
     fn launch(control: &RuntimeControl) -> Vec<(String, String, Option<String>)> {

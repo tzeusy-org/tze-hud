@@ -939,19 +939,39 @@ mod tests {
         missing
     }
 
-    /// Poll until a background load lands (bounded).
-    fn wait_and_install(fallback: &mut SystemFallback, fs: &mut FontSystem) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            if fallback.poll(fs) {
-                return true;
+    const LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    type Wakes = mpsc::Receiver<mpsc::Sender<()>>;
+
+    /// Hold the worker inside its real wake callback until the first poll.
+    /// Waking before sending the faces would leave the renderer idle.
+    fn observe_wakes(mut fallback: SystemFallback) -> (SystemFallback, Wakes) {
+        let (wake, wakes) = mpsc::channel();
+        fallback.set_wake(RenderWakeNotifier::new(move || {
+            let (resume, wait) = mpsc::channel();
+            if wake.send(resume).is_ok() {
+                let _ = wait.recv_timeout(LOAD_TIMEOUT);
             }
-            if fallback.in_flight() == 0 {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        }));
+        (fallback, wakes)
+    }
+
+    fn wait_and_install(fallback: &mut SystemFallback, fs: &mut FontSystem, wakes: Wakes) -> bool {
+        // Only the worker retains the callback, so disconnect proves it fired once.
+        fallback.set_wake(RenderWakeNotifier::default());
+        if fallback.in_flight() == 0 {
+            return false;
         }
-        panic!("fallback load did not land in 10 s");
+        let resume = wakes
+            .recv_timeout(LOAD_TIMEOUT)
+            .expect("missing fallback wake");
+        let added = fallback.poll(fs);
+        assert_eq!(fallback.in_flight(), 0, "faces must arrive before the wake");
+        resume.send(()).unwrap();
+        assert!(matches!(
+            wakes.recv_timeout(LOAD_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        added
     }
 
     /// R13.1 S1/S3/S4: nothing loads until a glyph misses; the miss loads the
@@ -962,15 +982,8 @@ mod tests {
     fn fallback_loads_lazily_off_thread_then_text_has_no_notdef() {
         let text = "\u{2705} \u{5b8c}\u{6210} \u{d14c}\u{c2a4}\u{d2b8}";
         let (source, log) = standin_source(&all_standins());
-        let mut fallback = SystemFallback::new(source);
+        let (mut fallback, wakes) = observe_wakes(SystemFallback::new(source));
         let mut fs = bundled_font_system();
-        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&wakes);
-        let (wake_done_tx, wake_done_rx) = std::sync::mpsc::channel();
-        fallback.set_wake(RenderWakeNotifier::new(move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let _ = wake_done_tx.send(());
-        }));
 
         // S3: text the bundled faces cover asks for nothing.
         let covered = notdef_text(&mut fs, "Hello \u{2192} \u{25cf}");
@@ -987,12 +1000,7 @@ mod tests {
         assert_eq!(fallback.in_flight(), 1, "one background load");
         assert!(shaped(&mut fs, text).iter().any(|(_, g)| *g == 0));
 
-        assert!(wait_and_install(&mut fallback, &mut fs));
-        // The worker sends the faces before it calls the wake notifier.
-        wake_done_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("fallback load must wake the renderer");
-        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(wait_and_install(&mut fallback, &mut fs, wakes));
         // S1: after the install, no shaped glyph is.notdef.
         let after = shaped(&mut fs, text);
         assert!(after.iter().all(|(_, g)| *g != 0), "{after:?}");
@@ -1002,22 +1010,18 @@ mod tests {
         }
 
         let calls = log.lock().unwrap().clone();
-        assert!(
-            calls
-                .iter()
-                .all(|(_, thread)| thread.as_deref() == Some("tze-font-fallback"))
-        );
+        let mut requested = HashSet::new();
+        for (name, thread) in &calls {
+            assert_eq!(thread.as_deref(), Some("tze-font-fallback"));
+            assert!(requested.insert(name.as_str()), "repeated load for {name}");
+        }
         for family in [
             "Microsoft YaHei UI",
             "Malgun Gothic",
             "Segoe UI Emoji",
             "Segoe UI Symbol",
         ] {
-            assert_eq!(
-                calls.iter().filter(|(name, _)| name == family).count(),
-                1,
-                "{family}: {calls:?}"
-            );
+            assert!(requested.contains(family), "missing {family}: {calls:?}");
         }
 
         // A repeat miss (or any later frame) starts no new load.
@@ -1034,25 +1038,17 @@ mod tests {
         let locale = locale_from(None, || Some("ja-JP".to_owned()));
         assert_eq!(locale, "ja");
         let (source, log) = standin_source(&all_standins());
-        let mut fallback = SystemFallback::new(source);
+        let (mut fallback, wakes) = observe_wakes(SystemFallback::new(source));
         let mut fs = bundled_font_system();
         let missing = notdef_text(&mut fs, "\u{5b8c}\u{6210}");
         fallback.note_missing(&missing, &locale);
-        assert!(wait_and_install(&mut fallback, &mut fs));
-        let used = shaped(&mut fs, "\u{5b8c}\u{6210}");
-        assert_eq!(
-            used,
-            [
-                ("TzeStandIn Ja".to_owned(), 1),
-                ("TzeStandIn Ja".to_owned(), 2)
-            ]
-        );
-        let asked: Vec<String> = log.lock().unwrap().iter().map(|(f, _)| f.clone()).collect();
-        assert!(asked.contains(&"Yu Gothic".to_owned()), "{asked:?}");
-        assert!(
-            !asked.contains(&"Microsoft YaHei UI".to_owned()),
-            "{asked:?}"
-        );
+        assert!(wait_and_install(&mut fallback, &mut fs, wakes));
+        let ja = |glyph| ("TzeStandIn Ja".to_owned(), glyph);
+        assert_eq!(shaped(&mut fs, "\u{5b8c}\u{6210}"), [ja(1), ja(2)]);
+        let calls = log.lock().unwrap();
+        let asked = |name| calls.iter().any(|(family, _)| family == name);
+        assert!(asked("Yu Gothic"), "{calls:?}");
+        assert!(!asked("Microsoft YaHei UI"), "{calls:?}");
     }
 
     /// R13.1 S2: an absent family is skipped and the next one is used; the
@@ -1061,12 +1057,12 @@ mod tests {
     fn absent_fallback_family_is_skipped_once() {
         // Segoe UI Emoji is absent; Segoe UI Symbol (next) has the glyph.
         let (source, log) = standin_source(&[("Segoe UI Symbol", STANDIN_EMOJI)]);
-        let mut fallback = SystemFallback::new(source);
+        let (mut fallback, wakes) = observe_wakes(SystemFallback::new(source));
         let mut fs = bundled_font_system();
         let missing = notdef_text(&mut fs, "\u{2705}");
         assert_eq!(missing, "\u{2705}");
         fallback.note_missing(&missing, "en-US");
-        assert!(wait_and_install(&mut fallback, &mut fs));
+        assert!(wait_and_install(&mut fallback, &mut fs, wakes));
         assert_eq!(
             shaped(&mut fs, "\u{2705}"),
             [("TzeStandIn Emoji".to_owned(), 1)]
@@ -1085,11 +1081,11 @@ mod tests {
     #[test]
     fn installed_fallback_faces_replay_into_a_rebuilt_font_system() {
         let (source, log) = standin_source(&all_standins());
-        let mut fallback = SystemFallback::new(source);
+        let (mut fallback, wakes) = observe_wakes(SystemFallback::new(source));
         let mut fs = bundled_font_system();
         let missing = notdef_text(&mut fs, "\u{d14c}");
         fallback.note_missing(&missing, "en-US");
-        assert!(wait_and_install(&mut fallback, &mut fs));
+        assert!(wait_and_install(&mut fallback, &mut fs, wakes));
         let installed = fallback.installed_face_count();
         assert!(installed > 0);
         let calls = log.lock().unwrap().len();
@@ -1128,13 +1124,13 @@ mod tests {
                 .map(|(t, _)| *t)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let mut fallback = SystemFallback::system();
+            let (mut fallback, wakes) = observe_wakes(SystemFallback::system());
             let missing = notdef_text(&mut fs, &text);
             // Record the one-time load cost on a real Windows system so the
             // tier-W log carries it (R13.1 measurement).
             let started = std::time::Instant::now();
             fallback.note_missing(&missing, locale);
-            wait_and_install(&mut fallback, &mut fs);
+            wait_and_install(&mut fallback, &mut fs, wakes);
             println!(
                 "tier-W font fallback [{locale}]: {} faces loaded in {:.1} ms",
                 fallback.installed_face_count(),

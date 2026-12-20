@@ -21,33 +21,10 @@ pub(super) fn build_runtime_context(cfg: &WindowedConfig) -> SharedRuntimeContex
     Arc::new(RuntimeContext::from_toml(cfg.config_toml.as_deref()))
 }
 
-/// Start network services (gRPC) on a dedicated Tokio multi-thread runtime.
-///
-/// Returns `(network_rt, handles,..., grpc_bound_addrs)`:
-/// - `network_rt` is `Some(NetworkRuntime)` when `grpc_port != 0`; `None` if
-///   all services are disabled (port 0 disables gRPC).
-/// - `handles` contains join handles for each spawned server task.
-/// - `grpc_bound_addrs` are the *actually bound* socket addresses when gRPC is
-///   enabled and bound successfully; empty when gRPC is disabled.
-///
-/// ## gRPC server
-///
-/// When `grpc_port != 0`, starts the `HudSession` gRPC server on
-/// `127.0.0.1:grpc_port` plus every local Tailscale address (see
-/// [`crate::net_addrs`]); nothing else. A Tailscale address that appears after
-/// startup gets a listener too.
-/// Setting `grpc_port = 0` skips server creation (compositor-only mode).
-///
-/// The listeners are bound *eagerly* (before the serve task is spawned) so a
-/// port conflict fails startup fast and the returned `grpc_bound_addrs` reflect
-/// listeners that are genuinely up — rather than an address the serve task
-/// might fail to bind asynchronously.
-///
-/// ## Errors
-///
-/// Returns `Err` if the `NetworkRuntime` Tokio runtime cannot be created, if
-/// or if the loopback gRPC listener fails to bind (e.g. the port is already in
-/// use).
+/// Dedicated gRPC runtime, server tasks, degradation notices and bound addresses.
+/// Port zero disables gRPC. Normal startup binds loopback eagerly and watches
+/// Tailscale address changes. Handoff reports no binds until the gate opens.
+/// Failure to create the runtime or bind loopback fails startup or takeover.
 type NetworkServices = (
     Option<NetworkRuntime>,
     Vec<tokio::task::JoinHandle<()>>,
@@ -55,7 +32,7 @@ type NetworkServices = (
     Vec<std::net::SocketAddr>,
 );
 
-#[allow(clippy::type_complexity)] // return type is self-documenting in this internal helper
+#[allow(clippy::type_complexity)]
 #[cfg(test)]
 pub(super) fn start_network_services(
     grpc_port: u16,
@@ -142,8 +119,7 @@ fn start_network_services_on_listener(
     )
 }
 
-#[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)] // Shared runtime dependencies and test-only address injection.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)] // Shared runtime dependencies and test-only address injection.
 fn start_enabled_network_services(
     grpc_port: u16,
     agents: SharedAgents,
@@ -311,7 +287,16 @@ async fn bind_after_handoff(
     }
     let mut listeners = Vec::with_capacity(addrs.len());
     for (i, addr) in addrs.iter().enumerate() {
-        match retry_bind(BIND_RETRY, || bind_nonblocking(*addr)).await {
+        let bind = || bind_nonblocking(*addr);
+        #[cfg(test)]
+        let bind = || {
+            bind().inspect_err(|e| {
+                gate.report(crate::operator::handoff::tests::GateStep::Rejected(
+                    e.kind(),
+                ));
+            })
+        };
+        match retry_bind(BIND_RETRY, bind).await {
             Ok(l) => listeners.push(l),
             Err(e) if i == 0 => {
                 gate.fail(&format!("gRPC: could not bind {addr}: {e}"));
@@ -970,9 +955,14 @@ mod tests {
     /// the gate opens and the port is free.
     #[test]
     fn deferred_bind_waits_for_the_gate_and_the_old_listener() {
+        use crate::operator::handoff::{BindGate, tests::GateStep};
+        use tze_hud_protocol::proto::session::{
+            ClientMessage, hud_session_client::HudSessionClient, server_message::Payload,
+        };
         let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = old.local_addr().unwrap().port();
-        let gate = crate::operator::handoff::BindGate::closed();
+        let addr = old.local_addr().unwrap();
+        let port = addr.port();
+        let (gate, step) = BindGate::observed();
         let (fixture, mut control) = crate::net_addrs::tailnet_fixture();
         let grpc_binds: Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>> = Arc::default();
         let (rt, handles, _, reported) = start_enabled_network_services(
@@ -994,31 +984,21 @@ mod tests {
             "planned handoff binds must not be advertised"
         );
         assert!(grpc_binds.lock().unwrap().is_empty());
-        let reachable = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        assert_eq!(step(), GateStep::Waiting);
         gate.open();
-        // Still the old listener's: nothing of ours is accepting yet.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(step(), GateStep::Rejected(std::io::ErrorKind::AddrInUse));
+        assert!(grpc_binds.lock().unwrap().is_empty());
         drop(old);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        // Connecting succeeds against the old listener's backlog only while it
-        // lives; after it is dropped, success means the new listener is up.
-        while !reachable() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "never bound after the old one let go"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        rt.as_ref().unwrap().rt.block_on(async {
+
+        let verify = async {
+            // The address watcher starts only after loopback adoption.
             control
                 .addresses
                 .send(vec![control.v4, control.v6])
                 .unwrap();
             assert_eq!(control.next_attempt().await, (control.v6, None));
-            assert_eq!(
-                grpc_binds.lock().unwrap().as_slice(),
-                &[std::net::SocketAddr::from(([127, 0, 0, 1], port))]
-            );
+            assert_eq!(*grpc_binds.lock().unwrap(), [addr]);
+            tokio::net::TcpStream::connect(addr).await.unwrap();
             control
                 .fail
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1028,33 +1008,22 @@ mod tests {
                 .unwrap();
             let late = control.next_bound(control.v6).await;
             assert!(late.is_ipv6());
-            let mut client =
-                tze_hud_protocol::proto::session::hud_session_client::HudSessionClient::connect(
-                    format!("http://{late}"),
-                )
+            let mut client = HudSessionClient::connect(format!("http://{late}"))
                 .await
-                .expect("late v6 must feed the same real gRPC server");
-            let response = client
-                .session(tokio_stream::iter([
-                    tze_hud_protocol::proto::session::ClientMessage::default(),
-                ]))
-                .await
-                .expect("late listener must dispatch the session RPC")
-                .into_inner()
-                .message()
-                .await
-                .unwrap()
                 .unwrap();
+            let messages = tokio_stream::iter([ClientMessage::default()]);
+            let mut stream = client.session(messages).await.unwrap().into_inner();
+            let reply = stream.message().await.unwrap().unwrap();
             assert!(
-                matches!(
-                    response.payload,
-                    Some(
-                        tze_hud_protocol::proto::session::server_message::Payload::SessionError(_)
-                    )
-                ),
+                matches!(reply.payload, Some(Payload::SessionError(_))),
                 "the real session handler must reject the missing handshake"
             );
             assert!(grpc_binds.lock().unwrap().contains(&late));
+        };
+        rt.as_ref().unwrap().rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), verify)
+                .await
+                .expect("deferred listeners must serve after the old listener exits");
         });
         for h in handles {
             h.abort();

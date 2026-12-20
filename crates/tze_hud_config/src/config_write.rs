@@ -475,6 +475,19 @@ fn set_design_tokens_with(
 /// the same text and the later rename would drop the other's change.
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn lock_writer() -> std::sync::MutexGuard<'static, ()> {
+    #[cfg(test)]
+    if let Some(waiter) = tests::WAITING_FOR_WRITER.take() {
+        assert!(matches!(
+            WRITER.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        waiter.send(()).unwrap();
+    }
+    // A writer that panicked left the file whole (the rename is atomic).
+    WRITER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Read the config, edit its text with `edit`, and replace it atomically
 /// when anything changed, holding [`WRITER`] throughout.
 fn edit_with(
@@ -482,8 +495,7 @@ fn edit_with(
     edit: impl FnOnce(&str) -> Result<String, ConfigWriteError>,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), ConfigWriteError> {
-    // A writer that panicked left the file whole (the rename is atomic).
-    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _writer = lock_writer();
     let locked = |e: ConfigWriteError| match e {
         ConfigWriteError::ReadOnlyOrLocked(_) => {
             ConfigWriteError::ReadOnlyOrLocked(config_path.to_owned())
@@ -868,8 +880,13 @@ mod tests {
         ));
     }
 
-    /// A runtime edit that starts while a token edit is mid-save still lands,
-    /// and the owner's comments survive (one writer at a time).
+    thread_local! {
+        pub(super) static WAITING_FOR_WRITER: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Start the runtime writer inside the token writer's rename. It must
+    /// encounter the held mutex before reading, then preserve both edits.
     #[test]
     fn concurrent_writers_lose_no_update() {
         let dir = tempfile::tempdir().unwrap();
@@ -879,26 +896,19 @@ mod tests {
             "# mine\n[runtime]\nprofile = \"full-display\" # keep\n\n[design_tokens]\n",
         )
         .unwrap();
-        // Writer A has read the file and holds its edit when writer B starts;
-        // A then waits before its rename. Without one writer at a time, B
-        // reads the old text and A's rename drops B's change every run.
-        let (mid_save, started) = std::sync::mpsc::channel();
+        let updates = [("theme", TokenUpdate::Set("classic".into()))];
         std::thread::scope(|scope| {
             let path = &path;
-            scope.spawn(move || {
-                set_design_tokens_with(
-                    path,
-                    &[("theme", TokenUpdate::Set("classic".into()))],
-                    |from, to| {
-                        mid_save.send(()).unwrap();
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        std::fs::rename(from, to)
-                    },
-                )
-                .unwrap();
-            });
-            started.recv().unwrap();
-            set_runtime(path, &[RuntimeUpdate::Fps(Some(30))]).unwrap();
+            set_design_tokens_with(path, &updates, |from, to| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    WAITING_FOR_WRITER.set(Some(tx));
+                    set_runtime(path, &[RuntimeUpdate::Fps(Some(30))]).unwrap();
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                std::fs::rename(from, to)
+            })
+            .unwrap();
         });
         let out = std::fs::read_to_string(&path).unwrap();
         assert!(out.contains("theme = \"classic\""), "{out}");
