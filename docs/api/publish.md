@@ -469,38 +469,26 @@ with `gone:"cleared"`.
   adds `unread:N` when N output units the viewer had not reached existed
   before this publish; it is omitted at zero. The response
   describes the completed publish; it does not echo content.
-- `clipped` reports text the renderer would cut, measured at admission with
-  the drawing shaper, current design tokens and display geometry, as an
-  object from field name to the number of characters (Unicode scalar values)
-  of the sent string that are drawn, not counting the ellipsis:
+- `clipped` reports text the renderer would cut at admission (using the drawing
+  shaper, current design tokens, and display geometry) as a map from field name
+  to drawn Unicode scalar count before ellipsis:
   `{"clipped":{"body":58},"expires_in_ms":60000,"ok":true}`. Notifications
-  report any of `"title"`, `"body"` and `"actions"` (a label wider than its
-  button). The action count is the shortest drawn prefix among the cut labels.
-  It stops before the ellipsis and before the original label's first line break.
-  Widgets report the string parameters set in this call whose drawn text
-  overflows the widget. A status-bar publish reports
-  each entry it sets whose value is cut, by entry key, measured against the
-  merged bar as it draws right after this publish (0 when the full bar does
-  not draw that entry; removals and values that fit report nothing; a cut
-  entry key is not reported). The first N characters of what
-  was sent always fit; a rewrite of N characters usually fits, but glyph
-  widths differ, so it may report again. The field is omitted when everything
-  fits, so replies are unchanged byte for byte, and never appears for
-  stream-text zones or portals. It also rides on wait replies (`action`,
-  `gone`, deadline). React by shortening to the count, or by moving detail
-  behind a link action. A HUD built before this shape returns a list of the
-  cut field names instead.
+  report `"title"`, `"body"`, and `"actions"` (shortest drawn prefix before
+  ellipsis/newline among cut labels); widgets report overflowing string params
+  set in this call; status bars report cut entry keys against the merged bar
+  (0 if undrawn; removals/fitting entries omitted; cut keys unreported). The
+  first N sent characters always fit (glyph widths differ on rewrites). Omitted
+  when everything fits and absent for stream-text zones/portals; rides on wait
+  replies (`action`, `gone`, deadline). React by shortening or linking out.
+  Older builds return a list of cut field names. Immediate notifications use
+  the drawing display's bounds/scale at admission; delayed ones use the
+  notification zone's display.
 
-  An immediate notification uses the bounds and scale of the display where
-  it draws at admission. Delayed notifications use the notification zone's
-  display for this estimate because their placement is decided at presentation.
-
-Notification action buttons use the runtime's shared draw/label/hit geometry
-and design tokens. Hover and press feedback is local and ephemeral (pressed
-wins over hover); it sends no `hud_input` record. Leaving the owning window,
-losing focus/capture, release, clear, expiry, replacement, and dismiss remove
-transient feedback. Only a matching intentional press/release on the same live
-publication activates its callback. The existing
+Notification action buttons share runtime draw/label/hit geometry and design
+tokens. Hover/press feedback is local and ephemeral (pressed wins over hover,
+no `hud_input` record) and clears on window leave, focus/capture loss, release,
+clear, expiry, replacement, or dismiss. Only a matching intentional
+press/release on the same live publication activates its callback.
 [`poc_notification_action_reaches_hud_input`](../../tests/integration/poc_acceptance.rs)
-checks independent Approve/Reject, repeated polls, ACK, and publisher isolation.
-This source contract is separate from Windows owner acceptance of held feedback.
+verifies independent Approve/Reject, repeated polls, ACK, and publisher
+isolation (separate from Windows owner acceptance of held feedback).

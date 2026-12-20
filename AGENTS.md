@@ -65,18 +65,7 @@ The main session owns this presence. Subagents report through their parent
 unless explicitly delegated an existing element; they do not each create a
 status entry, notification stream or portal.
 
-- **Status and progress:** do not publish manual status-bar updates or brief
-  milestone status notifications — session presence, waiting, and unread marks
-  appear automatically in the fleet roster (with `working`, `blocked`, and
-  `done` marks active once the user-scope presence hook block is installed).
-  Limit routine HUD publishes to **decisions** (question cards), **outcomes**
-  (meaningful completions or blockers), and your session's dock widgets
-  (`dock:progress-bar`, `dock:countdown`) for standing per-session progress or
-  countdowns on long-running work — each MCP session gets its own row
-  automatically, released on clean exit or after the dock idle cap. Discover
-  surfaces first and verify their actual presentation; use an owner-placed
-  `widget:` only when its typed params fit and it is allocated to this work,
-  and never commandeer an owner-placed widget.
+- **Status and progress:** do not publish manual status-bar updates or brief milestone notifications — session presence, waiting, and unread marks appear automatically in the fleet roster (`working`/`blocked`/`done` marks activate with the user-scope presence hook). Limit routine publishes to **decisions** (question cards), **outcomes** (meaningful completions/blockers), and per-session dock widgets (`dock:progress-bar`, `dock:countdown`); each MCP session gets its own row automatically, released on clean exit or idle cap. Discover surfaces first; use an owner-placed `widget:` only when allocated to this work, never commandeering one.
 - **Attention and decisions:** prefer a short notification for an actionable
   blocker, meaningful completion, or an actual owner choice. Use a concise
   question with explicit action labels, such as Yes / No / Later, within the
@@ -272,9 +261,8 @@ Leave the verified push inside `tools/land` to the tool.
 - `examples/benchmark` times what agents send: `notification_publish`, `widget_param_update` and `portal_append` each make one `hud_publish` per frame over the real MCP listener (`input_to_scene_commit` is that call's round trip; only `notification_publish` samples `input_to_local_ack`, by hovering its action). The publish-call budgets in `scripts/ci/check_windows_perf_budgets.py` are absolute, not scaled by the CPU factor, so a fixed admission delay fails them on any host. Calibrations are publish-composed too (CPU: zone/widget publish commits; GPU: zone-fill and SVG-gauge overlay; upload: gauge re-rasterizations/s), with references rescaled so a host keeps its factor (vector `tze_hud.cpu-gpu-upload.v2`).
 - Do not add clone-on-dirty or clone-on-writer full-scene snapshots for scene-lock contention (`hud-ibzl4`); they break work-proportional-to-change. Reopen only with a measured latency breach.
 - Windows live widget benchmarks use `app/tze_hud_app/config/benchmark.toml` (`tze_hud.exe --config <path>`); three-agent soak artifacts are emitted by `.claude/skills/user-test-performance/scripts/widget_soak_runner.py`.
-- Long `widget_publish_load_harness` paced runs can hang without per-agent artifacts because responses are drained only after sending; a valid 60-minute Windows soak needs concurrent result draining or an overall diagnostic drain deadline.
+- `widget_publish_load_harness` paced/burst runs must drain `HudSession` responses concurrently while sending (with an overall diagnostic drain deadline for 60-minute Windows soaks); missing `RequestResult` acks still emit a diagnostic artifact and exit nonzero so `widget_soak_runner.py` reports per-agent failures.
 - `hud-nfl7n` release soak resource sampling should pass `--windows-process-command-match` set to the benchmark config path so samples target the benchmark-config HUD process rather than any unrelated `tze_hud*` process.
-- `widget_publish_load_harness` paced/burst runs must drain `HudSession` responses concurrently while sending; missing `RequestResult` acks should still produce a diagnostic artifact, then exit nonzero so `widget_soak_runner.py` can report per-agent failures.
 - Current `widget_publish_load_harness` artifacts preserve aggregate RTT percentiles/max only (`histogram_path: null`), so max-tail outlier localization needs a future bounded top-N RTT tail with request sequence plus send/ack timestamps.
 - Production degradation wiring is contract-blocked beyond the fixed 60 Hz case: decide cadence-derived thresholds, quiescent recovery and the level-to-`DegradationNotice` mapping first. `tze_hud_runtime::DegradationController` is the sole transition authority.
 - Headless `max_agent_update_hz` is 60 Hz (`DisplayProfile::headless()`), not 30. It is a per-agent state-stream admission ceiling consumed by configuration validation; neither headless nor windowed runtime uses it for compositor cadence, so it must not be used to justify idle frame submission.

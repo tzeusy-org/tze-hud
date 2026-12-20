@@ -387,34 +387,19 @@ hooks are shell scripts, and Git for Windows runs them through its bundled
 
 Shared local Cargo targets require the opt-in
 [source-binding policy](source-freshness.md) for every cooperating writer. Keep
-the same guarded target through pre-push. Use a fresh coordinator-selected
-target for another checkout. The guard grants no lease or proof of Windows execution.
-
-Active-build cache preservation is a cleanup recommendation, not an implemented
-control: preserve owned build roots and evidence until gate terminals are consumed;
-record the active lease, cache epoch, canonical root identity and owning PID/start
-time. Cleanup selectors should exclude active roots and their ancestors, refuse
-live or unknown ownership, and never use mtime or a closed bead alone as eligibility.
-In the WSL incident, 121 protected artifacts disappeared and 3,281 retained their original identities.
-The cause of the WSL cache loss on 2026-10-09 (04:16–04:19:38 UTC) remains
-unknown. Moving the cache under HOME does not prove prevention. Before remediation,
-identify the cleanup selector and redacted audit evidence, then dry-run it against
-isolated active, unknown and released fixtures without touching live caches.
+the same guarded target through pre-push; use a fresh coordinator-selected
+target for another checkout. Preserve active build roots and evidence until gate
+terminals are consumed, refuse live or unknown ownership during cleanup, and
+never treat mtime or a closed bead alone as deletion eligibility.
 
 - `scripts/worktree-add.sh` relocates `target/` to `/data` on the Linux build
-  host. On Windows, use plain
-  `git worktree add .worktrees/<name> -b <branch>`. Each worktree builds its
-  own `target\`, which takes several GB, so keep `.worktrees\` on the same Dev
-  Drive.
-- Claude Code on native Windows runs its Bash tool through Git Bash. If it
-  can't find Git Bash, set `CLAUDE_CODE_GIT_BASH_PATH` to the full path of
-  `bash.exe`.
-- Machine-specific rules in `~/.claude/CLAUDE.md` on the Linux host, such as
-  the `orca` user's Kubernetes and secret-handling rules, don't carry over to
-  Windows. Repo rules in `CLAUDE.md` and `AGENTS.md` still apply.
-- Use non-interactive `cp`/`mv`/`rm` flags as in `AGENTS.md`. For HUD
-  deployment and evidence, use the paired clients and `/admin` routes in
-  [Windows installation](../operations/windows-install.md).
+  host; on Windows use `git worktree add .worktrees/<name> -b <branch>` on the
+  same Dev Drive (each `target\` takes several GB).
+- Claude Code on native Windows runs Bash via Git Bash (`CLAUDE_CODE_GIT_BASH_PATH`).
+- Machine-specific Linux rules (`~/.claude/CLAUDE.md`) do not carry over to
+  Windows; repo `CLAUDE.md` and `AGENTS.md` still apply.
+- Use non-interactive `cp`/`mv`/`rm` flags; for deployment and evidence, use
+  paired clients and `/admin` routes in [Windows installation](../operations/windows-install.md).
 
 ## Hosted overlay gesture check
 
@@ -437,38 +422,32 @@ fullscreen; explicit overlay usage is:
 python scripts/ci/windows_overlay_gestures.py --exe target/release-dev/tze_hud.exe --out overlay-evidence
 ```
 
-The existing `gestures` artifact includes `overlay/timeline.json`, native logs,
-status and desktop captures, plus `overlay/setup.json` with setup and total
-added occupancy (target: combined gesture step at most four minutes). Native
-failures remain failures in these artifacts. The hosted `GESTURES_REQUIRED`
-list is empty. The overlay sweep runs `tray`, `go-to-session`, `overlay-pointer`,
-`tray-answer`, `overlay-shell` and `overlay-topmost-drift` in that order, all
-informational. `overlay-topmost-drift` pushes the overlay under an owned Notepad
-and restores its topmost style bit without moving it, then expects the next
-`/admin/status` probe to report the drift and the overlay to return above
-Notepad. Tray lost its required
-status after its foreground check timed out before the first chord. Each
-scenario needs ten consecutive main passes before it can become required.
-[Actual-main tray failure](https://github.com/tzeusy-org/tze-hud/actions/runs/45875969078)
+The `gestures` artifact includes `overlay/timeline.json`, native logs, status
+and desktop captures, plus `overlay/setup.json` (target: combined gesture step
+≤ 4 min; native failures stay failures). `GESTURES_REQUIRED` is empty; the
+overlay sweep runs `tray`, `go-to-session`, `overlay-pointer`, `tray-answer`,
+`overlay-shell`, and `overlay-topmost-drift` (all informational).
+`overlay-topmost-drift` pushes the overlay under Notepad, restores topmost
+without moving it, and expects the next `/admin/status` probe to report drift
+and return above Notepad. `tray` was demoted after a foreground timeout before
+the first chord ([main tray failure](https://github.com/tzeusy-org/tze-hud/actions/runs/45875969078));
+each scenario needs ten consecutive main passes for promotion.
 
-The `tray-answer` scenario uses a real tray left click with a question waiting,
-then Esc and a keystroke that must reach Notepad. An icon in overflow limits
-the proof. This checks hosted software-rendered mechanics. Owner GPU, DWM
-transparency, multiple monitors and DPI acceptance remain separate.
+`tray-answer` uses a real tray left click with a question waiting, then Esc and
+a keystroke into Notepad (an overflow icon limits the proof). This checks hosted
+software rendering; owner GPU, DWM transparency, multi-monitor, and DPI remain separate.
 
-On the disposable GitHub-hosted runner, the fullscreen step attempts to
-suppress Edge onboarding through a browser policy and restores the previous
-value afterward. The link scenarios still hand their URLs to the Windows
-default browser. [Edge first-run policy](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/hidefirstrunexperience)
+On disposable GitHub runners, the fullscreen step suppresses Edge onboarding via
+[Edge first-run policy](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/hidefirstrunexperience)
+and restores it afterward; link scenarios still open in the Windows default browser.
 
-Each link click checks the physical cursor and records the HWND and PID under
-it and in the foreground before `SendInput`. Because `portal-reading` and
-`card-link` hand real URLs to the Windows default browser, an asynchronously
-mapped browser window can cover the non-topmost fullscreen HUD after that check;
-on a missed `card-link` launch the harness records read-only post-press
-ownership (`click_target_after_send`, `window_state`,
-`post_press_classification`) without retrying input. Launch count and feedback
-remain the link activation evidence.
+Each link click checks the physical cursor and records the HWND/PID under it and
+in the foreground before `SendInput`. Because `portal-reading` and `card-link`
+hand real URLs to the Windows default browser, an asynchronously mapped browser
+window can cover the non-topmost fullscreen HUD after that check; on a missed
+`card-link` launch the harness records read-only post-press ownership
+(`click_target_after_send`, `window_state`, `post_press_classification`) without
+retrying input. Launch count and feedback remain the link activation evidence.
 
 A manual `windows` dispatch can opt into `mouse_receipt_diagnostics` (default
 false), running the fullscreen sequence with `info,tze_hud_runtime::windowed=debug`
@@ -488,15 +467,14 @@ remain inconclusive, including when identity, file capture or retained history
 is incomplete. Boot-time hashing and post-exit inspection run outside input
 deadlines; synchronous DEBUG formatting and writes can perturb scheduling.
 
-An original scenario failure is preserved if its failure screenshot also
-fails (`diagnostic_error`). Desktop captures check GDI results and release
-their owned DCs and bitmap on error.
+An original scenario failure is preserved if its failure screenshot also fails
+(`diagnostic_error`); desktop captures check GDI results and release owned DCs
+and bitmaps on error.
 
 Offline `render-scene --fixture FILE --drag-hover-at X,Y` renders a move-pill
-hover at a display-relative point through the actual frame snapshot and runtime
-hover mirror. It injects no OS input, starts no listener and changes no owner
-settings. The manifest records the point and whether it resolved to a draggable
-element. Use real gesture checks separately to establish input behavior.
+hover at a display-relative point through the frame snapshot and runtime hover
+mirror without OS input, listeners, or setting changes, recording whether it
+resolved to a draggable element. Use real gesture checks for input behavior.
 
 ## Windows executable icon
 
