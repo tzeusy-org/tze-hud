@@ -61,6 +61,14 @@ fn overlay(base: Option<Rgba>, layer: Rgba, opacity: f32) -> Rgba {
     }
 }
 
+/// Text contrast on `bg` (taken as opaque) that holds both at rest and under
+/// one `hover` layer of `layer`: the lower of the two. Accent fallbacks gate on
+/// this so a label that passes at rest cannot fail once its control is hovered.
+pub(super) fn steady_contrast(text: Rgba, bg: Rgba, layer: Rgba, hover: f32) -> f32 {
+    let opaque = Rgba { a: 1.0, ..bg };
+    contrast(text, opaque).min(contrast(text, overlay(Some(opaque), layer, hover)))
+}
+
 /// Colours of one urgency level.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct NotificationTone {
@@ -73,7 +81,8 @@ pub(super) struct NotificationTone {
     /// The severity mark's tint (alert banners); `None` draws no mark.
     pub(super) mark: Option<Rgba>,
     /// A destructive action's label: `color.error` on a neutral tone where
-    /// it holds text contrast on the fill, else the tone's own text role.
+    /// it holds text contrast on the fill at rest and hovered, else the tone's
+    /// own text role.
     destructive: Rgba,
     /// The hold sweep: `color.error.container`, or on a tone whose fill it
     /// would vanish into (the error card) the inverted pair's
@@ -367,6 +376,8 @@ impl NotificationStyle {
         let error = color(tokens, "color.error");
         let error_container = color(tokens, "color.error.container");
         let on_error_container = color(tokens, "color.on_error.container");
+        let hover = number(tokens, "state.hover.opacity").clamp(0.0, 1.0);
+        let on_surface = color(tokens, "color.on_surface");
         let tones = std::array::from_fn(|i| {
             let mut fill = color(tokens, roles.fills[i]);
             let title = color(tokens, roles.titles[i]);
@@ -383,7 +394,10 @@ impl NotificationStyle {
                 outline: color(tokens, roles.outlines[i]),
                 title,
                 destructive: Some(error)
-                    .filter(|e| i <= 1 && contrast(*e, opaque) >= MIN_TEXT_CONTRAST)
+                    .filter(|e| {
+                        i <= 1
+                            && steady_contrast(*e, opaque, on_surface, hover) >= MIN_TEXT_CONTRAST
+                    })
                     .unwrap_or(title),
                 hold_fill,
                 held_label,
@@ -440,9 +454,9 @@ impl NotificationStyle {
             focus_width: dp(tokens, "focus.ring.width"),
             focus_offset: dp(tokens, "focus.ring.offset"),
             min_hit_target: MIN_HIT_TARGET_DP * px_scale(tokens),
-            hover: number(tokens, "state.hover.opacity").clamp(0.0, 1.0),
+            hover,
             pressed: number(tokens, "state.pressed.opacity").clamp(0.0, 1.0),
-            on_surface: color(tokens, "color.on_surface"),
+            on_surface,
             primary: color(tokens, "color.primary"),
             primary_container: color(tokens, "color.primary.container"),
             on_primary_container: color(tokens, "color.on_primary.container"),
@@ -567,9 +581,10 @@ impl NotificationStyle {
 
     /// Label colour of action `index`: the filled primary action's
     /// on-container role; a destructive one its tone's destructive label;
-    /// the other transparent ones `color.primary` on a neutral card, else the
-    /// tone's own text role (primary blue does not hold contrast on
-    /// caution/error containers). Over a hold fill, the tone's held label.
+    /// the other transparent ones `color.primary` on a neutral card where it
+    /// holds text contrast at rest and hovered, else the tone's own text role
+    /// (primary blue does not hold contrast on caution/error containers).
+    /// Over a hold fill, the tone's held label.
     pub(super) fn action_label_color(
         &self,
         payload: &NotificationPayload,
@@ -588,13 +603,8 @@ impl NotificationStyle {
         {
             tone.destructive
         } else if payload.urgency <= 1
-            && contrast(
-                self.primary,
-                Rgba {
-                    a: 1.0,
-                    ..tone.fill
-                },
-            ) >= MIN_TEXT_CONTRAST
+            && steady_contrast(self.primary, tone.fill, self.on_surface, self.hover)
+                >= MIN_TEXT_CONTRAST
         {
             self.primary
         } else {
