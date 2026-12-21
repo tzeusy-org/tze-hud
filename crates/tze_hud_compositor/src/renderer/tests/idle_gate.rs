@@ -247,6 +247,92 @@ async fn windows_blink_time_sets_the_caret_wake() {
     assert_eq!(compositor.composer_caret_rendered_phase, Some(true));
 }
 
+/// After the OS caret timeout (`runtime.caret_timeout_ms`, default 5 s), a
+/// focused quiet portal settles to a steady solid caret and schedules zero
+/// further wakes or presents until new input resets the blink timer.
+#[tokio::test]
+async fn caret_stops_blinking_and_waking_after_os_timeout() {
+    let (mut compositor, _surface) = require_gpu!(make_compositor_and_surface(320, 200).await);
+    let clock = animation_clock(&mut compositor);
+    // 530 ms half-period, 5000 ms timeout: phase 9 [4770, 5300) is hidden when
+    // timeout hits at 5000 ms, so the loop wakes once at 5000 ms to restore
+    // solid-visible and never wakes again.
+    *compositor.local_composer_state.lock().unwrap() = Some(Some(caret_test_draft()));
+    assert!(compositor.drain_local_composer_and_needs_render());
+    let start = compositor.composer_caret_blink_start;
+    let timeout = std::time::Duration::from_millis(5_000);
+
+    // Advance into the final hidden phase before timeout (4800 ms).
+    clock.advance_us(4_800_000);
+    assert!(compositor.drain_local_composer_and_needs_render());
+    assert_eq!(compositor.composer_caret_rendered_phase, Some(false));
+    assert_eq!(
+        compositor.next_animation_deadline(),
+        Some(start + timeout),
+        "hidden phase must schedule one final wake at exact timeout to restore solid caret"
+    );
+
+    // At timeout (5000 ms): caret turns solid-visible once, then deadline is None forever.
+    clock.advance_us(200_000);
+    assert!(compositor.drain_local_composer_and_needs_render());
+    assert_eq!(compositor.composer_caret_rendered_phase, Some(true));
+    assert_eq!(
+        compositor.next_animation_deadline(),
+        None,
+        "after timeout, focused portal must schedule zero caret wakes"
+    );
+
+    // Over 60 more seconds of silence: zero toggles, zero wakes.
+    for _ in 0..120 {
+        clock.advance_us(500_000);
+        assert!(!compositor.drain_local_composer_and_needs_render());
+        assert_eq!(compositor.next_animation_deadline(), None);
+    }
+
+    // Typing resets the blink timer and resumes blinking for a fresh timeout window.
+    *compositor.local_composer_state.lock().unwrap() = Some(Some(caret_test_draft()));
+    assert!(compositor.drain_local_composer_and_needs_render());
+    assert_eq!(compositor.composer_caret_rendered_phase, Some(true));
+    assert_eq!(
+        compositor.next_animation_deadline(),
+        Some(compositor.composer_caret_blink_start + CARET_BLINK_HALF_PERIOD)
+    );
+
+    // When timeout lands during a visible phase (e.g. 500 ms half, 1200 ms timeout),
+    // entering the final visible phase [1000, 1200) schedules None immediately.
+    compositor.set_token_map(HashMap::from([
+        (
+            tze_hud_config::tokens::CARET_BLINK_MS_KEY.to_owned(),
+            "500".to_owned(),
+        ),
+        (
+            tze_hud_config::tokens::CARET_TIMEOUT_MS_KEY.to_owned(),
+            "1200".to_owned(),
+        ),
+    ]));
+    *compositor.local_composer_state.lock().unwrap() = Some(Some(caret_test_draft()));
+    assert!(compositor.drain_local_composer_and_needs_render());
+    clock.advance_us(500_000);
+    assert!(compositor.drain_local_composer_and_needs_render());
+    assert_eq!(compositor.composer_caret_rendered_phase, Some(false));
+    clock.advance_us(500_000);
+    assert!(compositor.drain_local_composer_and_needs_render());
+    assert_eq!(compositor.composer_caret_rendered_phase, Some(true));
+    assert_eq!(
+        compositor.next_animation_deadline(),
+        None,
+        "already visible in final phase before timeout needs no wake at timeout"
+    );
+
+    // Explicit `runtime.caret_timeout_ms = 0` keeps blinking indefinitely.
+    compositor.set_token_map(HashMap::from([(
+        tze_hud_config::tokens::CARET_TIMEOUT_MS_KEY.to_owned(),
+        "0".to_owned(),
+    )]));
+    clock.advance_us(60_000_000);
+    assert!(compositor.next_animation_deadline().is_some());
+}
+
 fn countdown_notification_scene() -> SceneGraph {
     countdown_notification_scene_on(SceneGraph::new(1280.0, 720.0))
 }

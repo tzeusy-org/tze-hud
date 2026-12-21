@@ -13001,6 +13001,119 @@ mod tests {
         assert_eq!(harness.app.state.wake.main_work_generation(), before + 1);
     }
 
+    /// Raw mouse sweeps over empty desktop during a quiescent-efficiency run
+    /// stay on `CursorEntryTurn::Quiet` (zero compositor wakes / zero presents)
+    /// while counting every raw mouse wakeup until a sampler deadline is due.
+    #[test]
+    fn dormant_content_quiet_mouse_sweep_counts_raw_mouse_without_waking_compositor() {
+        use super::super::lifecycle::WindowedQuiescentEfficiencyRunState;
+        use super::super::wake::CursorEntryTurn;
+        use super::super::{QuiescentScenario, WindowedQuiescentEfficiencyConfig};
+
+        let mut harness = HeadlessEventLoopHarness::new();
+        harness.app.state.effective_mode = crate::window::WindowMode::Overlay;
+        harness.app.state.overlay_capturing = false;
+
+        // With no interactive/hoverable regions, raw mouse listening stays off.
+        assert!(!harness.app.cursor_entry_armed());
+
+        // Arm a dormant_with_content quiescent measurement whose settle deadline is in the future.
+        let now = std::time::Instant::now();
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = tze_hud_compositor::CompositorAdapterInfo {
+            name: "llvmpipe".into(),
+            backend: "Vulkan".into(),
+            device_type: "Cpu".into(),
+            driver: "mesa".into(),
+            driver_info: "test".into(),
+            vendor: 0,
+            device: 0,
+        };
+        let mut measurement = WindowedQuiescentEfficiencyRunState::new(
+            WindowedQuiescentEfficiencyConfig {
+                emit_path: dir.path().join("dormant.json"),
+                build: "test".into(),
+                scenario: QuiescentScenario::DormantWithContent,
+            },
+            crate::window::WindowMode::Overlay,
+            640,
+            360,
+            adapter,
+            now,
+        );
+        measurement.record_first_present(now);
+        harness.app.state.quiescent_efficiency = Some(measurement);
+
+        // Seed signature over empty desktop and simulate 5 raw mouse sweeps.
+        harness.app.state.cursor_x = 10.0;
+        harness.app.state.cursor_y = 10.0;
+        harness.app.state.cursor_entry.listening = true;
+        harness.app.state.cursor_entry.signature = Some(harness.app.cursor_entry_signature());
+        let main_gen_before = harness.app.state.wake.main_work_generation();
+        for i in 0..5 {
+            harness.app.state.cursor_x = 12.0 + i as f32;
+            harness.app.on_raw_mouse_motion();
+            let turn = harness.app.cursor_entry_turn_after_refresh(false);
+            let CursorEntryTurn::Quiet { next } = turn else {
+                panic!("empty-desktop mouse sweep must stay Quiet during quiescent measurement");
+            };
+            // Quiet turn must preserve the quiescent sampler's deadline so
+            // about_to_wait never downgrades WaitUntil(sampler) to Wait.
+            assert_eq!(
+                harness.app.quiet_cursor_wake_at(next),
+                Some(now + std::time::Duration::from_secs(6)),
+                "quiet wake must keep quiescent_efficiency.next_deadline()"
+            );
+        }
+        assert_eq!(
+            harness.app.state.wake.main_work_generation(),
+            main_gen_before,
+            "quiet mouse sweeps must not wake main/compositor work"
+        );
+        let snap = harness.app.state.wake.counters().snapshot();
+        assert_eq!(snap.raw_mouse_wakeups, 5);
+        assert_eq!(snap.presents, 0);
+        assert_eq!(snap.gpu_queue_submissions, 0);
+
+        // When the quiescent sampler deadline IS already due, cursor_entry_turn
+        // runs FullTurn to advance the sampler WITHOUT marking main/compositor
+        // AnimationDeadline debt.
+        let past = now - std::time::Duration::from_secs(10);
+        let mut due_measurement = WindowedQuiescentEfficiencyRunState::new(
+            WindowedQuiescentEfficiencyConfig {
+                emit_path: dir.path().join("dormant-due.json"),
+                build: "test".into(),
+                scenario: QuiescentScenario::DormantWithContent,
+            },
+            crate::window::WindowMode::Overlay,
+            640,
+            360,
+            tze_hud_compositor::CompositorAdapterInfo {
+                name: "llvmpipe".into(),
+                backend: "Vulkan".into(),
+                device_type: "Cpu".into(),
+                driver: "mesa".into(),
+                driver_info: "test".into(),
+                vendor: 0,
+                device: 0,
+            },
+            past,
+        );
+        due_measurement.record_first_present(past);
+        harness.app.state.quiescent_efficiency = Some(due_measurement);
+        harness.app.on_raw_mouse_motion();
+        assert_eq!(
+            harness.app.cursor_entry_turn_after_refresh(false),
+            CursorEntryTurn::FullTurn,
+            "due quiescent sampler deadline must take FullTurn"
+        );
+        assert_eq!(
+            harness.app.state.wake.main_work_generation(),
+            main_gen_before,
+            "due quiescent sampler deadline must not inject AnimationDeadline compositor debt"
+        );
+    }
+
     /// A quit must leave winit's loop without another OS message: winit on
     /// Windows checks `exit()` only after the wait that follows
     /// `about_to_wait`, so the exit must also stop that wait.

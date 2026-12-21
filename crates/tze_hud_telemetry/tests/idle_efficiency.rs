@@ -51,6 +51,7 @@ fn valid_artifact() -> QuiescentEfficiencyArtifact {
             ]),
             excluded_sampler: 60,
             excluded_operating_system: 0,
+            raw_mouse: 0,
         },
         gpu: EfficiencyGpuCounters {
             queue_submissions: 0,
@@ -127,4 +128,26 @@ fn any_idle_gpu_work_fails_the_zero_budget() {
             .any(|message| message.contains("queue submissions")),
         "{report:#?}"
     );
+}
+
+#[test]
+fn dormant_with_content_requires_caret_timeout_settle_and_zero_presents() {
+    let mut artifact = valid_artifact();
+    artifact.scenario.name = tze_hud_telemetry::DORMANT_CONTENT_SCENARIO_NAME.into();
+    artifact.settling_duration_ms = 5_000;
+    let short_settle = artifact.validate(true);
+    assert!(
+        !short_settle.passed,
+        "dormant_with_content must require >= 6000ms settle to clear caret timeout"
+    );
+
+    artifact.settling_duration_ms = 6_000;
+    artifact.wakeups.raw_mouse = 14;
+    let pass = artifact.validate(true);
+    assert!(pass.passed, "{pass:#?}");
+
+    artifact.gpu.presents = 1;
+    let caret_leak = artifact.validate(true);
+    assert!(!caret_leak.passed);
+    assert!(caret_leak.violations.iter().any(|v| v.contains("presents")));
 }

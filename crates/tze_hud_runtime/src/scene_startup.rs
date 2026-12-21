@@ -327,6 +327,7 @@ mod tests {
         animations_enabled: false,
         text_scale: 1.0,
         caret_blink_ms: tze_hud_config::tokens::DEFAULT_CARET_BLINK_MS,
+        caret_timeout_ms: tze_hud_config::tokens::DEFAULT_CARET_TIMEOUT_MS,
     };
 
     #[test]
@@ -821,6 +822,7 @@ default_tab = true
         let os = OsPreferences {
             text_scale: 1.25,
             caret_blink_ms: 0,
+            caret_timeout_ms: 10_000,
             ..OsPreferences::default()
         };
         let at_125 = run_scene_startup(&RawConfig::default(), None, &mut scene, os).unwrap();
@@ -832,6 +834,10 @@ default_tab = true
         assert_eq!(
             tze_hud_config::tokens::caret_blink_ms(&at_125.global_tokens),
             0
+        );
+        assert_eq!(
+            tze_hud_config::tokens::caret_timeout_ms(&at_125.global_tokens),
+            10_000
         );
         let notes_125 = scene.zone_registry.zones["notification-area"]
             .rendering_policy
@@ -850,6 +856,7 @@ default_tab = true
         for key in [
             tze_hud_config::tokens::TEXT_SCALE_KEY,
             tze_hud_config::tokens::CARET_BLINK_MS_KEY,
+            tze_hud_config::tokens::CARET_TIMEOUT_MS_KEY,
         ] {
             assert!(!defaults.global_tokens.contains_key(key), "{key}");
         }

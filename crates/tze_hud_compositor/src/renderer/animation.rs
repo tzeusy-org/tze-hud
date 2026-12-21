@@ -716,21 +716,18 @@ impl Compositor {
             .filter(|_| !self.drawn_owner_hidden.zones)
             .flat_map(|zone| zone.values())
             .filter_map(|s| s.fade_start_deadline());
-        // A steady caret (Windows caret blinking off) never toggles.
+        // A steady caret (blinking disabled or past OS caret timeout) never toggles.
         let caret_toggle = self
             .local_composer
             .as_ref()
             .filter(|_| !self.notification_keyboard_active)
-            .and(self.composer_caret_blink)
-            .filter(|half| !half.is_zero())
-            .map(|half| {
-                let half = half.as_nanos();
-                let elapsed = now
-                    .saturating_duration_since(self.composer_caret_blink_start)
-                    .as_nanos();
-                let next_toggle_ns = (elapsed / half + 1) * half;
-                self.composer_caret_blink_start
-                    + std::time::Duration::from_nanos(next_toggle_ns as u64)
+            .and_then(|_| {
+                super::image_cache::next_caret_toggle_at(
+                    self.composer_caret_blink_start,
+                    now,
+                    self.composer_caret_blink,
+                    self.composer_caret_timeout,
+                )
             });
         // A widget mid-transition changes pixels every tick until it lands;
         // an idle widget contributes nothing.

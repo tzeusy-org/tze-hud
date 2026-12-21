@@ -856,7 +856,7 @@ impl StatusSource {
                 .and_then(|a| a.reload_status())
                 .map_or(Value::Null, |s| json!(s)),
             // The Windows preferences the tokens follow:
-            // {text_scale, caret_blink_ms}; null without a config.
+            // {text_scale, caret_blink_ms, caret_timeout_ms}; null without a config.
             "os_prefs": self
                 .appearance
                 .as_ref()

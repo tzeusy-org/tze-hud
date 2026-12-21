@@ -16,9 +16,8 @@ use tze_hud_telemetry::{
     EfficiencyGpuCounters, EfficiencyPacingIdentity, EfficiencyPacingMode,
     EfficiencyRendererIdentity, EfficiencyRuntimeIdentity, EfficiencyScenarioIdentity,
     EfficiencyViewport, EfficiencyWakeupCounters, EfficiencyWindowMode,
-    QUIESCENT_EFFICIENCY_SCHEMA_VERSION, QUIESCENT_INTERVAL_MIN_MS, QUIESCENT_SCENARIO_NAME,
-    QUIESCENT_SCENARIO_VERSION, QUIESCENT_SETTLING_MIN_MS, QuiescentEfficiencyArtifact,
-    QuiescentEfficiencyValidation, QuiescentMeasurementStatus,
+    QUIESCENT_EFFICIENCY_SCHEMA_VERSION, QUIESCENT_INTERVAL_MIN_MS, QUIESCENT_SCENARIO_VERSION,
+    QuiescentEfficiencyArtifact, QuiescentEfficiencyValidation, QuiescentMeasurementStatus,
 };
 
 use crate::window::WindowMode;
@@ -251,9 +250,10 @@ impl WindowedQuiescentEfficiencyRunState {
             self.phase,
             QuiescentMeasurementPhase::AwaitingFirstPresent { .. }
         ) {
+            let settle_ms = self.config.scenario.settling_min_ms();
             self.phase = QuiescentMeasurementPhase::Settling {
                 first_present_at: presented_at,
-                deadline: presented_at + Duration::from_millis(QUIESCENT_SETTLING_MIN_MS),
+                deadline: presented_at + Duration::from_millis(settle_ms),
             };
         }
     }
@@ -357,7 +357,7 @@ impl WindowedQuiescentEfficiencyRunState {
         let artifact = QuiescentEfficiencyArtifact {
             schema_version: QUIESCENT_EFFICIENCY_SCHEMA_VERSION,
             scenario: EfficiencyScenarioIdentity {
-                name: QUIESCENT_SCENARIO_NAME.to_string(),
+                name: self.config.scenario.scenario_name().to_string(),
                 version: QUIESCENT_SCENARIO_VERSION,
             },
             runtime: EfficiencyRuntimeIdentity {
@@ -388,6 +388,7 @@ impl WindowedQuiescentEfficiencyRunState {
                 sources: delta.sources,
                 excluded_sampler: delta.excluded_sampler_wakeups,
                 excluded_operating_system: delta.excluded_operating_system_wakeups,
+                raw_mouse: delta.raw_mouse_wakeups,
             },
             gpu: EfficiencyGpuCounters {
                 queue_submissions: delta.gpu_queue_submissions,
@@ -2976,6 +2977,7 @@ mod tests {
         let config = WindowedQuiescentEfficiencyConfig {
             emit_path: dir.path().join("quiescent-efficiency-test.json"),
             build: "test-build".to_string(),
+            scenario: super::super::QuiescentScenario::StaticScene,
         };
         let adapter = tze_hud_compositor::CompositorAdapterInfo {
             name: "Microsoft Basic Render Driver (WARP)".to_string(),
@@ -3028,6 +3030,65 @@ mod tests {
         assert!(
             !completed.validation.passed,
             "a real post-settle GPU submission must make the runtime artifact fail"
+        );
+
+        // Dormant-with-content scenario enforces >= 6s settle (past default 5s
+        // caret timeout), tracks raw_mouse delta separately, and passes with
+        // zero GPU work and zero runtime-driven wakeups.
+        let dormant_cfg = WindowedQuiescentEfficiencyConfig {
+            emit_path: dir.path().join("dormant-content-test.json"),
+            build: "test-build".to_string(),
+            scenario: super::super::QuiescentScenario::DormantWithContent,
+        };
+        let dormant_adapter = tze_hud_compositor::CompositorAdapterInfo {
+            name: "Microsoft Basic Render Driver (WARP)".to_string(),
+            backend: "Dx12".to_string(),
+            device_type: "Cpu".to_string(),
+            driver: "test-driver".to_string(),
+            driver_info: "test-driver-info".to_string(),
+            vendor: 0,
+            device: 0,
+        };
+        let mut dormant = WindowedQuiescentEfficiencyRunState::new(
+            dormant_cfg,
+            WindowMode::Overlay,
+            640,
+            360,
+            dormant_adapter,
+            now,
+        );
+        let dormant_counters = crate::idle_efficiency::IdleEfficiencyCounters::default();
+        dormant.record_first_present(now);
+        assert_eq!(
+            dormant.next_deadline(),
+            Some(now + Duration::from_secs(6)),
+            "dormant_with_content must settle for 6s to clear OS caret timeout"
+        );
+        assert!(
+            dormant
+                .advance(now + Duration::from_millis(5_999), &dormant_counters)
+                .is_none()
+        );
+        let d_settled = now + Duration::from_secs(6);
+        assert!(dormant.advance(d_settled, &dormant_counters).is_none());
+        dormant_counters.record_raw_mouse_wakeup();
+        dormant_counters.record_raw_mouse_wakeup();
+        dormant_counters.record_raw_mouse_wakeup();
+        let d_completed = dormant
+            .advance(d_settled + Duration::from_secs(60), &dormant_counters)
+            .expect("60s dormant_with_content interval must emit");
+        assert_eq!(
+            d_completed.artifact.scenario.name,
+            tze_hud_telemetry::DORMANT_CONTENT_SCENARIO_NAME
+        );
+        assert_eq!(d_completed.artifact.settling_duration_ms, 6_000);
+        assert_eq!(d_completed.artifact.wakeups.raw_mouse, 3);
+        assert_eq!(d_completed.artifact.wakeups.combined_runtime_driven, 0);
+        assert_eq!(d_completed.artifact.gpu.presents, 0);
+        assert!(
+            d_completed.artifact.validate(false).passed,
+            "{:#?}",
+            d_completed.artifact.validate(false)
         );
     }
 

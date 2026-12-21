@@ -174,6 +174,53 @@ class IdleEfficiencyCheckerTests(unittest.TestCase):
         self.assertTrue(any("queue submissions" in failure for failure in failures))
         self.assertTrue(any("wakeups" in failure for failure in failures))
 
+    def test_dormant_with_content_fixture_enforces_caret_settle_and_raw_mouse(self) -> None:
+        fixture = check_idle_efficiency.load_artifact(
+            FIXTURE_DIR / "valid-dormant-content-v1.json"
+        )
+        report, failures = check_idle_efficiency.validate_artifact(
+            fixture, require_constrained=True, required_window_mode="overlay"
+        )
+        self.assertEqual([], failures)
+        self.assertEqual("pass", report["status"])
+        self.assertEqual(12, report["raw_mouse_wakeups"])
+
+        # Settling under 6 s fails because the default 5 s caret timeout may still be active.
+        short_settle = dict(fixture, settling_duration_ms=5_000)
+        _report, short_failures = check_idle_efficiency.validate_artifact(
+            short_settle, require_constrained=True
+        )
+        self.assertTrue(
+            any("6000" in f for f in short_failures),
+            short_failures,
+        )
+
+        # Any post-timeout present (e.g. a leaking caret blink) fails the zero-present budget.
+        leaking_caret = {
+            **fixture,
+            "gpu": {**fixture["gpu"], "presents": 1},
+        }
+        _report, leak_failures = check_idle_efficiency.validate_artifact(
+            leaking_caret, require_constrained=True
+        )
+        self.assertTrue(
+            any("presents" in f for f in leak_failures),
+            leak_failures,
+        )
+
+        # Negative raw_mouse count fails closed.
+        bad_raw = {
+            **fixture,
+            "wakeups": {**fixture["wakeups"], "raw_mouse": -1},
+        }
+        _report, raw_failures = check_idle_efficiency.validate_artifact(
+            bad_raw, require_constrained=True
+        )
+        self.assertTrue(
+            any("raw_mouse" in f for f in raw_failures),
+            raw_failures,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

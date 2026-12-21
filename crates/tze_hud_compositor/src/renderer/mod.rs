@@ -665,6 +665,11 @@ pub struct Compositor {
     /// the Windows caret blink time): `None` when Windows caret blinking is
     /// off, so the caret is steady and schedules no wake.
     pub(crate) composer_caret_blink: Option<std::time::Duration>,
+    /// Caret blink timeout from the token map (`runtime.caret_timeout_ms`,
+    /// Windows `SPI_GETCARETTIMEOUT`): `None` when blinking never times out;
+    /// once elapsed without input, the caret settles steady solid-visible and
+    /// schedules no further wakes.
+    pub(crate) composer_caret_timeout: Option<std::time::Duration>,
     /// Kept drafts of unfocused composers, delivered through
     /// `kept_composer_drafts_state`.
     pub kept_composer_drafts_state: KeptComposerDraftsHandle,
@@ -1357,6 +1362,7 @@ impl Compositor {
             drag_handle_hover: None,
             local_composer: None,
             composer_caret_blink: Some(image_cache::CARET_BLINK_HALF_PERIOD),
+            composer_caret_timeout: Some(image_cache::CARET_BLINK_TIMEOUT),
             kept_composer_drafts_state: Arc::new(StdMutex::new(None)),
             kept_composers: Vec::new(),
             composer_caret_blink_start: std::time::Instant::now(),
@@ -1734,6 +1740,7 @@ impl Compositor {
             drag_handle_hover: None,
             local_composer: None,
             composer_caret_blink: Some(image_cache::CARET_BLINK_HALF_PERIOD),
+            composer_caret_timeout: Some(image_cache::CARET_BLINK_TIMEOUT),
             kept_composer_drafts_state: Arc::new(StdMutex::new(None)),
             kept_composers: Vec::new(),
             composer_caret_blink_start: std::time::Instant::now(),
@@ -1986,6 +1993,7 @@ impl Compositor {
         // A focused composer keeps its focus and draft; only the blink
         // changes (a steady caret from the next frame when blinking is off).
         self.composer_caret_blink = image_cache::caret_blink_from_tokens(&map);
+        self.composer_caret_timeout = image_cache::caret_timeout_from_tokens(&map);
         // `font.sans` / `font.mono` / `font.serif` (and the runtime-set fonts
         // dir, `fonts::RUNTIME_FONTS_DIR_KEY`) select the
         // font roles; a no-op unless they changed (see `set_font_config`).
@@ -2127,7 +2135,11 @@ impl Compositor {
         let elapsed = self
             .animation_now()
             .saturating_duration_since(self.composer_caret_blink_start);
-        image_cache::caret_visible_at(elapsed, self.composer_caret_blink)
+        image_cache::caret_visible_at(
+            elapsed,
+            self.composer_caret_blink,
+            self.composer_caret_timeout,
+        )
     }
 
     /// Drain the local composer echo slot and report whether the idle render

@@ -2,19 +2,49 @@ use std::path::PathBuf;
 
 use crate::window::WindowConfig;
 
+/// Scenario measured by a bounded quiescent-efficiency run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuiescentScenario {
+    /// Static scene with 5 s settle + 60 s observation (`quiescent_static_scene`).
+    #[default]
+    StaticScene,
+    /// Held content (notification card, widget, focused portal composer) with
+    /// 6 s settle (clearing the default 5 s OS caret blink timeout) + 60 s
+    /// observation (`dormant_with_content`).
+    DormantWithContent,
+}
+
+impl QuiescentScenario {
+    pub fn scenario_name(self) -> &'static str {
+        match self {
+            Self::StaticScene => tze_hud_telemetry::QUIESCENT_SCENARIO_NAME,
+            Self::DormantWithContent => tze_hud_telemetry::DORMANT_CONTENT_SCENARIO_NAME,
+        }
+    }
+
+    pub fn settling_min_ms(self) -> u64 {
+        match self {
+            Self::StaticScene => tze_hud_telemetry::QUIESCENT_SETTLING_MIN_MS,
+            Self::DormantWithContent => tze_hud_telemetry::DORMANT_CONTENT_SETTLING_MIN_MS,
+        }
+    }
+}
+
 /// Bounded, event-driven quiescent-efficiency measurement for the real
 /// windowed compositor.
 ///
 /// This mode never requests a render cadence. The runtime first observes a
-/// real presentation, settles for the mandatory five seconds, then measures
-/// the untouched windowed scene for sixty
-/// seconds and emits the counter delta at `emit_path`.
+/// real presentation, settles for the scenario's mandatory settling duration,
+/// then measures the untouched windowed scene for sixty seconds and emits the
+/// counter delta at `emit_path`.
 #[derive(Debug, Clone)]
 pub struct WindowedQuiescentEfficiencyConfig {
     /// Destination for the runtime-emitted artifact consumed by the CI gate.
     pub emit_path: PathBuf,
     /// Immutable build identity supplied by the application entry point.
     pub build: String,
+    /// Which idle-efficiency scenario this run records.
+    pub scenario: QuiescentScenario,
 }
 
 /// How `POST /admin/restart` relaunches this process: the current exe and the

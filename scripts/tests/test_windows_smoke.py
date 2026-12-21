@@ -939,6 +939,8 @@ def test_quiescent_summary_reports_the_gate_counters(tmp_path, monkeypatch, caps
             if tool == "hud_surfaces":
                 return {"surfaces": [{"s": "zone:notification-area", "held": True}]}
             assert tool == "hud_publish"
+            if args["surface"].startswith("portal:"):
+                assert isinstance(args["content"], str), f"portal content must be string: {args!r}"
             publishes.append(args["surface"])
             return {"ok": True}
 
@@ -1002,7 +1004,7 @@ def test_quiescent_summary_reports_the_gate_counters(tmp_path, monkeypatch, caps
             assert ws.run_quiescent(args) == expected
             assert checked == ([(True, "fullscreen")] if content == "json" and case != "startup_failed" else [])
             assert spawned[0][0] == str(args.exe)
-            assert publishes == ([] if case == "startup_failed" else ["zone:notification-area", "widget:main-gauge"])
+            assert publishes == ([] if case == "startup_failed" else ["zone:notification-area", "widget:main-gauge", "portal:ci-dormant"])
             assert proc_events == events
             assert proc.returncode is not None
             output = capsys.readouterr()

@@ -10,7 +10,7 @@ requirements; it does not infer idleness from frame time or process CPU usage.
 `QuiescentEfficiencyArtifact` is defined in
 `crates/tze_hud_telemetry/src/idle_efficiency.rs`. Required identity fields are:
 
-- scenario name and version (`quiescent_static_scene`, version `1`)
+- scenario name and version (`quiescent_static_scene` or `dormant_with_content`, version `1`)
 - runtime build and window mode
 - pacing mode and requested cadence
 - renderer backend, adapter identity, and software-renderer flag
@@ -20,8 +20,10 @@ requirements; it does not infer idleness from frame time or process CPU usage.
 
 Required counters are combined and per-loop runtime-driven wakeups, source
 attribution, excluded sampler and operating-system wakeups, GPU queue
-submissions, surface acquisitions, and presents. Fields have no serde defaults:
-an omitted counter is an invalid artifact, never an inferred zero.
+submissions, surface acquisitions, and presents. Required fields have no serde
+defaults: an omitted counter is an invalid artifact, never an inferred zero.
+An optional `wakeups.raw_mouse` integer records raw mouse-motion wakes observed
+while overlay cursor entry was armed, kept separate from runtime-driven wakeups.
 
 The version 1 budget is evaluated without hardware normalization because it is
 an exact count invariant:
@@ -33,10 +35,12 @@ an exact count invariant:
 | Presents | `0` |
 | Main + compositor runtime-driven wakeups | `<= 120` in 60 seconds |
 
-The observation begins after at least five seconds of settling. Any fixed
-cadence, including a 60 Hz benchmark, is active work and cannot satisfy this
-gate. A presentation-relevant event ends the quiescent interval; work caused by
-that event is not relabeled as idle work.
+The observation begins after at least five seconds of settling for
+`quiescent_static_scene`, or at least six seconds for `dormant_with_content`
+(clearing the default 5 s OS caret blink timeout before measuring a held card,
+widget, and focused portal). Any fixed cadence, including a 60 Hz benchmark,
+is active work and cannot satisfy this gate. A presentation-relevant event ends
+the quiescent interval; work caused by that event is not relabeled as idle work.
 
 ## Fail-closed checker
 

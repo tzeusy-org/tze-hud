@@ -1562,9 +1562,11 @@ def seed_config(config: Path, psk: str) -> Path:
     return seeded
 
 
-# hud-ohgc9.12 tier-W: Windows text size and caret blink.
+# hud-ohgc9.12 tier-W: Windows text size, caret blink, and caret timeout.
 TEXT_SIZE_KEY = r"Software\Microsoft\Accessibility"
 CARET_BLINK_INFINITE = 0xFFFFFFFF
+SPI_GETCARETTIMEOUT = 0x2022
+SPI_SETCARETTIMEOUT = 0x2023
 
 
 def card_follows_text_size(before: dict, after: dict, factor: float, tolerance_px: float = 2) -> bool:
@@ -1576,24 +1578,34 @@ def card_follows_text_size(before: dict, after: dict, factor: float, tolerance_p
 
 
 class WindowsPrefs:
-    """Set, and on exit restore, the user's text size and caret blink time."""
+    """Set, and on exit restore, the user's text size, caret blink time, and caret timeout."""
 
     def __init__(self) -> None:
         import ctypes
         import winreg
 
+        self.ctypes = ctypes
         self.winreg = winreg
         self.user32 = ctypes.windll.user32
         self.user32.GetCaretBlinkTime.restype = ctypes.c_uint
         self.user32.SetCaretBlinkTime.argtypes = [ctypes.c_uint]
+        self.user32.SystemParametersInfoW.argtypes = [
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint
+        ]
+        self.user32.SystemParametersInfoW.restype = ctypes.c_int
         self.blink = self.user32.GetCaretBlinkTime()
+        timeout = ctypes.c_uint(0)
+        if self.user32.SystemParametersInfoW(SPI_GETCARETTIMEOUT, 0, ctypes.byref(timeout), 0):
+            self.timeout: int | None = timeout.value
+        else:
+            self.timeout = None
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, TEXT_SIZE_KEY) as key:
                 self.text = winreg.QueryValueEx(key, "TextScaleFactor")[0]
         except OSError:
             self.text = None
 
-    def set(self, text_pct: int | None, blink: int) -> None:
+    def set(self, text_pct: int | None, blink: int, timeout_ms: int | None = None) -> None:
         winreg = self.winreg
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, TEXT_SIZE_KEY, 0, winreg.KEY_SET_VALUE) as key:
             if text_pct is None:
@@ -1604,12 +1616,16 @@ class WindowsPrefs:
             else:
                 winreg.SetValueEx(key, "TextScaleFactor", 0, winreg.REG_DWORD, text_pct)
         assert self.user32.SetCaretBlinkTime(blink), "SetCaretBlinkTime refused"
+        if timeout_ms is not None:
+            assert self.user32.SystemParametersInfoW(
+                SPI_SETCARETTIMEOUT, 0, self.ctypes.c_void_p(timeout_ms), 0
+            ), "SPI_SETCARETTIMEOUT refused"
 
     def __enter__(self) -> "WindowsPrefs":
         return self
 
     def __exit__(self, *exc) -> None:
-        self.set(self.text, self.blink)
+        self.set(self.text, self.blink, self.timeout)
 
 
 def os_prefs_run(args: argparse.Namespace, psk: str, config: Path, label: str) -> tuple[dict, dict, int]:
@@ -1649,12 +1665,12 @@ def run_os_prefs(args: argparse.Namespace) -> int:
     config = seed_config(args.config, psk)
     try:
         with WindowsPrefs() as prefs:
-            prefs.set(None, 530)
+            prefs.set(None, 530, 5000)
             base, base_rect, _ = os_prefs_run(args, psk, config, "default")
-            assert base == {"text_scale": 1.0, "caret_blink_ms": 530}, f"defaults: {base}"
-            prefs.set(125, CARET_BLINK_INFINITE)
+            assert base == {"text_scale": 1.0, "caret_blink_ms": 530, "caret_timeout_ms": 5000}, f"defaults: {base}"
+            prefs.set(125, CARET_BLINK_INFINITE, 1000)
             prefs_now, rect, idle_growth = os_prefs_run(args, psk, config, "125-steady")
-        assert prefs_now == {"text_scale": 1.25, "caret_blink_ms": 0}, f"os_prefs: {prefs_now}"
+        assert prefs_now == {"text_scale": 1.25, "caret_blink_ms": 0, "caret_timeout_ms": 1000}, f"os_prefs: {prefs_now}"
         assert card_follows_text_size(base_rect, rect, 1.25), f"card {base_rect} -> {rect}: want h x1.25, w kept"
         assert idle_growth >= 2000, f"idle_since_ms grew {idle_growth} ms over 2.5 s"
         print("ok  os-prefs: text size 125% makes the card 1.25x as tall; caret off; HUD idle")
@@ -1675,10 +1691,11 @@ def load_efficiency_checker():
 def run_quiescent(args: argparse.Namespace) -> int:
     """Hold content on screen under the runtime's own idle measurement.
 
-    The runtime measures 5 s of settling after its first present, then 60 s in
-    which presents, queue submissions, and surface acquisitions must all be
-    zero. Content published during the settle (held: no TTL, so no fade-out
-    inside the window) is on screen for the whole observation.
+    The runtime measures 6 s of settling after its first present (clearing the
+    default 5 s OS caret timeout), then 60 s in which presents, queue
+    submissions, and surface acquisitions must all be zero. Content published
+    during the settle (held: no TTL, so no fade-out inside the window) is on
+    screen for the whole observation.
     """
     psk = secrets.token_hex(32)
     config = seed_config(args.config, psk)
@@ -1688,6 +1705,7 @@ def run_quiescent(args: argparse.Namespace) -> int:
     cmd = [
         str(args.exe), "--config", str(config), "--window-mode", "fullscreen",
         "--mcp-port", str(args.mcp_port), "--quiescent-efficiency-emit", str(artifact_path),
+        "--quiescent-efficiency-scenario", "dormant-with-content",
     ]
     with open(log_path, "wb") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
@@ -1699,8 +1717,9 @@ def run_quiescent(args: argparse.Namespace) -> int:
         wait_for_mcp(smoke, proc, args.startup_timeout)
         smoke.ok("hud_publish", {"surface": "zone:notification-area", "content": {"title": "CI", "body": "held content"}, "ttl_ms": 0})
         smoke.ok("hud_publish", {"surface": "widget:main-gauge", "params": {"level": 0.5, "label": "CI"}})
+        smoke.ok("hud_publish", {"surface": "portal:ci-dormant", "content": "dormant portal", "ttl_ms": 0})
         assert is_held(surfaces_of(smoke), "zone:notification-area"), "notification not held after publish"
-        print("ok  content published (held); waiting for the 5 s settle + 60 s measurement")
+        print("ok  content published (held card + widget + portal); waiting for the 6 s settle + 60 s measurement")
 
         def written() -> tuple[bool, str]:
             return artifact_path.exists() or proc.poll() is not None, f"exit={proc.poll()}"

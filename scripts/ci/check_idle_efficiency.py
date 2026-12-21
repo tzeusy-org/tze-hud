@@ -15,6 +15,10 @@ from typing import Any
 
 WAKEUP_CEILING = 120
 ZERO_GPU_CEILING = 0
+SCENARIO_SETTLING_MIN_MS = {
+    "quiescent_static_scene": 5_000,
+    "dormant_with_content": 6_000,
+}
 
 
 def _object(parent: dict[str, Any], field: str, failures: list[str]) -> dict[str, Any]:
@@ -65,8 +69,13 @@ def validate_artifact(
         failures.append("schema_version: expected 1")
 
     scenario = _object(artifact, "scenario", failures)
-    if scenario.get("name") != "quiescent_static_scene" or scenario.get("version") != 1:
-        failures.append("scenario: expected quiescent_static_scene version 1")
+    scenario_name = scenario.get("name")
+    min_settling_ms = SCENARIO_SETTLING_MIN_MS.get(scenario_name) if isinstance(scenario_name, str) else None
+    if min_settling_ms is None or scenario.get("version") != 1:
+        failures.append(
+            "scenario: expected quiescent_static_scene or dormant_with_content version 1"
+        )
+        min_settling_ms = 5_000
 
     runtime = _object(artifact, "runtime", failures)
     _nonempty_string(runtime, "runtime", "build", failures)
@@ -100,8 +109,8 @@ def validate_artifact(
 
     settling_ms = _integer(artifact, "artifact", "settling_duration_ms", failures)
     interval_ms = _integer(artifact, "artifact", "interval_duration_ms", failures)
-    if settling_ms is not None and settling_ms < 5_000:
-        failures.append("settling_duration_ms: must be at least 5000")
+    if settling_ms is not None and settling_ms < min_settling_ms:
+        failures.append(f"settling_duration_ms: must be at least {min_settling_ms}")
     if interval_ms is not None and interval_ms < 60_000:
         failures.append("interval_duration_ms: must be at least 60000")
     if artifact.get("status") != "complete":
@@ -113,6 +122,9 @@ def validate_artifact(
     compositor_loop = _integer(wakeups, "wakeups", "compositor_loop", failures)
     _integer(wakeups, "wakeups", "excluded_sampler", failures)
     _integer(wakeups, "wakeups", "excluded_operating_system", failures)
+    raw_mouse: int | None = None
+    if "raw_mouse" in wakeups:
+        raw_mouse = _integer(wakeups, "wakeups", "raw_mouse", failures)
     sources = wakeups.get("sources")
     if not isinstance(sources, dict):
         failures.append("wakeups.sources: required object is missing or invalid")
@@ -227,6 +239,7 @@ def validate_artifact(
             "surface_acquisitions": _budget(acquisitions, ZERO_GPU_CEILING),
             "presents": _budget(presents, ZERO_GPU_CEILING),
         },
+        "raw_mouse_wakeups": raw_mouse,
         "failures": failures,
     }
     return report, failures

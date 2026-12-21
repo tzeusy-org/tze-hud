@@ -188,6 +188,13 @@ pub type ComposerVisualLayoutHandle = Arc<StdMutex<Option<tze_hud_input::Compose
 pub(crate) const CARET_BLINK_HALF_PERIOD: std::time::Duration =
     std::time::Duration::from_millis(tze_hud_config::tokens::DEFAULT_CARET_BLINK_MS as u64);
 
+/// Default caret blink timeout (matches Windows' 5-second `SPI_GETCARETTIMEOUT`).
+/// Once a focused composer sits idle for this duration without input, the caret
+/// stops blinking and remains solid-visible so a quiet focused portal schedules
+/// zero GPU wakes or presents.
+pub(crate) const CARET_BLINK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(tze_hud_config::tokens::DEFAULT_CARET_TIMEOUT_MS as u64);
+
 /// The caret blink half-period a token map asks for: `None` when Windows
 /// caret blinking is off (a steady caret that never wakes the frame loop).
 pub(crate) fn caret_blink_from_tokens(
@@ -199,19 +206,30 @@ pub(crate) fn caret_blink_from_tokens(
     }
 }
 
+/// The caret blink timeout a token map asks for: `None` when the OS timeout is
+/// infinite (`runtime.caret_timeout_ms = 0`), otherwise the finite timeout
+/// after which the caret stops blinking and stays steady solid-visible.
+pub(crate) fn caret_timeout_from_tokens(
+    tokens: &std::collections::HashMap<String, String>,
+) -> Option<std::time::Duration> {
+    match tze_hud_config::tokens::caret_timeout_ms(tokens) {
+        0 => None,
+        ms => Some(std::time::Duration::from_millis(u64::from(ms))),
+    }
+}
+
 /// Pure blink-phase logic: given the time elapsed since the caret was last reset
-/// to "solid" (a keystroke / caret move) and the blink half-period (`None`:
-/// steady), return whether the caret should be drawn on the current frame.
+/// to "solid" (a keystroke / caret move), the blink half-period (`None`:
+/// steady), and the optional OS caret timeout (`None`: blink indefinitely),
+/// return whether the caret should be drawn on the current frame.
 ///
 /// Phase 0 (`[0, half)`) is solid → `true`; phase 1 (`[half, 2*half)`) is
-/// hidden → `false`; and so on.  Resetting `elapsed` to zero on edit therefore
-/// yields a solid caret immediately after typing (standard editor behavior).
-///
-/// This is frame-level state computed by the runtime from its own clock — the
-/// model never participates in the blink loop.
+/// hidden → `false`; and so on until `timeout`, at and after which the caret
+/// settles solid (`true`), matching standard Windows text controls.
 pub(crate) fn caret_visible_at(
     elapsed: std::time::Duration,
     half: Option<std::time::Duration>,
+    timeout: Option<std::time::Duration>,
 ) -> bool {
     let Some(half) = half.map(|h| h.as_nanos()) else {
         return true;
@@ -219,8 +237,38 @@ pub(crate) fn caret_visible_at(
     if half == 0 {
         return true;
     }
+    if timeout.is_some_and(|t| elapsed >= t) {
+        return true;
+    }
     // Even half-period index → solid; odd → hidden.
     (elapsed.as_nanos() / half) % 2 == 0
+}
+
+/// Next instant at which the caret's visibility will change, or `None` when the
+/// caret is steady (blinking disabled or past `timeout`, or already visible in
+/// its final phase before `timeout`).
+pub(crate) fn next_caret_toggle_at(
+    start: std::time::Instant,
+    now: std::time::Instant,
+    half: Option<std::time::Duration>,
+    timeout: Option<std::time::Duration>,
+) -> Option<std::time::Instant> {
+    let half = half.filter(|h| !h.is_zero())?;
+    let elapsed = now.saturating_duration_since(start);
+    if timeout.is_some_and(|t| elapsed >= t) {
+        return None;
+    }
+    let half_ns = half.as_nanos();
+    let next_ns = (elapsed.as_nanos() / half_ns + 1) * half_ns;
+    let next_elapsed = std::time::Duration::from_nanos(u64::try_from(next_ns).unwrap_or(u64::MAX));
+    if let Some(t) = timeout
+        && next_elapsed >= t
+    {
+        // If already solid-visible, settling at `t` changes nothing: zero wake.
+        // If currently hidden, wake once at `t` to restore the steady caret.
+        return (!caret_visible_at(elapsed, Some(half), Some(t))).then_some(start + t);
+    }
+    Some(start + next_elapsed)
 }
 
 /// Apply one drain cycle: take the pending update from `handle` and write it

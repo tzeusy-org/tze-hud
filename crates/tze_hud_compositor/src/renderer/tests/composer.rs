@@ -358,12 +358,25 @@ fn caret_blink_phase_square_wave() {
         (half * 3, false),
     ] {
         assert_eq!(
-            caret_visible_at(elapsed, Some(half)),
+            caret_visible_at(elapsed, Some(half), None),
             visible,
             "elapsed {elapsed:?}"
         );
-        assert!(caret_visible_at(elapsed, None), "blinking disabled");
+        assert!(caret_visible_at(elapsed, None, None), "blinking disabled");
     }
+    // After the OS caret timeout, the caret settles steady solid-visible.
+    let timeout = Duration::from_millis(5_000);
+    assert!(!caret_visible_at(
+        Duration::from_millis(4_900),
+        Some(half),
+        Some(timeout)
+    ));
+    assert!(caret_visible_at(timeout, Some(half), Some(timeout)));
+    assert!(caret_visible_at(
+        timeout + half * 100,
+        Some(half),
+        Some(timeout)
+    ));
 }
 
 fn composer_scene(

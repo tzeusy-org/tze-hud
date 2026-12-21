@@ -164,7 +164,9 @@ mod test_support;
 #[cfg_attr(not(feature = "test-harness"), allow(dead_code))]
 mod event_loop_harness;
 
-pub use self::config::{Relaunch, WindowedConfig, WindowedQuiescentEfficiencyConfig};
+pub use self::config::{
+    QuiescentScenario, Relaunch, WindowedConfig, WindowedQuiescentEfficiencyConfig,
+};
 #[cfg(any(test, feature = "test-harness"))]
 pub use self::event_loop_harness::HeadlessEventLoopHarness;
 use self::hittest::{refresh_interaction_hit_regions_after_render, sync_scene_display_area};
@@ -1071,11 +1073,7 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
         if std::mem::take(&mut self.state.cursor_entry.tick) {
             if let CursorEntryTurn::Quiet { next } = self.cursor_entry_turn() {
                 self.state.scheduled_main_deadline = next;
-                let wake_at = next
-                    .into_iter()
-                    .map(|deadline| deadline.at)
-                    .chain(self.state.dock_tooltip.next_due())
-                    .min();
+                let wake_at = self.quiet_cursor_wake_at(next);
                 event_loop
                     .set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
                 return;
@@ -1683,6 +1681,8 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
         crate::operator::status::set_gpu_adapter(compositor.adapter_info());
 
         if let Some(config) = cfg.quiescent_efficiency.clone() {
+            let settling_ms = config.scenario.settling_min_ms();
+            let scenario = config.scenario.scenario_name();
             self.state.quiescent_efficiency = Some(WindowedQuiescentEfficiencyRunState::new(
                 config,
                 self.state.effective_mode,
@@ -1692,7 +1692,8 @@ impl ApplicationHandler<RuntimeWakeEvent> for WinitApp {
                 Instant::now(),
             ));
             tracing::info!(
-                settling_ms = tze_hud_telemetry::QUIESCENT_SETTLING_MIN_MS,
+                scenario,
+                settling_ms,
                 interval_ms = tze_hud_telemetry::QUIESCENT_INTERVAL_MIN_MS,
                 "quiescent efficiency measurement armed; waiting for first actual present"
             );

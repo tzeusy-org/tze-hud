@@ -1759,6 +1759,7 @@ pub const RESERVED_RUNTIME_TOKEN_KEYS: &[&str] = &[
     OS_REDUCE_MOTION_KEY,
     TEXT_SCALE_KEY,
     CARET_BLINK_MS_KEY,
+    CARET_TIMEOUT_MS_KEY,
 ];
 
 /// Whether the runtime, not config, sets `key`.
@@ -1832,6 +1833,33 @@ pub const DEFAULT_CARET_BLINK_MS: u32 = 530;
 /// is outside it.
 pub const CARET_BLINK_MS_RANGE: (u32, u32) = (200, 1200);
 
+/// Runtime-set key: the Windows caret blink timeout in ms (`SPI_GETCARETTIMEOUT`),
+/// 1000–600000, or `0` when the caret never times out (blinks indefinitely);
+/// absent means [`DEFAULT_CARET_TIMEOUT_MS`].
+pub const CARET_TIMEOUT_MS_KEY: &str = "runtime.caret_timeout_ms";
+
+/// The caret blink timeout off Windows or when the setting cannot be read:
+/// matches Windows' standard 5-second caret blink timeout.
+pub const DEFAULT_CARET_TIMEOUT_MS: u32 = 5_000;
+
+/// Finite caret blink timeouts [`CARET_TIMEOUT_MS_KEY`] may take; `0` (never
+/// time out) is outside it.
+pub const CARET_TIMEOUT_MS_RANGE: (u32, u32) = (1_000, 600_000);
+
+/// Record the Windows caret blink timeout in `tokens`. At the default
+/// ([`DEFAULT_CARET_TIMEOUT_MS`]) the key is removed so the map stays identical
+/// to the no-override baseline.
+pub fn apply_os_caret_timeout(tokens: &mut DesignTokenMap, caret_timeout_ms: u32) {
+    if caret_timeout_ms != DEFAULT_CARET_TIMEOUT_MS {
+        tokens.insert(
+            CARET_TIMEOUT_MS_KEY.to_owned(),
+            caret_timeout_ms.to_string(),
+        );
+    } else {
+        tokens.remove(CARET_TIMEOUT_MS_KEY);
+    }
+}
+
 /// Record the Windows text size and caret blink time in `tokens`. At the
 /// Windows defaults (text size 1, blink [`DEFAULT_CARET_BLINK_MS`]) both
 /// keys are removed, so the map is the same as without this layer. The
@@ -1861,6 +1889,8 @@ pub struct OsPreferences {
     pub text_scale: f32,
     /// Caret blink half-period in ms, `0` for steady ([`CARET_BLINK_MS_KEY`]).
     pub caret_blink_ms: u32,
+    /// Caret blink timeout in ms, `0` for no timeout ([`CARET_TIMEOUT_MS_KEY`]).
+    pub caret_timeout_ms: u32,
 }
 
 impl Default for OsPreferences {
@@ -1869,14 +1899,16 @@ impl Default for OsPreferences {
             animations_enabled: true,
             text_scale: 1.0,
             caret_blink_ms: DEFAULT_CARET_BLINK_MS,
+            caret_timeout_ms: DEFAULT_CARET_TIMEOUT_MS,
         }
     }
 }
 
 /// Apply every Windows preference layer to `resolved`, a map from
 /// [`crate::themes::resolve_config_tokens`] of `config_tokens`: the motion
-/// layer ([`apply_os_motion_layer`]) and the text size and caret blink
-/// ([`apply_os_text_and_caret`]).
+/// layer ([`apply_os_motion_layer`]), text size and caret blink
+/// ([`apply_os_text_and_caret`]), and caret blink timeout
+/// ([`apply_os_caret_timeout`]).
 pub fn apply_os_preferences(
     resolved: &mut DesignTokenMap,
     config_tokens: &DesignTokenMap,
@@ -1884,6 +1916,7 @@ pub fn apply_os_preferences(
 ) {
     apply_os_motion_layer(resolved, config_tokens, os.animations_enabled);
     apply_os_text_and_caret(resolved, os.text_scale, os.caret_blink_ms);
+    apply_os_caret_timeout(resolved, os.caret_timeout_ms);
 }
 
 /// The map's Windows text size ([`TEXT_SCALE_KEY`]), clamped to
@@ -1908,6 +1941,21 @@ pub fn caret_blink_ms(tokens: &DesignTokenMap) -> u32 {
         Some(0) => 0,
         Some(ms) => ms.clamp(lo, hi),
         None => DEFAULT_CARET_BLINK_MS,
+    }
+}
+
+/// The map's caret blink timeout in ms ([`CARET_TIMEOUT_MS_KEY`]): `0` for
+/// no timeout (blink indefinitely), else clamped to [`CARET_TIMEOUT_MS_RANGE`];
+/// [`DEFAULT_CARET_TIMEOUT_MS`] when unset.
+pub fn caret_timeout_ms(tokens: &DesignTokenMap) -> u32 {
+    let (lo, hi) = CARET_TIMEOUT_MS_RANGE;
+    match tokens
+        .get(CARET_TIMEOUT_MS_KEY)
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        Some(0) => 0,
+        Some(ms) => ms.clamp(lo, hi),
+        None => DEFAULT_CARET_TIMEOUT_MS,
     }
 }
 
@@ -2037,7 +2085,10 @@ pub(crate) fn validate_design_tokens(raw: &RawConfig, errors: &mut Vec<ConfigErr
                 got: key.clone(),
                 hint: if key.starts_with(PX_SCALE_KEY) || key == TEXT_SCALE_KEY {
                     format!("{key:?} is set by the runtime; set \"ui.scale\" to resize the HUD")
-                } else if key == OS_REDUCE_MOTION_KEY || key == CARET_BLINK_MS_KEY {
+                } else if key == OS_REDUCE_MOTION_KEY
+                    || key == CARET_BLINK_MS_KEY
+                    || key == CARET_TIMEOUT_MS_KEY
+                {
                     format!("{key:?} is set by the runtime from the Windows setting")
                 } else {
                     format!(
@@ -2557,7 +2608,7 @@ mod tests {
     #[test]
     fn os_text_and_caret_keys_are_runtime_reserved() {
         use crate::raw::RawDesignTokens;
-        for key in [TEXT_SCALE_KEY, CARET_BLINK_MS_KEY] {
+        for key in [TEXT_SCALE_KEY, CARET_BLINK_MS_KEY, CARET_TIMEOUT_MS_KEY] {
             assert!(is_reserved_runtime_key(key));
             let raw = RawConfig {
                 design_tokens: Some(RawDesignTokens(HashMap::from([(
@@ -2582,10 +2633,13 @@ mod tests {
         let mut tokens = themed.clone();
         tokens.insert(TEXT_SCALE_KEY.into(), "1.25".into());
         tokens.insert(CARET_BLINK_MS_KEY.into(), "0".into());
+        tokens.insert(CARET_TIMEOUT_MS_KEY.into(), "0".into());
         apply_os_text_and_caret(&mut tokens, 1.0, DEFAULT_CARET_BLINK_MS);
-        assert_eq!(tokens, themed, "a reload back to defaults clears both");
+        apply_os_caret_timeout(&mut tokens, DEFAULT_CARET_TIMEOUT_MS);
+        assert_eq!(tokens, themed, "a reload back to defaults clears all three");
         assert_eq!(text_scale(&tokens), 1.0);
         assert_eq!(caret_blink_ms(&tokens), 530);
+        assert_eq!(caret_timeout_ms(&tokens), 5_000);
         assert_eq!(effective_scale(&tokens), ui_scale(&tokens));
     }
 
@@ -2619,6 +2673,21 @@ mod tests {
         assert_eq!(caret_blink_ms(&with(CARET_BLINK_MS_KEY, "5000")), 1200);
         assert_eq!(caret_blink_ms(&with(CARET_BLINK_MS_KEY, "250")), 250);
         assert_eq!(caret_blink_ms(&with(CARET_BLINK_MS_KEY, "x")), 530);
+        assert_eq!(caret_timeout_ms(&DesignTokenMap::new()), 5_000);
+        assert_eq!(caret_timeout_ms(&with(CARET_TIMEOUT_MS_KEY, "0")), 0);
+        assert_eq!(caret_timeout_ms(&with(CARET_TIMEOUT_MS_KEY, "250")), 1_000);
+        assert_eq!(
+            caret_timeout_ms(&with(CARET_TIMEOUT_MS_KEY, "999999")),
+            600_000
+        );
+        assert_eq!(
+            caret_timeout_ms(&with(CARET_TIMEOUT_MS_KEY, "15000")),
+            15_000
+        );
+        assert_eq!(caret_timeout_ms(&with(CARET_TIMEOUT_MS_KEY, "bad")), 5_000);
+        let mut t = with(CARET_TIMEOUT_MS_KEY, "15000");
+        apply_os_caret_timeout(&mut t, DEFAULT_CARET_TIMEOUT_MS);
+        assert!(!t.contains_key(CARET_TIMEOUT_MS_KEY));
     }
 
     #[test]

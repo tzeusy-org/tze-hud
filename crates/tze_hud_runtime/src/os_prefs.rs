@@ -8,18 +8,20 @@
 //!   ([`tze_hud_config::tokens::apply_os_motion_layer`]). There is no live
 //!   OS watch.
 //! - Text size (Settings › Accessibility › Text size, HKCU
-//!   `Software\Microsoft\Accessibility` `TextScaleFactor`) and the caret
-//!   blink time (`GetCaretBlinkTime`), read with the animation preference:
-//!   text size multiplies the owner's `ui.scale`, and a caret with blinking
-//!   off is steady
-//!   ([`tze_hud_config::tokens::apply_os_text_and_caret`]). Nothing in the
-//!   config overrides either.
+//!   `Software\Microsoft\Accessibility` `TextScaleFactor`), caret blink time
+//!   (`GetCaretBlinkTime`), and caret blink timeout (`SPI_GETCARETTIMEOUT`),
+//!   read with the animation preference: text size multiplies the owner's
+//!   `ui.scale`, blinking off yields a steady caret, and the timeout stops
+//!   blinking after idle silence
+//!   ([`tze_hud_config::tokens::apply_os_preferences`]). Nothing in the
+//!   config overrides them.
 //!
 //! Other platforms report today's behavior: fixed 40 px notches, animations
-//! on, text size 100% and a 530 ms caret blink.
+//! on, text size 100%, a 530 ms caret blink, and a 5,000 ms caret timeout.
 
 use tze_hud_config::tokens::{
-    CARET_BLINK_MS_RANGE, DEFAULT_CARET_BLINK_MS, OsPreferences, TEXT_SCALE_RANGE,
+    CARET_BLINK_MS_RANGE, CARET_TIMEOUT_MS_RANGE, DEFAULT_CARET_BLINK_MS, DEFAULT_CARET_TIMEOUT_MS,
+    OsPreferences, TEXT_SCALE_RANGE,
 };
 
 /// Windows "lines per notch" wheel setting.
@@ -137,6 +139,34 @@ fn caret_blink_ms() -> u32 {
     }
 }
 
+/// Map a raw `SPI_GETCARETTIMEOUT` value to the caret timeout key's ms:
+/// `0` or `INFINITE` (`u32::MAX`) both mean "never stop blinking" (`0`);
+/// `None` (API failure / unreadable) keeps [`DEFAULT_CARET_TIMEOUT_MS`] (5 s).
+/// Finite values clamp to [`CARET_TIMEOUT_MS_RANGE`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn caret_timeout_ms_from_raw(raw: Option<u32>) -> u32 {
+    let (lo, hi) = CARET_TIMEOUT_MS_RANGE;
+    match raw {
+        Some(0) | Some(CARET_BLINK_INFINITE) => 0,
+        None => DEFAULT_CARET_TIMEOUT_MS,
+        Some(ms) => ms.clamp(lo, hi),
+    }
+}
+
+/// The Windows caret blink timeout in ms (`0` = never stop blinking); 5000 off Windows.
+fn caret_timeout_ms() -> u32 {
+    #[cfg(windows)]
+    {
+        caret_timeout_ms_from_raw(spi_get_u32(
+            windows::Win32::UI::WindowsAndMessaging::SPI_GETCARETTIMEOUT,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        DEFAULT_CARET_TIMEOUT_MS
+    }
+}
+
 /// Every Windows preference the HUD takes as a token layer, read now: the
 /// runtime calls this at startup and on each config reload. Harnesses and
 /// tests pin [`OsPreferences::default`] instead.
@@ -145,6 +175,7 @@ pub(crate) fn read() -> OsPreferences {
         animations_enabled: animations_enabled(),
         text_scale: text_scale(),
         caret_blink_ms: caret_blink_ms(),
+        caret_timeout_ms: caret_timeout_ms(),
     }
 }
 
@@ -182,7 +213,7 @@ fn spi_get_u32(
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     };
     let mut value = 0u32;
-    // SAFETY: both actions write one UINT/BOOL (4 bytes) through pvParam,
+    // SAFETY: all called actions write one UINT/BOOL (4 bytes) through pvParam,
     // which points at a live u32; reading has no side effect.
     unsafe {
         SystemParametersInfoW(
@@ -239,6 +270,16 @@ mod tests {
         assert_eq!(caret_blink_ms_from_raw(Some(250)), 250);
         assert_eq!(caret_blink_ms_from_raw(Some(100)), 200);
         assert_eq!(caret_blink_ms_from_raw(Some(5000)), 1200);
+    }
+
+    #[test]
+    fn raw_caret_timeout_maps_infinite_default_and_clamps() {
+        assert_eq!(caret_timeout_ms_from_raw(Some(0)), 0);
+        assert_eq!(caret_timeout_ms_from_raw(Some(u32::MAX)), 0);
+        assert_eq!(caret_timeout_ms_from_raw(None), 5_000);
+        assert_eq!(caret_timeout_ms_from_raw(Some(500)), 1_000);
+        assert_eq!(caret_timeout_ms_from_raw(Some(12_000)), 12_000);
+        assert_eq!(caret_timeout_ms_from_raw(Some(900_000)), 600_000);
     }
 
     /// R12.3 S1: off Windows every preference is the HUD's default.

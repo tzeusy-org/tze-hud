@@ -569,6 +569,7 @@ impl Appearance {
         serde_json::json!({
             "text_scale": tze_hud_config::tokens::text_scale(&resolved),
             "caret_blink_ms": tze_hud_config::tokens::caret_blink_ms(&resolved),
+            "caret_timeout_ms": tze_hud_config::tokens::caret_timeout_ms(&resolved),
         })
     }
 
@@ -641,7 +642,7 @@ fn scale_tokens(tokens: &mut DesignTokenMap, scales: &DisplayScales) {
 }
 
 /// `tokens` without the runtime's px-per-dp keys, the Windows text size
-/// that feeds them and the caret blink: keys no widget SVG reads.
+/// that feeds them, and the caret blink/timeout keys: keys no widget SVG reads.
 fn without_scales(tokens: &DesignTokenMap) -> DesignTokenMap {
     tokens
         .iter()
@@ -649,6 +650,7 @@ fn without_scales(tokens: &DesignTokenMap) -> DesignTokenMap {
             !k.starts_with(tze_hud_config::tokens::PX_SCALE_KEY)
                 && *k != tze_hud_config::tokens::TEXT_SCALE_KEY
                 && *k != tze_hud_config::tokens::CARET_BLINK_MS_KEY
+                && *k != tze_hud_config::tokens::CARET_TIMEOUT_MS_KEY
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
@@ -1089,7 +1091,7 @@ mod tests {
         let notes = font(&appearance);
         assert_eq!(
             appearance.os_prefs_json(),
-            serde_json::json!({"text_scale": 1.0, "caret_blink_ms": 530})
+            serde_json::json!({"text_scale": 1.0, "caret_blink_ms": 530, "caret_timeout_ms": 5000})
         );
 
         TEXT_PCT.store(125, Ordering::Relaxed);
@@ -1111,7 +1113,7 @@ mod tests {
         assert_eq!(appearance.scene.lock().await.widget_registry.zoom, 1.25);
         assert_eq!(
             appearance.os_prefs_json(),
-            serde_json::json!({"text_scale": 1.25, "caret_blink_ms": 0})
+            serde_json::json!({"text_scale": 1.25, "caret_blink_ms": 0, "caret_timeout_ms": 5000})
         );
         assert_eq!(appearance.reload_from("").await, Ok(false), "settled");
         assert_eq!(

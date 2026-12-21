@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 
 pub const QUIESCENT_EFFICIENCY_SCHEMA_VERSION: u32 = 1;
 pub const QUIESCENT_SCENARIO_NAME: &str = "quiescent_static_scene";
+pub const DORMANT_CONTENT_SCENARIO_NAME: &str = "dormant_with_content";
 pub const QUIESCENT_SCENARIO_VERSION: u32 = 1;
 pub const QUIESCENT_SETTLING_MIN_MS: u64 = 5_000;
+/// Minimum settling window for [`DORMANT_CONTENT_SCENARIO_NAME`]: covers the
+/// default 5 s OS caret blink timeout plus margin so the 60 s measurement runs
+/// strictly after the focused composer caret has settled steady.
+pub const DORMANT_CONTENT_SETTLING_MIN_MS: u64 = 6_000;
 pub const QUIESCENT_INTERVAL_MIN_MS: u64 = 60_000;
 pub const QUIESCENT_RUNTIME_WAKEUP_CEILING: u64 = 120;
 
@@ -85,6 +90,11 @@ pub struct EfficiencyWakeupCounters {
     pub sources: BTreeMap<String, u64>,
     pub excluded_sampler: u64,
     pub excluded_operating_system: u64,
+    /// Raw mouse-motion wakes observed while overlay cursor entry was armed.
+    /// Reported separately from `combined_runtime_driven` so quiet pointer
+    /// sweeps remain visible without hiding runtime-owned timer wakes.
+    #[serde(default)]
+    pub raw_mouse: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,13 +162,22 @@ impl QuiescentEfficiencyArtifact {
                 self.schema_version
             ));
         }
-        if self.scenario.name != QUIESCENT_SCENARIO_NAME
-            || self.scenario.version != QUIESCENT_SCENARIO_VERSION
-        {
-            violations.push(format!(
-                "scenario must be {QUIESCENT_SCENARIO_NAME} v{QUIESCENT_SCENARIO_VERSION}"
-            ));
-        }
+        let settling_min_ms = match self.scenario.name.as_str() {
+            QUIESCENT_SCENARIO_NAME if self.scenario.version == QUIESCENT_SCENARIO_VERSION => {
+                QUIESCENT_SETTLING_MIN_MS
+            }
+            DORMANT_CONTENT_SCENARIO_NAME
+                if self.scenario.version == QUIESCENT_SCENARIO_VERSION =>
+            {
+                DORMANT_CONTENT_SETTLING_MIN_MS
+            }
+            _ => {
+                violations.push(format!(
+                    "scenario must be {QUIESCENT_SCENARIO_NAME} or {DORMANT_CONTENT_SCENARIO_NAME} v{QUIESCENT_SCENARIO_VERSION}"
+                ));
+                QUIESCENT_SETTLING_MIN_MS
+            }
+        };
         if self.status != QuiescentMeasurementStatus::Complete {
             violations.push("measurement status must be complete".into());
         }
@@ -178,9 +197,9 @@ impl QuiescentEfficiencyArtifact {
         if self.viewport.width == 0 || self.viewport.height == 0 {
             violations.push("viewport dimensions must be non-zero".into());
         }
-        if self.settling_duration_ms < QUIESCENT_SETTLING_MIN_MS {
+        if self.settling_duration_ms < settling_min_ms {
             violations.push(format!(
-                "settling interval must be at least {QUIESCENT_SETTLING_MIN_MS}ms"
+                "settling interval must be at least {settling_min_ms}ms"
             ));
         }
         if self.interval_duration_ms < QUIESCENT_INTERVAL_MIN_MS {

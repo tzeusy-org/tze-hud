@@ -184,6 +184,7 @@ impl IdleEfficiencyCounters {
         IdleEfficiencySnapshot {
             main_loop_wakeups,
             compositor_loop_wakeups,
+            raw_mouse_wakeups: self.raw_mouse_wakeups.load(Ordering::Relaxed),
             gpu_queue_submissions: self.gpu_queue_submissions.load(Ordering::Relaxed),
             surface_acquisitions: self.surface_acquisitions.load(Ordering::Relaxed),
             presents: self.presents.load(Ordering::Relaxed),
@@ -200,6 +201,7 @@ impl IdleEfficiencyCounters {
 pub struct IdleEfficiencySnapshot {
     pub main_loop_wakeups: u64,
     pub compositor_loop_wakeups: u64,
+    pub raw_mouse_wakeups: u64,
     pub gpu_queue_submissions: u64,
     pub surface_acquisitions: u64,
     pub presents: u64,
@@ -265,6 +267,11 @@ impl IdleEfficiencySnapshot {
                 "compositor_loop_wakeups",
                 self.compositor_loop_wakeups,
                 baseline.compositor_loop_wakeups,
+            )?,
+            raw_mouse_wakeups: delta(
+                "raw_mouse_wakeups",
+                self.raw_mouse_wakeups,
+                baseline.raw_mouse_wakeups,
             )?,
             gpu_queue_submissions: delta(
                 "gpu_queue_submissions",

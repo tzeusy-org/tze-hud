@@ -21,7 +21,8 @@
 //! | `--mcp-port <port>` | `TZE_HUD_MCP_PORT`     | `9090`       | MCP HTTP listen port (0 to disable).     |
 //! | `--fps <n>`         | `TZE_HUD_FPS`          | `60`         | Target frames per second.                |
 //! | `--debug-zones`     | `TZE_HUD_DEBUG_ZONES=1` | off          | Draw debug outlines around zones.        |
-//! | `--quiescent-efficiency-emit <path>` | `TZE_HUD_QUIESCENT_EFFICIENCY_EMIT` | — | Emit a real event-driven static-overlay efficiency artifact after 5s settle + 60s observation. |
+//! | `--quiescent-efficiency-emit <path>` | `TZE_HUD_QUIESCENT_EFFICIENCY_EMIT` | — | Emit a real event-driven efficiency artifact after settle + 60s observation. |
+//! | `--quiescent-efficiency-scenario <name>` | `TZE_HUD_QUIESCENT_EFFICIENCY_SCENARIO` | `static` | Scenario for `--quiescent-efficiency-emit`: `static` (5s settle) or `dormant-with-content` (6s settle). |
 //! | `--print-attach-info` | —                    | —            | Print the MCP attach-info block (endpoint URL, bearer-PSK auth rule, paste-ready MCP client config) and exit 0 without starting the runtime. Never prints the PSK. |
 //! | `--help`            | —                      | —            | Print this help and exit.                |
 //! | `--version`         | —                      | —            | Print version and exit.                  |
@@ -89,7 +90,7 @@ use tze_hud_runtime::operator::install::{self, Acquire, Action, InstallPaths};
 use tze_hud_runtime::operator::logs::{self, LogPaths};
 use tze_hud_runtime::window::{WindowConfig, WindowMode};
 use tze_hud_runtime::windowed::{
-    Relaunch, WindowedConfig, WindowedQuiescentEfficiencyConfig, WindowedRuntime,
+    QuiescentScenario, Relaunch, WindowedConfig, WindowedQuiescentEfficiencyConfig, WindowedRuntime,
 };
 use tze_hud_scene::config::AgentDirectory;
 
@@ -128,10 +129,14 @@ OPTIONS:
     --debug-zones          Draw debug outlines around zones
                            (env: TZE_HUD_DEBUG_ZONES=1)
     --quiescent-efficiency-emit <path>
-                           Measure a static event-driven windowed runtime for a
-                           mandatory 5s settle plus 60s interval, emit JSON, and exit.
+                           Measure an event-driven windowed runtime for its
+                           mandatory settle plus 60s interval, emit JSON, and exit.
                            Requires a constrained software-renderer CI invocation.
                            (env: TZE_HUD_QUIESCENT_EFFICIENCY_EMIT)
+    --quiescent-efficiency-scenario <name>
+                           Scenario for --quiescent-efficiency-emit:
+                           static | dormant-with-content  [default: static]
+                           (env: TZE_HUD_QUIESCENT_EFFICIENCY_SCENARIO)
     --print-attach-info    Print the MCP attach-info block (endpoint URL, the
                            bearer-PSK auth rule, and a paste-ready MCP
                            client config snippet) and exit 0 WITHOUT starting the
@@ -231,6 +236,8 @@ struct StartupOptions {
     sources: tze_hud_runtime::launch::LaunchSources,
     /// Path for a bounded real-runtime quiescent-efficiency artifact.
     quiescent_efficiency_emit: Option<String>,
+    /// Scenario name for `--quiescent-efficiency-emit` (`static` or `dormant-with-content`).
+    quiescent_efficiency_scenario: QuiescentScenario,
     /// When true, print the MCP attach-info block (endpoint URL, the
     /// bearer-PSK auth rule, and a paste-ready MCP client config
     /// snippet) and exit 0 *without* starting the runtime.
@@ -271,6 +278,7 @@ impl Default for StartupOptions {
             debug_zones: false,
             sources: Default::default(),
             quiescent_efficiency_emit: None,
+            quiescent_efficiency_scenario: QuiescentScenario::StaticScene,
             print_attach_info: false,
             install: false,
             remote_action: None,
@@ -465,6 +473,18 @@ fn parse_emit_path(value: String, source: &str) -> Result<String, String> {
     }
 }
 
+fn parse_quiescent_scenario(value: &str, source: &str) -> Result<QuiescentScenario, String> {
+    match value.trim() {
+        "static" | "quiescent_static_scene" => Ok(QuiescentScenario::StaticScene),
+        "dormant-with-content" | "dormant_with_content" => {
+            Ok(QuiescentScenario::DormantWithContent)
+        }
+        other => Err(format!(
+            "{source}: expected 'static' or 'dormant-with-content', got {other:?}"
+        )),
+    }
+}
+
 /// Parse startup options from CLI arguments and environment variables.
 ///
 /// CLI flags take priority over environment variables.
@@ -498,6 +518,7 @@ fn parse_options(
                 | "--fps"
                 | "--updated-from"
                 | "--quiescent-efficiency-emit"
+                | "--quiescent-efficiency-scenario"
         ) || (arg == "--handoff"
             && args
                 .get(scan + 1)
@@ -586,6 +607,10 @@ fn parse_options(
         if let Some(v) = text("TZE_HUD_QUIESCENT_EFFICIENCY_EMIT") {
             opts.quiescent_efficiency_emit =
                 Some(parse_emit_path(v, "TZE_HUD_QUIESCENT_EFFICIENCY_EMIT")?);
+        }
+        if let Some(v) = text("TZE_HUD_QUIESCENT_EFFICIENCY_SCENARIO") {
+            opts.quiescent_efficiency_scenario =
+                parse_quiescent_scenario(&v, "TZE_HUD_QUIESCENT_EFFICIENCY_SCENARIO")?;
         }
     } else if opts.remote_action == Some(tze_hud_runtime::remote_firewall::RemoteAction::Allow) {
         for (cli_override, variable, destination) in [
@@ -737,6 +762,15 @@ fn parse_options(
                 })?;
                 opts.quiescent_efficiency_emit =
                     Some(parse_emit_path(path, "--quiescent-efficiency-emit")?);
+            }
+            "--quiescent-efficiency-scenario" => {
+                i += 1;
+                let val = args.get(i).cloned().ok_or_else(|| {
+                    "--quiescent-efficiency-scenario requires static|dormant-with-content"
+                        .to_string()
+                })?;
+                opts.quiescent_efficiency_scenario =
+                    parse_quiescent_scenario(&val, "--quiescent-efficiency-scenario")?;
             }
             flag if flag.starts_with('-') => {
                 return Err(format!(
@@ -1378,6 +1412,7 @@ set {DEV_ALLOW_INSECURE_STARTUP_ENV}=1 only in debug/dev runs if you need fallba
             .map(|path| WindowedQuiescentEfficiencyConfig {
                 emit_path: std::path::PathBuf::from(path),
                 build: format!("{VERSION}+{GIT_SHA}"),
+                scenario: opts.quiescent_efficiency_scenario,
             });
 
     apply_runtime_config(&mut opts, config_toml.as_deref());
@@ -1972,20 +2007,49 @@ mod tests {
                 |o| assert_eq!(o.quiescent_efficiency_emit.as_deref(), Some("cli.json")),
             ),
             (
+                "quiescent-efficiency-scenario-env",
+                &[
+                    ("TZE_HUD_QUIESCENT_EFFICIENCY_EMIT", "env.json"),
+                    (
+                        "TZE_HUD_QUIESCENT_EFFICIENCY_SCENARIO",
+                        "dormant_with_content",
+                    ),
+                ],
+                &[],
+                |o| {
+                    assert_eq!(o.quiescent_efficiency_emit.as_deref(), Some("env.json"));
+                    assert_eq!(
+                        o.quiescent_efficiency_scenario,
+                        QuiescentScenario::DormantWithContent
+                    );
+                },
+            ),
+            (
                 "quiescent-efficiency-emit",
                 &[],
                 &[
                     "--quiescent-efficiency-emit",
                     "artifacts/idle-efficiency.json",
+                    "--quiescent-efficiency-scenario",
+                    "dormant-with-content",
                 ],
                 |o| {
                     assert_eq!(
                         o.quiescent_efficiency_emit.as_deref(),
                         Some("artifacts/idle-efficiency.json")
                     );
+                    assert_eq!(
+                        o.quiescent_efficiency_scenario,
+                        QuiescentScenario::DormantWithContent
+                    );
                 },
             ),
         ];
+        assert!(
+            parse_with_env(&[], &["--quiescent-efficiency-scenario", "bogus"])
+                .unwrap_err()
+                .contains("dormant-with-content")
+        );
         for (name, env, args, check) in cases {
             let opts = parse_with_env(env, args)
                 .unwrap_or_else(|e| panic!("case {name:?} should parse, got: {e}"));

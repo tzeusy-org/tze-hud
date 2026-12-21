@@ -568,13 +568,20 @@ impl WinitApp {
         let previous = self.state.cursor_entry.signature.replace(signature);
         let has_other_work = self.state.shutdown.is_triggered()
             || self.state.left_button_down
-            || self.state.quiescent_efficiency.is_some()
             || !self.state.pending_keyboard_events.is_empty()
             || self.state.wake.has_unfinished_main_work();
         if dock_contact_changed || has_other_work || previous != Some(signature) {
             self.state
                 .wake
                 .mark_main_work_pending(RuntimeWakeupSource::AnimationDeadline);
+            return CursorEntryTurn::FullTurn;
+        }
+        // A due quiescent-efficiency sampler deadline must run a full turn to
+        // advance its phase without marking main/compositor work debt.
+        if self.state.quiescent_efficiency.as_ref().is_some_and(|m| {
+            m.next_deadline()
+                .is_some_and(|due| due <= std::time::Instant::now())
+        }) {
             return CursorEntryTurn::FullTurn;
         }
         if self.state.dock_param_hover.deadline_changed
@@ -601,6 +608,26 @@ impl WinitApp {
         CursorEntryTurn::Quiet {
             next: self.state.scheduled_main_deadline,
         }
+    }
+
+    /// Next event-loop wake instant to preserve when a raw mouse-motion turn
+    /// returns [`CursorEntryTurn::Quiet`]: combines `scheduled_main_deadline`,
+    /// any pending dock tooltip reveal, and any armed quiescent-efficiency
+    /// sampler deadline so empty-desktop mouse sweeps never starve the sampler.
+    pub(super) fn quiet_cursor_wake_at(
+        &self,
+        next: Option<wake::Deadline>,
+    ) -> Option<std::time::Instant> {
+        next.into_iter()
+            .map(|deadline| deadline.at)
+            .chain(self.state.dock_tooltip.next_due())
+            .chain(
+                self.state
+                    .quiescent_efficiency
+                    .as_ref()
+                    .and_then(super::lifecycle::WindowedQuiescentEfficiencyRunState::next_deadline),
+            )
+            .min()
     }
 
     /// Update overlay passthrough/capture state from current cursor+regions.

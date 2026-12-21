@@ -110,19 +110,23 @@ the zeroed motion values. No model-visible payload changes. Off Windows, and whe
 
 **Windows preferences.** With "Show animations", the runtime reads the
 Windows text size (Settings › Accessibility › Text size, HKCU
-`Software\Microsoft\Accessibility` `TextScaleFactor`, 100–225%) and the caret
-blink time (`GetCaretBlinkTime`) at startup and on each config reload,
+`Software\Microsoft\Accessibility` `TextScaleFactor`, 100–225%), the caret
+blink time (`GetCaretBlinkTime`), and the caret blink timeout
+(`SPI_GETCARETTIMEOUT`) at startup and on each config reload,
 including a reload whose `[design_tokens]` are unchanged; there is no live OS
 watch. The text size scales the whole HUD as a factor under `ui.scale` (see
 sizes above), so at 225% the HUD cannot go below 112.5%. The blink time is
 the composer caret's half-period, clamped to 200–1200 ms; with Windows caret
-blinking off the caret is steady and schedules no frame. They are recorded as
-the reserved keys `runtime.text_scale` and `runtime.caret_blink_ms` (`0` =
-steady), which `[design_tokens]` rejects; unlike the motion layer, nothing in
-the config overrides either: Zoom is the only offset for size, and the caret
-has no HUD setting. Off Windows, or when unreadable, the text size is 100% and
-the blink 530 ms, and the token map is exactly as without them.
-`/admin/status` `os_prefs` reports both. No model-visible payload changes.
+blinking off the caret is steady and schedules no frame. The blink timeout
+(clamped to 1,000–600,000 ms, or `0` for infinite) stops blinking after idle
+silence so a quiet focused portal settles solid-visible and schedules zero
+frames until new input. They are recorded as the reserved keys
+`runtime.text_scale`, `runtime.caret_blink_ms` (`0` = steady), and
+`runtime.caret_timeout_ms` (`0` = never time out), which `[design_tokens]`
+rejects; unlike the motion layer, nothing in the config overrides them. Off
+Windows, or when unreadable, the text size is 100%, blink is 530 ms, and
+timeout is 5,000 ms, and the token map is exactly as without them.
+`/admin/status` `os_prefs` reports all three. No model-visible payload changes.
 
 **Live changes.** Editing `[design_tokens]` in the running HUD's config file
 (or using the control panel's Appearance and Advanced tokens cards) restyles

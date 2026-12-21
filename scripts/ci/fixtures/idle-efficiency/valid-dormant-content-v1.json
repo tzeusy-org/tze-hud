@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "scenario": {
+    "name": "dormant_with_content",
+    "version": 1
+  },
+  "runtime": {
+    "build": "ci-fixture-dormant-content",
+    "window_mode": "overlay"
+  },
+  "pacing": {
+    "mode": "event_driven",
+    "requested_cadence_hz": null
+  },
+  "renderer": {
+    "backend": "Vulkan",
+    "adapter": "llvmpipe (LLVM 18.1.8, 256 bits)",
+    "software": true
+  },
+  "viewport": {
+    "width": 640,
+    "height": 360
+  },
+  "constrained_profile": {
+    "operating_system": "linux",
+    "cpu_model": "fixture-cpu",
+    "logical_cpu_limit": 2,
+    "cpu_limit_enforcement": "sched_getaffinity:0,1",
+    "memory_limit_bytes": null
+  },
+  "settling_duration_ms": 6000,
+  "interval_duration_ms": 60000,
+  "status": "complete",
+  "wakeups": {
+    "combined_runtime_driven": 0,
+    "main_loop": 0,
+    "compositor_loop": 0,
+    "sources": {},
+    "excluded_sampler": 1,
+    "excluded_operating_system": 0,
+    "raw_mouse": 12
+  },
+  "gpu": {
+    "queue_submissions": 0,
+    "surface_acquisitions": 0,
+    "presents": 0
+  }
+}

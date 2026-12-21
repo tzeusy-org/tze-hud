@@ -183,11 +183,14 @@ agents until one is paired.
   This policy-derived result is cached for five seconds, not a network probe.
   `/admin/status` `idle_since_ms` is the time since the last presented frame
   (since start before the first); a growing value means the HUD has settled.
-  A focused composer's caret blinks at the Windows caret blink rate (530 ms off Windows), so while a
-  composer has focus treat `idle_since_ms >= 300` as settled; with Windows caret blinking off the caret is steady and presents nothing.
-  `os_prefs` is `{text_scale, caret_blink_ms}`, the Windows text size and
-  caret blink half-period (`0` = blinking off) the HUD is following
-  ([Windows preferences](themes.md)); `null` without a config.
+  A focused composer's caret blinks at the Windows caret blink rate (530 ms off Windows) until
+  the Windows caret blink timeout (`SPI_GETCARETTIMEOUT`, 5,000 ms default, `0` = never time out),
+  after which it settles steady solid-visible and schedules zero frames; while actively blinking
+  treat `idle_since_ms >= 300` as settled, and with Windows caret blinking off the caret is
+  immediately steady and presents nothing.
+  `os_prefs` is `{text_scale, caret_blink_ms, caret_timeout_ms}`, the Windows text size,
+  caret blink half-period (`0` = blinking off), and caret blink timeout (`0` = never time out)
+  the HUD is following ([Windows preferences](themes.md)); `null` without a config.
   `GET /admin/status?cpu=0` answers at once with `cpu_pct_2s` null instead of
   sampling CPU for 2 s, for harnesses that poll status.
   `GET /admin/status` also includes a content-free `cost` block, and
