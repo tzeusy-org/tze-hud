@@ -677,7 +677,13 @@ fn shipped_bundles_have_no_hardcoded_colors_or_restyled_opacity() {
         ("gauge", &["background.svg", "fill.svg", "widget.toml"][..]),
         (
             "progress-bar",
-            &["track.svg", "fill.svg", "widget.toml"][..],
+            &[
+                "track.svg",
+                "fill.svg",
+                "dock_track.svg",
+                "dock_fill.svg",
+                "widget.toml",
+            ][..],
         ),
         ("status-indicator", &["indicator.svg", "widget.toml"][..]),
         ("countdown", &["card.svg", "dock.svg", "widget.toml"][..]),
@@ -1417,4 +1423,54 @@ fn shipped_bundles_legibility_contrast_and_typography_contract() {
             && st.contains("id=\"total-num\"")
             && st.contains("color.on_surface.variant")
     );
+}
+
+#[test]
+fn progress_bar_dock_presentation_uses_legible_dock_typography_and_keeps_standalone_unchanged() {
+    let bundle = load_shipped("progress-bar");
+    // Standalone layers and natural 320x50 aspect stay unchanged.
+    assert_eq!(
+        bundle
+            .definition
+            .layers
+            .iter()
+            .map(|l| l.svg_file.as_str())
+            .collect::<Vec<_>>(),
+        ["track.svg", "fill.svg"]
+    );
+    assert_eq!(bundle.natural_aspect_ratio(), Some(320.0 / 50.0));
+
+    // Dock alternate matches dock.row.height (320x52) with enlarged typography
+    // and keeps the full runtime hover tooltip contract.
+    let dock = bundle
+        .dock
+        .as_ref()
+        .expect("progress-bar ships a dock presentation");
+    assert_eq!((dock.width, dock.height), (320.0, 52.0));
+    assert_eq!(
+        dock.layers
+            .iter()
+            .map(|l| l.svg_file.as_str())
+            .collect::<Vec<_>>(),
+        ["dock_track.svg", "dock_fill.svg"]
+    );
+    let hover = dock
+        .hover_behavior
+        .as_ref()
+        .expect("dock progress-bar keeps hover tooltip");
+    assert_eq!(hover.delay_ms, 180);
+    assert_eq!(hover.visibility_param, "tooltip_visible");
+
+    let raw_fill = std::fs::read_to_string(shipped_path("progress-bar").join("dock_fill.svg"))
+        .expect("dock_fill.svg exists");
+    assert!(raw_fill.contains("font-size=\"{{token.type.title.m.size}}\""));
+    assert!(raw_fill.contains("font-size=\"{{token.type.gauge.readout.size}}\""));
+    assert!(raw_fill.contains("font-size=\"{{token.type.body.m.size}}\""));
+    assert!(raw_fill.contains("fill=\"{{token.color.on_surface}}\""));
+
+    let resolved_fill = String::from_utf8_lossy(&bundle.svg_contents["dock_fill.svg"]);
+    assert!(!resolved_fill.contains("{{"));
+    assert!(resolved_fill.contains("font-size=\"16\""));
+    assert!(resolved_fill.contains("font-size=\"18\""));
+    assert!(resolved_fill.contains("font-size=\"14\""));
 }

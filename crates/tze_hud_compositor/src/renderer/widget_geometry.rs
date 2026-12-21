@@ -239,6 +239,31 @@ impl Compositor {
             }
         }
 
+        // Whole-dock handle stays in the widget paint layer so overlapping
+        // portals and notification cards keep hover-reveal priority.
+        let primary_target =
+            crate::FrameTarget::primary(sw.round().max(1.0) as u32, sh.round().max(1.0) as u32);
+        if scene.widgets_shown()
+            && scene.dock_has_visible_rows()
+            && self
+                .dock_draw_display(scene, &primary_target)
+                .is_some_and(|d| d.primary)
+            && let (Some(dock_id), Some(dock_bounds)) =
+                (scene.dock_element_id(), scene.dock_visual_bounds())
+        {
+            let bounds = Self::drag_handle_bounds(dock_bounds, &style, sw, sh, &banners);
+            let id_hex = Self::scene_id_hex(dock_id);
+            entries.push(DragHandleEntry {
+                element_id: dock_id,
+                element_kind: DragHandleElementKind::Zone,
+                bounds,
+                element_bounds: dock_bounds,
+                interaction_id: format!("drag-handle:{id_hex}"),
+                is_header_band: false,
+                resize_grip: None,
+            });
+        }
+
         // Portal frame tiles get a full-width HEADER BAND drag handle instead of
         // the small centered grip — the whole top strip drags like a Windows
         // titlebar. The band height is token-driven; the anchor set
@@ -420,45 +445,58 @@ impl Compositor {
                 let mut bounds = entry.element_bounds;
                 let mut radius = style.highlight_radius;
                 if entry.element_kind == DragHandleElementKind::Zone {
-                    let zone = scene.zone_by_id(entry.element_id)?;
-                    let publishes = scene.zone_registry.active_publishes.get(&zone.name)?;
-                    let zone_tokens = self.zone_tokens(&zone.name);
-                    if matches!(zone.contention_policy, ContentionPolicy::Stack { .. })
-                        && publishes
-                            .iter()
-                            .any(|p| matches!(p.content, ZoneContent::Notification(_)))
-                    {
-                        let slots = self.zone_slot_layout(
-                            scene,
-                            &zone.name,
-                            publishes,
-                            &zone.rendering_policy,
-                            bounds.height,
-                            bounds.width,
-                        );
-                        let (_, card) = slots.iter_visible(bounds).last()?;
-                        bounds.height = card.y + card.height - bounds.y;
-                    }
-                    radius = if self.degradation_policy.level
-                        >= tze_hud_scene::DegradationLevel::Simplified
-                        || zone.name == PIP_ZONE
-                    {
-                        0.0
-                    } else if zone.name == "subtitle" {
-                        token_dp(zone_tokens, "shape.l")
-                    } else if publishes
-                        .last()
-                        .is_some_and(|p| matches!(p.content, ZoneContent::StatusBar(_)))
-                    {
-                        super::status_bar::StatusStyle::resolve(zone_tokens, &zone.rendering_policy)
-                            .radius
-                    } else if let Some(r) = zone.rendering_policy.backdrop_radius {
-                        r
-                    } else if super::token_colors::is_alert_banner_zone(&zone.name) {
-                        token_dp(zone_tokens, "shape.alert")
+                    if scene.dock_element_id() == Some(entry.element_id) {
+                        radius = if self.degradation_policy.level
+                            >= tze_hud_scene::DegradationLevel::Simplified
+                        {
+                            0.0
+                        } else {
+                            token_dp(&self.token_map, "shape.m")
+                        };
                     } else {
-                        token_dp(zone_tokens, "shape.notification")
-                    };
+                        let zone = scene.zone_by_id(entry.element_id)?;
+                        let publishes = scene.zone_registry.active_publishes.get(&zone.name)?;
+                        let zone_tokens = self.zone_tokens(&zone.name);
+                        if matches!(zone.contention_policy, ContentionPolicy::Stack { .. })
+                            && publishes
+                                .iter()
+                                .any(|p| matches!(p.content, ZoneContent::Notification(_)))
+                        {
+                            let slots = self.zone_slot_layout(
+                                scene,
+                                &zone.name,
+                                publishes,
+                                &zone.rendering_policy,
+                                bounds.height,
+                                bounds.width,
+                            );
+                            let (_, card) = slots.iter_visible(bounds).last()?;
+                            bounds.height = card.y + card.height - bounds.y;
+                        }
+                        radius = if self.degradation_policy.level
+                            >= tze_hud_scene::DegradationLevel::Simplified
+                            || zone.name == PIP_ZONE
+                        {
+                            0.0
+                        } else if zone.name == "subtitle" {
+                            token_dp(zone_tokens, "shape.l")
+                        } else if publishes
+                            .last()
+                            .is_some_and(|p| matches!(p.content, ZoneContent::StatusBar(_)))
+                        {
+                            super::status_bar::StatusStyle::resolve(
+                                zone_tokens,
+                                &zone.rendering_policy,
+                            )
+                            .radius
+                        } else if let Some(r) = zone.rendering_policy.backdrop_radius {
+                            r
+                        } else if super::token_colors::is_alert_banner_zone(&zone.name) {
+                            token_dp(zone_tokens, "shape.alert")
+                        } else {
+                            token_dp(zone_tokens, "shape.notification")
+                        };
+                    }
                 }
                 Some(
                     self.border_only_cmd(

@@ -233,7 +233,13 @@ declares a widget instance in config.
   type). If that exceeds 35% of the display width the whole dock scales down
   uniformly (`/admin/status` `dock.scale`). Sizes follow the display scale ×
   the zoom (Windows text size × `ui.scale`). Each instance has its own
-  runtime hover, as a placed widget does. An empty dock draws nothing.
+  runtime hover, as a placed widget does. On the primary display, hovering the
+  visible dock reveals a single whole-dock move handle above the painted rows
+  (no per-row handles; row bodies stay click-through). Dragging it moves the
+  whole dock for this runtime session, and right-clicking the handle offers
+  "Reset to default" (clear, expiry and republishing keep the session
+  placement; switching monitors or restarting restores the default aperture).
+  An empty dock draws nothing.
 - **Capacity.** As many rows as fit the column's height, at most `max_rows`.
   A publish that needs a new row when none is free (including slots held
   vacant while the pointer is inside the column) fails `CONTENT_REJECTED`
@@ -243,6 +249,13 @@ declares a widget instance in config.
   room, the bottom rows stop drawing and `/admin/status` `dock.overflow` lists
   them until room returns (invariant 6). With no display for the dock, new
   rows are refused and live ones are kept undrawn.
+- **Progress bar.** `dock:progress-bar` draws the bundle's 320×52 dp dock
+  presentation (matching `dock.row.height`) with the same params, track,
+  severity marks and 180 ms hover tooltip as the standalone 320×50 dp widget:
+  the label uses `type.title.m` (16 dp) in `color.on_surface`, the percent
+  readout uses `type.readout` at `type.gauge.readout.size` (18 dp, matching
+  the 18 dp session caption beside it), and clipped-label hover text wraps in
+  `type.body.m` (14 dp).
 - **Countdown.** `dock:countdown` draws the bundle's compact 160×52 dp dock
   presentation with the same params, deadline and tick schedule as the
   standalone 360×76 dp countdown card. The label

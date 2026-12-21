@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Dock progress fill, 16dp title label, 18dp readout and 14dp hover tooltip. -->
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 {{token.progress.width}} 52"
+  width="{{token.progress.width}}"
+  height="52">
+  <defs>
+    <clipPath id="label-clip">
+      <rect
+        x="{{token.progress.content.x}}"
+        y="{{token.progress.edge.inset}}"
+        width="228"
+        height="51"/>
+    </clipPath>
+  </defs>
+  <g id="info-fill" opacity="{{token.state.visible.opacity}}">
+    <rect
+      id="fill-bar"
+      x="{{token.progress.content.x}}"
+      y="38"
+      width="0"
+      height="{{token.progress.track.height}}"
+      rx="{{token.progress.track.radius}}"
+      fill="{{token.color.primary}}"/>
+  </g>
+  <g id="severity-fill-group" opacity="{{token.state.hidden.opacity}}">
+    <rect
+      id="severity-fill"
+      x="{{token.progress.content.x}}"
+      y="38"
+      width="0"
+      height="{{token.progress.track.height}}"
+      rx="{{token.progress.track.radius}}"
+      fill="{{token.color.primary}}"/>
+  </g>
+  <g clip-path="url(#label-clip)">
+    <text
+      id="label-text"
+      data-role="text"
+      x="{{token.progress.content.x}}"
+      y="26"
+      font-family="{{token.type.title.m.family}}, sans-serif"
+      font-size="{{token.type.title.m.size}}"
+      font-weight="{{token.type.title.m.weight}}"
+      fill="{{token.color.on_surface}}"></text>
+  </g>
+  <path
+    id="severity-warning"
+    d="M 0 -4.5 L 4.5 3.5 L -4.5 3.5 Z"
+    transform="translate(252 20)"
+    fill="{{token.color.caution}}"
+    opacity="{{token.state.hidden.opacity}}"/>
+  <path
+    id="severity-error"
+    d="M 0 -4.5 L 4.5 0 L 0 4.5 L -4.5 0 Z"
+    transform="translate(252 20)"
+    fill="{{token.color.error}}"
+    opacity="{{token.state.hidden.opacity}}"/>
+  <text
+    id="readout"
+    data-role="text"
+    x="{{token.progress.readout.x}}"
+    y="26"
+    text-anchor="end"
+    font-family="{{token.type.readout.family}}, monospace"
+    font-size="{{token.type.gauge.readout.size}}"
+    font-weight="{{token.type.readout.weight}}"
+    fill="{{token.color.on_surface}}"><tspan id="readout-value">0</tspan>%</text>
+  <g id="tooltip-group" opacity="{{token.state.hidden.opacity}}">
+    <rect
+      id="hover-layer"
+      x="{{token.progress.edge.inset}}"
+      y="{{token.progress.edge.inset}}"
+      width="{{token.progress.edge.width}}"
+      height="51"
+      rx="{{token.shape.m}}"
+      fill="{{token.color.on_surface}}"
+      fill-opacity="{{token.state.hover.opacity}}"/>
+    <g id="tooltip-label-banner" data-hide-when-empty="label">
+      <rect
+        x="{{token.progress.edge.inset}}"
+        y="{{token.progress.edge.inset}}"
+        width="{{token.progress.edge.width}}"
+        height="36"
+        rx="{{token.shape.m}}"
+        fill="{{token.color.surface.container.highest}}"
+        stroke="{{token.color.outline}}"
+        stroke-width="{{token.stroke.border.width}}"/>
+      <text
+        id="tooltip-label"
+        data-role="text"
+        x="12"
+        y="15"
+        data-wrap-width="296"
+        data-wrap-lines="2"
+        data-wrap-line-height="15"
+        font-family="{{token.type.body.m.family}}, sans-serif"
+        font-size="{{token.type.body.m.size}}"
+        font-weight="{{token.type.body.m.weight}}"
+        fill="{{token.color.on_surface}}"></text>
+    </g>
+  </g>
+</svg>

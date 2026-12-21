@@ -14,6 +14,7 @@ use super::widget_drag::aspect_locked_resize;
 pub(super) enum DragTarget {
     Tile(SceneId),
     Zone(String),
+    Dock(Option<String>),
     Widget(String),
 }
 
@@ -25,13 +26,22 @@ impl DragTarget {
     ) -> Option<Self> {
         match kind {
             DragHandleElementKind::Tile => scene.tiles.get(&id).map(|t| Self::Tile(t.lease_id)),
-            DragHandleElementKind::Zone if scene.zones_shown() => {
-                scene.zone_by_id(id).map(|z| Self::Zone(z.name.clone()))
+            DragHandleElementKind::Zone => {
+                if scene.widgets_shown()
+                    && scene.dock_element_id() == Some(id)
+                    && scene.dock_visual_bounds().is_some()
+                {
+                    let target = scene.dock_projection().and_then(|p| p.target.clone());
+                    Some(Self::Dock(target))
+                } else if scene.zones_shown() {
+                    scene.zone_by_id(id).map(|z| Self::Zone(z.name.clone()))
+                } else {
+                    None
+                }
             }
             DragHandleElementKind::Widget => {
                 super::widget_drag::capture(scene, id).map(Self::Widget)
             }
-            _ => None,
         }
     }
 
@@ -39,6 +49,12 @@ impl DragTarget {
         let zone = match self {
             Self::Tile(_) => return scene.tiles.get(&id).map(|t| t.bounds),
             Self::Widget(name) => return super::widget_drag::bounds(scene, name, id, sw, sh),
+            Self::Dock(target) => {
+                return scene
+                    .dock_projection()
+                    .filter(|p| &p.target == target)
+                    .map(|p| p.layout.column);
+            }
             Self::Zone(name) => scene.zone_registry.zones.get(name).filter(|z| z.id == id)?,
         };
         let (x, y, w, h) =
@@ -83,6 +99,12 @@ impl PrimaryDragGesture {
                         .zones
                         .get(name)
                         .is_some_and(|zone| zone.id == self.element_id)
+            }
+            DragTarget::Dock(target) => {
+                scene.widgets_shown()
+                    && scene.dock_element_id() == Some(self.element_id)
+                    && scene.dock_visual_bounds().is_some()
+                    && scene.dock_projection().is_some_and(|p| &p.target == target)
             }
             DragTarget::Widget(name) => super::widget_drag::is_live(scene, name, self.element_id),
         }
@@ -284,7 +306,7 @@ pub(super) fn apply_drag_handle_pointer_event(
         input_processor.drag_states.remove(&device_id);
         if let Some((interaction_id, element_id, element_kind, is_header_band)) = hit_drag_info {
             let target = DragTarget::capture(scene, element_id, element_kind);
-            let is_zone = matches!(&target, Some(DragTarget::Zone(_)));
+            let is_zone = matches!(&target, Some(DragTarget::Zone(_) | DragTarget::Dock(_)));
             let region = scene.overlay.drag_handle_hit_regions.iter().find(|h| {
                 h.element_id == element_id
                     && h.element_kind == element_kind
@@ -292,11 +314,20 @@ pub(super) fn apply_drag_handle_pointer_event(
             });
             // A grip keeps the corner it was drawn in for the whole gesture.
             let resize_grip = region.and_then(|h| h.resize_grip);
-            let live_handle = !matches!(target, Some(DragTarget::Zone(_)))
-                || (region.is_some()
-                    && scene.shown_zone_publishes().any(|(name, p)| {
-                        !p.is_empty() && scene.zone_registry.zones[name].id == element_id
-                    }));
+            let live_handle = match &target {
+                Some(DragTarget::Zone(_)) => {
+                    region.is_some()
+                        && scene.shown_zone_publishes().any(|(name, p)| {
+                            !p.is_empty() && scene.zone_registry.zones[name].id == element_id
+                        })
+                }
+                Some(DragTarget::Dock(_)) => {
+                    region.is_some()
+                        && scene.widgets_shown()
+                        && scene.dock_visual_bounds().is_some()
+                }
+                _ => true,
+            };
             let Some(element_bounds) = target
                 .filter(|_| live_handle)
                 .and_then(|t| t.bounds(scene, element_id, display_width, display_height))
@@ -416,6 +447,42 @@ pub(super) fn apply_drag_handle_pointer_event(
                     width_pct: rect.width / display_width,
                     height_pct: rect.height / display_height,
                 },
+            );
+        }
+        reconcile_drag_feedback(input_processor, scene);
+        return matches!(outcome, DragEventOutcome::Released { .. }).then_some(DragRelease::Zone);
+    }
+
+    if let Some(DragTarget::Dock(captured_target)) = &target {
+        let position = match outcome {
+            DragEventOutcome::Moved { new_x, new_y, .. } => Some((new_x, new_y)),
+            DragEventOutcome::Released {
+                final_x, final_y, ..
+            } => Some((final_x, final_y)),
+            _ => None,
+        };
+        if let Some((x, y)) = position
+            && let Some(display) = scene
+                .dock_projection()
+                .filter(|p| &p.target == captured_target)
+                .map(|p| p.layout.display)
+            && display.width > 0.0
+            && display.height > 0.0
+        {
+            let placement = zone_start.map_or(
+                Rect::new(x, y, element_bounds.width, element_bounds.height),
+                |(region, drawn)| {
+                    Rect::new(
+                        region.x + x - drawn.x,
+                        region.y + y - drawn.y,
+                        region.width,
+                        region.height,
+                    )
+                },
+            );
+            scene.set_dock_placement(
+                (placement.x - display.x) / display.width,
+                (placement.y - display.y) / display.height,
             );
         }
         reconcile_drag_feedback(input_processor, scene);
@@ -5097,5 +5164,320 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn whole_dock_drag_handle_hover_drag_release_and_reset() {
+        use std::collections::HashMap;
+        use std::num::NonZeroU64;
+        use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection, DockWidgetSlot};
+        use tze_hud_scene::scope::{SessionLabel, scoped_namespace};
+        use tze_hud_scene::types::{
+            ContentionPolicy, DragHandleElementKind, DragHandleHitRegion, GeometryPolicy,
+            HitRegionNode, RenderingPolicy, WidgetDefinition,
+        };
+
+        let (sw, sh) = (1920.0_f32, 1080.0_f32);
+        let display = Rect::new(0.0, 0.0, sw, sh);
+        let mut scene = SceneGraph::new(sw, sh);
+        let def: WidgetDefinition = serde_json::from_value(serde_json::json!({
+            "id": "progress-bar",
+            "name": "Progress",
+            "description": "",
+            "parameter_schema": [],
+            "layers": [],
+            "default_geometry_policy": GeometryPolicy::Relative {
+                x_pct: 0.0,
+                y_pct: 0.0,
+                width_pct: 0.2,
+                height_pct: 0.05
+            },
+            "default_rendering_policy": RenderingPolicy::default(),
+            "default_contention_policy": ContentionPolicy::LatestWins,
+            "max_publishers": 1,
+            "ephemeral": false
+        }))
+        .unwrap();
+        scene.widget_registry.register_definition(def);
+
+        let dm = DockMetrics {
+            row_height: 52.0,
+            caption_width: 136.0,
+            gap: 8.0,
+        };
+        let aspect = 320.0 / 52.0;
+        let layout = DockLayout::new(display, 16, dm, [aspect]);
+        let default_col = layout.column;
+        let ttl = NonZeroU64::new(60_000).unwrap();
+        scene.set_dock_projection(
+            &["progress-bar".into()],
+            Some(DockProjection {
+                target: Some("PRIMARY".into()),
+                layout,
+                pixels_per_dp: 1.0,
+                aspect_ratios: vec![("progress-bar".into(), aspect)],
+            }),
+            ttl,
+        );
+        let dock_id = scene.dock_element_id().unwrap();
+        let blue = scoped_namespace("claude", "blue");
+        let gold = scoped_namespace("claude", "gold");
+        for (ns, label) in [(&blue, "Blue"), (&gold, "Gold")] {
+            scene.register_scope(
+                ns,
+                None,
+                Some(SessionLabel {
+                    caption: label.into(),
+                    window_token: None,
+                }),
+                None,
+            );
+            scene
+                .publish_to_dock("progress-bar", HashMap::new(), ns, None, 0, 0)
+                .unwrap();
+        }
+        let dock_bounds = scene.dock_visual_bounds().unwrap();
+        let handle_bounds = Rect::new(
+            dock_bounds.x + (dock_bounds.width - 32.0) * 0.5,
+            dock_bounds.y - 20.0,
+            32.0,
+            12.0,
+        );
+        let interaction_id = format!("drag-handle:{dock_id}");
+        scene.overlay.drag_handle_hit_regions = vec![DragHandleHitRegion {
+            element_id: dock_id,
+            element_kind: DragHandleElementKind::Zone,
+            bounds: handle_bounds,
+            element_bounds: Some(dock_bounds),
+            interaction_id: interaction_id.clone(),
+            hit_region: HitRegionNode {
+                bounds: handle_bounds,
+                interaction_id: interaction_id.clone(),
+                accepts_focus: false,
+                accepts_pointer: true,
+                auto_capture: false,
+                ..Default::default()
+            },
+            tab_order: 0,
+            is_header_band: false,
+            resize_grip: None,
+        }];
+
+        // Hover over dock body reveals the whole-dock handle while body stays click-through.
+        let snapshot = crate::pipeline::HitTestSnapshot::from_scene(&scene);
+        let (body_x, body_y) = (
+            dock_bounds.x + dock_bounds.width * 0.5,
+            dock_bounds.y + dock_bounds.height * 0.5,
+        );
+        assert_eq!(
+            snapshot.drag_handle_hover_target(body_x, body_y),
+            Some(dock_id)
+        );
+        assert!(!snapshot.hit_test_drag_handle(body_x, body_y));
+        let (hx, hy) = (
+            handle_bounds.x + handle_bounds.width * 0.5,
+            handle_bounds.y + handle_bounds.height * 0.5,
+        );
+        assert!(snapshot.hit_test_drag_handle(hx, hy));
+
+        // Drag the whole-dock handle by (+300, +240) and release.
+        let hit = scene.hit_test(hx, hy);
+        assert!(matches!(
+            hit,
+            HitResult::ZoneInteraction {
+                kind: ZoneInteractionKind::DragHandle {
+                    element_id,
+                    element_kind: DragHandleElementKind::Zone,
+                    ..
+                },
+                ..
+            } if element_id == dock_id
+        ));
+        let blue_inst = scene
+            .dock_instance(&blue, "progress-bar")
+            .unwrap()
+            .instance_name
+            .clone();
+        let DockWidgetSlot::Placed(blue_before) = scene.dock_widget_slot(&blue_inst) else {
+            panic!("placed dock widget");
+        };
+        let mut input = InputProcessor::new();
+        let t0 = std::time::Instant::now();
+        let down = PointerEvent {
+            device_id: 0,
+            x: hx,
+            y: hy,
+            kind: PointerEventKind::Down,
+            timestamp: Some(t0),
+        };
+        assert!(
+            apply_drag_handle_pointer_event(
+                &mut input,
+                &down,
+                &hit,
+                &mut scene,
+                sw,
+                sh,
+                (48.0, 48.0)
+            )
+            .is_none()
+        );
+        // Mouse activates drag on first move, then drags +300, +240.
+        let activate = PointerEvent {
+            device_id: 0,
+            x: hx + 20.0,
+            y: hy,
+            kind: PointerEventKind::Move,
+            timestamp: Some(t0 + std::time::Duration::from_millis(10)),
+        };
+        let _ = apply_drag_handle_pointer_event(
+            &mut input,
+            &activate,
+            &HitResult::Passthrough,
+            &mut scene,
+            sw,
+            sh,
+            (48.0, 48.0),
+        );
+        let moved = PointerEvent {
+            device_id: 0,
+            x: hx + 300.0,
+            y: hy + 240.0,
+            kind: PointerEventKind::Move,
+            timestamp: Some(t0 + std::time::Duration::from_millis(20)),
+        };
+        let _ = apply_drag_handle_pointer_event(
+            &mut input,
+            &moved,
+            &HitResult::Passthrough,
+            &mut scene,
+            sw,
+            sh,
+            (48.0, 48.0),
+        );
+        assert!(scene.is_drag_active(dock_id));
+        let up = PointerEvent {
+            device_id: 0,
+            x: hx + 300.0,
+            y: hy + 240.0,
+            kind: PointerEventKind::Up,
+            timestamp: Some(t0 + std::time::Duration::from_millis(30)),
+        };
+        let release = apply_drag_handle_pointer_event(
+            &mut input,
+            &up,
+            &HitResult::Passthrough,
+            &mut scene,
+            sw,
+            sh,
+            (48.0, 48.0),
+        );
+        assert!(matches!(release, Some(DragRelease::Zone)));
+        assert!(!scene.is_drag_active(dock_id));
+        let col_after = scene.dock_projection().unwrap().layout.column;
+        let expected_x = tze_hud_input::drag::snap_to_grid(default_col.x + 300.0, sw, 0.02);
+        let expected_y = tze_hud_input::drag::snap_to_grid(default_col.y + 240.0, sh, 0.02);
+        assert!((col_after.x - expected_x).abs() < 1.0);
+        assert!((col_after.y - expected_y).abs() < 1.0);
+        let dx = col_after.x - default_col.x;
+        let dy = col_after.y - default_col.y;
+        let DockWidgetSlot::Placed(blue_after) = scene.dock_widget_slot(&blue_inst) else {
+            panic!("placed dock widget after move");
+        };
+        assert!((blue_after.x - (blue_before.x + dx)).abs() < 1e-2);
+        assert!((blue_after.y - (blue_before.y + dy)).abs() < 1e-2);
+
+        // Right-clicking the dock move handle opens the Reset menu, and clicking
+        // the painted Reset item restores the default aperture without disk writes.
+        let mut app = make_windowed_keyboard_test_app(
+            scene,
+            tze_hud_input::FocusManager::new(),
+            InputProcessor::new(),
+        );
+        app.state.cursor_x = hx;
+        app.state.cursor_y = hy;
+        app.handle_right_click_on_drag_handle(None);
+        assert!(app.state.context_menu_open);
+        let reset_rect = Rect::new(hx, hy, 140.0, 32.0);
+        {
+            let state = app.state.shared_state.try_lock().unwrap();
+            let mut scene = state.scene.try_lock().unwrap();
+            scene
+                .overlay
+                .drag_handle_context_menu
+                .as_mut()
+                .expect("dock context menu open")
+                .reset_button_rect = Some(reset_rect);
+        }
+        let dummy_win = winit::window::WindowId::dummy();
+        app.state.cursor_x = reset_rect.x + 10.0;
+        app.state.cursor_y = reset_rect.y + 10.0;
+        assert!(app.handle_context_menu_edge(true, dummy_win));
+        assert!(app.handle_context_menu_edge(false, dummy_win));
+        assert!(!app.state.context_menu_open);
+        let state = app.state.shared_state.try_lock().unwrap();
+        let scene = state.scene.try_lock().unwrap();
+        assert_eq!(scene.dock_projection().unwrap().layout.column, default_col);
+        assert!(state.element_store.entries.is_empty());
+        drop(scene);
+        drop(state);
+
+        // Native capture cancellation disarms an active dock drag, and a
+        // mid-drag target monitor switch invalidates DragTarget::Dock.
+        let win = Some(winit::window::WindowId::dummy());
+        let _ = app.state.input_processor.process_drag_handle_pointer(
+            &down,
+            &interaction_id,
+            dock_id,
+            DragHandleElementKind::Zone,
+            dock_bounds,
+            sw,
+            sh,
+            false,
+        );
+        let press_start = app.state.input_processor.drag_states[&0].press_start;
+        app.state.primary_drag_gesture = Some(PrimaryDragGesture {
+            element_id: dock_id,
+            target: DragTarget::Dock(Some("PRIMARY".into())),
+            feedback_target: dock_id,
+            interaction_id: interaction_id.clone(),
+            press_start,
+            window_id: win,
+            window_allocation: None,
+            terminal: Some(up.clone()),
+        });
+        {
+            let state = app.state.shared_state.try_lock().unwrap();
+            let mut scene = state.scene.try_lock().unwrap();
+            assert!(
+                app.state
+                    .primary_drag_gesture
+                    .as_ref()
+                    .unwrap()
+                    .target_is_live(&scene)
+            );
+            let sec_rect = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+            scene.set_dock_projection(
+                &["progress-bar".into()],
+                Some(DockProjection {
+                    target: Some("SECONDARY".into()),
+                    layout: DockLayout::new(sec_rect, 16, dm, [aspect]),
+                    pixels_per_dp: 1.0,
+                    aspect_ratios: vec![("progress-bar".into(), aspect)],
+                }),
+                ttl,
+            );
+            assert!(
+                !app.state
+                    .primary_drag_gesture
+                    .as_ref()
+                    .unwrap()
+                    .target_is_live(&scene),
+                "switching dock target monitor must invalidate in-flight dock drag"
+            );
+        }
+        app.cancel_captured_zone_drag(win);
+        assert!(app.state.primary_drag_gesture.is_none());
+        assert!(app.state.input_processor.drag_states.is_empty());
     }
 }

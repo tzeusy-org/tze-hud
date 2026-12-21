@@ -1693,3 +1693,225 @@ fn dock_roster_hook_marks_precedence_blocked_expand_same_state_noop_and_done_exp
     assert!(scene.set_dock_roster_mode(DockRosterMode::Expanded));
     assert_eq!(mark_of(&scene, &b2), Some(DockRowMark::Working));
 }
+
+#[test]
+fn dock_visual_bounds_and_session_placement_move_and_reset() {
+    use crate::dock::{DockLayout, DockMetrics, DockProjection, DockRosterMode, DockWidgetSlot};
+    use crate::scope::{SessionLabel, scoped_namespace};
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+
+    let display = Rect::new(0.0, 0.0, 3840.0, 2160.0);
+    let mut scene = SceneGraph::new(display.width, display.height);
+    let def: WidgetDefinition = serde_json::from_value(serde_json::json!({
+        "id": "progress-bar",
+        "name": "Progress",
+        "description": "",
+        "parameter_schema": [],
+        "layers": [],
+        "default_geometry_policy": GeometryPolicy::Relative {
+            x_pct: 0.0,
+            y_pct: 0.0,
+            width_pct: 0.2,
+            height_pct: 0.05
+        },
+        "default_rendering_policy": RenderingPolicy::default(),
+        "default_contention_policy": ContentionPolicy::LatestWins,
+        "max_publishers": 1,
+        "ephemeral": false
+    }))
+    .unwrap();
+    scene.widget_registry.register_definition(def);
+
+    let metrics = DockMetrics {
+        row_height: 52.0 * 1.5,
+        caption_width: 136.0 * 1.5,
+        gap: 8.0 * 1.5,
+    };
+    let aspect = 320.0 / 52.0;
+    let layout =
+        DockLayout::new(display, 16, metrics, [aspect]).with_roster_metrics(42.0 * 1.5, 15.0 * 1.5);
+    let default_col = layout.column;
+    let proj = |target: &str| DockProjection {
+        target: Some(target.into()),
+        layout,
+        pixels_per_dp: 1.5,
+        aspect_ratios: vec![("progress-bar".into(), aspect)],
+    };
+    let ttl = NonZeroU64::new(60_000).unwrap();
+    assert!(scene.set_dock_projection(&["progress-bar".into()], Some(proj("PRIMARY")), ttl));
+    assert!(scene.set_dock_roster_mode(DockRosterMode::Expanded));
+    let dock_id = scene.dock_element_id().expect("stable dock id");
+
+    let blue = scoped_namespace("claude", "blue");
+    let gold = scoped_namespace("claude", "gold");
+    let idle = scoped_namespace("claude", "idle");
+    for (ns, label) in [(&blue, "Blue"), (&gold, "Gold"), (&idle, "Idle")] {
+        scene.register_scope(
+            ns,
+            None,
+            Some(SessionLabel {
+                caption: label.into(),
+                window_token: None,
+            }),
+            None,
+        );
+    }
+    scene
+        .publish_to_dock("progress-bar", HashMap::new(), &blue, None, 0, 0)
+        .unwrap();
+    scene
+        .publish_to_dock("progress-bar", HashMap::new(), &gold, None, 0, 0)
+        .unwrap();
+    scene.certify_dock_passive_column("PRIMARY", display);
+    assert!(scene.dock_passive_column().is_some());
+
+    let before_bounds = scene.dock_visual_bounds().expect("painted dock bounds");
+    let blue_inst = scene
+        .dock_instance(&blue, "progress-bar")
+        .unwrap()
+        .instance_name
+        .clone();
+    let DockWidgetSlot::Placed(blue_slot_before) = scene.dock_widget_slot(&blue_inst) else {
+        panic!("expected placed dock widget");
+    };
+    let idle_before = scene
+        .dock_roster_view()
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|r| r.namespace == idle)
+        .unwrap()
+        .caption_rect
+        .unwrap();
+    assert!(
+        before_bounds.height < default_col.height * 0.5,
+        "visual bounds tightly enclose painted rows, not empty column height"
+    );
+
+    // Move whole dock to a new session-only position; version stays constant,
+    // geometry_epoch bumps, captions + widgets + roster shift together.
+    let version_before = scene.version;
+    let epoch_before = scene.geometry_epoch;
+    assert!(scene.set_dock_placement(0.45, 0.55));
+    assert_eq!(scene.version, version_before);
+    assert_eq!(scene.geometry_epoch, epoch_before + 1);
+    assert!(
+        scene.dock_passive_column().is_none(),
+        "passive column revoked for re-certification at moved origin"
+    );
+
+    let after_bounds = scene.dock_visual_bounds().unwrap();
+    let dx = after_bounds.x - before_bounds.x;
+    let dy = after_bounds.y - before_bounds.y;
+    assert!((dx - (0.45 * display.width - default_col.x)).abs() < 1.0);
+    assert!((dy - (0.55 * display.height - default_col.y)).abs() < 1.0);
+    let DockWidgetSlot::Placed(blue_slot_after) = scene.dock_widget_slot(&blue_inst) else {
+        panic!("expected placed dock widget after move");
+    };
+    assert!((blue_slot_after.x - (blue_slot_before.x + dx)).abs() < 1e-2);
+    assert!((blue_slot_after.y - (blue_slot_before.y + dy)).abs() < 1e-2);
+    let idle_after = scene
+        .dock_roster_view()
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|r| r.namespace == idle)
+        .unwrap()
+        .caption_rect
+        .unwrap();
+    assert!((idle_after.x - (idle_before.x + dx)).abs() < 1e-2);
+    assert!((idle_after.y - (idle_before.y + dy)).abs() < 1e-2);
+
+    // Re-applying projection on the same target keeps the moved placement and is a no-op.
+    assert!(!scene.set_dock_projection(&["progress-bar".into()], Some(proj("PRIMARY")), ttl));
+    assert_eq!(scene.dock_element_id(), Some(dock_id));
+    assert_eq!(scene.dock_visual_bounds(), Some(after_bounds));
+
+    // Clearing and republishing keeps session placement.
+    scene.clear_dock_widget(&blue, "progress-bar");
+    scene.clear_dock_widget(&gold, "progress-bar");
+    scene
+        .publish_to_dock("progress-bar", HashMap::new(), &blue, None, 0, 0)
+        .unwrap();
+    let republished_col = scene.dock_projection().unwrap().layout.column;
+    assert!((republished_col.x - after_bounds.x).abs() < 1e-2);
+    assert!((republished_col.y - after_bounds.y).abs() < 1e-2);
+
+    // Reset restores default aperture and shifts widgets back.
+    assert!(scene.reset_dock_placement());
+    assert!(!scene.reset_dock_placement());
+    let reset_col = scene.dock_projection().unwrap().layout.column;
+    assert_eq!(reset_col, default_col);
+
+    // Moving to a different display clears any session placement override.
+    assert!(scene.set_dock_placement(0.4, 0.4));
+    assert!(scene.set_dock_projection(&["progress-bar".into()], Some(proj("SECONDARY")), ttl));
+    assert_eq!(scene.dock_projection().unwrap().layout.column, default_col);
+
+    // Dragging a narrow dock to the right edge preserves full accepted row width
+    // so a wider or second widget never becomes hidden, and bottom-edge clamping
+    // at fractional scale never drops live rows into overflow.
+    let countdown_def: WidgetDefinition = serde_json::from_value(serde_json::json!({
+        "id": "countdown",
+        "name": "Countdown",
+        "description": "",
+        "parameter_schema": [],
+        "layers": [],
+        "default_geometry_policy": GeometryPolicy::Relative {
+            x_pct: 0.0,
+            y_pct: 0.0,
+            width_pct: 0.1,
+            height_pct: 0.05
+        },
+        "default_rendering_policy": RenderingPolicy::default(),
+        "default_contention_policy": ContentionPolicy::LatestWins,
+        "max_publishers": 1,
+        "ephemeral": false
+    }))
+    .unwrap();
+    scene.widget_registry.register_definition(countdown_def);
+    let frac_metrics = DockMetrics {
+        row_height: 52.0 * 1.25,
+        caption_width: 136.0 * 1.25,
+        gap: 8.0 * 1.25,
+    };
+    let two_aspects = [320.0 / 52.0, 160.0 / 52.0];
+    let frac_layout = DockLayout::new(display, 16, frac_metrics, two_aspects);
+    let full_width = frac_layout.column.width;
+    assert!(scene.set_dock_projection(
+        &["progress-bar".into(), "countdown".into()],
+        Some(DockProjection {
+            target: Some("PRIMARY".into()),
+            layout: frac_layout,
+            pixels_per_dp: 1.25,
+            aspect_ratios: vec![
+                ("progress-bar".into(), two_aspects[0]),
+                ("countdown".into(), two_aspects[1]),
+            ],
+        }),
+        ttl,
+    ));
+    scene
+        .publish_to_dock("progress-bar", HashMap::new(), &gold, None, 0, 0)
+        .unwrap();
+    assert!(scene.set_dock_placement(1.0, 1.0));
+    let moved = scene.dock_projection().unwrap().layout;
+    assert_eq!(moved.column.width, full_width);
+    assert!(
+        moved.capacity >= 2,
+        "live rows must not overflow at bottom edge"
+    );
+    scene
+        .publish_to_dock("countdown", HashMap::new(), &blue, None, 0, 0)
+        .unwrap();
+    let cd_inst = scene
+        .dock_instance(&blue, "countdown")
+        .unwrap()
+        .instance_name
+        .clone();
+    assert!(matches!(
+        scene.dock_widget_slot(&cd_inst),
+        DockWidgetSlot::Placed(_)
+    ));
+}

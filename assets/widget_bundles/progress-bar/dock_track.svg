@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Dock progress card and full empty track; 320x52 viewBox matches dock.row.height. -->
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 {{token.progress.width}} 52"
+  width="{{token.progress.width}}"
+  height="52">
+  <rect
+    id="card"
+    data-role="backdrop"
+    x="{{token.progress.edge.inset}}"
+    y="{{token.progress.edge.inset}}"
+    width="{{token.progress.edge.width}}"
+    height="51"
+    rx="{{token.shape.m}}"
+    fill="{{token.color.surface.container.high}}"
+    fill-opacity="{{token.opacity.surface}}"
+    stroke="{{token.color.outline.variant}}"
+    stroke-width="{{token.stroke.border.width}}"/>
+  <rect
+    id="track"
+    x="{{token.progress.content.x}}"
+    y="38"
+    width="{{token.progress.track.width}}"
+    height="{{token.progress.track.height}}"
+    rx="{{token.progress.track.radius}}"
+    fill="{{token.color.surface.container.low}}"
+    stroke="{{token.color.on_surface.variant}}"
+    stroke-width="{{token.stroke.border.width}}"/>
+</svg>

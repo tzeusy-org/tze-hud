@@ -173,3 +173,128 @@ mapping = "discrete"
 info = "{{token.state.hidden.opacity}}"
 warning = "{{token.state.hidden.opacity}}"
 error = "{{token.state.visible.opacity}}"
+
+# Dock presentation: 320x52 layout matching dock.row.height with 16dp title
+# label and 18dp readout so widget text pairs cleanly with 18dp session captions.
+[dock.hover_behavior]
+delay_ms = "{{token.progress.hover.delay_ms}}"
+visibility_param = "tooltip_visible"
+hidden_value = 0.0
+visible_value = 1.0
+
+[dock.hover_behavior.trigger_rect]
+x_pct = 0.0
+y_pct = 0.0
+width_pct = 1.0
+height_pct = 1.0
+
+[[dock.layers]]
+svg_file = "dock_track.svg"
+
+[[dock.layers]]
+svg_file = "dock_fill.svg"
+
+[[dock.layers.bindings]]
+param            = "progress"
+target_element   = "fill-bar"
+target_attribute = "width"
+mapping          = "linear"
+attr_min         = 0.0
+attr_max         = "{{token.progress.track.width}}"
+
+[[dock.layers.bindings]]
+param            = "fill_color"
+target_element   = "fill-bar"
+target_attribute = "fill"
+mapping          = "direct"
+
+[[dock.layers.bindings]]
+param            = "label"
+target_element   = "label-text"
+target_attribute = "text-content"
+mapping          = "direct"
+
+[[dock.layers.bindings]]
+param            = "label"
+target_element   = "tooltip-label"
+target_attribute = "text-content"
+mapping          = "direct"
+
+[[dock.layers.bindings]]
+param            = "tooltip_visible"
+target_element   = "tooltip-group"
+target_attribute = "opacity"
+mapping          = "linear"
+attr_min         = "{{token.state.hidden.opacity}}"
+attr_max         = "{{token.state.visible.opacity}}"
+
+[[dock.layers.bindings]]
+param            = "progress"
+target_element   = "readout-value"
+target_attribute = "text-content"
+mapping          = "linear"
+attr_min         = 0.0
+attr_max         = 100.0
+
+[[dock.layers.bindings]]
+param = "progress"
+target_element = "severity-fill"
+target_attribute = "width"
+mapping = "linear"
+attr_min = 0.0
+attr_max = "{{token.progress.track.width}}"
+
+[[dock.layers.bindings]]
+param = "severity"
+target_element = "severity-fill"
+target_attribute = "fill"
+mapping = "discrete"
+
+[dock.layers.bindings.value_map]
+info = "{{token.color.primary}}"
+warning = "{{token.color.caution}}"
+error = "{{token.color.error}}"
+
+[[dock.layers.bindings]]
+param = "severity"
+target_element = "severity-fill-group"
+target_attribute = "opacity"
+mapping = "discrete"
+
+[dock.layers.bindings.value_map]
+info = "{{token.state.hidden.opacity}}"
+warning = "{{token.state.visible.opacity}}"
+error = "{{token.state.visible.opacity}}"
+
+[[dock.layers.bindings]]
+param = "severity"
+target_element = "info-fill"
+target_attribute = "opacity"
+mapping = "discrete"
+
+[dock.layers.bindings.value_map]
+info = "{{token.state.visible.opacity}}"
+warning = "{{token.state.hidden.opacity}}"
+error = "{{token.state.hidden.opacity}}"
+
+[[dock.layers.bindings]]
+param = "severity"
+target_element = "severity-warning"
+target_attribute = "opacity"
+mapping = "discrete"
+
+[dock.layers.bindings.value_map]
+info = "{{token.state.hidden.opacity}}"
+warning = "{{token.state.visible.opacity}}"
+error = "{{token.state.hidden.opacity}}"
+
+[[dock.layers.bindings]]
+param = "severity"
+target_element = "severity-error"
+target_attribute = "opacity"
+mapping = "discrete"
+
+[dock.layers.bindings.value_map]
+info = "{{token.state.hidden.opacity}}"
+warning = "{{token.state.hidden.opacity}}"
+error = "{{token.state.visible.opacity}}"

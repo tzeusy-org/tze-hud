@@ -362,7 +362,10 @@ the same comment-preserving config writer as the Layout card; when saving fails
 or no config file is active, the moved or resized box lasts the session and the
 runtime logs why. The widget body outside the handle and corner grip stays
 click-through and retains `tooltip_visible` hover; per-session dock rows
-(`dock:*`) have no individual handles and move with the `dock` zone. Agents
+(`dock:*`) have no individual handles and move together via the primary-display
+whole-dock handle (same hover-only pill above the painted dock rows, `shape.m`
+active-drag outline, session-only placement, right-click Reset to default, and
+click-through row bodies; secondary-display docks emit no handle). Agents
 still cannot move or resize widgets and receive no reposition events.
 Move handles for draggable tiles, portal frames and primary zones are hidden
 until the pointer enters the element or its handle. They draw a 32×4 dp rounded
@@ -379,7 +382,8 @@ keep their full input area and yield to header controls. Notification hover uses
 the painted stack, including gaps, rather than empty logical zone space; bodies
 remain click-through. Hover is local and repaints only on entry/exit, with no
 polling deadline or agent event. Active drag uses the semantic primary outline, `stroke.border.width`, and the
-dragged zone's rendered corner radius (`shape.l` for tiles). All sizes follow monitor scale × `ui.scale`.
+dragged zone's rendered corner radius (`shape.l` for tiles, `shape.m` for the
+dock). All sizes follow monitor scale × `ui.scale`.
 The pip resize target and its existing corner dot mark remain separate.
 Overlapping element bodies reveal the frontmost element's pill; this hover
 selection does not change existing grip capture precedence.

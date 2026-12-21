@@ -1971,7 +1971,7 @@ mod tests {
             assert_eq!(projected.layout.capacity, 17);
             assert_eq!(projected.layout.caption(0).height, 78.0);
             assert_eq!(projected.aspect_ratios[0].0, "progress-bar");
-            assert_eq!(projected.aspect_ratios[0].1, 320.0 / 50.0);
+            assert_eq!(projected.aspect_ratios[0].1, 320.0 / 52.0);
             let layout = projected.layout;
             for index in 13..17 {
                 publish(&mut scene, index, "progress-bar").unwrap();

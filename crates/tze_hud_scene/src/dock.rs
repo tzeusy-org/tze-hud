@@ -136,6 +136,7 @@ pub(crate) struct DockPresentationEntry {
 pub struct DockLayout {
     pub display: Rect,
     pub column: Rect,
+    default_column: Rect,
     pub capacity: usize,
     pub scale: f32,
     max_rows: usize,
@@ -189,6 +190,7 @@ impl DockLayout {
         Self {
             display,
             column,
+            default_column: column,
             capacity: max_rows.min(physical_capacity),
             scale: scale as f32,
             max_rows,
@@ -196,6 +198,51 @@ impl DockLayout {
             roster_row_height: metrics.row_height * (42.0 / 52.0),
             mark_size: metrics.row_height * (15.0 / 52.0),
             metrics,
+        }
+    }
+
+    fn physical_capacity_for(height: f32, metrics: DockMetrics) -> usize {
+        let pitch = metrics.row_height + metrics.gap;
+        if metrics.row_height > 0.0 && pitch > 0.0 && height >= 0.0 {
+            (((height + metrics.gap) / pitch) + 1e-4).floor().max(0.0) as usize
+        } else {
+            0
+        }
+    }
+
+    /// Return a copy of this layout with its column anchored at `(x_pct, y_pct)`
+    /// within `self.display`, keeping the full accepted row width and at least
+    /// `min_h` inside the display and capping available height at the display bottom.
+    fn placed_at(self, x_pct: f32, y_pct: f32, min_h: f32) -> Self {
+        let keep_w = self.default_column.width.min(self.display.width).max(0.0);
+        let max_x = self.display.x + (self.display.width - keep_w).max(0.0);
+        let max_y = self.display.y + (self.display.height - min_h.max(0.0)).max(0.0);
+        let x = (self.display.x + x_pct.clamp(0.0, 1.0) * self.display.width)
+            .clamp(self.display.x, max_x);
+        let y = (self.display.y + y_pct.clamp(0.0, 1.0) * self.display.height)
+            .clamp(self.display.y, max_y);
+        let height = self
+            .default_column
+            .height
+            .min((self.display.y + self.display.height - y).max(0.0));
+        let physical_capacity = Self::physical_capacity_for(height, self.metrics);
+        Self {
+            column: Rect::new(x, y, self.default_column.width, height),
+            physical_capacity,
+            capacity: self.max_rows.min(physical_capacity),
+            ..self
+        }
+    }
+
+    /// Restore the default dock aperture origin and height.
+    fn reset_placement(self) -> Self {
+        let physical_capacity =
+            Self::physical_capacity_for(self.default_column.height, self.metrics);
+        Self {
+            column: self.default_column,
+            physical_capacity,
+            capacity: self.max_rows.min(physical_capacity),
+            ..self
         }
     }
 
@@ -705,6 +752,8 @@ pub(crate) struct DockRosterSlot {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct DockState {
+    #[serde(default = "SceneId::new")]
+    pub(crate) id: SceneId,
     accepts: Vec<String>,
     capacity: usize,
     auto_clear_ms: NonZeroU64,
@@ -712,6 +761,9 @@ pub(crate) struct DockState {
     /// A restored scene must wait for the current runtime's actual display.
     #[serde(skip)]
     projection: Option<DockProjection>,
+    /// Session-only normalized `(x_pct, y_pct)` override within `layout.display`.
+    #[serde(skip)]
+    placement_override: Option<(f32, f32)>,
     #[serde(skip)]
     pointer: Option<DockPassiveColumn>,
     #[serde(skip)]
@@ -1105,11 +1157,29 @@ impl SceneGraph {
     pub fn set_dock_projection(
         &mut self,
         accepts: &[String],
-        projection: Option<DockProjection>,
+        mut projection: Option<DockProjection>,
         auto_clear_ms: NonZeroU64,
     ) -> bool {
-        let capacity = projection.as_ref().map_or(0, |p| p.layout.capacity);
         if let Some(dock) = &mut self.dock {
+            let same_target = match (&dock.projection, &projection) {
+                (Some(old), Some(new)) => old.target == new.target,
+                _ => false,
+            };
+            if same_target {
+                if let (Some((x_pct, y_pct)), Some(proj)) =
+                    (dock.placement_override, projection.as_mut())
+                {
+                    let min_h = proj
+                        .layout
+                        .row_height()
+                        .max(proj.layout.roster_row_height())
+                        .min(proj.layout.display.height);
+                    proj.layout = proj.layout.placed_at(x_pct, y_pct, min_h);
+                }
+            } else {
+                dock.placement_override = None;
+            }
+            let capacity = projection.as_ref().map_or(0, |p| p.layout.capacity);
             if dock.accepts == accepts
                 && dock.projection == projection
                 && dock.auto_clear_ms == auto_clear_ms
@@ -1134,12 +1204,15 @@ impl SceneGraph {
                 dock.normalize();
             }
         } else {
+            let capacity = projection.as_ref().map_or(0, |p| p.layout.capacity);
             self.dock = Some(DockState {
+                id: SceneId::new(),
                 accepts: accepts.to_vec(),
                 capacity,
                 auto_clear_ms,
                 rows: Vec::new(),
                 projection,
+                placement_override: None,
                 pointer: None,
                 needs_compaction: false,
                 motion: None,
@@ -1153,6 +1226,151 @@ impl SceneGraph {
         }
         self.sync_dock_roster();
         self.version += 1;
+        true
+    }
+
+    /// Stable runtime element identity for the whole-dock move handle.
+    pub fn dock_element_id(&self) -> Option<SceneId> {
+        self.dock.as_ref().map(|dock| dock.id)
+    }
+
+    /// Tight bounding rectangle of all currently painted dock elements
+    /// (widget captions, placed dock widgets, drawn roster rows, and summary).
+    pub fn dock_visual_bounds(&self) -> Option<Rect> {
+        if !self.widgets_shown() {
+            return None;
+        }
+        let dock = self.dock.as_ref()?;
+        let projection = dock.projection.as_ref()?;
+        let mut bounds: Option<Rect> = None;
+        let mut extend = |rect: Rect| {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                return;
+            }
+            bounds = Some(match bounds {
+                None => rect,
+                Some(acc) => {
+                    let x1 = acc.x.min(rect.x);
+                    let y1 = acc.y.min(rect.y);
+                    let x2 = (acc.x + acc.width).max(rect.x + rect.width);
+                    let y2 = (acc.y + acc.height).max(rect.y + rect.height);
+                    Rect::new(x1, y1, x2 - x1, y2 - y1)
+                }
+            });
+        };
+        for (index, row) in dock.rows.iter().enumerate() {
+            if !Self::dock_row_fits(projection, index, row) {
+                continue;
+            }
+            if self.dock_caption(&row.namespace).is_some() {
+                extend(projection.layout.caption_at(row.position));
+            }
+            for widget in &row.widgets {
+                if let DockWidgetSlot::Placed(rect) = self.dock_widget_slot(&widget.instance_name) {
+                    extend(rect);
+                }
+            }
+        }
+        if let Some(roster) = self.dock_roster_view() {
+            for row in &roster.rows {
+                if row.drawn
+                    && let Some(rect) = row.caption_rect
+                {
+                    extend(rect);
+                }
+            }
+            if let Some(summary) = &roster.summary {
+                extend(summary.rect);
+            }
+        }
+        bounds
+    }
+
+    /// Apply a session-only relative origin for the whole dock within its
+    /// current display. Shifts live widget x-positions in lockstep and bumps
+    /// `geometry_epoch` without mutating `version` or persisted config.
+    pub fn set_dock_placement(&mut self, x_pct: f32, y_pct: f32) -> bool {
+        if !x_pct.is_finite() || !y_pct.is_finite() {
+            return false;
+        }
+        let painted = self.dock_visual_bounds();
+        let Some(dock) = &mut self.dock else {
+            return false;
+        };
+        let Some(projection) = &mut dock.projection else {
+            return false;
+        };
+        let display = projection.layout.display;
+        if display.width <= 0.0 || display.height <= 0.0 {
+            return false;
+        }
+        let old_col = projection.layout.column;
+        let painted_h = painted.map_or(0.0, |r| {
+            ((r.y + r.height) - old_col.y).max(0.0).min(display.height)
+        });
+        let slot_h = dock
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(index, row)| Self::dock_row_fits(projection, *index, row))
+            .map(|(_, row)| {
+                let n = (row.slot + 1) as f32;
+                n * projection.layout.row_height() + (n - 1.0).max(0.0) * projection.layout.gap()
+            })
+            .fold(0.0_f32, f32::max)
+            .min(display.height);
+        let min_h = painted_h.max(slot_h);
+        let next_layout = projection.layout.placed_at(x_pct, y_pct, min_h);
+        let dx = next_layout.column.x - old_col.x;
+        let dy = next_layout.column.y - old_col.y;
+        let norm_x = (next_layout.column.x - display.x) / display.width;
+        let norm_y = (next_layout.column.y - display.y) / display.height;
+        if dx.abs() < 1e-4
+            && dy.abs() < 1e-4
+            && next_layout.column.height == old_col.height
+            && dock.placement_override == Some((norm_x, norm_y))
+        {
+            return false;
+        }
+        for row in &mut dock.rows {
+            for widget in &mut row.widgets {
+                if let Some(wx) = &mut widget.x {
+                    *wx += f64::from(dx);
+                }
+            }
+        }
+        projection.layout = next_layout;
+        dock.capacity = next_layout.capacity;
+        dock.placement_override = Some((norm_x, norm_y));
+        dock.pointer = None;
+        self.bump_geometry_epoch();
+        true
+    }
+
+    /// Restore the dock to its default display aperture for this session.
+    pub fn reset_dock_placement(&mut self) -> bool {
+        let Some(dock) = &mut self.dock else {
+            return false;
+        };
+        if dock.placement_override.take().is_none() {
+            return false;
+        }
+        if let Some(projection) = &mut dock.projection {
+            let old_x = projection.layout.column.x;
+            let next_layout = projection.layout.reset_placement();
+            let dx = next_layout.column.x - old_x;
+            for row in &mut dock.rows {
+                for widget in &mut row.widgets {
+                    if let Some(wx) = &mut widget.x {
+                        *wx += f64::from(dx);
+                    }
+                }
+            }
+            projection.layout = next_layout;
+            dock.capacity = next_layout.capacity;
+        }
+        dock.pointer = None;
+        self.bump_geometry_epoch();
         true
     }
 

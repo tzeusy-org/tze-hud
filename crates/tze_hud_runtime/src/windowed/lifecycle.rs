@@ -1166,12 +1166,14 @@ impl WinitApp {
     /// chrome settle/prune turn reconciles feedback via its availability wake.
     /// CursorLeft only clears notification feedback: crossing an overlay while
     /// still captured is not a native cancellation.
-    fn cancel_captured_zone_drag(&mut self, window: Option<winit::window::WindowId>) {
+    pub(super) fn cancel_captured_zone_drag(&mut self, window: Option<winit::window::WindowId>) {
         let Some(gesture) = self.state.primary_drag_gesture.as_ref() else {
             return;
         };
-        if !matches!(gesture.target, DragTarget::Zone(_) | DragTarget::Widget(_))
-            || gesture.window_id != window
+        if !matches!(
+            gesture.target,
+            DragTarget::Zone(_) | DragTarget::Widget(_) | DragTarget::Dock(_)
+        ) || gesture.window_id != window
         {
             return;
         }

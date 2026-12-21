@@ -731,15 +731,25 @@ pub(super) mod tests {
                     );
                 }
                 "source" => {
-                    scene
-                        .widget_registry
-                        .definitions
-                        .get_mut("progress-bar")
-                        .unwrap()
-                        .hover_behavior
-                        .as_mut()
-                        .unwrap()
-                        .delay_ms += 1;
+                    if let Some(pres) = scene.widget_registry.dock_presentation("progress-bar") {
+                        let mut mutated = (**pres).clone();
+                        mutated.hover_behavior.as_mut().unwrap().delay_ms += 1;
+                        scene.widget_registry.set_dock_presentation(
+                            "progress-bar",
+                            tze_hud_scene::dock::WidgetBundleOrigin::embedded("mutated"),
+                            Some(mutated),
+                        );
+                    } else {
+                        scene
+                            .widget_registry
+                            .definitions
+                            .get_mut("progress-bar")
+                            .unwrap()
+                            .hover_behavior
+                            .as_mut()
+                            .unwrap()
+                            .delay_ms += 1;
+                    }
                 }
                 "attachment" => {
                     scene.set_owner_hidden(tze_hud_scene::graph::visibility::SurfaceClasses {

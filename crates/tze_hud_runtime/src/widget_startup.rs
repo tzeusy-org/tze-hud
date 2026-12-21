@@ -56,7 +56,10 @@ type BundleFiles = &'static [(&'static str, &'static [u8])];
 
 const BUILTIN_BUNDLES: &[(&str, BundleFiles)] = &[
     builtin_bundle!("gauge", ["background.svg", "fill.svg"]),
-    builtin_bundle!("progress-bar", ["track.svg", "fill.svg"]),
+    builtin_bundle!(
+        "progress-bar",
+        ["track.svg", "fill.svg", "dock_track.svg", "dock_fill.svg"]
+    ),
     builtin_bundle!("status-indicator", ["indicator.svg"]),
     builtin_bundle!("countdown", ["card.svg", "dock.svg"]),
     builtin_bundle!("elapsed", ["card.svg"]),
@@ -975,9 +978,24 @@ mod tests {
 
     #[test]
     fn dock_default_restyle_measures_only_effective_live_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle_dir = dir.path().join("two-layer");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(
+            bundle_dir.join("widget.toml"),
+            "name = \"two-layer\"\nversion = \"1.0.0\"\n\
+             [[layers]]\nsvg_file = \"a.svg\"\n\
+             [[layers]]\nsvg_file = \"b.svg\"\n",
+        )
+        .unwrap();
+        std::fs::write(bundle_dir.join("a.svg"), r#"<svg viewBox="0 0 320 50"/>"#).unwrap();
+        std::fs::write(bundle_dir.join("b.svg"), r#"<svg viewBox="0 0 320 50"/>"#).unwrap();
         let raw = RawConfig {
+            widget_bundles: Some(tze_hud_config::raw::RawWidgetBundles {
+                paths: vec![dir.path().to_string_lossy().into_owned()],
+            }),
             dock: Some(tze_hud_config::dock::DockConfig {
-                accepts: vec!["progress-bar".into()],
+                accepts: vec!["two-layer".into(), "progress-bar".into()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -988,11 +1006,12 @@ mod tests {
             .unwrap()
             .dock
             .unwrap();
-        let mut fallback = reload_widget_bundles(&[], &tokens)
+        assert_eq!(startup.extents["progress-bar"], Some((320.0, 52.0)));
+        let mut fallback = reload_widget_bundles(&[dir.path().to_path_buf()], &tokens)
             .into_iter()
-            .find(|bundle| bundle.definition.id == "progress-bar")
+            .find(|bundle| bundle.definition.id == "two-layer")
             .unwrap();
-        assert_eq!(startup.extents["progress-bar"], Some((320.0, 50.0)));
+        assert_eq!(startup.extents["two-layer"], Some((320.0, 50.0)));
         assert_eq!(fallback.definition.layers.len(), 2);
         let file = fallback.definition.layers[0].svg_file.clone();
         let replaced = &mut fallback.definition.layers[1].svg_file;
@@ -1019,7 +1038,7 @@ mod tests {
         fallback.svg_contents.insert(file, change);
         assert_eq!(fallback.dock_authored_extent(), Some((480.0, 50.0)));
         let proposal = prepare_widget_restyle(&scene, vec![fallback], startup.extents, false);
-        assert_eq!(proposal.dock_extents["progress-bar"], None);
+        assert_eq!(proposal.dock_extents["two-layer"], None);
         assert!(
             startup
                 .config

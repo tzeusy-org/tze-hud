@@ -205,7 +205,10 @@ async fn standalone_widget_update_changes_primary_display_frame_signature() {
     let kind = register_bundle(
         &mut compositor,
         &mut scene,
-        bundle!("progress-bar", ["track.svg", "fill.svg"]),
+        bundle!(
+            "progress-bar",
+            ["track.svg", "fill.svg", "dock_track.svg", "dock_fill.svg"]
+        ),
     );
     register_instance(
         &mut scene,

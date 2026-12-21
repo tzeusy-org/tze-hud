@@ -1928,3 +1928,172 @@ async fn drag_hit_row_flips_below_an_element_flush_under_the_alert_banner() {
         above.bounds
     );
 }
+
+#[tokio::test]
+async fn primary_dock_emits_single_whole_dock_drag_handle_and_secondary_emits_none() {
+    use crate::{DisplayLayout, DisplayRect};
+    use std::num::NonZeroU64;
+    use tze_hud_scene::dock::{DockLayout, DockMetrics, DockProjection};
+    use tze_hud_scene::scope::{SessionLabel, scoped_namespace};
+
+    let (mut compositor, _) = require_gpu!(make_compositor_and_surface(1920, 1080).await);
+    let primary_rect = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+    let secondary_rect = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+    compositor.set_display_layout(DisplayLayout::new(
+        vec![
+            DisplayRect {
+                name: "PRIMARY".into(),
+                rect: primary_rect,
+                primary: true,
+            },
+            DisplayRect {
+                name: "SECONDARY".into(),
+                rect: secondary_rect,
+                primary: false,
+            },
+        ],
+        &HashMap::new(),
+    ));
+
+    let mut scene = SceneGraph::new(1920.0, 1080.0);
+    let def: WidgetDefinition = serde_json::from_value(serde_json::json!({
+        "id": "progress-bar",
+        "name": "Progress",
+        "description": "",
+        "parameter_schema": [],
+        "layers": [],
+        "default_geometry_policy": GeometryPolicy::Relative {
+            x_pct: 0.0,
+            y_pct: 0.0,
+            width_pct: 0.2,
+            height_pct: 0.05
+        },
+        "default_rendering_policy": RenderingPolicy::default(),
+        "default_contention_policy": ContentionPolicy::LatestWins,
+        "max_publishers": 1,
+        "ephemeral": false
+    }))
+    .unwrap();
+    scene.widget_registry.register_definition(def);
+
+    let dm = DockMetrics {
+        row_height: 52.0,
+        caption_width: 136.0,
+        gap: 8.0,
+    };
+    let aspect = 320.0 / 52.0;
+    let primary_layout = DockLayout::new(primary_rect, 16, dm, [aspect]);
+    let ttl = NonZeroU64::new(60_000).unwrap();
+    scene.set_dock_projection(
+        &["progress-bar".into()],
+        Some(DockProjection {
+            target: Some("PRIMARY".into()),
+            layout: primary_layout,
+            pixels_per_dp: 1.0,
+            aspect_ratios: vec![("progress-bar".into(), aspect)],
+        }),
+        ttl,
+    );
+    let dock_id = scene.dock_element_id().unwrap();
+
+    // Empty dock emits no drag handle.
+    assert!(
+        compositor
+            .collect_drag_handle_entries(&scene, 1920.0, 1080.0)
+            .is_empty()
+    );
+
+    // Two scoped progress rows still produce exactly ONE whole-dock handle.
+    for (scope, label) in [("blue", "Blue"), ("gold", "Gold")] {
+        let ns = scoped_namespace("claude", scope);
+        scene.register_scope(
+            &ns,
+            None,
+            Some(SessionLabel {
+                caption: label.into(),
+                window_token: None,
+            }),
+            None,
+        );
+        scene
+            .publish_to_dock("progress-bar", HashMap::new(), &ns, None, 0, 0)
+            .unwrap();
+    }
+    let handles = compositor.collect_drag_handle_entries(&scene, 1920.0, 1080.0);
+    assert_eq!(
+        handles.len(),
+        1,
+        "whole-dock handle only, no per-row handles"
+    );
+    let dock_handle = &handles[0];
+    assert_eq!(dock_handle.element_id, dock_id);
+    assert_eq!(dock_handle.element_kind, DragHandleElementKind::Zone);
+    assert_eq!(dock_handle.resize_grip, None);
+    let expected_bounds = scene.dock_visual_bounds().unwrap();
+    assert_eq!(dock_handle.element_bounds, expected_bounds);
+    assert!(dock_handle.bounds.y + dock_handle.bounds.height <= expected_bounds.y);
+
+    // Hover-only pill and active-drag highlight outline work on the dock.
+    assert!(compositor.drag_pill_cmds(&scene, &handles).is_empty());
+    compositor.drag_handle_hover = Some(dock_id);
+    assert_eq!(compositor.drag_pill_cmds(&scene, &handles).len(), 1);
+    compositor.drag_handle_hover = None;
+    scene.set_drag_active(dock_id);
+    assert_eq!(compositor.drag_pill_cmds(&scene, &handles).len(), 1);
+    let highlights = compositor.drag_highlight_cmds(&scene, &handles);
+    assert_eq!(highlights.len(), 1);
+    assert_eq!(highlights[0].x, expected_bounds.x);
+    assert_eq!(highlights[0].y, expected_bounds.y);
+    assert_eq!(highlights[0].width, expected_bounds.width);
+    assert_eq!(highlights[0].height, expected_bounds.height);
+    scene.clear_drag_active(dock_id);
+
+    // Paint order: dock handle precedes tiles so an overlapping tile keeps
+    // hover-reveal priority over the dock underneath.
+    let tab = scene.create_tab("main", 0).unwrap();
+    let lease = scene.grant_lease("agent", 60_000);
+    let tile_id = scene
+        .create_tile(tab, "agent", lease, expected_bounds, 10)
+        .unwrap();
+    let stacked = compositor.collect_drag_handle_entries(&scene, 1920.0, 1080.0);
+    let dock_pos = stacked
+        .iter()
+        .position(|h| h.element_id == dock_id)
+        .unwrap();
+    let tile_pos = stacked
+        .iter()
+        .position(|h| h.element_id == tile_id)
+        .unwrap();
+    assert!(
+        dock_pos < tile_pos,
+        "dock handle must precede overlapping tiles for reverse-order hover priority"
+    );
+    scene.delete_tile(tile_id, "agent").unwrap();
+
+    // Hidden widgets suppress the dock handle.
+    scene.overlay.owner_hidden.widgets = true;
+    assert!(
+        compositor
+            .collect_drag_handle_entries(&scene, 1920.0, 1080.0)
+            .is_empty()
+    );
+    scene.overlay.owner_hidden.widgets = false;
+
+    // Dock assigned to a connected secondary display emits no primary drag handle.
+    let secondary_layout = DockLayout::new(secondary_rect, 16, dm, [aspect]);
+    scene.set_dock_projection(
+        &["progress-bar".into()],
+        Some(DockProjection {
+            target: Some("SECONDARY".into()),
+            layout: secondary_layout,
+            pixels_per_dp: 1.0,
+            aspect_ratios: vec![("progress-bar".into(), aspect)],
+        }),
+        ttl,
+    );
+    assert!(
+        compositor
+            .collect_drag_handle_entries(&scene, 1920.0, 1080.0)
+            .is_empty()
+    );
+}

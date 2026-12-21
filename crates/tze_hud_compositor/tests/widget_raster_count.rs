@@ -26,16 +26,18 @@ use tze_hud_scene::types::{
 
 fn builtin_dock_presentation(bundle: &tze_hud_widget::LoadedBundle) -> Option<DockPresentation> {
     let dock = bundle.dock.as_ref()?;
-    Some(
-        DockPresentation::new(
-            dock.layers.clone(),
-            dock.width,
-            dock.height,
-            dock.hover_behavior.clone(),
-            &bundle.svg_contents,
-        )
-        .with_builtin_countdown_layout(),
-    )
+    let presentation = DockPresentation::new(
+        dock.layers.clone(),
+        dock.width,
+        dock.height,
+        dock.hover_behavior.clone(),
+        &bundle.svg_contents,
+    );
+    if bundle.definition.id == "countdown" {
+        Some(presentation.with_builtin_countdown_layout())
+    } else {
+        Some(presentation)
+    }
 }
 
 fn register_builtin_countdown_dock(compositor: &mut Compositor, scene: &mut SceneGraph) -> String {
@@ -941,6 +943,16 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
                         "fill.svg",
                         include_bytes!("../../../assets/widget_bundles/progress-bar/fill.svg"),
                     ),
+                    (
+                        "dock_track.svg",
+                        include_bytes!(
+                            "../../../assets/widget_bundles/progress-bar/dock_track.svg"
+                        ),
+                    ),
+                    (
+                        "dock_fill.svg",
+                        include_bytes!("../../../assets/widget_bundles/progress-bar/dock_fill.svg"),
+                    ),
                 ],
                 &resolved,
             ),
@@ -974,7 +986,10 @@ async fn shipped_dock_fills_both_signed_display_capacities() {
         let alternate = builtin_dock_presentation(&bundle);
         let origin = bundle.origin.clone();
         let name = register_loaded(c, &mut scene, bundle);
-        assert_eq!(alternate.is_some(), name == "countdown");
+        assert_eq!(
+            alternate.is_some(),
+            matches!(name.as_str(), "countdown" | "progress-bar")
+        );
         if let Some(alternate) = alternate {
             scene
                 .widget_registry
@@ -1199,7 +1214,10 @@ async fn widget_param_update_rasterizes_only_that_instance() {
             "main-gauge",
         ),
         (
-            bundle!("progress-bar", ["track.svg", "fill.svg"]),
+            bundle!(
+                "progress-bar",
+                ["track.svg", "fill.svg", "dock_track.svg", "dock_fill.svg"]
+            ),
             "main-progress",
         ),
     ] {
@@ -1459,7 +1477,10 @@ fn assert_shipped_severity_pixels(gpu: &mut Gpu) {
             (98, 56),
         ),
         (
-            bundle!("progress-bar", ["track.svg", "fill.svg"]),
+            bundle!(
+                "progress-bar",
+                ["track.svg", "fill.svg", "dock_track.svg", "dock_fill.svg"]
+            ),
             "progress",
             320.0,
             50.0,
@@ -2430,7 +2451,10 @@ async fn progress_dock_hover_targets_follow_only_successful_placed_rasters() {
     let kind = register_bundle(
         &mut gpu.compositor,
         &mut scene,
-        bundle!("progress-bar", ["track.svg", "fill.svg"]),
+        bundle!(
+            "progress-bar",
+            ["track.svg", "fill.svg", "dock_track.svg", "dock_fill.svg"]
+        ),
     );
     let authored_hover = scene
         .widget_registry
@@ -3091,7 +3115,10 @@ async fn dock_roster_renders_sections_marks_unread_overflow_and_hides_with_widge
     let bar = register_bundle(
         &mut gpu.compositor,
         &mut scene,
-        bundle!("progress-bar", ["track.svg", "fill.svg"]),
+        bundle!(
+            "progress-bar",
+            ["track.svg", "fill.svg", "dock_track.svg", "dock_fill.svg"]
+        ),
     );
     let layout = DockLayout::new(display, 16, dock_metrics(52.0, 96.0, 8.0), [100.0 / 52.0])
         .with_roster_metrics(28.0, 10.0);

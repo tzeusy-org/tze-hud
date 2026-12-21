@@ -142,6 +142,9 @@ fn menu_target_live(scene: &tze_hud_scene::SceneGraph, id: tze_hud_scene::SceneI
                     .get(&zone.name)
                     .is_some_and(|p| !p.is_empty())
             }))
+        || (scene.widgets_shown()
+            && scene.dock_element_id() == Some(id)
+            && scene.dock_visual_bounds().is_some())
 }
 
 impl WinitApp {
@@ -839,6 +842,10 @@ impl WinitApp {
                 let Ok(mut scene) = state.scene.try_lock() else {
                     return;
                 };
+                if scene.dock_element_id() == Some(element_id) {
+                    scene.reset_dock_placement();
+                    return;
+                }
                 let stored_zone = state
                     .element_store
                     .entries
