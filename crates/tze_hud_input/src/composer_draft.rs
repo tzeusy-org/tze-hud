@@ -360,6 +360,52 @@ impl ComposerDraft {
         }
     }
 
+    /// Insert multi-line text (e.g. a Markdown blockquote) at the cursor.
+    ///
+    /// Normalizes `\r\n`/`\r` to `\n`, preserves `\n` and `\t`, strips other
+    /// control characters, replaces any active selection, and truncates safely
+    /// at a UTF-8 boundary against the byte cap.
+    pub fn insert_multiline(&mut self, text: &str) -> EditOutcome {
+        if self.suspended {
+            return EditOutcome::Suspended;
+        }
+        let mut normalized = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                normalized.push('\n');
+            } else if c == '\n' || c == '\t' || !c.is_control() {
+                normalized.push(c);
+            }
+        }
+        if normalized.is_empty() {
+            return EditOutcome::Unchanged;
+        }
+        if self.has_selection() {
+            let sel = self.selection();
+            self.text.replace_range(sel.start..sel.end, "");
+            self.cursor = sel.start;
+            self.selection_anchor = sel.start;
+        }
+        let remaining = self.cap.saturating_sub(self.text.len());
+        if remaining == 0 {
+            return EditOutcome::AtCapacity;
+        }
+        let truncated = truncate_at_utf8_boundary(&normalized, remaining);
+        let at_cap = truncated.len() < normalized.len();
+        self.text.insert_str(self.cursor, truncated);
+        self.cursor += truncated.len();
+        self.selection_anchor = self.cursor;
+        if at_cap {
+            EditOutcome::AtCapacity
+        } else {
+            EditOutcome::Mutated
+        }
+    }
+
     /// Insert a newline (`\n`) at the cursor as a LOCAL draft edit — the
     /// Ctrl+Enter / Shift+Enter path for multi-line composer drafts.
     ///
@@ -1153,6 +1199,16 @@ impl ComposerDraftManager {
         } else {
             draft.insert(character)
         }
+    }
+
+    /// Insert multi-line Markdown text (preserving newlines) into the active draft.
+    pub fn insert_multiline(&mut self, text: &str) -> EditOutcome {
+        let Some(draft) = self.draft.as_mut() else {
+            return EditOutcome::Unchanged;
+        };
+        self.vertical_goal_col = None;
+        self.vertical_goal_x = None;
+        draft.insert_multiline(text)
     }
 
     /// Restore a rejected submission into the active draft.
@@ -3011,5 +3067,31 @@ mod tests {
 
         let outcome = mgr.route_character("x");
         assert_eq!(outcome, EditOutcome::Suspended);
+    }
+
+    #[test]
+    fn insert_multiline_preserves_newlines_indentation_utf8_and_caps() {
+        let mut mgr = ComposerDraftManager::new();
+        let node_id = tze_hud_scene::SceneId::new();
+        mgr.on_focus_gained(node_id, false);
+
+        // Normalize CRLF/CR, keep \n and \t, strip other control chars, preserve 4/8 spaces & CJK.
+        let payload = "> ```python\r\n> def greet():\r>     if True:\n>         return \"你好\t🚀\"\x07\n> ```\n\n";
+        assert_eq!(mgr.insert_multiline(payload), EditOutcome::Mutated);
+        let expected =
+            "> ```python\n> def greet():\n>     if True:\n>         return \"你好\t🚀\"\n> ```\n\n";
+        assert_eq!(mgr.draft().unwrap().text(), expected);
+
+        // Replacing active selection works cleanly.
+        let draft = mgr.draft.as_mut().unwrap();
+        draft.set_pointer_selection(0, expected.len());
+        assert_eq!(draft.insert_multiline("line1\nline2"), EditOutcome::Mutated);
+        assert_eq!(draft.text(), "line1\nline2");
+
+        // Respects UTF-8 byte cap without splitting multi-byte characters.
+        let mut small = ComposerDraft::new(10);
+        assert_eq!(small.insert_multiline("你好世界!"), EditOutcome::AtCapacity);
+        assert!(small.text().len() <= 10);
+        assert_eq!(small.text(), "你好世");
     }
 }

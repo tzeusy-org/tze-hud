@@ -55,6 +55,13 @@ pub(super) fn keyboard_key_identity(raw_key_code: &str, raw_key: &str) -> String
     }
 }
 
+#[derive(Default)]
+pub(super) struct DrawerActionOutcome {
+    pub(super) take_text_focus: bool,
+    pub(super) composer_changed: bool,
+    pub(super) composer_focus_lost: bool,
+}
+
 /// Resolve a directional whole-portal resize chord (Ctrl+Shift+Arrow).
 ///
 /// Returns the `(direction, axis)` pair for the arrow chords, or `None` for any
@@ -502,6 +509,193 @@ impl WinitApp {
             })
     }
 
+    pub(super) fn apply_drawer_action_in_scene(
+        driver: &mut crate::portal::PortalDriver,
+        input_processor: &mut tze_hud_input::InputProcessor,
+        focus_manager: &mut tze_hud_input::FocusManager,
+        scene: &mut tze_hud_scene::SceneGraph,
+        tab_id: tze_hud_scene::SceneId,
+        action: crate::portal::DrawerAction,
+        focus_origin: (bool, Option<&str>),
+    ) -> DrawerActionOutcome {
+        let (tab_nav, focused_drawer_iid) = focus_origin;
+        use crate::portal::DrawerAction;
+        let mut out = DrawerActionOutcome::default();
+        match action {
+            DrawerAction::OpenPreview(speaker) => {
+                let was_composer = input_processor.is_composer_active();
+                if let Some(active_id) = driver.active_conversation()
+                    && driver.open_drawer_preview(scene, speaker, was_composer)
+                {
+                    input_processor.restore_tile_scroll_state(
+                        active_id,
+                        (0.0, 0.0),
+                        Some(false),
+                        scene,
+                    );
+                    if was_composer {
+                        input_processor.clear_keyboard_focus(focus_manager, scene, tab_id);
+                        out.composer_focus_lost = true;
+                    }
+                    if let Some(nid) =
+                        Self::find_drawer_hit_node(scene, active_id, "drawer:preview_close")
+                    {
+                        focus_manager.focus_node_via_command(tab_id, active_id, nid, scene);
+                    }
+                    out.take_text_focus = true;
+                }
+                return out;
+            }
+            DrawerAction::ClosePreview => {
+                if let Some(restore) = driver.close_drawer_preview(scene) {
+                    input_processor.restore_tile_scroll_state(
+                        restore.tile_id,
+                        restore.scroll,
+                        restore.follow_tail,
+                        scene,
+                    );
+                    if restore.was_composer_focused
+                        && scene.tile_id_shown(restore.tile_id)
+                        && let Some(&node) = scene.overlay.tile_composer_nodes.get(&restore.tile_id)
+                    {
+                        input_processor.recover_composer_focus(
+                            focus_manager,
+                            scene,
+                            tab_id,
+                            restore.tile_id,
+                            node,
+                        );
+                        out.take_text_focus = true;
+                        out.composer_changed = true;
+                    } else {
+                        let tag = match restore.speaker {
+                            tze_hud_portal::hub::OutputKind::Viewer => "viewer",
+                            tze_hud_portal::hub::OutputKind::Assistant => "assistant",
+                        };
+                        if let Some(nid) = Self::find_drawer_hit_node(
+                            scene,
+                            restore.tile_id,
+                            &format!("drawer:preview:{tag}"),
+                        ) {
+                            focus_manager.focus_node_via_command(
+                                tab_id,
+                                restore.tile_id,
+                                nid,
+                                scene,
+                            );
+                        } else {
+                            input_processor.clear_keyboard_focus(focus_manager, scene, tab_id);
+                        }
+                    }
+                }
+                return out;
+            }
+            DrawerAction::Quote(speaker) => {
+                let Some(active_id) = driver.active_conversation() else {
+                    return out;
+                };
+                if !scene.overlay.tile_composer_nodes.contains_key(&active_id) {
+                    return out;
+                }
+                let selected_quote = if speaker.is_none()
+                    && input_processor
+                        .output_reading
+                        .selection
+                        .is_some_and(|s| s.tile == active_id)
+                    && let Some(tze_hud_input::portal_reading::ReadingEffect::Copy(text)) =
+                        input_processor.output_copy()
+                {
+                    let formatted = tze_hud_portal::render::format_quoted_markdown(&text);
+                    (!formatted.is_empty()).then_some(formatted)
+                } else {
+                    None
+                };
+                let effective_speaker = speaker.or_else(|| driver.drawer_preview_speaker());
+                let Some(quoted) = selected_quote
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| driver.quote_markdown(active_id, effective_speaker))
+                else {
+                    return out;
+                };
+                if selected_quote.is_some() {
+                    let _ = input_processor.output_escape(scene);
+                }
+                if let Some(restore) = driver.close_drawer_preview(scene) {
+                    input_processor.restore_tile_scroll_state(
+                        restore.tile_id,
+                        restore.scroll,
+                        restore.follow_tail,
+                        scene,
+                    );
+                }
+                driver.ensure_drawer_expanded(scene);
+                if !scene.tile_id_shown(active_id) {
+                    return out;
+                }
+                let Some(&composer_node) = scene.overlay.tile_composer_nodes.get(&active_id) else {
+                    return out;
+                };
+                input_processor.recover_composer_focus(
+                    focus_manager,
+                    scene,
+                    tab_id,
+                    active_id,
+                    composer_node,
+                );
+                let needs_leading_nl = input_processor.composer_draft_snapshot().is_some_and(
+                    |(text, cursor, selection_anchor, ..)| {
+                        let insert_pos = cursor.min(selection_anchor).min(text.len());
+                        insert_pos > 0 && !text[..insert_pos].ends_with('\n')
+                    },
+                );
+                let payload = if needs_leading_nl {
+                    format!("\n{quoted}")
+                } else {
+                    quoted
+                };
+                let _ = input_processor.insert_multiline_into_composer(&payload);
+                driver.clear_input_feedback_for_tile(active_id, scene);
+                out.take_text_focus = true;
+                out.composer_changed = true;
+                return out;
+            }
+            _ => {}
+        }
+        let next = driver.drawer_action(scene, action);
+        if matches!(action, DrawerAction::TogglePicker) && driver.drawer_picker_open() {
+            out.take_text_focus = true;
+        }
+        if let Some(restore) = driver.take_pending_preview_restore() {
+            input_processor.restore_tile_scroll_state(
+                restore.tile_id,
+                restore.scroll,
+                restore.follow_tail,
+                scene,
+            );
+        }
+        if matches!(action, DrawerAction::Close | DrawerAction::Minimize) {
+            input_processor.clear_keyboard_focus(focus_manager, scene, tab_id);
+            out.composer_focus_lost = true;
+        } else if tab_nav
+            && let Some(next_id) = next
+            && let Some(nid) =
+                Self::find_drawer_hit_node(scene, next_id, &format!("drawer:tab:{next_id}"))
+        {
+            focus_manager.focus_node_via_command(tab_id, next_id, nid, scene);
+        } else if let Some(next_id) = next
+            && scene.tile_id_shown(next_id)
+            && let Some(&node) = scene.overlay.tile_composer_nodes.get(&next_id)
+        {
+            input_processor.recover_composer_focus(focus_manager, scene, tab_id, next_id, node);
+            out.take_text_focus = true;
+            out.composer_changed = true;
+        } else if let Some(iid) = focused_drawer_iid {
+            Self::restore_drawer_focus(focus_manager, driver, scene, tab_id, iid);
+        }
+        out
+    }
+
     /// FIFO-ordered inner routing for a key-down event.
     ///
     /// Called by [`Self::dispatch_key_down_event`] (Stage-1) with the active tab
@@ -637,7 +831,43 @@ impl WinitApp {
                 && !raw.modifiers.ctrl
                 && !raw.modifiers.alt
                 && !raw.modifiers.shift;
-            let action = if bare_esc && self.state.portal_projection_driver.drawer_settings_open() {
+            let picker_open = self.state.portal_projection_driver.drawer_picker_open();
+            let preview_open = self.state.portal_projection_driver.drawer_preview_open();
+            let mut picker_swallow_char_keydown = false;
+            let action = if picker_open {
+                match (
+                    raw.modifiers.alt,
+                    raw.modifiers.ctrl,
+                    raw.modifiers.shift,
+                    raw.key_code.as_str(),
+                ) {
+                    (false, false, false, _) if bare_esc => Some(DrawerAction::ClosePicker),
+                    (false, true, false, "KeyK") => Some(DrawerAction::ClosePicker),
+                    (true, false, false, "KeyI") => Some(DrawerAction::Select(id)),
+                    (false, false, false, "ArrowDown")
+                    | (false, true, false, "KeyN")
+                    | (false, false, false, "Tab") => Some(DrawerAction::PickerMove(1)),
+                    (false, false, false, "ArrowUp")
+                    | (false, true, false, "KeyP")
+                    | (false, false, true, "Tab") => Some(DrawerAction::PickerMove(-1)),
+                    (false, false, false, "Home") => Some(DrawerAction::PickerJump(false)),
+                    (false, false, false, "End") => Some(DrawerAction::PickerJump(true)),
+                    (false, false, false, "Enter" | "NumpadEnter") => {
+                        Some(DrawerAction::PickerAccept)
+                    }
+                    (false, false, false, "Backspace") => Some(DrawerAction::PickerBackspace),
+                    (false, false, false | true, "Space") => Some(DrawerAction::PickerSpace),
+                    _ => {
+                        // Consume printable keydowns while picker is open without
+                        // populating `notification_keydowns`, so the matching
+                        // Character/IME event still feeds `drawer_picker_input`.
+                        picker_swallow_char_keydown = true;
+                        None
+                    }
+                }
+            } else if bare_esc && preview_open {
+                Some(DrawerAction::ClosePreview)
+            } else if bare_esc && self.state.portal_projection_driver.drawer_settings_open() {
                 Some(DrawerAction::Settings)
             } else {
                 match (
@@ -647,13 +877,36 @@ impl WinitApp {
                     raw.key_code.as_str(),
                 ) {
                     (true, false, false, "KeyI") => Some(DrawerAction::Select(id)),
-                    (false, true, false, "KeyK" | "PageDown") => Some(DrawerAction::Next),
+                    (false, true, false, "KeyK") => Some(DrawerAction::TogglePicker),
+                    (false, true, false, "PageDown") => Some(DrawerAction::Next),
                     (false, true, true, "KeyK") | (false, true, false, "PageUp") => {
                         Some(DrawerAction::Previous)
                     }
+                    (false, true, true, "KeyQ") => Some(DrawerAction::Quote(None)),
                     _ => None,
                 }
             };
+            if picker_swallow_char_keydown {
+                let Some(state) = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
+                else {
+                    self.state
+                        .pending_keyboard_events
+                        .push_back(PendingKeyboardEvent::KeyDown(raw.clone()));
+                    return;
+                };
+                let Some(scene) = spin_acquire(&state.scene, INTERACTION_LOCK_BUDGET) else {
+                    self.state
+                        .pending_keyboard_events
+                        .push_back(PendingKeyboardEvent::KeyDown(raw.clone()));
+                    return;
+                };
+                if scene.tile_id_shown(id)
+                    && scene.tiles.get(&id).is_some_and(|t| t.tab_id == tab_id)
+                {
+                    self.state.consumed_command_keydowns.insert(key_identity);
+                    return;
+                }
+            }
             let key_for_focused_drawer = action.is_none()
                 && !self.state.input_processor.is_composer_active()
                 && owner.node_id().is_some()
@@ -682,11 +935,11 @@ impl WinitApp {
                         return;
                     };
                     if !scene.tile_id_shown(id) || scene.tiles[&id].tab_id != tab_id {
-                        return;
+                        break 'drawer;
                     }
                     // Tab onto a card keeps the drawer stop underneath it.
-                    // Only Esc closing the open Aa bar precedes that card.
-                    if scene.overlay.notification_focus.is_some() && !bare_esc {
+                    // Only Esc closing an open drawer dialog precedes that card.
+                    if scene.overlay.notification_focus.is_some() && !bare_esc && !picker_open {
                         break 'drawer;
                     }
                     let mut moved_focus = false;
@@ -728,49 +981,28 @@ impl WinitApp {
                         self.state.notification_keydowns.insert(key_identity);
                         handled_drawer = true;
                     } else if let Some(action) = resolved {
-                        self.state.notification_keydowns.insert(key_identity);
+                        let allow_repeat = matches!(
+                            action,
+                            DrawerAction::PickerMove(_)
+                                | DrawerAction::PickerBackspace
+                                | DrawerAction::PickerSpace
+                        );
+                        if allow_repeat {
+                            self.state.consumed_command_keydowns.insert(key_identity);
+                        } else {
+                            self.state.notification_keydowns.insert(key_identity);
+                        }
                         handled_drawer = true;
-                        if !raw.repeat {
-                            let next = self
-                                .state
-                                .portal_projection_driver
-                                .drawer_action(&mut scene, action);
-                            if matches!(action, DrawerAction::Close | DrawerAction::Minimize) {
-                                self.state.input_processor.clear_keyboard_focus(
-                                    &mut self.state.focus_manager,
-                                    &mut scene,
-                                    tab_id,
-                                );
-                            } else if tab_nav
-                                && let Some(next_id) = next
-                                && let Some(nid) = Self::find_drawer_hit_node(
-                                    &scene,
-                                    next_id,
-                                    &format!("drawer:tab:{next_id}"),
-                                )
-                            {
-                                self.state
-                                    .focus_manager
-                                    .focus_node_via_command(tab_id, next_id, nid, &scene);
-                            } else if let Some(next_id) = next
-                                && let Some(&node) = scene.overlay.tile_composer_nodes.get(&next_id)
-                            {
-                                self.state.input_processor.recover_composer_focus(
-                                    &mut self.state.focus_manager,
-                                    &mut scene,
-                                    tab_id,
-                                    next_id,
-                                    node,
-                                );
-                            } else if let Some(iid) = focused_drawer_iid.as_deref() {
-                                Self::restore_drawer_focus(
-                                    &mut self.state.focus_manager,
-                                    &self.state.portal_projection_driver,
-                                    &scene,
-                                    tab_id,
-                                    iid,
-                                );
-                            }
+                        if !raw.repeat || allow_repeat {
+                            let _ = Self::apply_drawer_action_in_scene(
+                                &mut self.state.portal_projection_driver,
+                                &mut self.state.input_processor,
+                                &mut self.state.focus_manager,
+                                &mut scene,
+                                tab_id,
+                                action,
+                                (tab_nav, focused_drawer_iid.as_deref()),
+                            );
                         }
                     }
                 }
@@ -1225,11 +1457,17 @@ impl WinitApp {
             });
             let _ = dispatch.as_ref().and_then(|dispatch| {
                 page_scroll_delta_y.and_then(|delta_y| {
-                    self.state.input_processor.process_keyboard_scroll(
+                    let scrolled = self.state.input_processor.process_keyboard_scroll(
                         dispatch.event.tile_id,
                         delta_y,
                         &mut scene,
-                    )
+                    );
+                    if scrolled.is_some() {
+                        self.state
+                            .portal_projection_driver
+                            .sync_scroll_context(&mut scene);
+                    }
+                    scrolled
                 })
             });
             dispatch
@@ -1491,13 +1729,18 @@ impl WinitApp {
                 true
             } else if let Some((scroll, tile)) = scroll {
                 // Unmoved OUTPUT changes nothing, so no frame is drawn.
-                match scroll {
+                let moved = match scroll {
                     ReadingScroll::Top => ip.scroll_tile_to_top(tile, &mut scene),
                     ReadingScroll::Tail => ip.reset_tile_scroll_to_tail(tile, &mut scene),
                     ReadingScroll::Page(dy) => {
                         ip.process_keyboard_scroll(tile, dy, &mut scene).is_some()
                     }
                 };
+                if moved {
+                    self.state
+                        .portal_projection_driver
+                        .sync_scroll_context(&mut scene);
+                }
                 true
             } else {
                 // Any other key leaves the reading stop; typing reaches the composer.
@@ -1975,6 +2218,33 @@ impl WinitApp {
                     return;
                 }
                 Ok(false) => {}
+            }
+        }
+        if self.state.notification_keydowns.is_empty()
+            && self.state.answer_keyboard.focus.is_none()
+            && self.state.answer_keyboard.return_key.is_none()
+            && self.state.portal_projection_driver.drawer_picker_open()
+            && let Some(tab_id) = active_tab
+            && let Some(id) = self.state.portal_projection_driver.active_conversation()
+        {
+            let Some(state) = spin_acquire(&self.state.shared_state, INTERACTION_LOCK_BUDGET)
+            else {
+                self.state
+                    .pending_keyboard_events
+                    .push_back(PendingKeyboardEvent::Character(raw.clone()));
+                return;
+            };
+            let Some(mut scene) = spin_acquire(&state.scene, INTERACTION_LOCK_BUDGET) else {
+                self.state
+                    .pending_keyboard_events
+                    .push_back(PendingKeyboardEvent::Character(raw.clone()));
+                return;
+            };
+            if scene.tile_id_shown(id) && scene.tiles.get(&id).is_some_and(|t| t.tab_id == tab_id) {
+                self.state
+                    .portal_projection_driver
+                    .drawer_picker_input(&mut scene, &raw.character);
+                return;
             }
         }
         if !self.state.notification_keydowns.is_empty()
@@ -3603,19 +3873,34 @@ mod tests {
         {
             let shared = app.state.shared_state.try_lock().unwrap();
             let scene = shared.scene.try_lock().unwrap();
-            let painted = scene
+            let transcript_painted = scene
                 .nodes
                 .values()
                 .filter_map(|node| match &node.data {
-                    NodeData::TextMarkdown(text) => Some(text.content.as_str()),
+                    NodeData::TextMarkdown(text)
+                        if !text.content.starts_with("You · ")
+                            && !text.content.starts_with("Assistant · ") =>
+                    {
+                        Some(text.content.as_str())
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
             assert_eq!(
-                painted.matches("viewer-reply-same-frame").count(),
+                transcript_painted
+                    .matches("viewer-reply-same-frame")
+                    .count(),
                 1,
-                "one hub echo in the scene, no raw duplicate: {painted}"
+                "one hub echo in the transcript, no raw duplicate: {transcript_painted}"
+            );
+            assert!(
+                scene.nodes.values().any(|node| matches!(
+                    &node.data,
+                    NodeData::TextMarkdown(text)
+                        if text.content == "You · viewer-reply-same-frame"
+                )),
+                "scrolled-back thread surfaces compact latest viewer context strip"
             );
             assert!(!scene.tile_follow_tail_at_tail(tile_id));
         }
@@ -3746,7 +4031,12 @@ mod tests {
                 .nodes
                 .values()
                 .filter_map(|node| match &node.data {
-                    NodeData::TextMarkdown(text) => Some(text.content.as_str()),
+                    NodeData::TextMarkdown(text)
+                        if !text.content.starts_with("You · ")
+                            && !text.content.starts_with("Assistant · ") =>
+                    {
+                        Some(text.content.as_str())
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -3757,6 +4047,11 @@ mod tests {
                 painted.find("viewer-reply-same-frame").unwrap()
                     < painted.find("viewer-reply-after-scroll-back").unwrap()
             );
+            assert!(scene.nodes.values().any(|node| matches!(
+                &node.data,
+                NodeData::TextMarkdown(text)
+                    if text.content == "You · viewer-reply-after-scroll-back"
+            )));
         }
         app.settle_scene_work();
         assert_eq!(
@@ -4288,5 +4583,448 @@ mod tests {
         press(&mut app, "Enter");
         let (text, cursor, ..) = app.state.input_processor.composer_draft_snapshot().unwrap();
         assert_eq!((text.as_str(), cursor), ("keep me", 6));
+    }
+
+    #[test]
+    fn drawer_ctrl_k_picker_quote_expanded_preview_and_ime_end_to_end() {
+        let mut scene = tze_hud_scene::SceneGraph::new(1440., 900.);
+        let tab_id = scene.create_tab("Main", 0).unwrap();
+        let mut fm = tze_hud_input::FocusManager::new();
+        fm.add_tab(tab_id);
+        let mut app =
+            make_windowed_keyboard_test_app(scene, fm, tze_hud_input::InputProcessor::new());
+        let handle = app.state.portal_projection_driver.portal_handle();
+        let ctrl = KeyboardModifiers {
+            ctrl: true,
+            ..KeyboardModifiers::NONE
+        };
+        let ctrl_shift = KeyboardModifiers {
+            ctrl: true,
+            shift: true,
+            ..KeyboardModifiers::NONE
+        };
+        let alt = KeyboardModifiers {
+            alt: true,
+            ..KeyboardModifiers::NONE
+        };
+        let attach_pub =
+            |agent: &str, id: &str, project: &str, topic: &str, text: &str, now: u64| {
+                let k = tze_hud_portal::hub::PortalKey::new(agent, id);
+                handle
+                    .hub
+                    .lock()
+                    .unwrap()
+                    .publish_in_project(
+                        &k,
+                        project,
+                        tze_hud_portal::hub::Publish {
+                            display_name: Some(topic.into()),
+                            text: Some(text.into()),
+                            ..Default::default()
+                        },
+                        None,
+                        now,
+                    )
+                    .unwrap();
+                k
+            };
+        let py_example = format!(
+            "Mixed 中文 & Python:\n```python\ndef process(items):\n    for x in items:\n        emit(x)\n{}\n```",
+            (0..40)
+                .map(|i| format!("    step_{i}()"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let now = app.state.portal_projection_driver.now_wall_us();
+        let k1 = attach_pub(
+            "agent-alpha",
+            "p1",
+            "SameProject",
+            "Build pipeline",
+            &py_example,
+            now,
+        );
+        let k2 = attach_pub(
+            "agent-beta",
+            "p2",
+            "SameProject",
+            "Release 日本語",
+            "Second session",
+            now + 100,
+        );
+        app.drain_portal_projection();
+        app.sync_portal_tile_owners();
+        let t1 = app
+            .state
+            .portal_projection_driver
+            .active_conversation()
+            .unwrap();
+        let focus_composer = |a: &mut WinitApp, tile_id: SceneId| {
+            let shared = a.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            let cnode = scene.overlay.tile_composer_nodes[&tile_id];
+            a.state.input_processor.recover_composer_focus(
+                &mut a.state.focus_manager,
+                &mut scene,
+                tab_id,
+                tile_id,
+                cnode,
+            );
+        };
+        let key_tap = |a: &mut WinitApp, key_code: &str, key: &str, mods: KeyboardModifiers| {
+            a.dispatch_key_down_event_inner(&test_key_down(key_code, key, mods), Some(tab_id));
+            a.dispatch_key_up_event_inner(
+                &tze_hud_input::keyboard::RawKeyUpEvent {
+                    key_code: key_code.into(),
+                    key: key.into(),
+                    modifiers: mods,
+                    timestamp_mono_us: tze_hud_scene::MonoUs(10),
+                },
+                Some(tab_id),
+            );
+        };
+        let type_char = |a: &mut WinitApp, ch: &str| {
+            a.dispatch_character_event_inner(
+                &tze_hud_input::keyboard::RawCharacterEvent {
+                    character: ch.into(),
+                    timestamp_mono_us: tze_hud_scene::MonoUs(11),
+                },
+                Some(tab_id),
+            );
+        };
+
+        // Focus Tab 1 composer and start a draft.
+        focus_composer(&mut app, t1);
+        app.state
+            .input_processor
+            .route_character_to_composer("draft-one");
+
+        // IME composition active: Ctrl+K, Ctrl+Shift+Q, and Alt+I must do nothing.
+        app.state.composer_preedit = Some(tze_hud_compositor::ComposerPreedit {
+            text: "にほん".into(),
+            cursor: Some((3, 3)),
+        });
+        key_tap(&mut app, "KeyK", "k", ctrl);
+        assert!(!app.state.portal_projection_driver.drawer_picker_open());
+        key_tap(&mut app, "KeyQ", "Q", ctrl_shift);
+        assert_eq!(
+            app.state
+                .input_processor
+                .composer_draft_snapshot()
+                .unwrap()
+                .0,
+            "draft-one"
+        );
+        app.state.composer_preedit = None;
+
+        // Ctrl+K opens searchable picker; stray 'k' while KeyK is held is ignored;
+        // IME commit / typed query filters without touching Tab 1's draft.
+        app.dispatch_key_down_event_inner(&test_key_down("KeyK", "k", ctrl), Some(tab_id));
+        assert!(app.state.portal_projection_driver.drawer_picker_open());
+        type_char(&mut app, "k");
+        app.dispatch_key_up_event_inner(
+            &tze_hud_input::keyboard::RawKeyUpEvent {
+                key_code: "KeyK".into(),
+                key: "k".into(),
+                modifiers: ctrl,
+                timestamp_mono_us: tze_hud_scene::MonoUs(12),
+            },
+            Some(tab_id),
+        );
+        // Typing CJK filter selects Tab 2 ("Release 日本語"), Escape closes picker keeping Tab 1 + draft + no OS focus return.
+        type_char(&mut app, "日本語");
+        key_tap(&mut app, "Escape", "Escape", KeyboardModifiers::NONE);
+        assert!(!app.state.portal_projection_driver.drawer_picker_open());
+        assert!(app.state.answer_keyboard.return_key.is_none());
+        assert_eq!(
+            app.state.portal_projection_driver.active_conversation(),
+            Some(t1)
+        );
+        assert_eq!(
+            app.state
+                .input_processor
+                .composer_draft_snapshot()
+                .unwrap()
+                .0,
+            "draft-one"
+        );
+
+        // Open picker again, type multi-word query using Space KeyDown (no synthetic
+        // Character event for Space, matching winit 0.30), and Enter switches to Tab 2.
+        key_tap(&mut app, "KeyK", "k", ctrl);
+        type_char(&mut app, "Release");
+        key_tap(&mut app, "Space", " ", KeyboardModifiers::NONE);
+        type_char(&mut app, "日本語");
+        key_tap(&mut app, "Enter", "Enter", KeyboardModifiers::NONE);
+        let t2 = app
+            .state
+            .portal_projection_driver
+            .active_conversation()
+            .unwrap();
+        assert_ne!(t2, t1);
+        assert_eq!(
+            app.state
+                .input_processor
+                .composer_draft_snapshot()
+                .unwrap()
+                .0,
+            ""
+        );
+
+        // IME preedit persists when picker opens without an active composer (e.g. clicking chevron).
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            app.state.input_processor.clear_keyboard_focus(
+                &mut app.state.focus_manager,
+                &mut scene,
+                tab_id,
+            );
+            let outcome = WinitApp::apply_drawer_action_in_scene(
+                &mut app.state.portal_projection_driver,
+                &mut app.state.input_processor,
+                &mut app.state.focus_manager,
+                &mut scene,
+                tab_id,
+                crate::portal::DrawerAction::TogglePicker,
+                (false, None),
+            );
+            assert!(outcome.take_text_focus);
+        }
+        assert!(app.state.portal_projection_driver.drawer_picker_open());
+        assert!(!app.state.input_processor.is_composer_active());
+        app.set_composer_preedit("けんさく".into(), Some((4, 4)));
+        assert!(app.state.composer_preedit.is_some());
+        // Escape during active IME composition must not dismiss the picker.
+        key_tap(&mut app, "Escape", "Escape", KeyboardModifiers::NONE);
+        assert!(app.state.portal_projection_driver.drawer_picker_open());
+        app.set_composer_preedit(String::new(), None);
+        // Wheel over open picker must not scroll the hidden transcript underneath.
+        let before_t2_follow = {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let scene = shared.scene.try_lock().unwrap();
+            let b = scene.tiles[&t2].bounds;
+            app.state.cursor_x = b.x + b.width * 0.5;
+            app.state.cursor_y = b.y + b.height * 0.5;
+            scene.overlay.tile_follow_tail_at_tail.get(&t2).copied()
+        };
+        app.enqueue_scroll_event(0.0, -3.0, tze_hud_input::WheelStep::Lines);
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let scene = shared.scene.try_lock().unwrap();
+            assert_eq!(scene.tile_scroll_offset_local(t2), (0.0, 0.0));
+            assert_eq!(
+                scene.overlay.tile_follow_tail_at_tail.get(&t2).copied(),
+                before_t2_follow
+            );
+        }
+        // Switch back to Tab 1 via Home + Enter -> original draft intact!
+        key_tap(&mut app, "Home", "Home", KeyboardModifiers::NONE);
+        key_tap(&mut app, "Enter", "Enter", KeyboardModifiers::NONE);
+        assert_eq!(
+            app.state.portal_projection_driver.active_conversation(),
+            Some(t1)
+        );
+        assert_eq!(
+            app.state
+                .input_processor
+                .composer_draft_snapshot()
+                .unwrap()
+                .0,
+            "draft-one"
+        );
+
+        // Ctrl+Shift+Q quotes original Python + CJK Markdown into Tab 1 draft locally,
+        // preserving 4/8 spaces, keeping Tab 2 untouched, and sending zero MCP inputs.
+        key_tap(&mut app, "KeyQ", "Q", ctrl_shift);
+        let draft_after_quote = app
+            .state
+            .input_processor
+            .composer_draft_snapshot()
+            .unwrap()
+            .0;
+        assert!(draft_after_quote.starts_with("draft-one\n> Mixed 中文 & Python:\n"));
+        assert!(draft_after_quote.contains(">     for x in items:\n>         emit(x)\n"));
+        assert!(draft_after_quote.contains(">     step_39()"));
+        assert!(
+            handle
+                .hub
+                .lock()
+                .unwrap()
+                .get(&k1)
+                .unwrap()
+                .inputs
+                .is_empty()
+        );
+        assert!(
+            handle
+                .hub
+                .lock()
+                .unwrap()
+                .get(&k2)
+                .unwrap()
+                .inputs
+                .is_empty()
+        );
+
+        // Stress case: submit a long viewer turn, start a second draft, backscroll,
+        // open expanded preview for both speakers, Escape restores exact scroll + follow_tail + composer focus + draft.
+        let _ = app.state.portal_projection_driver.submit_reply_for_tile(
+            t1,
+            "Owner 40-line follow-up\nline2".into(),
+            now + 400,
+        );
+        app.drain_portal_projection();
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            app.state.input_processor.restore_tile_scroll_state(
+                t1,
+                (0.0, 420.0),
+                Some(false),
+                &mut scene,
+            );
+            app.state
+                .portal_projection_driver
+                .sync_scroll_context(&mut scene);
+        }
+        let publish_transcript_layout = |a: &mut WinitApp, tile_id: SceneId, height: f32| {
+            let shared = a.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            crate::portal::tests::measured_panes(&mut scene, tile_id, height, 100.0);
+            a.state
+                .input_processor
+                .reconcile_portal_document_layouts(&mut scene);
+        };
+        for speaker in [
+            tze_hud_portal::hub::OutputKind::Viewer,
+            tze_hud_portal::hub::OutputKind::Assistant,
+        ] {
+            {
+                let shared = app.state.shared_state.try_lock().unwrap();
+                let mut scene = shared.scene.try_lock().unwrap();
+                let outcome = WinitApp::apply_drawer_action_in_scene(
+                    &mut app.state.portal_projection_driver,
+                    &mut app.state.input_processor,
+                    &mut app.state.focus_manager,
+                    &mut scene,
+                    tab_id,
+                    crate::portal::DrawerAction::OpenPreview(speaker),
+                    (false, None),
+                );
+                assert!(outcome.take_text_focus);
+            }
+            assert!(app.state.portal_projection_driver.drawer_preview_open());
+            assert!(!app.state.input_processor.is_composer_active());
+            // Simulate compositor publishing the preview layout before Escape.
+            publish_transcript_layout(&mut app, t1, 120.0);
+            key_tap(&mut app, "Escape", "Escape", KeyboardModifiers::NONE);
+            assert!(!app.state.portal_projection_driver.drawer_preview_open());
+            assert!(app.state.answer_keyboard.return_key.is_none());
+            assert!(app.state.input_processor.is_composer_active());
+            // Next frame publishes the restored full transcript layout: reconcile MUST keep 420.0.
+            publish_transcript_layout(&mut app, t1, 2400.0);
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let scene = shared.scene.try_lock().unwrap();
+            assert_eq!(scene.tile_scroll_offset_local(t1), (0.0, 420.0));
+            assert_eq!(
+                scene.overlay.tile_follow_tail_at_tail.get(&t1),
+                Some(&false)
+            );
+            assert_eq!(
+                app.state
+                    .input_processor
+                    .composer_draft_snapshot()
+                    .unwrap()
+                    .0,
+                draft_after_quote
+            );
+        }
+
+        // Ctrl+Shift+Q while viewing an expanded You preview quotes You (not Assistant).
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            let _ = WinitApp::apply_drawer_action_in_scene(
+                &mut app.state.portal_projection_driver,
+                &mut app.state.input_processor,
+                &mut app.state.focus_manager,
+                &mut scene,
+                tab_id,
+                crate::portal::DrawerAction::OpenPreview(tze_hud_portal::hub::OutputKind::Viewer),
+                (false, None),
+            );
+        }
+        key_tap(&mut app, "KeyQ", "Q", ctrl_shift);
+        assert!(!app.state.portal_projection_driver.drawer_preview_open());
+        let after_viewer_quote = app
+            .state
+            .input_processor
+            .composer_draft_snapshot()
+            .unwrap()
+            .0;
+        assert!(after_viewer_quote.contains("> Owner 40-line follow-up\n> line2"));
+
+        // Ctrl+Shift+Q with an active OUTPUT selection quotes the selection, clears it,
+        // and lets immediate Space typing go to the composer rather than scrolling OUTPUT.
+        publish_transcript_layout(&mut app, t1, 2400.0);
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            assert!(app.state.input_processor.output_select_all(t1, &mut scene));
+            assert!(app.state.input_processor.output_reading.selection.is_some());
+        }
+        key_tap(&mut app, "KeyQ", "Q", ctrl_shift);
+        assert!(app.state.input_processor.output_reading.selection.is_none());
+        let before_space = app
+            .state
+            .input_processor
+            .composer_draft_snapshot()
+            .unwrap()
+            .0;
+        key_tap(&mut app, "Space", " ", KeyboardModifiers::NONE);
+        let after_space = app
+            .state
+            .input_processor
+            .composer_draft_snapshot()
+            .unwrap()
+            .0;
+        assert_eq!(after_space, format!("{before_space} "));
+
+        // Alt+I closes an open expanded preview and restores scroll + focuses composer.
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let mut scene = shared.scene.try_lock().unwrap();
+            let _ = WinitApp::apply_drawer_action_in_scene(
+                &mut app.state.portal_projection_driver,
+                &mut app.state.input_processor,
+                &mut app.state.focus_manager,
+                &mut scene,
+                tab_id,
+                crate::portal::DrawerAction::OpenPreview(
+                    tze_hud_portal::hub::OutputKind::Assistant,
+                ),
+                (false, None),
+            );
+        }
+        assert!(app.state.portal_projection_driver.drawer_preview_open());
+        key_tap(&mut app, "KeyI", "i", alt);
+        assert!(!app.state.portal_projection_driver.drawer_preview_open());
+        assert!(app.state.input_processor.is_composer_active());
+        {
+            let shared = app.state.shared_state.try_lock().unwrap();
+            let scene = shared.scene.try_lock().unwrap();
+            assert_eq!(scene.tile_scroll_offset_local(t1), (0.0, 420.0));
+        }
+        assert!(
+            handle
+                .hub
+                .lock()
+                .unwrap()
+                .get(&k2)
+                .unwrap()
+                .inputs
+                .is_empty()
+        );
     }
 }

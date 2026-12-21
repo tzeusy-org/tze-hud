@@ -175,6 +175,7 @@ fn portal_state(
     portal: &Portal,
     entry: &Binding,
     visible_bytes: usize,
+    scrolled_up: bool,
 ) -> PortalView {
     let unit = |u: &Unit, output_kind| TranscriptUnit {
         sequence: u.seq,
@@ -187,6 +188,11 @@ fn portal_state(
         .visible_transcript(visible_bytes)
         .map(|u| unit(u, OutputKind::Assistant))
         .collect();
+    let latest_assistant_turn = portal
+        .transcript
+        .back()
+        .map(|u| unit(u, OutputKind::Assistant));
+    let latest_viewer_turn = portal.replies.back().map(|u| unit(u, OutputKind::Viewer));
     let degraded = portal.degraded_since_us.is_some();
     PortalView {
         portal_id: portal_scene_identity(key, tile_id),
@@ -214,6 +220,9 @@ fn portal_state(
             .iter()
             .map(|u| unit(u, OutputKind::Viewer))
             .collect(),
+        latest_assistant_turn,
+        latest_viewer_turn,
+        scrolled_up,
         pending_input_count: Some(portal.inputs.len()),
         latest_viewer_delivery_state: if portal.latest_reply_acked {
             Some(InputDeliveryState::Delivered)
@@ -689,6 +698,7 @@ impl PortalDriver {
         self.sync_drawer(scene, now_us);
         self.sync_composer_statuses(scene, input_processor, now_us);
         input_processor.reconcile_portal_document_layouts(scene);
+        self.sync_scroll_context_at(scene, now_us);
 
         // Orphan after rendering, so the degraded repaint lands first.
         self.sync_degradation(scene, true);
@@ -733,6 +743,10 @@ impl PortalDriver {
         let (Some(tile_id), Some(incarnation)) = (entry.tile_scene_id, entry.incarnation) else {
             return;
         };
+        let scrolled_up = scene.overlay.tile_follow_tail_at_tail.get(&tile_id) == Some(&false);
+        if self.active_conversation() == Some(tile_id) {
+            self.drawer.last_scrolled_up = Some((tile_id, scrolled_up));
+        }
         let (state, published_outputs) = {
             let Some(hub) = self.lock_hub() else { return };
             if hub.incarnation(key) != Some(incarnation) {
@@ -741,7 +755,14 @@ impl PortalDriver {
                 return;
             }
             let portal = hub.get(key).expect("incarnation checked above");
-            let state = portal_state(key, tile_id, portal, entry, hub.limits().visible_bytes);
+            let state = portal_state(
+                key,
+                tile_id,
+                portal,
+                entry,
+                hub.limits().visible_bytes,
+                scrolled_up,
+            );
             (state, portal.published_outputs)
         };
         let entry = self.entries.get_mut(key).expect("entry ensured above");
@@ -760,7 +781,8 @@ impl PortalDriver {
         let mut tokens = entry.tokens.clone();
         self.drawer.style(&mut tokens);
         let mut rendered = render(&state, &tokens, viewport, now_us);
-        self.drawer.decorate(key, &tokens, viewport, &mut rendered);
+        self.drawer
+            .decorate(key, &state, &tokens, viewport, &mut rendered);
         if let Err(error) = apply_render(scene, entry, tile_id, rendered) {
             tracing::warn!(portal = %key.id, ?error, "portal scene render failed");
             return;
@@ -2752,5 +2774,186 @@ pub(crate) mod tests {
         assert!(tile_markdown(&scene, t0).contains("4 KB"));
         driver.clear_input_feedback_for_tile(t0, &mut scene);
         assert!(!tile_markdown(&scene, t0).contains("not sent"));
+    }
+
+    #[test]
+    fn drawer_picker_filtering_quote_and_expanded_preview_retention() {
+        let (mut driver, mut scene, tab, mut processor, _clock) = clocked();
+        let make_portal = |driver: &PortalDriver,
+                           agent: &str,
+                           id: &str,
+                           project: &str,
+                           title: &str,
+                           body: &str,
+                           now: u64| {
+            let k = PortalKey::new(agent, id);
+            driver
+                .hub_mut()
+                .publish_in_project(
+                    &k,
+                    project,
+                    Publish {
+                        display_name: Some(title.into()),
+                        text: Some(body.into()),
+                        ..Publish::default()
+                    },
+                    None,
+                    now,
+                )
+                .unwrap();
+            k
+        };
+        let k_alpha = make_portal(
+            &driver,
+            "agent-a",
+            "p-a",
+            "SharedProj",
+            "Windows build",
+            "```python\ndef run():\n    if True:\n        return 'ok'\n```",
+            100,
+        );
+        let k_beta = make_portal(
+            &driver,
+            "agent-b",
+            "p-b",
+            "SharedProj",
+            "中文 検索 topic",
+            "Beta reply",
+            200,
+        );
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), 300);
+        let t_alpha = driver.entries[&k_alpha].tile_scene_id.unwrap();
+        let t_beta = driver.entries[&k_beta].tile_scene_id.unwrap();
+        assert_eq!(driver.active_conversation(), Some(t_alpha));
+
+        // Minimize, open picker, filter by CJK topic, and verify Escape restores minimized state.
+        driver.drawer_action(&mut scene, DrawerAction::Minimize);
+        let min_h = scene.tiles[&t_alpha].bounds.height;
+        driver.drawer_action(&mut scene, DrawerAction::TogglePicker);
+        assert!(driver.drawer_picker_open());
+        assert!(scene.tiles[&t_alpha].bounds.height > min_h);
+        assert!(driver.drawer_picker_input(&mut scene, "検索"));
+        let md = tile_markdown(&scene, t_alpha);
+        assert!(md.contains("1/2") && md.contains("中文 検索 topic") && md.contains("agent-b"));
+        // Escape closes picker and restores minimized state without switching tabs.
+        driver.drawer_action(&mut scene, DrawerAction::ClosePicker);
+        assert!(!driver.drawer_picker_open());
+        assert_eq!(driver.active_conversation(), Some(t_alpha));
+        assert_eq!(scene.tiles[&t_alpha].bounds.height, min_h);
+
+        // Open picker again, filter, and accept selects Beta and expands drawer.
+        driver.drawer_action(&mut scene, DrawerAction::TogglePicker);
+        driver.drawer_picker_input(&mut scene, "agent-b");
+        assert_eq!(
+            driver.drawer_action(&mut scene, DrawerAction::PickerAccept),
+            Some(t_beta)
+        );
+        assert_eq!(driver.active_conversation(), Some(t_beta));
+        assert!(!driver.drawer_picker_open());
+        assert!(scene.tiles[&t_beta].bounds.height > min_h);
+
+        // Switch back to Alpha: quote preserves 4/8-space Python indentation and sends zero MCP items.
+        driver.drawer_action(&mut scene, DrawerAction::Select(t_alpha));
+        let quoted = driver
+            .quote_markdown(t_alpha, Some(OutputKind::Assistant))
+            .expect("quoted markdown");
+        assert!(quoted.contains(">     if True:\n>         return 'ok'"));
+        assert!(driver.hub_mut().get(&k_alpha).unwrap().inputs.is_empty());
+        assert!(driver.hub_mut().get(&k_beta).unwrap().inputs.is_empty());
+
+        // Retain latest viewer turn even after >16 KiB of assistant output pushes it outside visible_transcript.
+        submit(&mut driver, t_alpha, "Owner long-retained question", 400);
+        let chunk = format!("```python\n{}\n```", "    x = 1\n".repeat(800));
+        for i in 0..3_u64 {
+            publish_for(&driver, &k_alpha, &chunk, 500 + i * 10);
+        }
+        driver.drain_inner(&mut scene, &mut processor, Some(tab), FRAME_US * 2);
+        // Open picker, verify Transcript surface part is removed so NO picker text
+        // is classified as a scrollable Transcript document by the compositor.
+        driver.drawer_action(&mut scene, DrawerAction::TogglePicker);
+        {
+            let root = scene.tiles[&t_alpha].root_node.unwrap();
+            for cid in &scene.nodes[&root].children {
+                if let NodeData::TextMarkdown(tm) = &scene.nodes[cid].data {
+                    assert_ne!(
+                        scene.portal_document_kind(t_alpha, *cid),
+                        Some(tze_hud_scene::PortalPartKind::Transcript),
+                        "picker text {:?} must not be classified as scrollable Transcript",
+                        tm.content
+                    );
+                }
+            }
+        }
+        driver.drawer_action(&mut scene, DrawerAction::ClosePicker);
+
+        // Backscroll Alpha and verify BOTH context strips sit outside Transcript document kind,
+        // and inside expanded preview only the preview body (not header bar labels) scrolls.
+        let _ = scene.set_tile_scroll_offset_local(t_alpha, 0.0, 275.5);
+        scene.set_tile_follow_tail_at_tail(t_alpha, false);
+        driver.sync_scroll_context(&mut scene);
+        {
+            let root = scene.tiles[&t_alpha].root_node.unwrap();
+            let mut transcript_docs = 0usize;
+            for cid in &scene.nodes[&root].children {
+                if let NodeData::TextMarkdown(tm) = &scene.nodes[cid].data {
+                    let kind = scene.portal_document_kind(t_alpha, *cid);
+                    if tm.content.starts_with("You · ")
+                        || tm.content.starts_with("Assistant · ")
+                        || tm.content == "Quote"
+                    {
+                        assert_eq!(
+                            kind, None,
+                            "context strip {:?} must not scroll with Transcript",
+                            tm.content
+                        );
+                    } else if kind == Some(tze_hud_scene::PortalPartKind::Transcript) {
+                        transcript_docs += 1;
+                    }
+                }
+            }
+            assert_eq!(transcript_docs, 1, "exactly one scrollable transcript node");
+        }
+        assert!(driver.open_drawer_preview(&mut scene, OutputKind::Viewer, true));
+        assert!(driver.drawer_preview_open());
+        assert_eq!(scene.tile_scroll_offset_local(t_alpha), (0.0, 0.0));
+        {
+            let root = scene.tiles[&t_alpha].root_node.unwrap();
+            let mut transcript_docs = 0usize;
+            for cid in &scene.nodes[&root].children {
+                if let NodeData::TextMarkdown(tm) = &scene.nodes[cid].data {
+                    let kind = scene.portal_document_kind(t_alpha, *cid);
+                    if tm.content.contains("Latest message")
+                        || tm.content == "Quote"
+                        || tm.content == "Close · Esc"
+                    {
+                        assert_eq!(
+                            kind, None,
+                            "preview bar label {:?} must not scroll with preview body",
+                            tm.content
+                        );
+                    } else if kind == Some(tze_hud_scene::PortalPartKind::Transcript) {
+                        transcript_docs += 1;
+                    }
+                }
+            }
+            assert_eq!(transcript_docs, 1, "only preview body scrolls");
+        }
+        let preview_md = tile_markdown(&scene, t_alpha);
+        assert!(
+            preview_md.contains("Latest message · You")
+                && preview_md.contains("Owner long-retained question"),
+            "{preview_md}"
+        );
+        let restore = driver.close_drawer_preview(&mut scene).expect("restore");
+        assert!(!driver.drawer_preview_open());
+        assert_eq!(restore.tile_id, t_alpha);
+        assert_eq!(restore.scroll, (0.0, 275.5));
+        assert_eq!(restore.follow_tail, Some(false));
+        assert!(restore.was_composer_focused);
+        assert_eq!(scene.tile_scroll_offset_local(t_alpha), (0.0, 275.5));
+        assert_eq!(
+            scene.overlay.tile_follow_tail_at_tail.get(&t_alpha),
+            Some(&false)
+        );
     }
 }

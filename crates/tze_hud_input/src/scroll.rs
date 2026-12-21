@@ -840,6 +840,29 @@ impl ScrollState {
             .map(ScrollTileState::reset_to_tail)
             .unwrap_or(false)
     }
+
+    /// Directly restore a saved local scroll position and follow-tail anchor
+    /// (for example when closing a local overlay preview). Auto-registers the
+    /// tile with default vertical scroll config when absent.
+    pub(crate) fn set_scroll_position(
+        &mut self,
+        tile_id: SceneId,
+        offset_x: f32,
+        offset_y: f32,
+        at_tail: bool,
+    ) {
+        let state = self
+            .tiles
+            .entry(tile_id)
+            .or_insert_with(|| ScrollTileState::new(ScrollConfig::vertical()));
+        state.offset_x = offset_x.max(0.0);
+        state.offset_y = offset_y.max(0.0);
+        state.follow_tail = if at_tail {
+            FollowTailAnchor::AtTail
+        } else {
+            FollowTailAnchor::ScrolledBack
+        };
+    }
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

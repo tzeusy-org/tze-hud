@@ -3,10 +3,10 @@
 [Open the interactive prototype](portal.html) from a local checkout in a browser.
 It uses scripted replies and keeps drafts in page memory until reload.
 The browser demo has no connection to the HUD or a model. The native HUD
-now implements the [conversation drawer](../api/controls.md).
-The walkthrough below describes the prototype. Native Ctrl+K cycles tabs,
-Enter sends replies and the context preview is a single line. The searchable
-picker, quote action and expanded preview remain prototype features.
+now implements the [conversation drawer](../api/controls.md), including the
+searchable Ctrl+K / chevron conversation picker, quote-into-draft action, and
+expanded local latest-turn context preview with Escape reading-position
+restoration. The walkthrough below describes the browser prototype.
 
 ## One exchange, one place
 

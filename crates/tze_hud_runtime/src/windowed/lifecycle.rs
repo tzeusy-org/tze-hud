@@ -1730,10 +1730,30 @@ impl WinitApp {
                 // Links open on a release within the drag threshold; a drag or
                 // double/triple click selects, which takes keyboard focus so
                 // Ctrl+C and Esc reach the HUD. Nothing reaches the agent.
+                let hit_is_drawer = matches!(
+                    result.hit,
+                    HitResult::NodeHit { node_id, .. }
+                        if matches!(
+                            scene.nodes.get(&node_id).map(|n| &n.data),
+                            Some(tze_hud_scene::NodeData::HitRegion(hit))
+                                if hit.interaction_id.starts_with("drawer:")
+                        )
+                );
+                let picker_open_for = self
+                    .state
+                    .portal_projection_driver
+                    .drawer_picker_open()
+                    .then(|| self.state.portal_projection_driver.active_conversation())
+                    .flatten();
                 let over_output = match result.hit {
                     HitResult::NodeHit { tile_id, .. } | HitResult::TileHit { tile_id }
-                        if scene.portal_document_at(tile_id, pointer_event.x, pointer_event.y)
-                            == Some(tze_hud_scene::PortalPartKind::Transcript) =>
+                        if !hit_is_drawer
+                            && picker_open_for != Some(tile_id)
+                            && scene.portal_document_at(
+                                tile_id,
+                                pointer_event.x,
+                                pointer_event.y,
+                            ) == Some(tze_hud_scene::PortalPartKind::Transcript) =>
                     {
                         Some(tile_id)
                     }
@@ -1762,7 +1782,10 @@ impl WinitApp {
                             if hit.accepts_composer_input {
                                 return Some(tze_hud_input::PortalCursor::Text);
                             }
-                            if hit.accepts_pointer && hit.interaction_id.starts_with("drawer:") {
+                            if hit.accepts_pointer
+                                && hit.interaction_id.starts_with("drawer:")
+                                && hit.interaction_id != "drawer:picker_bg"
+                            {
                                 return Some(tze_hud_input::PortalCursor::Pointer);
                             }
                         }
@@ -1779,42 +1802,18 @@ impl WinitApp {
                     )
                 {
                     let prev_drawer_iid = self.focused_drawer_iid(&scene, tab);
-                    let chosen = self
-                        .state
-                        .portal_projection_driver
-                        .drawer_action(&mut scene, action);
-                    if let Some(id) = chosen
-                        && scene.tile_id_shown(id)
-                        && let Some(&node) = scene.overlay.tile_composer_nodes.get(&id)
-                    {
-                        self.state.input_processor.recover_composer_focus(
-                            &mut self.state.focus_manager,
-                            &mut scene,
-                            tab,
-                            id,
-                            node,
-                        );
-                        take_text_focus = true;
-                        composer_selection_changed = true;
-                    } else if matches!(
+                    let outcome = Self::apply_drawer_action_in_scene(
+                        &mut self.state.portal_projection_driver,
+                        &mut self.state.input_processor,
+                        &mut self.state.focus_manager,
+                        &mut scene,
+                        tab,
                         action,
-                        crate::portal::DrawerAction::Close | crate::portal::DrawerAction::Minimize
-                    ) {
-                        self.state.input_processor.clear_keyboard_focus(
-                            &mut self.state.focus_manager,
-                            &mut scene,
-                            tab,
-                        );
-                        composer_focus_lost = true;
-                    } else if let Some(iid) = prev_drawer_iid {
-                        Self::restore_drawer_focus(
-                            &mut self.state.focus_manager,
-                            &self.state.portal_projection_driver,
-                            &scene,
-                            tab,
-                            &iid,
-                        );
-                    }
+                        (false, prev_drawer_iid.as_deref()),
+                    );
+                    take_text_focus |= outcome.take_text_focus;
+                    composer_selection_changed |= outcome.composer_changed;
+                    composer_focus_lost |= outcome.composer_focus_lost;
                 }
                 // ── Zone interaction dispatch (local feedback first) ──────────
                 // On pointer-up, check whether the hit landed on a compositor-
@@ -2548,6 +2547,23 @@ impl WinitApp {
                 );
                 continue;
             }
+            if self.state.portal_projection_driver.drawer_picker_open()
+                && let Some(active_id) = self.state.portal_projection_driver.active_conversation()
+                && scene.tile_id_shown(active_id)
+                && scene
+                    .tiles
+                    .get(&active_id)
+                    .is_some_and(|t| t.bounds.contains_point(retained.x, retained.y))
+            {
+                if retained.delta_y != 0.0 {
+                    let step = if retained.delta_y > 0.0 { 1 } else { -1 };
+                    let _ = self
+                        .state
+                        .portal_projection_driver
+                        .drawer_action(&mut scene, crate::portal::DrawerAction::PickerMove(step));
+                }
+                continue;
+            }
             self.state.input_processor.process_wheel_event(
                 &tze_hud_input::ScrollEvent {
                     x: retained.x,
@@ -2559,6 +2575,9 @@ impl WinitApp {
                 &mut scene,
             );
         }
+        self.state
+            .portal_projection_driver
+            .sync_scroll_context(&mut scene);
         Some(true)
     }
 

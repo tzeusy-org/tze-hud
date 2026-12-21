@@ -131,24 +131,27 @@ held key to a different card or the composer.
 **Conversation drawer.** Drag the centered grip above the tabs to move; resize
 from the lower right (top-left fixed). Tabs and controls (`›`, `Aa`, `−`, `×`,
 and the `Aa` bar) are keyboard-focusable (Tab, Left/Right/Home/End on tabs,
-Enter/Space) with hand cursor and hover/press feedback; `›` hides at one tab and
-shows `+N` and an unread dot for off-page sessions. With the portal focused,
-Alt+I focuses the composer, Ctrl+K / Ctrl+PageDown cycles forward, Ctrl+Shift+K
-/ Ctrl+PageUp cycles back, Enter sends (restoring the draft and caret on
-rejection; receipt reports Delivered on ACK), and Shift+Enter inserts a newline.
-The composer sits below the shared chronological transcript; a previous-speaker
-preview appears when the latest exchange overflows. Use Aa for text size (with
-dp readout), compact spacing, fill, restore (cleared on manual resize) and
-reset; `−` collapses to the tab row (select a tab to expand); `×` hides the
-drawer until fresh output. An unread dot marks tabs with new output, and the
-transcript tracks its own unread count while reading older lines.
+Enter/Space) with hand cursor and hover/press feedback; `›` hides at one tab,
+shows `+N` and an unread dot for off-page sessions, and opens the searchable
+conversation picker. With the portal focused, Alt+I closes open drawer overlays
+and focuses the composer, Ctrl+K toggles the keyboard-searchable picker (full
+project/topic/agent labels; arrows/Tab/Home/End, Enter selects, Esc closes),
+Ctrl+PageDown/Ctrl+Shift+K/Ctrl+PageUp cycle tabs, Ctrl+Shift+Q (or any Quote
+button) quotes original Markdown into the active tab's draft locally, Enter
+sends (restoring draft/caret on rejection; receipt reports Delivered on ACK),
+and Shift+Enter inserts a newline. Compact latest-turn context strips appear
+below the header when scrolled back or overflowing; activate a strip for a full
+formatted local preview (Esc restores exact scroll and focus with zero agent
+calls). Use Aa for text size (dp readout), compact spacing, fill, restore,
+quote and reset; `−` collapses to the tab row; `×` hides until fresh output;
+unread dots mark tabs and older-line reading.
 
-Esc unwinds one layer at a time (open `Aa` bar → nested card/control focus →
-OUTPUT selection / link / Copy focus → composer selection → outer exit; in
-search → close) without clearing unsent composer drafts (shown without a caret
-when unfocused until sent, cleared, or reclaimed). Answer-chord visits use Esc
-to leave without answering; key repeats, text and matching releases from card
-activation stay local, and native focus returns after key release.
+Esc unwinds one layer at a time (Ctrl+K picker → expanded context preview →
+`Aa` bar → nested card/control focus → OUTPUT selection/link/Copy → composer
+selection → outer exit; search → close) without clearing unsent drafts (shown
+without a caret when unfocused until sent, cleared, or reclaimed). Answer-chord
+visits use Esc to leave; key repeats, text and matching releases stay local,
+and native focus returns after key release.
 
 The control panel opens on the foreground window's monitor at that display's
 scale. If the HUD or desktop is in front, or there is no foreground window,

@@ -1239,6 +1239,49 @@ impl InputProcessor {
         self.composer_draft_manager.route_character(character)
     }
 
+    /// Insert multi-line text (e.g. a quoted Markdown turn) into the active draft.
+    pub fn insert_multiline_into_composer(&mut self, text: &str) -> EditOutcome {
+        self.composer_draft_manager.insert_multiline(text)
+    }
+
+    /// Synchronize both the input processor's scroll state and the scene's
+    /// local scroll offset / follow-tail flag to a saved reading position.
+    /// Drops cached transcript layout history so the next layout reconciliation
+    /// adopts the restored transcript without diffing an overlay preview against it.
+    pub fn restore_tile_scroll_state(
+        &mut self,
+        tile_id: SceneId,
+        offset: (f32, f32),
+        follow_tail: Option<bool>,
+        scene: &mut SceneGraph,
+    ) {
+        self.portal_layouts
+            .remove(&(tile_id, tze_hud_scene::PortalPartKind::Transcript));
+        scene
+            .overlay
+            .portal_document_layouts
+            .remove(&(tile_id, tze_hud_scene::PortalPartKind::Transcript));
+        let _ = scene.set_tile_scroll_offset_local(tile_id, offset.0, offset.1);
+        match follow_tail {
+            Some(at_tail) => {
+                scene
+                    .overlay
+                    .tile_follow_tail_at_tail
+                    .insert(tile_id, at_tail);
+            }
+            None => {
+                scene.overlay.tile_follow_tail_at_tail.remove(&tile_id);
+            }
+        }
+        self.scroll_state.set_scroll_position(
+            tile_id,
+            offset.0,
+            offset.1,
+            follow_tail.unwrap_or(true),
+        );
+        scene.bump_geometry_epoch();
+    }
+
     /// Route a pointer-down event to the composer draft manager to position
     /// the cursor in the active draft buffer.
     ///

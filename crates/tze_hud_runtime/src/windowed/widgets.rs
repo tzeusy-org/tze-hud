@@ -462,8 +462,11 @@ impl WinitApp {
         let Some((text, cursor_byte, selection_anchor, at_capacity, node_id, placeholder_cfg)) =
             self.state.input_processor.composer_draft_snapshot()
         else {
-            // No composer: nothing draws it.
-            self.state.composer_preedit = None;
+            // Keep preedit active while the searchable picker is open so OS
+            // IME composition keys (Enter/Arrows/Esc/Backspace) stay guarded.
+            if !self.state.portal_projection_driver.drawer_picker_open() {
+                self.state.composer_preedit = None;
+            }
             return;
         };
         let state = LocalComposerState {

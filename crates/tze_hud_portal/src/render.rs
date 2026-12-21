@@ -40,6 +40,15 @@ pub const DEFAULT_COMPACT_SIZE: Size = Size {
     height: 96.0,
 };
 
+/// One compact single-line context strip rendered below the portal header.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextPreviewEntry {
+    pub speaker: OutputKind,
+    pub label: String,
+    pub rect: Rect,
+    pub quote_rect: Rect,
+}
+
 pub struct PortalRender {
     pub root: Node,
     pub children: Vec<Node>,
@@ -47,6 +56,9 @@ pub struct PortalRender {
     pub unread: usize,
     pub surface: PortalSurface,
     pub composer: Option<HitRegionNode>,
+    pub context_previews: Vec<ContextPreviewEntry>,
+    pub output_pane: Rect,
+    pub output_content: Rect,
 }
 
 pub fn render(
@@ -56,7 +68,8 @@ pub fn render(
     now_us: u64,
 ) -> PortalRender {
     let renderer = Renderer { tokens, viewport };
-    let (root, children) = renderer.portal_node(view, SceneId::new(), now_us);
+    let (root, children, context_previews) = renderer.portal_node(view, SceneId::new(), now_us);
+    let geometry = renderer.geometry();
     let (color, width_px) = if view.connection_degraded {
         (
             Some(tokens.disconnect_badge_color),
@@ -74,7 +87,7 @@ pub fn render(
         .map(|color| LifecycleAccent { color, width_px });
     let composer = view.interaction_enabled.then(|| HitRegionNode {
         bounds: match view.presentation {
-            ProjectedPortalPresentation::Expanded => renderer.geometry().input_pane,
+            ProjectedPortalPresentation::Expanded => geometry.input_pane,
             ProjectedPortalPresentation::Collapsed => renderer.bounds(),
         },
         interaction_id: format!("{}-composer", view.portal_id),
@@ -83,14 +96,77 @@ pub fn render(
         accepts_composer_input: true,
         ..Default::default()
     });
+    let mut surface = renderer.surface(view);
+    if !context_previews.is_empty() {
+        let preview_stack_h = geometry.preview.height * context_previews.len() as f32;
+        if let Some(part) = surface
+            .parts
+            .iter_mut()
+            .find(|p| p.kind == PortalPartKind::Transcript)
+        {
+            part.bounds.y += preview_stack_h;
+            part.bounds.height = (part.bounds.height - preview_stack_h).max(0.0);
+        }
+    }
     PortalRender {
         root,
         children,
         accent,
         unread: view.unread_output_count.unwrap_or(0),
-        surface: renderer.surface(view),
+        surface,
         composer,
+        context_previews,
+        output_pane: geometry.output_pane,
+        output_content: geometry.output_content,
     }
+}
+
+/// Format original Markdown source as an editable CommonMark blockquote,
+/// preserving line indentation and UTF-8 verbatim.
+pub fn format_quoted_markdown(source: &str) -> String {
+    let trimmed = source.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    for (i, line) in trimmed.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if i > 0 {
+            out.push('\n');
+        }
+        if line.is_empty() {
+            out.push('>');
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+        }
+    }
+    out.push_str("\n\n");
+    out
+}
+
+/// Format a single retained turn for the expanded local latest-turn preview.
+pub fn format_turn_preview_markdown(
+    speaker: OutputKind,
+    turn: &TranscriptUnit,
+    timestamps: TimestampGranularity,
+) -> String {
+    let mut out = String::with_capacity(turn.output_text.len() + 48);
+    out.push_str(match speaker {
+        OutputKind::Viewer => "**You**",
+        OutputKind::Assistant => "**Assistant**",
+    });
+    if timestamps != TimestampGranularity::Off {
+        out.push_str(PORTAL_TIMESTAMP_SEPARATOR);
+        push_wall_clock_hhmm(&mut out, turn.appended_at_wall_us);
+    }
+    out.push('\n');
+    out.push_str(&turn.output_text);
+    if let Some(fence) = unfinished_fence(&turn.output_text) {
+        out.push('\n');
+        out.push_str(fence);
+    }
+    out
 }
 
 pub fn solid_node(id: SceneId, color: Rgba, bounds: Rect, radius: Option<f32>) -> Node {
@@ -233,10 +309,11 @@ impl Renderer<'_> {
         state: &PortalView,
         root_id: SceneId,
         now_wall_us: u64,
-    ) -> (Node, Vec<Node>) {
+    ) -> (Node, Vec<Node>, Vec<ContextPreviewEntry>) {
         if state.presentation == ProjectedPortalPresentation::Collapsed {
             return (
                 self.portal_text_node(state, root_id, now_wall_us),
+                Vec::new(),
                 Vec::new(),
             );
         }
@@ -260,17 +337,20 @@ impl Renderer<'_> {
         } else {
             (frame_color, self.tokens.transcript_background)
         };
-        // The preview sits on the part boundary, outside the scrolled
-        // document. It never receives link, selection or wheel hit regions.
-        let preview = context_preview(
+        // The preview strips sit on the part boundary, outside the scrolled
+        // document. They never receive transcript link, selection or wheel hits.
+        let previews = context_previews(
             state,
             geometry,
             self.tokens.transcript_font_size_px,
             self.tokens.line_height_multiplier,
         );
-        if let (Some(_), NodeData::TextMarkdown(text)) = (&preview, &mut transcript.data) {
-            text.bounds.y += geometry.preview.height;
-            text.bounds.height = (text.bounds.height - geometry.preview.height).max(0.0);
+        let preview_stack_h = geometry.preview.height * previews.len() as f32;
+        if preview_stack_h > 0.0
+            && let NodeData::TextMarkdown(text) = &mut transcript.data
+        {
+            text.bounds.y += preview_stack_h;
+            text.bounds.height = (text.bounds.height - preview_stack_h).max(0.0);
         }
         let title = state.display_name.as_deref().unwrap_or("Conversation");
         let mut header_title = match state.lifecycle_state.and_then(lifecycle_status_label) {
@@ -299,6 +379,12 @@ impl Renderer<'_> {
             Some(self.tokens.frame_radius_px),
         );
         let t = self.tokens;
+        let transcript_pane = Rect::new(
+            geometry.output_pane.x,
+            geometry.output_pane.y + preview_stack_h,
+            geometry.output_pane.width,
+            (geometry.output_pane.height - preview_stack_h).max(0.0),
+        );
         let mut children = vec![
             pane(header_background, geometry.header),
             chrome_text_node(
@@ -314,27 +400,46 @@ impl Renderer<'_> {
                 t.muted_text_color,
                 t.hint_font_size_px,
             ),
-            pane(output_background, geometry.output_pane),
+            pane(output_background, transcript_pane),
             transcript,
             solid_node(SceneId::new(), t.divider_color, geometry.divider, Some(0.0)),
         ];
-        if let Some(line) = preview {
-            let p = geometry.preview;
-            let hairline = t.px_scale.round().max(1.0);
-            let inset = t.content_inset_px.clamp(1.0, (p.width / 4.0).max(1.0));
+        let mut preview_entries = Vec::with_capacity(previews.len());
+        let hairline = t.px_scale.round().max(1.0);
+        let inset = t
+            .content_inset_px
+            .clamp(1.0, (geometry.preview.width / 4.0).max(1.0));
+        let quote_w = (t.hint_font_size_px * 4.2)
+            .max(40.0 * t.px_scale.max(0.5))
+            .min(geometry.preview.width * 0.25);
+        for (i, (speaker, line)) in previews.into_iter().enumerate() {
+            let p = Rect::new(
+                geometry.preview.x,
+                geometry.preview.y + i as f32 * geometry.preview.height,
+                geometry.preview.width,
+                geometry.preview.height,
+            );
+            let quote_rect = Rect::new(
+                (p.x + p.width - inset - quote_w).max(p.x),
+                p.y,
+                quote_w.min(p.width),
+                (p.height - hairline).max(1.0),
+            );
+            let open_rect = Rect::new(
+                p.x,
+                p.y,
+                (quote_rect.x - p.x).max(0.0),
+                (p.height - hairline).max(1.0),
+            );
             children.push(pane(t.surface_container_low, p));
             children.push(pane(
                 t.outline_variant_color,
                 Rect::new(p.x, p.y + p.height - hairline, p.width, hairline),
             ));
+            let label_w = (quote_rect.x - (p.x + inset) - inset * 0.5).max(1.0);
             let mut label = chrome_text_node(
-                line,
-                Rect::new(
-                    p.x + inset,
-                    p.y,
-                    (p.width - inset * 2.0).max(0.0),
-                    (p.height - hairline).max(1.0),
-                ),
+                line.clone(),
+                Rect::new(p.x + inset, p.y, label_w, (p.height - hairline).max(1.0)),
                 t.muted_text_color,
                 t.hint_font_size_px,
             );
@@ -342,9 +447,26 @@ impl Renderer<'_> {
                 tm.overflow = TextOverflow::Ellipsis;
             }
             children.push(label);
+            let mut quote_label = chrome_text_node(
+                "Quote".into(),
+                quote_rect,
+                t.primary_color,
+                t.hint_font_size_px,
+            );
+            if let NodeData::TextMarkdown(tm) = &mut quote_label.data {
+                tm.alignment = tze_hud_scene::TextAlign::Center;
+                tm.overflow = TextOverflow::Clip;
+            }
+            children.push(quote_label);
+            preview_entries.push(ContextPreviewEntry {
+                speaker,
+                label: line,
+                rect: open_rect,
+                quote_rect,
+            });
         }
         root.children = children.iter().map(|node| node.id).collect();
-        (root, children)
+        (root, children, preview_entries)
     }
     fn portal_text_node(&self, state: &PortalView, id: SceneId, now_wall_us: u64) -> Node {
         let (mut color, mut background, font_size_px) = match state.presentation {
@@ -654,41 +776,93 @@ fn lifecycle_accent_color(lifecycle: ProjectionLifecycleState, t: &PortalVisualT
     }
 }
 
-/// Keep a short, fixed reminder of the previous speaker when the latest
-/// exchange alone would fill the viewport. Shaped rows are unavailable in
-/// this pure renderer, so estimate wrapping conservatively from the type size.
-fn context_preview(
+/// Keep short, fixed reminders of the latest turn per speaker whenever it no
+/// longer fits in view (scrolled up, outside the 16 KiB render window, or when
+/// the latest exchange alone exceeds the viewport). Both speakers can appear.
+fn context_previews(
     state: &PortalView,
     geometry: ExpandedPortalGeometry,
     font: f32,
     line_height_multiplier: f32,
-) -> Option<String> {
-    let assistant = state.visible_transcript.last()?;
-    let viewer = state.input_history.last()?;
-    let (speaker, previous) = if viewer.sequence < assistant.sequence {
-        ("You", viewer)
-    } else {
-        ("Assistant", assistant)
-    };
+) -> Vec<(OutputKind, String)> {
     let bounds = geometry.output_content;
     if bounds.height < geometry.preview.height * 3.0 {
-        return None;
+        return Vec::new();
     }
+    let assistant = state
+        .latest_assistant_turn
+        .as_ref()
+        .or_else(|| state.visible_transcript.last());
+    let viewer = state
+        .latest_viewer_turn
+        .as_ref()
+        .or_else(|| state.input_history.last());
+    let first_line = |speaker: OutputKind, turn: &TranscriptUnit| -> Option<(OutputKind, String)> {
+        let first = turn
+            .output_text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?;
+        let prefix = match speaker {
+            OutputKind::Viewer => "You",
+            OutputKind::Assistant => "Assistant",
+        };
+        Some((speaker, format!("{prefix} · {}", clamp_utf8(first, 240))))
+    };
+    let max_strips = if bounds.height >= geometry.preview.height * 5.0 {
+        2
+    } else {
+        1
+    };
+
+    if state.scrolled_up {
+        let mut pairs: Vec<(&TranscriptUnit, OutputKind)> = Vec::with_capacity(2);
+        if let Some(u) = viewer {
+            pairs.push((u, OutputKind::Viewer));
+        }
+        if let Some(u) = assistant {
+            pairs.push((u, OutputKind::Assistant));
+        }
+        pairs.sort_by_key(|(u, _)| u.sequence);
+        let mut out: Vec<(OutputKind, String)> = pairs
+            .into_iter()
+            .filter_map(|(u, speaker)| first_line(speaker, u))
+            .collect();
+        if out.len() > max_strips {
+            out.drain(..out.len() - max_strips);
+        }
+        return out;
+    }
+
+    let (Some(assistant), Some(viewer)) = (assistant, viewer) else {
+        return Vec::new();
+    };
     let columns = (bounds.width / (font * 0.6)).max(1.0) as usize;
     let rows = [viewer, assistant]
         .iter()
         .flat_map(|turn| turn.output_text.lines())
         .map(|line| line.chars().count().max(1).div_ceil(columns))
         .sum::<usize>();
-    if (rows + 3) as f32 * font * line_height_multiplier.max(1.0) <= bounds.height {
-        return None;
+    let overflows = (rows + 3) as f32 * font * line_height_multiplier.max(1.0) > bounds.height;
+    let rendered = rendered_transcript_units(state, Some(MAX_PORTAL_MARKDOWN_BYTES));
+    let viewer_outside_window = !rendered.iter().any(|u| u.sequence == viewer.sequence);
+    let assistant_outside_window = !rendered.iter().any(|u| u.sequence == assistant.sequence);
+    let mut pairs: Vec<(&TranscriptUnit, OutputKind)> = Vec::with_capacity(2);
+    if viewer_outside_window || (overflows && viewer.sequence < assistant.sequence) {
+        pairs.push((viewer, OutputKind::Viewer));
     }
-    let first = previous
-        .output_text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    Some(format!("{speaker} · {first}"))
+    if assistant_outside_window || (overflows && assistant.sequence <= viewer.sequence) {
+        pairs.push((assistant, OutputKind::Assistant));
+    }
+    pairs.sort_by_key(|(u, _)| u.sequence);
+    let mut out: Vec<(OutputKind, String)> = pairs
+        .into_iter()
+        .filter_map(|(u, speaker)| first_line(speaker, u))
+        .collect();
+    if out.len() > max_strips {
+        out.drain(..out.len() - max_strips);
+    }
+    out
 }
 
 // A partial stream must not style subsequent turns as code. Match the
@@ -719,6 +893,33 @@ fn visible_transcript_markdown(state: &PortalView, timestamps: TimestampGranular
     transcript_markdown(state, timestamps, None)
 }
 
+fn visible_window_start(units: &[(&TranscriptUnit, bool)], max_bytes: Option<usize>) -> usize {
+    let mut start = 0;
+    let mut raw_bytes = 0;
+    for i in (0..units.len()).rev() {
+        raw_bytes += units[i].0.output_text.len() + if i > 0 { 5 } else { 0 };
+        if max_bytes.is_some_and(|cap| raw_bytes >= cap) {
+            start = i;
+            break;
+        }
+    }
+    start
+}
+
+fn rendered_transcript_units(state: &PortalView, max_bytes: Option<usize>) -> Vec<&TranscriptUnit> {
+    let mut units: Vec<_> = state
+        .visible_transcript
+        .iter()
+        .chain(state.input_history.iter())
+        .map(|u| (u, false))
+        .collect();
+    if !units.is_sorted_by_key(|(u, _)| u.sequence) {
+        units.sort_by_key(|(u, _)| u.sequence);
+    }
+    let start = visible_window_start(&units, max_bytes);
+    units[start..].iter().map(|(u, _)| *u).collect()
+}
+
 fn transcript_markdown(
     state: &PortalView,
     timestamps: TimestampGranularity,
@@ -738,15 +939,11 @@ fn transcript_markdown(
     if !units.is_sorted_by_key(|(u, _)| u.sequence) {
         units.sort_by_key(|(u, _)| u.sequence);
     }
-    let mut start = 0;
-    let mut raw_bytes = 0;
-    for i in (0..units.len()).rev() {
-        raw_bytes += units[i].0.output_text.len() + if i > 0 { 5 } else { 0 };
-        if max_bytes.is_some_and(|cap| raw_bytes >= cap) {
-            start = i;
-            break;
-        }
-    }
+    let start = visible_window_start(&units, max_bytes);
+    let raw_bytes: usize = units[start..]
+        .iter()
+        .map(|(u, _)| u.output_text.len() + 5)
+        .sum();
     let mut result = String::with_capacity(raw_bytes + (units.len() - start) * 32 + 8);
     let mut last_stamped_minute =
         (start > 0).then(|| units[start - 1].0.appended_at_wall_us / WALL_CLOCK_MINUTE_US);
@@ -1079,14 +1276,14 @@ mod tests {
             output_kind: OutputKind::Viewer,
             ..unit("Answer", 20)
         });
-        assert_eq!(
-            context_preview(
+        assert!(
+            context_previews(
                 &state,
                 geometry,
                 tokens.transcript_font_size_px,
                 tokens.line_height_multiplier,
-            ),
-            None
+            )
+            .is_empty()
         );
         for expected in ["Assistant · Question", "You · Answer"] {
             if expected.starts_with("Assistant") {
@@ -1125,5 +1322,138 @@ mod tests {
             }]
         );
         assert!(collapsed_markdown(&state).contains("✓✓ delivered"));
+    }
+
+    #[test]
+    fn format_quoted_markdown_preserves_python_indentation_and_mixed_languages() {
+        let src = "摘要 — mixed 中文 & English\r\n\r\n```python\nfor item in items:\n    if item.ready:\n        emit(item)\n```\n";
+        let quoted = format_quoted_markdown(src);
+        assert_eq!(
+            quoted,
+            "> 摘要 — mixed 中文 & English\n>\n> ```python\n> for item in items:\n>     if item.ready:\n>         emit(item)\n> ```\n\n"
+        );
+        assert_eq!(format_quoted_markdown("   \n\t  "), "");
+    }
+
+    #[test]
+    fn format_turn_preview_markdown_closes_unfinished_fences() {
+        let turn = unit("```python\ndef f():\n    return 1", 10);
+        let md =
+            format_turn_preview_markdown(OutputKind::Assistant, &turn, TimestampGranularity::Off);
+        assert!(md.starts_with("**Assistant**\n```python\n"));
+        assert!(md.ends_with("\n```"));
+    }
+
+    #[test]
+    fn context_previews_show_both_speakers_on_backscroll_and_outside_visible_window() {
+        let tokens = PortalVisualTokens::default();
+        let renderer = Renderer {
+            tokens: &tokens,
+            viewport: DEFAULT_PORTAL_SIZE,
+        };
+        let geometry = renderer.geometry();
+        let mut state = view();
+        state.latest_viewer_turn = Some(TranscriptUnit {
+            sequence: 1,
+            output_kind: OutputKind::Viewer,
+            ..unit("Owner question 中文", 10)
+        });
+        state.latest_assistant_turn = Some(unit("Assistant answer with code", 20));
+        // Even when both retained turns fell outside the visible_transcript window,
+        // context_previews surfaces both without requiring any agent re-fetch.
+        let both = context_previews(
+            &state,
+            geometry,
+            tokens.transcript_font_size_px,
+            tokens.line_height_multiplier,
+        );
+        assert_eq!(both.len(), 2);
+        assert_eq!(
+            both[0],
+            (OutputKind::Viewer, "You · Owner question 中文".into())
+        );
+        assert_eq!(
+            both[1],
+            (
+                OutputKind::Assistant,
+                "Assistant · Assistant answer with code".into()
+            )
+        );
+
+        // When both are in visible_transcript and fit in view, scrolled_up alone triggers both strips.
+        state
+            .input_history
+            .push(state.latest_viewer_turn.clone().unwrap());
+        state
+            .visible_transcript
+            .push(state.latest_assistant_turn.clone().unwrap());
+        assert!(
+            context_previews(
+                &state,
+                geometry,
+                tokens.transcript_font_size_px,
+                tokens.line_height_multiplier,
+            )
+            .is_empty()
+        );
+        state.scrolled_up = true;
+        let on_scroll = context_previews(
+            &state,
+            geometry,
+            tokens.transcript_font_size_px,
+            tokens.line_height_multiplier,
+        );
+        assert_eq!(on_scroll.len(), 2);
+        let rendered = render(&state, &tokens, DEFAULT_PORTAL_SIZE, 40);
+        assert_eq!(rendered.context_previews.len(), 2);
+        let transcript_part = rendered
+            .surface
+            .parts
+            .iter()
+            .find(|p| p.kind == PortalPartKind::Transcript)
+            .expect("transcript part");
+        for entry in &rendered.context_previews {
+            assert!(entry.rect.width > 0.0 && entry.quote_rect.width > 0.0);
+            assert!(entry.rect.x + entry.rect.width <= entry.quote_rect.x + 0.01);
+            assert!(
+                entry.rect.y + entry.rect.height <= transcript_part.bounds.y + 0.01,
+                "context strip must sit strictly above Transcript surface part"
+            );
+        }
+
+        // Multiple smaller assistant turns pushing viewer turn outside 16 KiB render window
+        // must still trigger the viewer context strip even when scrolled_up is false.
+        let mut multi = view();
+        let v = TranscriptUnit {
+            sequence: 1,
+            output_kind: OutputKind::Viewer,
+            ..unit("Early owner prompt", 10)
+        };
+        multi.input_history.push(v.clone());
+        multi.latest_viewer_turn = Some(v);
+        multi.visible_transcript.push(TranscriptUnit {
+            sequence: 2,
+            ..unit(&"a".repeat(10_000), 20)
+        });
+        multi.visible_transcript.push(TranscriptUnit {
+            sequence: 3,
+            ..unit(&"b".repeat(10_000), 30)
+        });
+        let latest_a = TranscriptUnit {
+            sequence: 4,
+            ..unit("Done.", 40)
+        };
+        multi.visible_transcript.push(latest_a.clone());
+        multi.latest_assistant_turn = Some(latest_a);
+        let multi_strips = context_previews(
+            &multi,
+            geometry,
+            tokens.transcript_font_size_px,
+            tokens.line_height_multiplier,
+        );
+        assert_eq!(
+            multi_strips,
+            vec![(OutputKind::Viewer, "You · Early owner prompt".into())]
+        );
     }
 }

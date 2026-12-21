@@ -1,10 +1,24 @@
 //! One local viewport over independent, session-owned portal leases.
 //! A tab label is presentation only. Every action carries the live tile id.
 use super::*;
-use tze_hud_portal::render::{chrome_text_node as text, solid_node};
+use tze_hud_portal::render::{
+    chrome_text_node as text, format_quoted_markdown, format_turn_preview_markdown, solid_node,
+};
 use tze_hud_scene::{HitRegionNode, Node, NodeData, PortalPartKind, TextAlign, TextOverflow};
 
 const DRAWER_ID_PREFIX: &str = "drawer:";
+const PICKER_MAX_QUERY_BYTES: usize = 128;
+
+/// Saved reading position returned when an expanded local preview closes so
+/// callers can restore both scene scroll offsets and `InputProcessor::scroll_state`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviewRestore {
+    pub(crate) tile_id: SceneId,
+    pub(crate) speaker: OutputKind,
+    pub(crate) scroll: (f32, f32),
+    pub(crate) follow_tail: Option<bool>,
+    pub(crate) was_composer_focused: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawerAction {
@@ -21,6 +35,32 @@ pub(crate) enum DrawerAction {
     Compact,
     Fill,
     Reset,
+    TogglePicker,
+    ClosePicker,
+    PickerMove(i32),
+    PickerJump(bool),
+    PickerAccept,
+    PickerBackspace,
+    PickerSpace,
+    OpenPreview(OutputKind),
+    ClosePreview,
+    Quote(Option<OutputKind>),
+}
+
+#[derive(Clone, Debug)]
+struct PickerState {
+    query: String,
+    selected: usize,
+    was_minimized: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreviewState {
+    tile_id: SceneId,
+    speaker: OutputKind,
+    saved_scroll: (f32, f32),
+    saved_follow_tail: Option<bool>,
+    was_composer_focused: bool,
 }
 
 #[derive(Default)]
@@ -38,6 +78,10 @@ pub(super) struct Drawer {
     settings: bool,
     compact: bool,
     zoom: i8,
+    picker: Option<PickerState>,
+    preview: Option<PreviewState>,
+    pending_preview_restore: Option<PreviewRestore>,
+    pub(super) last_scrolled_up: Option<(SceneId, bool)>,
 }
 
 struct Conversation {
@@ -149,11 +193,29 @@ impl Drawer {
         format!("{} #{ord}", tab.topic)
     }
 
+    fn picker_matches(&self, query: &str) -> Vec<(usize, SceneId, String, String, String, bool)> {
+        let needle = query.trim().to_lowercase();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tab)| {
+                let topic = self.disambiguated_topic(i);
+                let agent = tze_hud_scene::scope::owner_agent(&tab.key.agent).to_string();
+                let matches = needle.is_empty()
+                    || tab.project.to_lowercase().contains(&needle)
+                    || topic.to_lowercase().contains(&needle)
+                    || agent.to_lowercase().contains(&needle);
+                matches.then(|| (i, tab.id, tab.project.clone(), topic, agent, tab.unread))
+            })
+            .collect()
+    }
+
     // Layout returns the same rectangles used by pointer dispatch. The top band
     // alone belongs to the drag recognizer, including over the active tab.
     pub(super) fn decorate(
         &mut self,
         key: &PortalKey,
+        state: &PortalView,
         t: &PortalVisualTokens,
         size: Size,
         r: &mut PortalRender,
@@ -353,11 +415,11 @@ impl Drawer {
             add_btn(
                 &mut nodes,
                 r,
-                Next,
+                TogglePicker,
                 "next",
                 lbl,
                 true,
-                false,
+                self.picker.is_some(),
                 off_page_unread,
             );
             bx += next_w;
@@ -373,7 +435,7 @@ impl Drawer {
             bx += control;
         }
         if self.settings {
-            let (bar_y, bar_h, w) = (strip + height, em * 2.5, width / 6.);
+            let (bar_y, bar_h, w) = (strip + height, em * 2.5, width / 7.);
             nodes.push(line(
                 Rect::new(0., bar_y, width, bar_h),
                 t.surface_container_high,
@@ -391,6 +453,8 @@ impl Drawer {
                 em * 0.85,
                 TextAlign::Center,
             ));
+            let can_quote = state.interaction_enabled
+                && (state.latest_assistant_turn.is_some() || state.latest_viewer_turn.is_some());
             for (col, action, id, label, enabled, active) in [
                 (0., Smaller, "smaller", "A−", self.zoom > -2, false),
                 (2., Larger, "larger", "A+", self.zoom < 4, false),
@@ -414,7 +478,8 @@ impl Drawer {
                     true,
                     self.restore.is_some(),
                 ),
-                (5., Reset, "reset", "Reset", true, false),
+                (5., Quote(None), "quote", "Quote", can_quote, false),
+                (6., Reset, "reset", "Reset", true, false),
             ] {
                 add_btn(
                     &mut nodes,
@@ -431,13 +496,308 @@ impl Drawer {
         // Ellipsize header title well clear of the centered drag pill.
         let drag_half = (16.0 * scale).max(em * 1.2);
         let title_w = (width * 0.5 - drag_half - em * 0.8).max(0.0);
-        if let NodeData::TextMarkdown(title) = &mut r.children[1].data {
+        if let Some(NodeData::TextMarkdown(title)) = r.children.get_mut(1).map(|n| &mut n.data) {
             title.bounds = Rect::new(em * 0.4, 0., title_w, strip);
             title.font_size_px = em * 0.8;
             title.overflow = TextOverflow::Ellipsis;
         }
         if self.minimized {
             r.children.truncate(2);
+        } else if let Some(picker) = self.picker.clone() {
+            // Drop any underlying single-line context strips, hide the transcript
+            // text, and remove the Transcript surface part while the chooser owns
+            // the pane so picker text is never treated as a scrollable document
+            // and clicks/wheel never reach underlying links or selections.
+            r.children.truncate(7);
+            if let Some(NodeData::TextMarkdown(tm)) = r.children.get_mut(5).map(|n| &mut n.data) {
+                tm.content.clear();
+                tm.bounds = Rect::new(0.0, 0.0, 0.0, 0.0);
+            }
+            r.surface
+                .parts
+                .retain(|p| p.kind != PortalPartKind::Transcript);
+            let pane = r.output_pane;
+            let inset = t.content_inset_px.clamp(1.0, (pane.width / 4.0).max(1.0));
+            nodes.push(line(pane, t.surface_container_high));
+            nodes.push(line(
+                Rect::new(pane.x, pane.y, pane.width, hairline),
+                t.outline_variant_color,
+            ));
+            let mut bg_hit = drawer_hit_node(pane, "picker_bg", false);
+            if let NodeData::HitRegion(hr) = &mut bg_hit.data {
+                hr.accepts_pointer = true;
+            }
+            nodes.push(bg_hit);
+            let search_h = (em * 2.2).min(pane.height);
+            let search_rect = Rect::new(pane.x, pane.y, pane.width, search_h);
+            nodes.push(line(search_rect, t.surface_container_low));
+            nodes.push(line(
+                Rect::new(pane.x, pane.y + search_h - hairline, pane.width, hairline),
+                t.outline_variant_color,
+            ));
+            let matches = self.picker_matches(&picker.query);
+            let selected_idx = if matches.is_empty() {
+                0
+            } else {
+                picker.selected.min(matches.len() - 1)
+            };
+            let count_w = (em * 4.5).min(pane.width * 0.25);
+            let query_label = if picker.query.is_empty() {
+                "Search conversations… (↑/↓ · Enter · Esc)".to_string()
+            } else {
+                format!("Search: {}▍", picker.query)
+            };
+            let lh = em * 1.35;
+            nodes.push(drawer_text(
+                query_label,
+                Rect::new(
+                    pane.x + inset,
+                    pane.y + ((search_h - lh) * 0.5).max(0.0),
+                    (pane.width - inset * 2.0 - count_w).max(1.0),
+                    lh,
+                ),
+                if picker.query.is_empty() {
+                    muted
+                } else {
+                    on_surface
+                },
+                em * 0.92,
+                TextAlign::Start,
+            ));
+            nodes.push(drawer_text(
+                format!("{}/{}", matches.len(), self.tabs.len()),
+                Rect::new(
+                    pane.x + pane.width - inset - count_w,
+                    pane.y + ((search_h - lh) * 0.5).max(0.0),
+                    count_w,
+                    lh,
+                ),
+                muted,
+                em * 0.85,
+                TextAlign::End,
+            ));
+            let list_y = pane.y + search_h;
+            let list_h = (pane.height - search_h).max(0.0);
+            let row_h = (em * 2.8).max(28.0 * scale);
+            if matches.is_empty() {
+                nodes.push(drawer_text(
+                    "No matching conversations".into(),
+                    Rect::new(
+                        pane.x + inset,
+                        list_y + inset,
+                        (pane.width - inset * 2.0).max(1.0),
+                        lh,
+                    ),
+                    muted,
+                    em * 0.9,
+                    TextAlign::Start,
+                ));
+            } else if list_h >= row_h * 0.5 {
+                let visible = ((list_h / row_h).floor() as usize).max(1);
+                let start = if selected_idx >= visible {
+                    selected_idx + 1 - visible
+                } else {
+                    0
+                };
+                for (slot, (_, tid, project, topic, agent, unread)) in
+                    matches.iter().enumerate().skip(start).take(visible)
+                {
+                    let ry = list_y + (slot - start) as f32 * row_h;
+                    let row_rect =
+                        Rect::new(pane.x, ry, pane.width, row_h.min(list_y + list_h - ry));
+                    let is_sel = slot == selected_idx;
+                    let tip = format!("{project} · {topic} · {agent}");
+                    self.controls.push((row_rect, Select(*tid), Some(tip)));
+                    if is_sel {
+                        nodes.push(line(row_rect, t.primary_container_color));
+                    }
+                    nodes.push(drawer_hit_node(row_rect, &format!("pick:{tid}"), true));
+                    let dot_pad = if *unread {
+                        let d = (em * 0.42).max(5.0 * scale);
+                        nodes.push(solid_node(
+                            SceneId::new(),
+                            primary,
+                            Rect::new(pane.x + inset, ry + em * 0.5, d, d),
+                            Some(d * 0.5),
+                        ));
+                        em * 0.8
+                    } else {
+                        0.0
+                    };
+                    let fg = if is_sel {
+                        t.on_primary_container_color
+                    } else {
+                        on_surface
+                    };
+                    let sub_fg = if is_sel {
+                        t.on_primary_container_color
+                    } else {
+                        muted
+                    };
+                    let title_text = if is_sel || Some(*tid) == self.active {
+                        format!("**{project}**")
+                    } else {
+                        project.clone()
+                    };
+                    nodes.push(drawer_text(
+                        title_text,
+                        Rect::new(
+                            pane.x + inset + dot_pad,
+                            ry + em * 0.15,
+                            (pane.width - inset * 2.0 - dot_pad).max(1.0),
+                            em * 1.35,
+                        ),
+                        fg,
+                        em * 0.95,
+                        TextAlign::Start,
+                    ));
+                    let subtitle = if project == topic {
+                        agent.clone()
+                    } else {
+                        format!("{topic} · {agent}")
+                    };
+                    nodes.push(drawer_text(
+                        subtitle,
+                        Rect::new(
+                            pane.x + inset + dot_pad,
+                            ry + em * 1.45,
+                            (pane.width - inset * 2.0 - dot_pad).max(1.0),
+                            em * 1.15,
+                        ),
+                        sub_fg,
+                        em * 0.82,
+                        TextAlign::Start,
+                    ));
+                    nodes.push(line(
+                        Rect::new(
+                            pane.x,
+                            ry + row_rect.height - hairline,
+                            pane.width,
+                            hairline,
+                        ),
+                        t.outline_variant_color,
+                    ));
+                }
+            }
+        } else if let Some(preview) = self.preview
+            && Some(preview.tile_id) == self.active
+            && let Some(turn) = match preview.speaker {
+                OutputKind::Viewer => state.latest_viewer_turn.as_ref(),
+                OutputKind::Assistant => state.latest_assistant_turn.as_ref(),
+            }
+        {
+            // Expanded local latest-turn preview: replace the transcript body
+            // with the full retained formatted message and show Quote + Close bar.
+            // Shrink Transcript surface part below the bar so bar labels stay
+            // fixed while only the preview body scrolls.
+            r.children.truncate(7);
+            let pane = r.output_pane;
+            let bar_h = (em * 2.2).max(24.0 * scale).min(pane.height);
+            let preview_body_pane = Rect::new(
+                pane.x,
+                pane.y + bar_h,
+                pane.width,
+                (pane.height - bar_h).max(0.0),
+            );
+            if let Some(NodeData::SolidColor(bg)) = r.children.get_mut(4).map(|n| &mut n.data) {
+                bg.bounds = preview_body_pane;
+            }
+            if let Some(part) = r
+                .surface
+                .parts
+                .iter_mut()
+                .find(|p| p.kind == PortalPartKind::Transcript)
+            {
+                part.bounds = preview_body_pane;
+            }
+            let bar_rect = Rect::new(pane.x, pane.y, pane.width, bar_h);
+            let inset = t.content_inset_px.clamp(1.0, (pane.width / 4.0).max(1.0));
+            nodes.push(line(bar_rect, t.surface_container_high));
+            nodes.push(line(
+                Rect::new(pane.x, pane.y + bar_h - hairline, pane.width, hairline),
+                t.outline_variant_color,
+            ));
+            let btn_w = (em * 5.2).max(52.0 * scale).min(pane.width * 0.25);
+            let close_rect = Rect::new(pane.x + pane.width - btn_w, pane.y, btn_w, bar_h);
+            let quote_rect = Rect::new(
+                (close_rect.x - btn_w).max(pane.x),
+                pane.y,
+                btn_w.min(close_rect.x - pane.x),
+                bar_h,
+            );
+            let title = match preview.speaker {
+                OutputKind::Viewer => "**Latest message · You**",
+                OutputKind::Assistant => "**Latest message · Assistant**",
+            };
+            let lh = em * 1.35;
+            nodes.push(drawer_text(
+                title.into(),
+                Rect::new(
+                    pane.x + inset,
+                    pane.y + ((bar_h - lh) * 0.5).max(0.0),
+                    (quote_rect.x - pane.x - inset * 1.5).max(1.0),
+                    lh,
+                ),
+                on_surface,
+                em * 0.9,
+                TextAlign::Start,
+            ));
+            add_btn(
+                &mut nodes,
+                quote_rect,
+                Quote(Some(preview.speaker)),
+                "preview_quote",
+                "Quote".into(),
+                state.interaction_enabled,
+                false,
+                false,
+            );
+            add_btn(
+                &mut nodes,
+                close_rect,
+                ClosePreview,
+                "preview_close",
+                "Close · Esc".into(),
+                true,
+                false,
+                false,
+            );
+            if let Some(NodeData::TextMarkdown(tm)) = r.children.get_mut(5).map(|n| &mut n.data) {
+                tm.content =
+                    format_turn_preview_markdown(preview.speaker, turn, t.timestamp_granularity);
+                tm.bounds = Rect::new(
+                    r.output_content.x,
+                    pane.y + bar_h + inset,
+                    r.output_content.width,
+                    (pane.height - bar_h - inset * 2.0).max(0.0),
+                );
+                tm.overflow = TextOverflow::Clip;
+            }
+        } else {
+            for entry in &r.context_previews {
+                let tag = match entry.speaker {
+                    OutputKind::Viewer => "viewer",
+                    OutputKind::Assistant => "assistant",
+                };
+                self.controls.push((
+                    entry.rect,
+                    OpenPreview(entry.speaker),
+                    Some("Expand latest message".into()),
+                ));
+                nodes.push(drawer_hit_node(entry.rect, &format!("preview:{tag}"), true));
+                if state.interaction_enabled {
+                    self.controls.push((
+                        entry.quote_rect,
+                        Quote(Some(entry.speaker)),
+                        Some("Quote into draft".into()),
+                    ));
+                }
+                nodes.push(drawer_hit_node(
+                    entry.quote_rect,
+                    &format!("quote:{tag}"),
+                    state.interaction_enabled,
+                ));
+            }
         }
         r.children.extend(nodes);
         if self.minimized {
@@ -468,12 +828,198 @@ impl PortalDriver {
         !self.drawer.closed && self.drawer.settings
     }
 
+    pub(crate) fn drawer_picker_open(&self) -> bool {
+        !self.drawer.closed && self.drawer.picker.is_some()
+    }
+
+    pub(crate) fn drawer_preview_open(&self) -> bool {
+        !self.drawer.closed && self.drawer.preview.is_some()
+    }
+
+    pub(crate) fn drawer_preview_speaker(&self) -> Option<OutputKind> {
+        (!self.drawer.closed)
+            .then_some(self.drawer.preview.map(|p| p.speaker))
+            .flatten()
+    }
+
+    pub(crate) fn ensure_drawer_expanded(&mut self, scene: &mut SceneGraph) {
+        if self.drawer.minimized {
+            self.drawer.minimized = false;
+            self.drawer.dirty = true;
+            self.sync_drawer(scene, self.now_wall_us());
+        }
+    }
+
+    pub(crate) fn take_pending_preview_restore(&mut self) -> Option<PreviewRestore> {
+        self.drawer.pending_preview_restore.take()
+    }
+
+    /// Append typed/IME characters to the open Ctrl+K picker query and repaint.
+    pub(crate) fn drawer_picker_input(&mut self, scene: &mut SceneGraph, text: &str) -> bool {
+        let Some(picker) = self.drawer.picker.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for c in text.chars() {
+            if c.is_control() {
+                continue;
+            }
+            if picker.query.len() + c.len_utf8() > PICKER_MAX_QUERY_BYTES {
+                break;
+            }
+            picker.query.push(c);
+            changed = true;
+        }
+        if changed {
+            picker.selected = 0;
+            self.drawer.dirty = true;
+            self.sync_drawer(scene, self.now_wall_us());
+        }
+        true
+    }
+
+    /// Open the expanded local latest-turn preview for `speaker` on the active
+    /// conversation, saving its exact scroll offset and follow-tail anchor.
+    pub(crate) fn open_drawer_preview(
+        &mut self,
+        scene: &mut SceneGraph,
+        speaker: OutputKind,
+        was_composer_focused: bool,
+    ) -> bool {
+        let Some(tile_id) = self.active_conversation() else {
+            return false;
+        };
+        if self.quote_source(tile_id, Some(speaker)).is_none() {
+            return false;
+        }
+        let (saved_scroll, saved_follow_tail, saved_composer) = match self.drawer.preview {
+            Some(existing) if existing.tile_id == tile_id => (
+                existing.saved_scroll,
+                existing.saved_follow_tail,
+                existing.was_composer_focused,
+            ),
+            _ => (
+                scene.tile_scroll_offset_local(tile_id),
+                scene
+                    .overlay
+                    .tile_follow_tail_at_tail
+                    .get(&tile_id)
+                    .copied(),
+                was_composer_focused,
+            ),
+        };
+        self.drawer.picker = None;
+        self.drawer.settings = false;
+        self.drawer.minimized = false;
+        self.drawer.preview = Some(PreviewState {
+            tile_id,
+            speaker,
+            saved_scroll,
+            saved_follow_tail,
+            was_composer_focused: saved_composer,
+        });
+        self.drawer.dirty = true;
+        self.sync_drawer(scene, self.now_wall_us());
+        let _ = scene.set_tile_scroll_offset_local(tile_id, 0.0, 0.0);
+        scene.set_tile_follow_tail_at_tail(tile_id, false);
+        scene.bump_geometry_epoch();
+        true
+    }
+
+    /// Close the expanded local preview and return the saved scroll position so
+    /// the caller can synchronize both scene and `InputProcessor::scroll_state`.
+    pub(crate) fn close_drawer_preview(
+        &mut self,
+        scene: &mut SceneGraph,
+    ) -> Option<PreviewRestore> {
+        let preview = self.drawer.preview.take()?;
+        let restore = PreviewRestore {
+            tile_id: preview.tile_id,
+            speaker: preview.speaker,
+            scroll: preview.saved_scroll,
+            follow_tail: preview.saved_follow_tail,
+            was_composer_focused: preview.was_composer_focused,
+        };
+        let _ =
+            scene.set_tile_scroll_offset_local(restore.tile_id, restore.scroll.0, restore.scroll.1);
+        match restore.follow_tail {
+            Some(at_tail) => {
+                scene
+                    .overlay
+                    .tile_follow_tail_at_tail
+                    .insert(restore.tile_id, at_tail);
+            }
+            None => {
+                scene
+                    .overlay
+                    .tile_follow_tail_at_tail
+                    .remove(&restore.tile_id);
+            }
+        }
+        self.drawer.last_scrolled_up = Some((restore.tile_id, restore.follow_tail == Some(false)));
+        self.drawer.dirty = true;
+        self.sync_drawer(scene, self.now_wall_us());
+        scene.bump_geometry_epoch();
+        Some(restore)
+    }
+
+    fn quote_source(&self, tile_id: SceneId, speaker: Option<OutputKind>) -> Option<String> {
+        let key = self.key_for_tile(tile_id)?;
+        let hub = self.lock_hub()?;
+        let portal = hub.get(&key)?;
+        let unit = match speaker {
+            Some(OutputKind::Assistant) => portal.transcript.back(),
+            Some(OutputKind::Viewer) => portal.replies.back(),
+            None => portal.transcript.back().or_else(|| portal.replies.back()),
+        }?;
+        Some(unit.text.clone())
+    }
+
+    /// Format the original retained Markdown of `speaker`'s latest turn (or
+    /// latest assistant turn, falling back to viewer) as an editable blockquote.
+    /// Scoped strictly to `tile_id`'s owning session; sends no MCP messages.
+    pub(crate) fn quote_markdown(
+        &self,
+        tile_id: SceneId,
+        speaker: Option<OutputKind>,
+    ) -> Option<String> {
+        let source = self.quote_source(tile_id, speaker)?;
+        let quoted = format_quoted_markdown(&source);
+        (!quoted.is_empty()).then_some(quoted)
+    }
+
+    /// Re-render the active conversation whenever backscroll flips so compact
+    /// latest-turn context strips appear/disappear locally with zero agent calls.
+    pub(crate) fn sync_scroll_context(&mut self, scene: &mut SceneGraph) {
+        self.sync_scroll_context_at(scene, self.now_wall_us());
+    }
+
+    pub(super) fn sync_scroll_context_at(&mut self, scene: &mut SceneGraph, now_us: u64) {
+        let Some(id) = self.active_conversation() else {
+            return;
+        };
+        if self.drawer.minimized || self.drawer.picker.is_some() || self.drawer.preview.is_some() {
+            return;
+        }
+        let scrolled_up = scene.overlay.tile_follow_tail_at_tail.get(&id) == Some(&false);
+        if self.drawer.last_scrolled_up == Some((id, scrolled_up)) {
+            return;
+        }
+        self.drawer.last_scrolled_up = Some((id, scrolled_up));
+        if let Some(key) = self.key_for_tile(id) {
+            self.render(&key, scene, now_us);
+        }
+    }
+
     pub(crate) fn drawer_action_for_interaction_id(
         &self,
         interaction_id: &str,
     ) -> Option<DrawerAction> {
         let rest = interaction_id.strip_prefix(DRAWER_ID_PREFIX)?;
-        if let Some(tab_id) = rest.strip_prefix("tab:") {
+        if let Some(tab_id) = rest
+            .strip_prefix("tab:")
+            .or_else(|| rest.strip_prefix("pick:"))
+        {
             return self
                 .drawer
                 .tabs
@@ -482,7 +1028,7 @@ impl PortalDriver {
                 .map(|t| DrawerAction::Select(t.id));
         }
         match rest {
-            "next" => Some(DrawerAction::Next),
+            "next" => Some(DrawerAction::TogglePicker),
             "settings" => Some(DrawerAction::Settings),
             "minimize" => Some(DrawerAction::Minimize),
             "close" => Some(DrawerAction::Close),
@@ -490,7 +1036,17 @@ impl PortalDriver {
             "larger" => Some(DrawerAction::Larger),
             "compact" => Some(DrawerAction::Compact),
             "fill" => Some(DrawerAction::Fill),
+            "quote" => Some(DrawerAction::Quote(None)),
             "reset" => Some(DrawerAction::Reset),
+            "preview:viewer" => Some(DrawerAction::OpenPreview(OutputKind::Viewer)),
+            "preview:assistant" => Some(DrawerAction::OpenPreview(OutputKind::Assistant)),
+            "quote:viewer" => Some(DrawerAction::Quote(Some(OutputKind::Viewer))),
+            "quote:assistant" => Some(DrawerAction::Quote(Some(OutputKind::Assistant))),
+            "preview_close" => Some(DrawerAction::ClosePreview),
+            "preview_quote" => self
+                .drawer
+                .preview
+                .map(|p| DrawerAction::Quote(Some(p.speaker))),
             _ => None,
         }
     }
@@ -562,6 +1118,11 @@ impl PortalDriver {
             scene.tiles.contains_key(&t.id)
                 && self.entries.get(&t.key).and_then(|e| e.tile_scene_id) == Some(t.id)
         });
+        if d.preview
+            .is_some_and(|p| !d.tabs.iter().any(|t| t.id == p.tile_id))
+        {
+            d.preview = None;
+        }
         if d.tabs.len() != n {
             d.dirty = true;
         }
@@ -703,8 +1264,40 @@ impl PortalDriver {
         d.remember(scene);
         let index = d.tabs.iter().position(|t| Some(t.id) == d.active)?;
         let mut focus = false;
+        let restore_preview = |d: &mut Drawer, scene: &mut SceneGraph| {
+            if let Some(preview) = d.preview.take() {
+                let restore = PreviewRestore {
+                    tile_id: preview.tile_id,
+                    speaker: preview.speaker,
+                    scroll: preview.saved_scroll,
+                    follow_tail: preview.saved_follow_tail,
+                    was_composer_focused: preview.was_composer_focused,
+                };
+                let _ = scene.set_tile_scroll_offset_local(
+                    restore.tile_id,
+                    restore.scroll.0,
+                    restore.scroll.1,
+                );
+                match restore.follow_tail {
+                    Some(at_tail) => {
+                        scene
+                            .overlay
+                            .tile_follow_tail_at_tail
+                            .insert(restore.tile_id, at_tail);
+                    }
+                    None => {
+                        scene
+                            .overlay
+                            .tile_follow_tail_at_tail
+                            .remove(&restore.tile_id);
+                    }
+                }
+                d.pending_preview_restore = Some(restore);
+            }
+        };
         match action {
             Select(_) | Next | Previous | First | Last => {
+                restore_preview(d, scene);
                 let next = match action {
                     Select(id) => d.tabs.iter().position(|t| t.id == id)?,
                     Previous => (index + d.tabs.len() - 1) % d.tabs.len(),
@@ -719,19 +1312,25 @@ impl PortalDriver {
                 d.closed = false;
                 d.minimized = false;
                 d.settings = false;
+                d.picker = None;
                 focus = true;
             }
             Close => {
+                restore_preview(d, scene);
                 d.closed = true;
                 d.settings = false;
+                d.picker = None;
             }
             Minimize => {
+                restore_preview(d, scene);
                 d.minimized = !d.minimized;
                 d.settings = false;
+                d.picker = None;
             }
             Settings => {
                 d.settings = !d.settings;
                 d.minimized = false;
+                d.picker = None;
             }
             Smaller => d.zoom = (d.zoom - 1).max(-2),
             Larger => d.zoom = (d.zoom + 1).min(4),
@@ -749,6 +1348,87 @@ impl PortalDriver {
                 d.compact = false;
                 d.restore = None;
                 d.expanded = None;
+            }
+            TogglePicker => {
+                if let Some(old) = d.picker.take() {
+                    d.minimized = old.was_minimized;
+                    focus = !d.minimized;
+                } else {
+                    restore_preview(d, scene);
+                    let was_minimized = d.minimized;
+                    d.minimized = false;
+                    d.settings = false;
+                    d.picker = Some(PickerState {
+                        query: String::new(),
+                        selected: index,
+                        was_minimized,
+                    });
+                }
+            }
+            ClosePicker => {
+                if let Some(old) = d.picker.take() {
+                    d.minimized = old.was_minimized;
+                    focus = !d.minimized;
+                }
+            }
+            PickerMove(delta) => {
+                if let Some(picker) = d.picker.as_ref() {
+                    let count = d.picker_matches(&picker.query).len();
+                    if count > 0
+                        && let Some(picker) = d.picker.as_mut()
+                    {
+                        let cur = picker.selected.min(count - 1) as isize;
+                        let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                        picker.selected = next;
+                    }
+                }
+            }
+            PickerJump(to_end) => {
+                if let Some(picker) = d.picker.as_ref() {
+                    let count = d.picker_matches(&picker.query).len();
+                    if let Some(picker) = d.picker.as_mut() {
+                        picker.selected = if to_end { count.saturating_sub(1) } else { 0 };
+                    }
+                }
+            }
+            PickerBackspace => {
+                if let Some(picker) = d.picker.as_mut()
+                    && picker.query.pop().is_some()
+                {
+                    picker.selected = 0;
+                }
+            }
+            PickerSpace => {
+                if let Some(picker) = d.picker.as_mut()
+                    && picker.query.len() < PICKER_MAX_QUERY_BYTES
+                {
+                    picker.query.push(' ');
+                    picker.selected = 0;
+                }
+            }
+            PickerAccept => {
+                let picked = d.picker.as_ref().and_then(|picker| {
+                    let matches = d.picker_matches(&picker.query);
+                    matches
+                        .get(picker.selected.min(matches.len().saturating_sub(1)))
+                        .map(|m| m.1)
+                });
+                if let Some(tid) = picked {
+                    d.picker = None;
+                    d.minimized = false;
+                    d.settings = false;
+                    d.closed = false;
+                    if let Some(tab) = d.tabs.iter_mut().find(|t| t.id == tid) {
+                        tab.unread = false;
+                    }
+                    d.active = Some(tid);
+                    focus = true;
+                }
+            }
+            OpenPreview(_) | ClosePreview | Quote(_) => {
+                // Handled by dedicated PortalDriver / WinitApp methods that own
+                // scroll-state and composer-draft coordination.
+                return None;
             }
         }
         d.dirty = true;

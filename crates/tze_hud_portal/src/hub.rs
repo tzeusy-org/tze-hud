@@ -107,6 +107,12 @@ pub struct PortalView {
     pub status_text: Option<String>,
     pub visible_transcript: Vec<TranscriptUnit>,
     pub input_history: Vec<TranscriptUnit>,
+    /// Retained latest assistant turn, even when it falls outside the 16 KiB render window.
+    pub latest_assistant_turn: Option<TranscriptUnit>,
+    /// Retained latest viewer turn, even when it falls outside the 16 KiB render window.
+    pub latest_viewer_turn: Option<TranscriptUnit>,
+    /// True when the viewer has scrolled up off the transcript tail.
+    pub scrolled_up: bool,
     pub unread_output_count: Option<usize>,
     pub visible_unread_output_count: Option<usize>,
     pub pending_input_count: Option<usize>,

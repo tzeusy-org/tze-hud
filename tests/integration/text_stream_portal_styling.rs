@@ -44,6 +44,9 @@ fn build_expanded_state() -> PortalView {
             })
             .collect(),
         input_history: vec![],
+        latest_assistant_turn: None,
+        latest_viewer_turn: None,
+        scrolled_up: false,
         unread_output_count: Some(portal.unread),
         visible_unread_output_count: Some(portal.unread),
         pending_input_count: Some(0),
