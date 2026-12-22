@@ -2,7 +2,7 @@
   "fixtures": {
     "agents.toml": "b0e682febc6e12977d5ecf1f374ce82399accb0644fdae8c46a36c0cae13066b",
     "config.toml": "f001b2f8ea78f26693fce4c875b4ef1ab549cc66ebb8aad5e2e3927ff2290ad3",
-    "mcp_publish_request.json": "c25b2653c40924820aeda883895a9a9a95664dda437df4bf1f10c5ceb1d53def",
+    "mcp_publish_request.json": "aa10eeaf5db03a1c6889b397d1b7a07bce993139cf7de1b2cf0f569877dd324a",
     "theme.toml": "8df0afad0152e7f785873432cc3f3488e4919eb18859f2b28ff87cd72d00efff"
   },
   "immutable": true,

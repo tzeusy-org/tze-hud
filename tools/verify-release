@@ -125,7 +125,7 @@ def verify_release_dir(release_dir: Path) -> list[str]:
     else:
         errors.append("missing deployment-manifest.json")
 
-    # Validate release evidence pack sections.
+    # Validate release evidence pack sections and cross-check provenance with release.json.
     ev_path = release_dir / "evidence-pack.json"
     if ev_path.is_file():
         try:
@@ -133,6 +133,34 @@ def verify_release_dir(release_dir: Path) -> list[str]:
             for section in REQUIRED_EVIDENCE_SECTIONS:
                 if section not in ev or not ev[section]:
                     errors.append(f"evidence-pack.json missing required section: {section}")
+            if ev.get("product") != receipt.get("product"):
+                errors.append("evidence-pack.json product disagrees with release.json")
+            if ev.get("version") != receipt.get("version"):
+                errors.append("evidence-pack.json version disagrees with release.json")
+            if ev.get("source_revision") != receipt.get("source_revision"):
+                errors.append("evidence-pack.json source_revision disagrees with release.json")
+            if ev.get("tree_hash") != receipt.get("tree_hash"):
+                errors.append("evidence-pack.json tree_hash disagrees with release.json")
+            rvr = ev.get("restore_vs_rebuild")
+            if (
+                not isinstance(rvr, dict)
+                or not isinstance(rvr.get("primary_restore"), dict)
+                or not isinstance(rvr.get("projection_rebuild"), dict)
+                or not isinstance(rvr["primary_restore"].get("verified"), bool)
+                or not isinstance(rvr["projection_rebuild"].get("verified"), bool)
+            ):
+                errors.append(
+                    "evidence-pack.json restore_vs_rebuild must report primary_restore and projection_rebuild with boolean verified fields"
+                )
+            gp = ev.get("conformance", {}).get("gate_pass") if isinstance(ev.get("conformance"), dict) else None
+            if isinstance(gp, dict) and gp.get("verified") is True:
+                if gp.get("tree_hash") != receipt.get("tree_hash"):
+                    errors.append("evidence-pack.json gate_pass.tree_hash disagrees with release.json")
+                expected_host = receipt.get("inputs", {}).get("host_tools_digest") if isinstance(receipt.get("inputs"), dict) else None
+                if expected_host is not None and gp.get("host_digest") != expected_host:
+                    errors.append("evidence-pack.json gate_pass.host_digest disagrees with release.json")
+                if int(gp.get("suites", 0)) < 1 or int(gp.get("passed", 0)) < 1:
+                    errors.append("evidence-pack.json gate_pass verified=true requires suites >= 1 and passed >= 1")
         except Exception as exc:
             errors.append(f"invalid evidence-pack.json: {exc}")
     else:

@@ -22,13 +22,16 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from _cache import read_gate_pass  # noqa: E402
 from _common import (  # noqa: E402
     GateError,
     HostPrereqError,
     build_curated_host_tools,
+    cache_root,
     check_submodules_in_tree,
     clean_git_env,
     discover_offline_stores,
+    git_common_dir,
     git_repo_root,
     prepare_readonly_cargo_home,
     read_toolchain_spec,
@@ -140,12 +143,22 @@ def main(argv: list[str] | None = None) -> int:
             ephemeral_home.mkdir()
             _export_tree(repo_root, commit_oid, export_dir)
 
+            is_synthetic = args.synthetic_artifact or not (export_dir / "Cargo.toml").is_file()
+            stores = discover_offline_stores(
+                repo_root,
+                caller_env,
+                require_cargo=not is_synthetic,
+                require_python_deps=False,
+                require_lvp=False,
+            )
+
             tc_channel, _ = read_toolchain_spec(export_dir)
             host_tools = build_curated_host_tools(
                 export_dir / "tools/host-tools.json",
                 curated_bin,
                 toolchain_channel=tc_channel,
                 caller_env=caller_env,
+                python_override=stores.python_exe,
             )
 
             # Read product semver from Cargo.toml (or fallback for synthetic repos).
@@ -161,16 +174,9 @@ def main(argv: list[str] | None = None) -> int:
                     input_digests[rel] = sha256_file(p)
 
             bin_name = "tze_hud.exe" if args.target == "windows-gnu" else "tze_hud"
-            if args.synthetic_artifact or not (export_dir / "Cargo.toml").is_file():
+            if is_synthetic:
                 bin_bytes = f"tze_hud synthetic artifact v{version} rev={commit_oid}\n".encode("utf-8")
             else:
-                stores = discover_offline_stores(
-                    repo_root,
-                    caller_env,
-                    require_cargo=True,
-                    require_python_deps=False,
-                    require_lvp=False,
-                )
                 if args.target == "windows-gnu":
                     if not stores.windows_gnu_installed:
                         raise HostPrereqError(
@@ -273,11 +279,102 @@ def main(argv: list[str] | None = None) -> int:
             deploy_path.write_text(json.dumps(deploy_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             deploy_sha = sha256_file(deploy_path)
 
+            # Run lightweight exported-tree compatibility and staging checks for real observed evidence.
+            py_exec = str(host_tools.resolved.get("python3", Path(sys.executable)))
+            check_env = {
+                "PATH": str(curated_bin),
+                "HOME": str(ephemeral_home),
+                "TMPDIR": str(tmp),
+                "LC_ALL": "C",
+                "TZ": "UTC",
+            }
+            compat_evidence: dict[str, object] = {}
+            compat_dir = export_dir / "compatibility"
+            if (export_dir / "tools/check-compatibility").is_file() and compat_dir.is_dir():
+                cproc = subprocess.run(
+                    [py_exec, str(export_dir / "tools/check-compatibility"), "--root", str(export_dir)],
+                    cwd=str(export_dir),
+                    env=check_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    close_fds=True,
+                )
+                if cproc.returncode != 0:
+                    raise GateError(
+                        f"exported-tree compatibility check failed:\n{(cproc.stderr or cproc.stdout).strip()}"
+                    )
+                for bdir in sorted(p for p in compat_dir.iterdir() if p.is_dir()):
+                    mpath = bdir / "manifest.json"
+                    if mpath.is_file():
+                        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+                        compat_evidence[bdir.name] = {
+                            "manifest_sha256": sha256_file(mpath),
+                            "fixture_count": len(mdata.get("fixtures", {})),
+                            "verified": True,
+                        }
+
+            stage_evidence: dict[str, object] = {"verified": False, "status": "not_present"}
+            scenario_path = export_dir / "staging/synthetic-scenario.json"
+            if (export_dir / "tools/stage").is_file() and scenario_path.is_file():
+                sproc = subprocess.run(
+                    [
+                        py_exec,
+                        str(export_dir / "tools/stage"),
+                        "gate",
+                        "--root",
+                        str(export_dir),
+                        "--scenario",
+                        str(scenario_path),
+                    ],
+                    cwd=str(export_dir),
+                    env=check_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    close_fds=True,
+                )
+                if sproc.returncode != 0:
+                    raise GateError(
+                        f"exported-tree staging replay failed:\n{(sproc.stderr or sproc.stdout).strip()}"
+                    )
+                sc_data = json.loads(scenario_path.read_text(encoding="utf-8"))
+                stage_evidence = {
+                    "verified": True,
+                    "status": "verified",
+                    "scenario": sc_data.get("scenario_name"),
+                    "scenario_sha256": sha256_file(scenario_path),
+                    "operations_count": len(sc_data.get("operations", [])),
+                }
+
+            # Read clone-local gate-pass receipt honestly (never fabricate pass status).
+            common_dir = git_common_dir(repo_root)
+            gp = read_gate_pass(cache_root(common_dir), tree_hash, host_tools.digest)
+            gate_pass_evidence: dict[str, object] = (
+                {
+                    "verified": True,
+                    "tree_hash": gp["tree_hash"],
+                    "host_digest": gp["host_digest"],
+                    "suites": gp["suites"],
+                    "passed": gp["passed"],
+                }
+                if gp is not None
+                else {"verified": False}
+            )
+
+            tf_baseline = export_dir / "scripts/ci/token_footprint_baseline.json"
+            perf_evidence: dict[str, object] = {
+                "token_footprint_baseline": "scripts/ci/token_footprint_baseline.json",
+                "token_footprint_baseline_sha256": sha256_file(tf_baseline) if tf_baseline.is_file() else None,
+                "depth_lane_timing_flag": "TZE_HUD_PERF_ASSERT=1",
+            }
+
             evidence_pack = {
                 "schema": 1,
                 "product": "tze_hud",
                 "version": f"v{version}",
                 "source_revision": commit_oid,
+                "tree_hash": tree_hash,
                 "capability_manifest": [
                     "zones.notification",
                     "widgets.dock",
@@ -288,25 +385,29 @@ def main(argv: list[str] | None = None) -> int:
                 "conformance": {
                     "gate_script": "tools/gate",
                     "offline_locked": True,
-                    "compatibility_baselines": sorted(
-                        p.name for p in (export_dir / "compatibility").iterdir() if p.is_dir()
-                    )
-                    if (export_dir / "compatibility").is_dir()
-                    else [],
+                    "gate_pass": gate_pass_evidence,
+                    "compatibility_baselines": compat_evidence,
+                    "staging_replay": stage_evidence,
                 },
                 "fault_model": {
                     "dirty_worktree_rejected": True,
-                    "host_path_remapped": True,
+                    "submodules_rejected": True,
+                    "host_path_remapped": not is_synthetic,
                     "incomplete_build_discarded": True,
                 },
                 "restore_vs_rebuild": {
-                    "primary_restore": "Verified via tools/stage reset (immutable snapshot SHA-256 + new lineage_id)",
-                    "projection_rebuild": "Verified via in-memory SceneGraph + PortalHub rebuild from deterministic inputs",
+                    "primary_restore": {
+                        "mechanism": "tools/stage reset (immutable snapshot SHA-256 + downward-only tier + new lineage_id)",
+                        "verified": bool(stage_evidence.get("verified")),
+                        "status": stage_evidence.get("status"),
+                    },
+                    "projection_rebuild": {
+                        "mechanism": "in-memory SceneGraph + PortalHub rebuild exercised by tools/gate test suites",
+                        "verified": bool(gate_pass_evidence.get("verified")),
+                        "gate_suites": gate_pass_evidence.get("suites", 0),
+                    },
                 },
-                "performance_baselines": {
-                    "token_footprint": "scripts/ci/token_footprint_baseline.json",
-                    "depth_lane_timing": "TZE_HUD_PERF_ASSERT=1",
-                },
+                "performance_baselines": perf_evidence,
                 "known_limits": [
                     "Native Windows scanout and visual acceptance remain owner-verified outside the headless Linux gate.",
                     "Destructive actions and production deployments require explicit human authorization.",

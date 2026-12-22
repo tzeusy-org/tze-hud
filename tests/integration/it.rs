@@ -74,3 +74,8 @@ mod movable_elements_e2e;
 // MCP-level regression guard for the T7 portal rewrite.
 #[path = "poc_acceptance.rs"]
 mod poc_acceptance;
+
+// Semantic compatibility baselines (compatibility/v0.1.0/): real Rust parser
+// and loopback MCP replay pinned to immutable manifest SHA-256 digests.
+#[path = "compatibility_baselines.rs"]
+mod compatibility_baselines;

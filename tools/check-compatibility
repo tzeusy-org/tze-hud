@@ -138,6 +138,7 @@ def check_compatibility(root: Path) -> tuple[int, list[str]]:
                         or not str(args.get("surface", "")).startswith("zone:")
                         or content.get("type") != "notification"
                         or not content.get("title")
+                        or "ttl_ms" in content
                     ):
                         errors.append(f"{bdir.name}/{fname}: invalid canonical MCP hud_publish payload")
             except Exception as exc:
