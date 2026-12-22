@@ -1,4 +1,4 @@
-# tze_hud dev harness — reproduces the CI gate commands locally.
+# tze_hud dev harness — local gate, landing, test, and depth-lane recipes.
 #
 # Prerequisite: just (https://github.com/casey/just); protoc is fetched by Cargo.
 #
@@ -7,6 +7,7 @@
 #   just gate [args...]   # authoritative hermetic offline gate (tools/gate)
 #   just land [args...]   # sole direct-landing route to main (tools/land)
 #   just watch-main ...   # independent cold post-landing verifier (tools/watch-main)
+#   just depth-lane ...   # scheduled depth-lane campaigns outside the gate (tools/depth-lane)
 #   just fmt              # format check
 #   just clippy           # lint check
 #   just pre-push         # ref-aware fmt + workspace all-target Clippy
@@ -21,7 +22,7 @@
 #   just token-footprint    # deterministic LLM-facing token-footprint gate
 #   just production-boot    # vertical_slice production config boot
 #   just canonical-app-boot # canonical app production config boot
-#   just deps-unused        # cargo machete: unused dependencies (blocking in CI)
+#   just deps-unused        # cargo machete: unused dependencies (enforced by tools/gate)
 #   just dead-code <crate>  # advisory list of dead pub items in one crate
 #   just dev-mode-guard     # verify dev-mode is not enabled in any package's default build
 #   just idle-efficiency-checker # fail-closed idle artifact contract tests
@@ -30,13 +31,12 @@
 #   just bootstrap # install/report dev-host deps (scripts/dev-bootstrap.sh; --check to report only)
 #   just build-windows # cross-build tze_hud.exe for x86_64-pc-windows-gnu
 #   just gesture [scenario...] # tier-L gesture checks: fresh Linux build, private Xvfb, XTEST input (local only)
-#   just ci        # full local gate sweep (see the `ci` recipe; no Windows-only jobs)
+#   just ci        # full local recipe sweep (use `just gate` for the authoritative offline gate)
 #
 # GPU tests (compositor render tests + runtime pixel_readback) already run inside
-# `just test` and therefore `just ci`, as they do in the blocking CI `test` job
-# (the explicit feature enables tze_hud_runtime/dev-mode, so pixel_readback
-# is built and run). `just test-gpu` runs just that GPU subset and fails if the
-# llvmpipe ICD is missing (the strict GPU lane).
+# `just test` and `just gate` (the explicit feature enables tze_hud_runtime/dev-mode,
+# so pixel_readback is built and run). `just test-gpu` runs just that GPU subset and
+# fails if the llvmpipe ICD is missing (the strict GPU lane).
 #
 # Every recipe that builds a GPU device pins the Vulkan loader to Mesa llvmpipe
 # when its ICD is installed: with a hardware ICD (e.g. NVIDIA) next to it,
@@ -49,7 +49,7 @@
 # Older Mesa names it lvp_icd.x86_64.json; Mesa 25+ (Ubuntu 26.04) lvp_icd.json.
 lvp := if path_exists("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json") == "true" { "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" } else { "/usr/share/vulkan/icd.d/lvp_icd.json" }
 
-# Python for the pytest suites: the bootstrap venv when present (CI has none).
+# Python for the pytest suites: the bootstrap venv when present (system python3 fallback).
 py := if path_exists(".venv/bin/python3") == "true" { ".venv/bin/python3" } else { "python3" }
 
 # Explicit shared-target policy. Unset mode keeps bare Cargo and user defaults.
@@ -95,6 +95,11 @@ land *args:
 watch-main *args:
     {{py}} tools/watch-main "$@"
 
+# Scheduled depth-lane campaigns outside the fast merge gate (fuzz, perf, gpu, gestures, benchmark, mutation).
+[positional-arguments]
+depth-lane *args:
+    {{py}} tools/depth-lane "$@"
+
 # Offline workspace crate dependency-direction guard.
 check-layers:
     python3 tools/check-layers
@@ -128,7 +133,7 @@ verify-release *args:
 
 # ── Fast fail ────────────────────────────────────────────────────────────────
 
-# Keep local execution receipts out of Git (mirror the early CI fmt guard).
+# Keep local execution receipts out of Git (enforced in tools/gate).
 untracked-evidence:
     bash scripts/ci/check_untracked_evidence.sh
 
@@ -150,16 +155,16 @@ size-report:
 check:
     {{build}} check --workspace
 
-# cargo fmt --check: formatting gate (mirror CI static job)
+# cargo fmt --check: formatting gate (enforced in tools/gate Phase 1)
 fmt:
     {{cargo}} fmt --check
 
-# Apply formatting (non-CI helper; not part of CI gate)
+# Apply formatting (local helper; not part of the gate)
 fmt-fix:
     {{py}} scripts/cargo_source_guard.py --refuse-frozen-helper
     cargo fmt
 
-# cargo clippy: all targets + calibration headless cfg, deny warnings (mirror CI)
+# cargo clippy: all targets + calibration headless cfg, deny warnings (enforced in tools/gate Phase 1)
 clippy:
     {{build}} clippy --workspace --all-targets --features benchmark/headless -- -D warnings
 
@@ -206,8 +211,7 @@ idle-efficiency-checker:
     python3 scripts/ci/test_check_idle_efficiency.py
     python3 scripts/ci/test_run_quiescent_efficiency_script.py
 
-# Integration headless suites (mirror CI test job, integration step)
-# Runs every integration target.
+# Integration headless suites (runs every integration target)
 test-integration:
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
     HEADLESS_FORCE_SOFTWARE=1 {{gpu}} {{cargo}} test -p integration --tests
@@ -227,7 +231,7 @@ gesture *scenarios:
         --exe "$({{cargo}} metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release-dev/tze_hud" \
         {{scenarios}}
 
-# Deterministic LLM-facing token-footprint gate (mirror CI test job, last step)
+# Deterministic LLM-facing token-footprint gate (enforced by tools/run-tests)
 token-footprint:
     mkdir -p test_results/token-footprint
     {{build}} test -p benchmark --features headless --bin token_footprint_calibration
@@ -245,7 +249,7 @@ token-footprint:
         --baseline scripts/ci/token_footprint_baseline.json \
         --output test_results/token-footprint/gate-report.json
 
-# vertical_slice production config boot (also runs in the CI test job)
+# vertical_slice production config boot (also runs inside tools/run-tests)
 production-boot:
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
     HEADLESS_FORCE_SOFTWARE=1 \
@@ -254,7 +258,7 @@ production-boot:
             --test production_boot \
             -- --nocapture
 
-# Canonical app production config boot (also runs in the CI test job)
+# Canonical app production config boot (also runs inside tools/run-tests)
 canonical-app-boot:
     if [ -f {{lvp}} ]; then export VK_ICD_FILENAMES={{lvp}}; fi; \
     HEADLESS_FORCE_SOFTWARE=1 \
@@ -265,8 +269,8 @@ canonical-app-boot:
 
 # ── Static analysis ──────────────────────────────────────────────────────────
 
-# Verify dev-mode is not enabled in any package's default build, incl. the release binary closure (mirror CI static job)
-# Cargo metadata only; the release build is covered by windows.yml.
+# Verify dev-mode is not enabled in any package's default build, incl. the release binary closure (enforced in tools/gate)
+# Cargo metadata only; native Windows release builds run separately via release-build / Windows hosts.
 dev-mode-guard:
     {{cargo}} metadata --format-version 1 --no-deps \
         | python3 scripts/ci/check_dev_mode_defaults.py
@@ -276,11 +280,11 @@ dev-mode-guard:
 deps-unused:
     {{cargo}} machete
 
-# Tool-gated gates. If the tool is missing the recipe prints "SKIPPED: <reason>"
-# and exits 0 (so `just ci` still runs on machines without it); CI always has
-# the tool, so these remain blocking there.
+# Tool-gated local recipes. If the tool is missing the recipe prints "SKIPPED: <reason>"
+# and exits 0 (so `just ci` still runs on machines without it); `tools/gate` requires
+# pinned host tools via tools/host-tools.json and fails closed when required tools are absent.
 
-# clippy on the windows-gnu cross-target (mirror CI clippy job, second step).
+# clippy on the windows-gnu cross-target (also run in tools/gate Phase 1 when target is installed).
 # Needs `rustup target add x86_64-pc-windows-gnu`; no MinGW compiler for lint.
 # The portable blake3 backend is scoped to this command. build-windows still needs MinGW.
 clippy-windows-gnu:
@@ -296,7 +300,7 @@ clippy-windows-gnu:
         --target x86_64-pc-windows-gnu \
         -- -D warnings
 
-# Dependency advisory/license policy (mirror CI static job; advisories are non-blocking on PR and queue runs).
+# Dependency advisory/license policy (offline licenses/bans/sources run in tools/gate; online advisories run locally here).
 cargo-deny:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -339,13 +343,11 @@ build-windows *args:
 dev-run dev_dir host="":
     bash scripts/dev-run.sh --dev-dir {{quote(dev_dir)}} --host {{quote(host)}}
 
-# ── Full local CI sweep ───────────────────────────────────────────────────────
+# ── Full local recipe sweep ──────────────────────────────────────────────────
 
-# Run all CI gates that are feasible locally. GPU and pixel_readback tests are
-# included via `test` (they need Mesa llvmpipe). clippy-windows-gnu and cargo-deny
-# are tool-gated: they print "SKIPPED: <reason>" and pass when their tool
-# (windows-gnu Rust target or cargo-deny) is absent.
-# Excluded by design: the Windows-only jobs (windows.yml) and weekly perf lanes.
-# Boot and pixel-readback tests run in the CI test job; focused recipes remain local.
-# Runs in CI job order: static, clippy (which subsumes `check`), then tests.
+# Convenience local sweep over working-tree recipes. Use `just gate` for the
+# authoritative hermetic offline gate on a committed tree. GPU and pixel_readback
+# tests are included via `test` (requiring Mesa llvmpipe). clippy-windows-gnu and
+# cargo-deny print "SKIPPED: <reason>" when optional local tools are absent.
+# Excluded by design: native Windows host checks and scheduled depth-lane runs (`just depth-lane`).
 ci: untracked-evidence host-identifiers current-references check-docs check-traceability check-layers fmt dev-mode-guard deps-unused cargo-deny clippy clippy-windows-gnu test production-boot canonical-app-boot

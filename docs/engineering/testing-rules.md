@@ -24,7 +24,8 @@ Tests must remain safe under hundreds of concurrent invocations on a shared host
 
 ## Deterministic Cost Checks vs. Advisory Wall-Clock Budgets
 
-- **Never assert wall-clock time inside `tools/gate`:** Shared hosts under load turn wall-clock assertions into flakes. Enforce algorithmic and I/O performance invariants inside the gate via deterministic counted bounds (shaping counts, parse steps, durable syncs, allocations, token counts, spawned processes). Run timed latency/p99 benchmarks outside the gate in the scheduled depth lane (`TZE_HUD_PERF_ASSERT=1`).
+- **Never assert wall-clock time inside `tools/gate`:** Shared hosts under load turn wall-clock assertions into flakes. Enforce algorithmic and I/O performance invariants inside the gate via deterministic counted bounds (shaping counts, parse steps, durable syncs, allocations, token counts, spawned processes). Run timed latency/p99 benchmarks outside the gate in the scheduled depth lane (`just depth-lane --profile perf`, which sets `TZE_HUD_PERF_ASSERT=1`).
+- **Linux-only gate OS boundary:** `tools/gate` runs authoritatively on Linux (including Mesa llvmpipe software GPU tests and `x86_64-pc-windows-gnu` cross-target Clippy on 3 crates when installed). Native Windows MSVC linking, native Windows boot/install smoke, Windows overlay gestures, and hardware GPU scanout stay outside the Linux fast gate and run on Windows hosts (see [`docs/development/windows.md`](../development/windows.md)).
 - **Advisory wall-clock budgets:**
   - Targeted edit loop (`just test <filter>`): target a few seconds.
   - Full gate (`just gate`): target ~60 seconds warm; emit an advisory warning at 80% of budget on full runs to trigger curation—never fail the verdict for crossing the warning threshold.

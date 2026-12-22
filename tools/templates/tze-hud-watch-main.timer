@@ -1,0 +1,12 @@
+[Unit]
+Description=Scheduled run for tze-hud independent post-landing verifier (@BRANCH@)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=@INTERVAL_MINUTES@min
+RandomizedDelaySec=60s
+Persistent=true
+Unit=@UNIT_NAME@.service
+
+[Install]
+WantedBy=timers.target

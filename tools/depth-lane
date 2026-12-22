@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""Scheduled depth-lane campaign runner outside the fast merge gate (`tools/depth-lane`).
+
+Orchestrates heavier verification campaigns with deterministic rotating seeds,
+hard timed latency/p99 assertions (`TZE_HUD_PERF_ASSERT=1`), strict llvmpipe GPU
+runs, constrained-envelope benchmarks, Linux tier-L gestures, and optional
+mutation testing without modifying tracked repository files.
+
+Exit codes:
+  0: all selected steps passed (or --list / --dry-run completed)
+  1: one or more steps failed or timed out
+  2: host prerequisite missing or invalid invocation
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Callable
+
+sys.dont_write_bytecode = True
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from _common import LVP_ICD_CANDIDATES, git_repo_root  # noqa: E402
+
+
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SEED_RE = re.compile(r"^[0-9a-fA-F]{1,32}$")
+
+PROFILES: dict[str, tuple[str, ...]] = {
+    "quick": ("fuzz-scene", "perf-unit"),
+    "fuzz": ("fuzz-scene", "fuzz-input-portal"),
+    "perf": (
+        "perf-unit",
+        "perf-compositor-replay",
+        "perf-vertical-slice",
+        "perf-integration",
+        "constrained-envelope",
+    ),
+    "gpu": ("gpu-compositor", "gpu-readback"),
+    "gestures": ("gestures-linux",),
+    "benchmark": ("constrained-envelope",),
+    "mutation": ("mutation-check",),
+    "full": (
+        "fuzz-scene",
+        "fuzz-input-portal",
+        "perf-unit",
+        "perf-compositor-replay",
+        "perf-vertical-slice",
+        "perf-integration",
+        "gpu-compositor",
+        "gpu-readback",
+        "constrained-envelope",
+        "gestures-linux",
+    ),
+}
+
+PROFILE_DESCRIPTIONS: dict[str, str] = {
+    "quick": "Fast rotating-seed property/fuzz checks plus release unit perf assertions",
+    "fuzz": "Rotating-seed property and mutation-sequence campaigns across scene, input, and portal",
+    "perf": "Hard p99/latency assertions (TZE_HUD_PERF_ASSERT=1) plus constrained-envelope benchmark",
+    "gpu": "Strict llvmpipe-pinned compositor render tests and runtime pixel_readback",
+    "gestures": "Linux tier-L gesture suite on private Xvfb with XTEST input",
+    "benchmark": "Constrained two-CPU llvmpipe benchmark and normalized budget gate",
+    "mutation": "Targeted mutation campaign via cargo-mutants (non-in-place)",
+    "full": "All non-mutation depth-lane campaigns (fuzz, perf, gpu, benchmark, gestures)",
+}
+
+
+@dataclass(frozen=True)
+class DepthStep:
+    name: str
+    category: str
+    description: str
+    command: list[str]
+    env_overrides: dict[str, str]
+    default_timeout_secs: int
+    prereq_check: Callable[[], str | None] | None = None
+    prereq_exit_code: int | None = None
+
+
+def proptest_rng_seed_u64(seed_hex: str) -> str:
+    """Convert hex seed into a deterministic base-10 u64 string for PROPTEST_RNG_SEED."""
+    if len(seed_hex) <= 16:
+        return str(int(seed_hex, 16))
+    folded = hashlib.sha256(seed_hex.encode("ascii")).hexdigest()[:16]
+    return str(int(folded, 16))
+
+
+def derive_seed(explicit_seed: str | None, date_str: str | None) -> tuple[str, str]:
+    """Return (seed_hex, seed_source) deterministically from caller override or UTC date."""
+    if explicit_seed is not None:
+        raw = explicit_seed.strip()
+        if raw.lower().startswith("0x"):
+            raw = raw[2:]
+        if not SEED_RE.match(raw):
+            raise ValueError(f"invalid --seed {explicit_seed!r}: expected 1-32 hex characters")
+        return raw.lower().zfill(16), "explicit"
+
+    if date_str is not None:
+        if not DATE_RE.match(date_str):
+            raise ValueError(f"invalid --date {date_str!r}: expected YYYY-MM-DD")
+        # Validate calendar date.
+        datetime.strptime(date_str, "%Y-%m-%d")
+        day = date_str
+    else:
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    digest = hashlib.sha256(f"tze-hud-depth-lane:{day}".encode("utf-8")).hexdigest()[:16]
+    return digest, f"daily:{day}"
+
+
+def _detect_lvp_icd() -> str | None:
+    for candidate in LVP_ICD_CANDIDATES:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _check_cargo() -> str | None:
+    if not shutil.which("cargo"):
+        return "cargo not found in PATH"
+    return None
+
+
+def _check_llvmpipe() -> str | None:
+    err = _check_cargo()
+    if err:
+        return err
+    if _detect_lvp_icd() is None:
+        return "Mesa llvmpipe ICD missing (/usr/share/vulkan/icd.d/lvp_icd*.json)"
+    return None
+
+
+def _check_constrained_envelope() -> str | None:
+    if platform.system() != "Linux":
+        return "constrained-envelope benchmark requires Linux"
+    for tool in ("bash", "cargo", "python3", "taskset"):
+        if not shutil.which(tool):
+            return f"required command unavailable: {tool}"
+    if _detect_lvp_icd() is None:
+        return "Mesa llvmpipe ICD missing for constrained-envelope benchmark"
+    return None
+
+
+def _check_gestures_linux() -> str | None:
+    if platform.system() != "Linux":
+        return "gestures-linux requires Linux"
+    for tool in ("cargo", "python3", "Xvfb", "xdotool", "xmodmap"):
+        if not shutil.which(tool):
+            return f"required command unavailable for gestures-linux: {tool}"
+    if _detect_lvp_icd() is None:
+        return "Mesa llvmpipe ICD missing for gestures-linux"
+    return None
+
+
+def _check_cargo_mutants() -> str | None:
+    err = _check_cargo()
+    if err:
+        return err
+    probe = subprocess.run(
+        ["cargo", "mutants", "--version"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        close_fds=True,
+    )
+    if probe.returncode != 0:
+        return "cargo-mutants not installed (install with `cargo install --locked cargo-mutants`)"
+    return None
+
+
+def build_step_catalog(
+    *,
+    repo_root: Path,
+    seed: str,
+    proptest_cases: int,
+    output_dir: Path,
+    python_exe: str,
+) -> dict[str, DepthStep]:
+    """Construct the catalog of depth-lane steps with deterministic env and zero tracked-file writes."""
+    lvp = _detect_lvp_icd()
+    rng_seed_u64 = proptest_rng_seed_u64(seed)
+    base_fuzz_env = {
+        "TZE_HUD_DEPTH_SEED": seed,
+        "PROPTEST_RNG_SEED": rng_seed_u64,
+        "PROPTEST_CASES": str(proptest_cases),
+        "PROPTEST_DISABLE_FAILURE_PERSISTENCE": "1",
+    }
+    base_perf_env = {
+        "TZE_HUD_DEPTH_SEED": seed,
+        "PROPTEST_RNG_SEED": rng_seed_u64,
+        "TZE_HUD_PERF_ASSERT": "1",
+        "HEADLESS_FORCE_SOFTWARE": "1",
+        "PROPTEST_DISABLE_FAILURE_PERSISTENCE": "1",
+    }
+    if lvp is not None:
+        base_perf_env["VK_ICD_FILENAMES"] = lvp
+
+    gpu_env = {
+        "TZE_HUD_DEPTH_SEED": seed,
+        "HEADLESS_FORCE_SOFTWARE": "1",
+        "LLVMPIPE_CI": "1",
+        "TZE_HUD_REQUIRE_GPU": "1",
+    }
+    if lvp is not None:
+        gpu_env["VK_ICD_FILENAMES"] = lvp
+
+    envelope_out = output_dir / "constrained-envelope"
+    gestures_out = output_dir / "gestures"
+    mutants_out = output_dir / "mutants"
+    gesture_helper = (
+        "import json, subprocess, sys; "
+        "out_dir = sys.argv[1]; "
+        "meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], text=True)); "
+        "exe = meta['target_directory'] + '/release-dev/tze_hud'; "
+        "subprocess.check_call(['cargo', 'build', '-q', '--profile', 'release-dev', '-p', 'tze_hud_app']); "
+        "raise SystemExit(subprocess.call([sys.executable, 'scripts/ci/hud_gestures.py', '--exe', exe, '--out', out_dir]))"
+    )
+
+    steps = [
+        DepthStep(
+            name="fuzz-scene",
+            category="fuzz",
+            description="SceneGraph unit and integration proptest invariants, random mutation fuzzer, and 100k stress sequence",
+            command=["cargo", "test", "-p", "tze_hud_scene", "--lib", "--tests"],
+            env_overrides=dict(base_fuzz_env),
+            default_timeout_secs=600,
+            prereq_check=_check_cargo,
+        ),
+        DepthStep(
+            name="fuzz-input-portal",
+            category="fuzz",
+            description="Input composer/scroll and portal input-queue property suites with rotating seed",
+            command=["cargo", "test", "-p", "tze_hud_input", "-p", "tze_hud_portal", "--lib", "--tests"],
+            env_overrides=dict(base_fuzz_env),
+            default_timeout_secs=600,
+            prereq_check=_check_cargo,
+        ),
+        DepthStep(
+            name="perf-unit",
+            category="perf",
+            description="Release-mode unit latency assertions (TZE_HUD_PERF_ASSERT=1) for input, compositor markdown, and net_addrs",
+            command=[
+                "cargo",
+                "test",
+                "--release",
+                "-p",
+                "tze_hud_input",
+                "-p",
+                "tze_hud_compositor",
+                "-p",
+                "tze_hud_runtime",
+                "--lib",
+            ],
+            env_overrides=dict(base_perf_env),
+            default_timeout_secs=900,
+            prereq_check=_check_llvmpipe,
+        ),
+        DepthStep(
+            name="perf-compositor-replay",
+            category="perf",
+            description="Release-mode compositor vector_and_replay latency assertions (TZE_HUD_PERF_ASSERT=1)",
+            command=[
+                "cargo",
+                "test",
+                "--release",
+                "-p",
+                "tze_hud_compositor",
+                "--test",
+                "it",
+                "vector_and_replay",
+            ],
+            env_overrides=dict(base_perf_env),
+            default_timeout_secs=900,
+            prereq_check=_check_llvmpipe,
+        ),
+        DepthStep(
+            name="perf-vertical-slice",
+            category="perf",
+            description="Release-mode vertical_slice p99 budget assertions (TZE_HUD_PERF_ASSERT=1)",
+            command=["cargo", "test", "--release", "-p", "vertical_slice", "--test", "budget_assertions"],
+            env_overrides=dict(base_perf_env),
+            default_timeout_secs=900,
+            prereq_check=_check_llvmpipe,
+        ),
+        DepthStep(
+            name="perf-integration",
+            category="perf",
+            description="Release-mode integration cadence and PoC acceptance timing assertions (TZE_HUD_PERF_ASSERT=1)",
+            command=[
+                "cargo",
+                "test",
+                "--release",
+                "-p",
+                "integration",
+                "--test",
+                "it",
+                "--",
+                "text_stream_portal_cadence",
+                "poc_acceptance",
+            ],
+            env_overrides=dict(base_perf_env),
+            default_timeout_secs=900,
+            prereq_check=_check_llvmpipe,
+        ),
+        DepthStep(
+            name="gpu-compositor",
+            category="gpu",
+            description="Strict Mesa llvmpipe compositor render test suite (TZE_HUD_REQUIRE_GPU=1)",
+            command=["cargo", "test", "-p", "tze_hud_compositor", "--all-targets"],
+            env_overrides=dict(gpu_env),
+            default_timeout_secs=900,
+            prereq_check=_check_llvmpipe,
+        ),
+        DepthStep(
+            name="gpu-readback",
+            category="gpu",
+            description="Strict Mesa llvmpipe runtime pixel_readback tests (dev-mode feature)",
+            command=[
+                "cargo",
+                "test",
+                "-p",
+                "tze_hud_runtime",
+                "--test",
+                "it",
+                "--features",
+                "dev-mode",
+                "pixel_readback::",
+            ],
+            env_overrides=dict(gpu_env),
+            default_timeout_secs=900,
+            prereq_check=_check_llvmpipe,
+        ),
+        DepthStep(
+            name="constrained-envelope",
+            category="benchmark",
+            description="Two-CPU constrained-envelope llvmpipe benchmark and budget checker",
+            command=["bash", str(repo_root / "scripts/ci/run_constrained_envelope.sh"), str(envelope_out)],
+            env_overrides={
+                "TZE_HUD_DEPTH_SEED": seed,
+                **({"VK_ICD_FILENAMES": lvp} if lvp is not None else {}),
+            },
+            default_timeout_secs=900,
+            prereq_check=_check_constrained_envelope,
+            prereq_exit_code=2,
+        ),
+        DepthStep(
+            name="gestures-linux",
+            category="gestures",
+            description="Linux tier-L HUD gestures on private Xvfb with XTEST input",
+            command=[python_exe, "-c", gesture_helper, str(gestures_out)],
+            env_overrides={
+                "TZE_HUD_DEPTH_SEED": seed,
+                "HEADLESS_FORCE_SOFTWARE": "1",
+                **({"VK_ICD_FILENAMES": lvp} if lvp is not None else {}),
+            },
+            default_timeout_secs=900,
+            prereq_check=_check_gestures_linux,
+        ),
+        DepthStep(
+            name="mutation-check",
+            category="mutation",
+            description="Targeted non-in-place mutation campaign on tze_hud_scene via cargo-mutants",
+            command=[
+                "cargo",
+                "mutants",
+                "-p",
+                "tze_hud_scene",
+                "--output",
+                str(mutants_out),
+                "--timeout",
+                "120",
+            ],
+            env_overrides={
+                "TZE_HUD_DEPTH_SEED": seed,
+                "PROPTEST_RNG_SEED": rng_seed_u64,
+                "PROPTEST_DISABLE_FAILURE_PERSISTENCE": "1",
+            },
+            default_timeout_secs=1800,
+            prereq_check=_check_cargo_mutants,
+        ),
+    ]
+    return {step.name: step for step in steps}
+
+
+def _run_subprocess_bounded(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_secs: int,
+) -> tuple[int, bool, str, str, float]:
+    """Run command in its own process group and terminate the whole group on timeout."""
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        command,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        close_fds=True,
+        start_new_session=(os.name == "posix"),
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_secs)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = proc.communicate()
+        else:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+    elapsed = round(time.monotonic() - start, 3)
+    rc = 124 if timed_out else int(proc.returncode)
+    return rc, timed_out, stdout or "", stderr or "", elapsed
+
+
+def execute_steps(
+    steps: list[DepthStep],
+    *,
+    cwd: Path,
+    timeout_override: int | None,
+    dry_run: bool,
+    fail_fast: bool,
+) -> tuple[int, list[dict[str, object]]]:
+    """Execute (or dry-run) selected depth-lane steps and return (overall_exit, step_records)."""
+    records: list[dict[str, object]] = []
+    saw_failure = False
+    saw_prereq = False
+
+    for step in steps:
+        timeout_secs = timeout_override if timeout_override is not None else step.default_timeout_secs
+        record: dict[str, object] = {
+            "name": step.name,
+            "category": step.category,
+            "command": step.command,
+            "env_overrides": step.env_overrides,
+            "timeout_secs": timeout_secs,
+            "status": "dry_run" if dry_run else "pending",
+            "exit_code": 0,
+            "duration_secs": 0.0,
+            "detail": "",
+        }
+        if dry_run:
+            records.append(record)
+            continue
+
+        if step.prereq_check is not None:
+            prereq_err = step.prereq_check()
+            if prereq_err is not None:
+                record["status"] = "prereq_error"
+                record["exit_code"] = 2
+                record["detail"] = prereq_err
+                records.append(record)
+                saw_prereq = True
+                print(f"depth-lane: PREREQ_ERROR [{step.name}]: {prereq_err}", file=sys.stderr)
+                if fail_fast:
+                    break
+                continue
+
+        run_env = dict(os.environ)
+        run_env.update(step.env_overrides)
+        print(f"depth-lane: RUN [{step.name}] (timeout={timeout_secs}s)")
+        rc, timed_out, stdout, stderr, elapsed = _run_subprocess_bounded(
+            step.command,
+            cwd=cwd,
+            env=run_env,
+            timeout_secs=timeout_secs,
+        )
+        record["duration_secs"] = elapsed
+        record["exit_code"] = rc
+        if timed_out:
+            record["status"] = "timeout"
+            record["detail"] = f"step timed out after {timeout_secs}s"
+            saw_failure = True
+            print(f"depth-lane: TIMEOUT [{step.name}] ({elapsed:.2f}s)", file=sys.stderr)
+        elif step.prereq_exit_code is not None and rc == step.prereq_exit_code:
+            record["status"] = "prereq_error"
+            tail = (stderr or stdout).strip().splitlines()
+            record["detail"] = tail[-1] if tail else f"host prerequisite error (exit {rc})"
+            saw_prereq = True
+            print(f"depth-lane: PREREQ_ERROR [{step.name}]: {record['detail']}", file=sys.stderr)
+        elif rc != 0:
+            record["status"] = "failed"
+            tail = (stderr or stdout).strip().splitlines()
+            record["detail"] = tail[-1] if tail else f"exited with status {rc}"
+            saw_failure = True
+            print(f"depth-lane: FAIL [{step.name}] (exit {rc}, {elapsed:.2f}s): {record['detail']}", file=sys.stderr)
+        else:
+            record["status"] = "passed"
+            print(f"depth-lane: PASS [{step.name}] ({elapsed:.2f}s)")
+
+        records.append(record)
+        if fail_fast and (saw_failure or saw_prereq):
+            break
+
+    if dry_run:
+        return 0, records
+    if saw_failure:
+        return 1, records
+    if saw_prereq:
+        return 2, records
+    return 0, records
+
+
+def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--profile",
+        choices=tuple(PROFILES.keys()),
+        default="quick",
+        help="Depth-lane campaign profile to run (default: quick)",
+    )
+    parser.add_argument(
+        "--step",
+        action="append",
+        default=[],
+        help="Run specific named step(s) instead of the profile list (repeatable)",
+    )
+    parser.add_argument("--list", action="store_true", help="List available profiles and steps and exit 0")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved plan without executing commands")
+    parser.add_argument(
+        "--seed",
+        default=None,
+        help="Explicit hex seed (1-32 hex chars); defaults to deterministic daily UTC rotating seed",
+    )
+    parser.add_argument(
+        "--date",
+        default=None,
+        help="UTC date (YYYY-MM-DD) for deterministic default rotating seed derivation",
+    )
+    parser.add_argument(
+        "--proptest-cases",
+        type=int,
+        default=None,
+        help="Override PROPTEST_CASES (default: 256 for quick, 1024 for fuzz/full)",
+    )
+    parser.add_argument(
+        "--timeout-secs",
+        type=int,
+        default=None,
+        help="Override per-step timeout in seconds (must be > 0)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Directory for ephemeral campaign artifacts (default: <repo>/test_results/depth-lane/<stamp>-<seed>)",
+    )
+    parser.add_argument(
+        "--json-report",
+        type=Path,
+        default=None,
+        help="Optional path to write structured JSON summary report",
+    )
+    parser.add_argument("--fail-fast", action="store_true", help="Stop after the first failing or prereq-error step")
+    parser.add_argument("--repo", type=Path, default=None, help="Repository root (default: auto-detected)")
+    args = parser.parse_args(argv)
+
+    if args.timeout_secs is not None and args.timeout_secs <= 0:
+        print("depth-lane: --timeout-secs must be > 0", file=sys.stderr)
+        return 2
+    if args.proptest_cases is not None and args.proptest_cases <= 0:
+        print("depth-lane: --proptest-cases must be > 0", file=sys.stderr)
+        return 2
+
+    try:
+        seed, seed_source = derive_seed(args.seed, args.date)
+    except ValueError as exc:
+        print(f"depth-lane: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        repo_root = args.repo.resolve() if args.repo is not None else git_repo_root(Path.cwd())
+    except Exception as exc:
+        print(f"depth-lane: {exc}", file=sys.stderr)
+        return 2
+
+    proptest_cases = (
+        args.proptest_cases
+        if args.proptest_cases is not None
+        else (1024 if args.profile in ("fuzz", "full") else 256)
+    )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    output_dir = (
+        args.output_dir.resolve()
+        if args.output_dir is not None
+        else (repo_root / "test_results" / "depth-lane" / f"{stamp}-{seed[:8]}")
+    )
+    catalog = build_step_catalog(
+        repo_root=repo_root,
+        seed=seed,
+        proptest_cases=proptest_cases,
+        output_dir=output_dir,
+        python_exe=sys.executable,
+    )
+
+    if args.list:
+        print("Profiles:")
+        for prof_name, step_names in PROFILES.items():
+            print(f"  {prof_name:10s} [{', '.join(step_names)}]")
+            print(f"             {PROFILE_DESCRIPTIONS[prof_name]}")
+        print("\nSteps:")
+        for step in catalog.values():
+            print(f"  {step.name:20s} ({step.category}, timeout={step.default_timeout_secs}s): {step.description}")
+        return 0
+
+    selected_names = list(args.step) if args.step else list(PROFILES[args.profile])
+    unknown = [name for name in selected_names if name not in catalog]
+    if unknown:
+        print(
+            f"depth-lane: unknown step(s): {', '.join(unknown)} (valid: {', '.join(catalog.keys())})",
+            file=sys.stderr,
+        )
+        return 2
+
+    selected_steps = [catalog[name] for name in selected_names]
+    if args.dry_run:
+        print(
+            f"depth-lane: DRY-RUN profile={args.profile} seed={seed} ({seed_source}) "
+            f"proptest_cases={proptest_cases} output_dir={output_dir}"
+        )
+        for step in selected_steps:
+            t = args.timeout_secs if args.timeout_secs is not None else step.default_timeout_secs
+            env_desc = " ".join(f"{k}={v}" for k, v in sorted(step.env_overrides.items()))
+            print(f"  [{step.name}] (timeout={t}s) {env_desc} {' '.join(step.command)}")
+
+    exit_code, step_records = execute_steps(
+        selected_steps,
+        cwd=repo_root,
+        timeout_override=args.timeout_secs,
+        dry_run=args.dry_run,
+        fail_fast=args.fail_fast,
+    )
+
+    report: dict[str, object] = {
+        "schema": 1,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "profile": args.profile,
+        "seed": seed,
+        "proptest_rng_seed": proptest_rng_seed_u64(seed),
+        "seed_source": seed_source,
+        "proptest_cases": proptest_cases,
+        "dry_run": bool(args.dry_run),
+        "output_dir": str(output_dir),
+        "exit_code": exit_code,
+        "steps": step_records,
+    }
+    if args.json_report is not None:
+        try:
+            _write_json_atomic(args.json_report.resolve(), report)
+        except OSError as exc:
+            print(f"depth-lane: failed to write --json-report {args.json_report}: {exc}", file=sys.stderr)
+            return 2
+
+    status_label = {0: "PASS" if not args.dry_run else "DRY_RUN", 1: "FAIL", 2: "PREREQ_ERROR"}[exit_code]
+    passed = sum(1 for s in step_records if s["status"] == "passed")
+    failed = sum(1 for s in step_records if s["status"] in ("failed", "timeout"))
+    prereq = sum(1 for s in step_records if s["status"] == "prereq_error")
+    print(
+        f"depth-lane: {status_label} profile={args.profile} seed={seed} "
+        f"({len(step_records)} step(s), {passed} passed, {failed} failed, {prereq} prereq_error)"
+    )
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

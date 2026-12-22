@@ -55,9 +55,15 @@ Inside the lock, `tools/land` loops up to 5 attempts:
    - If unchanged, advance the local branch ref to `<commit>` (updating the worktree cleanly to match).
    - If the branch gained new commits mid-gate, leave those commits intact and print the exact `git rebase --onto <commit> <old-tip> <branch>` command.
 
+## Tamper-Resistance Limit & Applicability
+
+- **Applicability:** Because `tze-hud` is classified **not production-sensitive** on `main` (single-owner local desktop binary; no automated production deployment or hosted customer data; signed public Windows releases separately gated under `hud-dxv01`), `tools/land` targets `main` directly.
+- **Cooperative & audit control only:** `tools/land`, `tools/gate`, client-side trailers (`Review:`, `Scope-Review:`, `Removes-Requirements:`), and high-risk path checks defend against accident, host drift, and missed checks. They are **not** adversarial cryptographic enforcement against a compromised local push credential or intentional client-side bypass.
+- **Independent second look:** Until server-side verification exists, [`tools/watch-main`](../../tools/watch-main) runs cold (`--no-reuse`) from an independent, unshared clone to detect bypassed gates, unkeyed host drift, flaky tests, and non-fast-forward history rewrites.
+
 ## GitHub Server-Side Branch Protection
 
-GitHub `main` protection must preserve `deletion` and `non_fast_forward` rules while removing `pull_request`, `merge_queue`, and `required_status_checks` rules so `tools/land` can fast-forward push directly to `main`. See [`tooling-spec.md`](tooling-spec.md#github-ruleset-cutover).
+The GitHub `main` branch protection cutover on `tzeusy-org/tze-hud` is **completed**: server-side rules preserve `deletion` and `non_fast_forward` while `pull_request`, `merge_queue`, and `required_status_checks` have been removed so `tools/land` can fast-forward push directly to `main`. See [`tooling-spec.md`](tooling-spec.md#github-ruleset-cutover).
 
 ## Merged Branch Cleanup
 

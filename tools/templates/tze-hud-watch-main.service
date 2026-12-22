@@ -1,0 +1,11 @@
+[Unit]
+Description=tze-hud independent post-landing verifier (@BRANCH@)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@EXEC_START@
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

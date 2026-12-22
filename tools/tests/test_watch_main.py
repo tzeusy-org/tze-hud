@@ -21,7 +21,16 @@ WATCH_MAIN = REPO_ROOT / "tools/watch-main"
 
 
 class WatchMainTests(unittest.TestCase):
-    def _run_watch(self, remote: Path, state_dir: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    def _run_watch(
+        self,
+        remote: Path,
+        state_dir: Path,
+        *extra: str,
+        env_override: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        if env_override:
+            env.update(env_override)
         return subprocess.run(
             [
                 sys.executable,
@@ -32,6 +41,16 @@ class WatchMainTests(unittest.TestCase):
                 str(state_dir),
                 *extra,
             ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            close_fds=True,
+        )
+
+    def _run_raw(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(WATCH_MAIN), *args],
             env=dict(os.environ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -119,6 +138,242 @@ class WatchMainTests(unittest.TestCase):
             r_noop = self._run_watch(bare2, state_dir2, "--min-free-mb", "1")
             self.assertEqual(r_noop.returncode, 1)
             self.assertIn("no-op/unverified gate", r_noop.stderr)
+
+    def test_beads_repo_targets_bd_with_dash_c_and_deduplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            bare = tmp / "origin.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-q", "-b", "main")
+
+            work = tmp / "work"
+            create_synthetic_repo(work)
+            _git(work, "remote", "add", "origin", str(bare))
+            _git(work, "push", "-q", "origin", "main")
+            good_head = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+            beads_repo = tmp / "tracker-repo"
+            beads_repo.mkdir()
+            state_dir = tmp / "watch-state"
+
+            # Fake `bd` executable that logs its invocation argv + cwd.
+            fake_bin = tmp / "fake-bin"
+            fake_bin.mkdir()
+            bd_log = tmp / "bd-calls.jsonl"
+            fake_bd = fake_bin / "bd"
+            fake_bd.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"with open({str(bd_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}) + '\\n')\n"
+                "print('created hud-fake1')\n",
+                encoding="utf-8",
+            )
+            fake_bd.chmod(0o755)
+            fake_env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            # Nonexistent --beads-repo fails closed as host prerequisite error (exit 2).
+            r_missing = self._run_watch(
+                bare,
+                state_dir,
+                "--min-free-mb",
+                "1",
+                "--file-bead",
+                "--beads-repo",
+                str(tmp / "does-not-exist"),
+                env_override=fake_env,
+            )
+            self.assertEqual(r_missing.returncode, 2)
+            self.assertIn("HOST_PREREQ_ERROR", r_missing.stderr)
+            self.assertFalse(bd_log.exists())
+
+            # Pass baseline first.
+            r_ok = self._run_watch(
+                bare,
+                state_dir,
+                "--min-free-mb",
+                "1",
+                "--file-bead",
+                "--beads-repo",
+                str(beads_repo),
+                env_override=fake_env,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertFalse(bd_log.exists())
+
+            # Push a failing commit -> files one bead via `bd -C <beads_repo> create ...`.
+            (work / "tests/test_smoke.py").write_text(
+                "# Spec: REQ-SYN-001\nimport unittest\nclass Bad(unittest.TestCase):\n    def test_bad(self):\n        self.fail('regressed')\n",
+                encoding="utf-8",
+            )
+            _git(work, "add", "tests/test_smoke.py")
+            _git(work, "commit", "-q", "-m", "bad commit\n\nReview: 1 round — test")
+            _git(work, "push", "-q", "origin", "main")
+
+            r_bad1 = self._run_watch(
+                bare,
+                state_dir,
+                "--min-free-mb",
+                "1",
+                "--file-bead",
+                "--beads-repo",
+                str(beads_repo),
+                env_override=fake_env,
+            )
+            self.assertEqual(r_bad1.returncode, 1)
+            # Re-running against the same red commit does not file a duplicate bead.
+            r_bad2 = self._run_watch(
+                bare,
+                state_dir,
+                "--min-free-mb",
+                "1",
+                "--file-bead",
+                "--beads-repo",
+                str(beads_repo),
+                env_override=fake_env,
+            )
+            self.assertEqual(r_bad2.returncode, 1)
+
+            # Force-push rewritten history also files a bead targeting --beads-repo.
+            _git(work, "reset", "--hard", good_head)
+            _git(work, "commit", "--amend", "-q", "-m", "rewritten\n\nReview: 1 round — rewrite")
+            _git(work, "push", "--force", "-q", "origin", "main")
+            r_rw = self._run_watch(
+                bare,
+                state_dir,
+                "--min-free-mb",
+                "1",
+                "--file-bead",
+                "--beads-repo",
+                str(beads_repo),
+                env_override=fake_env,
+            )
+            self.assertEqual(r_rw.returncode, 1)
+
+            calls = [json.loads(line) for line in bd_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 2)
+            for call in calls:
+                self.assertEqual(call["argv"][:3], ["-C", str(beads_repo.resolve()), "create"])
+                self.assertEqual(call["cwd"], str(beads_repo.resolve()))
+            self.assertTrue(any("gate_failure" in " ".join(c["argv"]) for c in calls))
+            self.assertTrue(any("history_rewrite" in " ".join(c["argv"]) for c in calls))
+
+    def test_schedule_print_dry_run_and_apply_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            sched_dir = tmp / "systemd-user"
+            cron_dir = tmp / "cron-out"
+            beads_repo = tmp / "my beads%repo"
+
+            # Print systemd and cron templates without mutating disk (verifies % and $ escaping).
+            p_sys = self._run_raw(
+                "--print-schedule",
+                "systemd",
+                "--branch",
+                "release%1",
+                "--remote",
+                "https://example.invalid/$REPO/repo.git",
+                "--state-dir",
+                str(tmp / "state $dir"),
+                "--beads-repo",
+                str(beads_repo),
+                "--file-bead",
+                "--interval-minutes",
+                "10",
+            )
+            self.assertEqual(p_sys.returncode, 0, p_sys.stderr)
+            self.assertIn("OnUnitActiveSec=10min", p_sys.stdout)
+            self.assertIn("(release%%1)", p_sys.stdout)
+            self.assertIn("https://example.invalid/$$REPO/repo.git", p_sys.stdout)
+            self.assertIn("state $$dir", p_sys.stdout)
+            self.assertIn("--beads-repo", p_sys.stdout)
+            self.assertIn("my beads%%repo", p_sys.stdout)
+            self.assertIn("--file-bead", p_sys.stdout)
+
+            p_cron = self._run_raw(
+                "--print-schedule",
+                "cron",
+                "--remote",
+                "https://example.invalid/repo.git",
+                "--state-dir",
+                str(tmp / "state"),
+                "--beads-repo",
+                str(beads_repo),
+                "--interval-minutes",
+                "15",
+            )
+            self.assertEqual(p_cron.returncode, 0, p_cron.stderr)
+            self.assertIn("*/15 * * * *", p_cron.stdout)
+            self.assertIn(r"my beads\%repo", p_cron.stdout)
+
+            # --install-schedule is dry-run by default (creates zero files).
+            dry = self._run_raw(
+                "--install-schedule",
+                "systemd",
+                "--schedule-dir",
+                str(sched_dir),
+                "--remote",
+                "https://example.invalid/repo.git",
+                "--state-dir",
+                str(tmp / "state"),
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("DRY-RUN", dry.stdout)
+            self.assertFalse(sched_dir.exists())
+
+            # --apply writes atomic unit + timer into --schedule-dir.
+            applied = self._run_raw(
+                "--install-schedule",
+                "systemd",
+                "--schedule-dir",
+                str(sched_dir),
+                "--remote",
+                "https://example.invalid/repo.git",
+                "--state-dir",
+                str(tmp / "state"),
+                "--unit-name",
+                "custom-watch",
+                "--apply",
+            )
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertTrue((sched_dir / "custom-watch.service").is_file())
+            self.assertTrue((sched_dir / "custom-watch.timer").is_file())
+            self.assertIn("Unit=custom-watch.service", (sched_dir / "custom-watch.timer").read_text(encoding="utf-8"))
+
+            # Cron install writes .cron file only under explicit --schedule-dir with --apply.
+            applied_cron = self._run_raw(
+                "--install-schedule",
+                "cron",
+                "--schedule-dir",
+                str(cron_dir),
+                "--remote",
+                "https://example.invalid/repo.git",
+                "--state-dir",
+                str(tmp / "state"),
+                "--interval-minutes",
+                "60",
+                "--apply",
+            )
+            self.assertEqual(applied_cron.returncode, 0, applied_cron.stderr)
+            cron_file = cron_dir / "tze-hud-watch-main.cron"
+            self.assertTrue(cron_file.is_file())
+            self.assertIn("0 * * * *", cron_file.read_text(encoding="utf-8"))
+
+            # Invalid cron interval, path-traversal unit name, and newline/control-char injections are rejected.
+            bad_cron = self._run_raw("--print-schedule", "cron", "--interval-minutes", "25")
+            self.assertEqual(bad_cron.returncode, 2)
+            bad_unit = self._run_raw("--print-schedule", "systemd", "--unit-name", "../evil")
+            self.assertEqual(bad_unit.returncode, 2)
+            missing_args = self._run_raw("--install-schedule", "systemd", "--schedule-dir", str(sched_dir), "--apply")
+            self.assertEqual(missing_args.returncode, 2)
+            for flag, bad_val in (
+                ("--branch", "main\nExecStart=/bin/evil"),
+                ("--remote", "https://example.invalid/repo.git\r\nExecStart=/bin/evil"),
+                ("--state-dir", str(tmp / "bad\nstate")),
+                ("--beads-repo", str(tmp / "bad\rbeads")),
+            ):
+                bad_ctrl = self._run_raw("--print-schedule", "systemd", flag, bad_val)
+                self.assertEqual(bad_ctrl.returncode, 2, f"expected exit 2 for {flag} control char")
 
 
 if __name__ == "__main__":

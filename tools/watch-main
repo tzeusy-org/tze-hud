@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,6 +25,296 @@ from _common import (  # noqa: E402
     clean_git_env,
     run_git,
 )
+
+
+UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+_DEFAULT_SERVICE_TEMPLATE = """\
+[Unit]
+Description=tze-hud independent post-landing verifier (@BRANCH@)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@EXEC_START@
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+"""
+
+_DEFAULT_TIMER_TEMPLATE = """\
+[Unit]
+Description=Scheduled run for tze-hud independent post-landing verifier (@BRANCH@)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=@INTERVAL_MINUTES@min
+RandomizedDelaySec=60s
+Persistent=true
+Unit=@UNIT_NAME@.service
+
+[Install]
+WantedBy=timers.target
+"""
+
+_DEFAULT_CRON_TEMPLATE = """\
+# tze-hud independent post-landing verifier (@BRANCH@)
+# Review paths and install into your user crontab (for example: crontab -e).
+@CRON_SCHEDULE@ @CRON_COMMAND@
+"""
+
+
+def _load_template(filename: str, fallback: str) -> str:
+    candidate = _THIS_DIR / "templates" / filename
+    if candidate.is_file():
+        return candidate.read_text(encoding="utf-8")
+    return fallback
+
+
+def _validate_no_control_chars(label: str, value: str) -> None:
+    if any(ch in value for ch in ("\r", "\n", "\0")):
+        raise ValueError(f"{label} must not contain newline or NUL control characters")
+
+
+def _systemd_escape_specifiers(text: str) -> str:
+    return text.replace("%", "%%")
+
+
+def _systemd_quote(arg: str) -> str:
+    escaped = (
+        arg.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+        .replace("$", "$$")
+    )
+    if not escaped or any(ch.isspace() or ch in "\"'\\;$`%" for ch in escaped):
+        return f'"{escaped}"'
+    return escaped
+
+
+def _cron_schedule_expr(interval_minutes: int) -> str:
+    if interval_minutes < 1 or interval_minutes > 1440:
+        raise ValueError(f"--interval-minutes must be between 1 and 1440 (got {interval_minutes})")
+    if interval_minutes == 1:
+        return "* * * * *"
+    if interval_minutes < 60 and 60 % interval_minutes == 0:
+        return f"*/{interval_minutes} * * * *"
+    if interval_minutes == 60:
+        return "0 * * * *"
+    if interval_minutes == 1440:
+        return "0 0 * * *"
+    if interval_minutes % 60 == 0:
+        hours = interval_minutes // 60
+        if 24 % hours == 0:
+            return f"0 */{hours} * * *"
+    raise ValueError(
+        f"--interval-minutes={interval_minutes} cannot be represented evenly in 5-field cron "
+        "(use a divisor of 60 such as 5/10/15/30, or an even hour divisor of 24 such as 60/120/240/1440)"
+    )
+
+
+def _build_watch_command(
+    *,
+    python_exe: str,
+    watch_script: Path,
+    remote: str,
+    state_dir: str,
+    branch: str,
+    min_free_mb: int,
+    file_bead: bool,
+    beads_repo: Path | None,
+) -> list[str]:
+    cmd = [
+        python_exe,
+        str(watch_script),
+        "--remote",
+        remote,
+        "--state-dir",
+        state_dir,
+        "--branch",
+        branch,
+        "--min-free-mb",
+        str(min_free_mb),
+    ]
+    if file_bead:
+        cmd.append("--file-bead")
+    if beads_repo is not None:
+        cmd.extend(["--beads-repo", str(beads_repo)])
+    return cmd
+
+
+def render_schedule_files(
+    kind: str,
+    *,
+    unit_name: str,
+    interval_minutes: int,
+    python_exe: str,
+    watch_script: Path,
+    remote: str,
+    state_dir: str,
+    branch: str,
+    min_free_mb: int,
+    file_bead: bool,
+    beads_repo: Path | None,
+) -> dict[str, str]:
+    """Render portable scheduler files without mutating host state."""
+    if not UNIT_NAME_RE.match(unit_name):
+        raise ValueError(f"invalid --unit-name {unit_name!r} (expected [A-Za-z0-9][A-Za-z0-9_.-]*)")
+    if interval_minutes < 1 or interval_minutes > 1440:
+        raise ValueError(f"--interval-minutes must be between 1 and 1440 (got {interval_minutes})")
+    _validate_no_control_chars("--branch", branch)
+    _validate_no_control_chars("--remote", remote)
+    _validate_no_control_chars("--state-dir", state_dir)
+    _validate_no_control_chars("--watch-script", str(watch_script))
+    _validate_no_control_chars("python executable", python_exe)
+    if beads_repo is not None:
+        _validate_no_control_chars("--beads-repo", str(beads_repo))
+
+    cmd = _build_watch_command(
+        python_exe=python_exe,
+        watch_script=watch_script,
+        remote=remote,
+        state_dir=state_dir,
+        branch=branch,
+        min_free_mb=min_free_mb,
+        file_bead=file_bead,
+        beads_repo=beads_repo,
+    )
+
+    if kind == "systemd":
+        exec_start = " ".join(_systemd_quote(part) for part in cmd)
+        branch_escaped = _systemd_escape_specifiers(branch)
+        service = (
+            _load_template("tze-hud-watch-main.service", _DEFAULT_SERVICE_TEMPLATE)
+            .replace("@BRANCH@", branch_escaped)
+            .replace("@EXEC_START@", exec_start)
+        )
+        timer = (
+            _load_template("tze-hud-watch-main.timer", _DEFAULT_TIMER_TEMPLATE)
+            .replace("@BRANCH@", branch_escaped)
+            .replace("@INTERVAL_MINUTES@", str(interval_minutes))
+            .replace("@UNIT_NAME@", unit_name)
+        )
+        return {
+            f"{unit_name}.service": service,
+            f"{unit_name}.timer": timer,
+        }
+
+    if kind == "cron":
+        cron_sched = _cron_schedule_expr(interval_minutes)
+        cron_cmd = " ".join(shlex.quote(part) for part in cmd).replace("%", r"\%")
+        cron_body = (
+            _load_template("tze-hud-watch-main.cron", _DEFAULT_CRON_TEMPLATE)
+            .replace("@BRANCH@", branch)
+            .replace("@CRON_SCHEDULE@", cron_sched)
+            .replace("@CRON_COMMAND@", cron_cmd)
+        )
+        return {
+            f"{unit_name}.cron": cron_body,
+        }
+
+    raise ValueError(f"unsupported schedule kind: {kind!r}")
+
+
+def _write_file_atomic(target: Path, content: str, mode: int = 0o644) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _handle_schedule_mode(args: argparse.Namespace) -> int:
+    kind = args.print_schedule or args.install_schedule
+    is_install = args.install_schedule is not None
+    apply_writes = bool(args.apply)
+
+    if is_install and apply_writes and (not args.remote or args.state_dir is None):
+        print(
+            "watch-main: --install-schedule --apply requires explicit --remote and --state-dir",
+            file=sys.stderr,
+        )
+        return 2
+
+    remote_str = args.remote or "/path/to/origin.git"
+    state_str = str(args.state_dir.resolve()) if args.state_dir is not None else "/path/to/watch-state"
+    beads_repo = args.beads_repo.resolve() if args.beads_repo is not None else None
+    watch_script = args.watch_script.resolve() if args.watch_script is not None else Path(__file__).resolve()
+    python_exe = os.path.abspath(sys.executable)
+
+    try:
+        rendered = render_schedule_files(
+            kind,
+            unit_name=args.unit_name,
+            interval_minutes=args.interval_minutes,
+            python_exe=python_exe,
+            watch_script=watch_script,
+            remote=remote_str,
+            state_dir=state_str,
+            branch=args.branch,
+            min_free_mb=args.min_free_mb,
+            file_bead=args.file_bead,
+            beads_repo=beads_repo,
+        )
+    except ValueError as exc:
+        print(f"watch-main: invalid schedule configuration: {exc}", file=sys.stderr)
+        return 2
+
+    if not is_install:
+        for fname, content in rendered.items():
+            print(f"# --- {fname} ---")
+            print(content, end="" if content.endswith("\n") else "\n")
+        return 0
+
+    if args.schedule_dir is not None:
+        dest_dir = args.schedule_dir.resolve()
+    elif kind == "systemd":
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+        cfg_root = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+        dest_dir = (cfg_root / "systemd" / "user").resolve()
+    else:
+        print(
+            "watch-main: --install-schedule cron requires --schedule-dir <dir> "
+            "(never mutates the live user crontab automatically)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not apply_writes:
+        print(f"watch-main: DRY-RUN install-schedule ({kind}) -> {dest_dir}")
+        for fname, content in rendered.items():
+            print(f"# WOULD WRITE {dest_dir / fname}")
+            print(content, end="" if content.endswith("\n") else "\n")
+        print("watch-main: re-run with --apply to write schedule files (host daemons are never reloaded automatically)")
+        return 0
+
+    written: list[Path] = []
+    for fname, content in rendered.items():
+        target = dest_dir / fname
+        _write_file_atomic(target, content, mode=0o644)
+        written.append(target)
+
+    print(f"watch-main: wrote {len(written)} schedule file(s) under {dest_dir}:")
+    for path in written:
+        print(f"  {path}")
+    if kind == "systemd":
+        print(
+            "Next step (manual operator activation):\n"
+            f"  systemctl --user daemon-reload && systemctl --user enable --now {args.unit_name}.timer"
+        )
+    else:
+        print(
+            "Next step (manual operator activation):\n"
+            f"  review {written[0]} and install via `crontab -e`"
+        )
+    return 0
 
 
 def _check_disk_space(path: Path, min_free_mb: int) -> None:
@@ -66,24 +358,142 @@ def _write_immutable_report(
     return report_path
 
 
+def _maybe_file_bead(
+    *,
+    enabled: bool,
+    state_dir: Path,
+    repo_dir: Path,
+    beads_repo: Path | None,
+    kind: str,
+    branch: str,
+    new_head: str,
+    summary: str,
+    report_path: Path,
+) -> None:
+    if not enabled:
+        return
+    bd_exe = shutil.which("bd")
+    if not bd_exe:
+        print("watch-main: WARNING: --file-bead requested but `bd` not found in PATH", file=sys.stderr)
+        return
+    reported_marker = state_dir / "reported" / new_head
+    if reported_marker.exists():
+        return
+
+    cmd = [bd_exe]
+    run_cwd = repo_dir
+    if beads_repo is not None:
+        cmd.extend(["-C", str(beads_repo)])
+        run_cwd = beads_repo
+    cmd.extend(
+        [
+            "create",
+            "--type",
+            "bug",
+            "--priority",
+            "0",
+            "--title",
+            f"Red {branch}: {new_head[:12]} ({kind})",
+            "--description",
+            f"{summary}\nReport: {report_path}",
+        ]
+    )
+    proc = subprocess.run(
+        cmd,
+        cwd=str(run_cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        close_fds=True,
+    )
+    if proc.returncode != 0:
+        print(
+            f"watch-main: WARNING: failed to file regression bead (exit {proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()}",
+            file=sys.stderr,
+        )
+        return
+
+    marker_body = f"report={report_path}\nkind={kind}\n{(proc.stdout or '').strip()}\n"
+    _write_file_atomic(reported_marker, marker_body, mode=0o644)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--remote", required=True, help="Remote repository URL or path")
-    parser.add_argument("--state-dir", type=Path, required=True, help="Dedicated unshared watcher state dir")
+    parser.add_argument("--remote", help="Remote repository URL or path")
+    parser.add_argument("--state-dir", type=Path, help="Dedicated unshared watcher state dir")
     parser.add_argument("--branch", default="main", help="Branch to watch (default: main)")
     parser.add_argument("--min-free-mb", type=int, default=1024, help="Minimum free disk MB (exit 2 below)")
     parser.add_argument("--file-bead", action="store_true", help="File a bug bead on repository regression")
+    parser.add_argument(
+        "--beads-repo",
+        type=Path,
+        default=None,
+        help="Path to the repository holding the Beads tracker (passed to `bd -C <path>`)",
+    )
+    sched_group = parser.add_mutually_exclusive_group()
+    sched_group.add_argument(
+        "--print-schedule",
+        choices=("systemd", "cron"),
+        default=None,
+        help="Print a portable systemd user unit/timer or cron entry and exit 0",
+    )
+    sched_group.add_argument(
+        "--install-schedule",
+        choices=("systemd", "cron"),
+        default=None,
+        help="Render scheduler files (dry-run by default; pass --apply to write files)",
+    )
+    parser.add_argument(
+        "--schedule-dir",
+        type=Path,
+        default=None,
+        help="Target directory for --install-schedule (required for cron; defaults to ~/.config/systemd/user for systemd)",
+    )
+    parser.add_argument(
+        "--interval-minutes",
+        type=int,
+        default=15,
+        help="Polling cadence in minutes for --print-schedule / --install-schedule (default: 15)",
+    )
+    parser.add_argument(
+        "--unit-name",
+        default="tze-hud-watch-main",
+        help="Scheduler unit/file stem (default: tze-hud-watch-main)",
+    )
+    parser.add_argument(
+        "--watch-script",
+        type=Path,
+        default=None,
+        help="Override tools/watch-main path embedded in rendered schedule templates",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write rendered schedule files under --schedule-dir (without --apply, --install-schedule is dry-run)",
+    )
     args = parser.parse_args(argv)
+
+    if args.print_schedule or args.install_schedule:
+        return _handle_schedule_mode(args)
+
+    if not args.remote or args.state_dir is None:
+        parser.error("--remote and --state-dir are required unless using --print-schedule or --install-schedule")
 
     state_dir = args.state_dir.resolve()
     repo_dir = state_dir / "repo"
     runs_dir = state_dir / "runs"
+    beads_repo = args.beads_repo.resolve() if args.beads_repo is not None else None
 
     try:
-        # 1. Host prerequisite check (disk space, git).
+        # 1. Host prerequisite check (disk space, git, beads-repo if configured).
         _check_disk_space(state_dir, args.min_free_mb)
         if not shutil.which("git"):
             raise HostPrereqError("git binary not found in PATH")
+        if beads_repo is not None and not beads_repo.is_dir():
+            raise HostPrereqError(f"--beads-repo does not exist or is not a directory: {beads_repo}")
+        if args.file_bead and not shutil.which("bd"):
+            raise HostPrereqError("--file-bead requested but `bd` binary not found in PATH")
 
         # 2. Ensure independent, unshared clone exists.
         if not (repo_dir / ".git").exists():
@@ -147,6 +557,17 @@ def main(argv: list[str] | None = None) -> int:
                     log_text=summary + "\n",
                 )
                 print(f"watch-main: REGRESSION ({summary}); report={report_path}", file=sys.stderr)
+                _maybe_file_bead(
+                    enabled=args.file_bead,
+                    state_dir=state_dir,
+                    repo_dir=repo_dir,
+                    beads_repo=beads_repo,
+                    kind="history_rewrite",
+                    branch=args.branch,
+                    new_head=new_head,
+                    summary=summary,
+                    report_path=report_path,
+                )
                 return 1
 
         # Checkout new_head cleanly detached so the repo working tree is spotless.
@@ -170,12 +591,23 @@ def main(argv: list[str] | None = None) -> int:
                     log_text=summary + "\n",
                 )
                 print(f"watch-main: REGRESSION ({summary}); report={report_path}", file=sys.stderr)
+                _maybe_file_bead(
+                    enabled=args.file_bead,
+                    state_dir=state_dir,
+                    repo_dir=repo_dir,
+                    beads_repo=beads_repo,
+                    kind="missing_gate",
+                    branch=args.branch,
+                    new_head=new_head,
+                    summary=summary,
+                    report_path=report_path,
+                )
                 return 1
 
             gate_path = tmp_dir / "gate"
             gate_path.write_bytes(gate_blob.stdout)
             gate_path.chmod(0o700)
-            for helper in ("_common.py", "_cache.py"):
+            for helper in ("_common.py", "_cache.py", "_capacity.py"):
                 h_blob = run_git(["show", f"{new_head}:tools/{helper}"], cwd=repo_dir, check=False, text=False)
                 if h_blob.returncode == 0:
                     (tmp_dir / helper).write_bytes(h_blob.stdout)
@@ -238,27 +670,17 @@ def main(argv: list[str] | None = None) -> int:
                 log_text=combined_log,
             )
             print(f"watch-main: REGRESSION ({summary}); report={report_path}", file=sys.stderr)
-
-            reported_marker = state_dir / "reported" / new_head
-            if args.file_bead and shutil.which("bd") and not reported_marker.exists():
-                reported_marker.parent.mkdir(parents=True, exist_ok=True)
-                reported_marker.write_text(str(report_path) + "\n", encoding="utf-8")
-                subprocess.run(
-                    [
-                        "bd",
-                        "create",
-                        "--type",
-                        "bug",
-                        "--priority",
-                        "0",
-                        "--title",
-                        f"Red main: {new_head[:12]} failed cold gate",
-                        "--description",
-                        f"{summary}\nReport: {report_path}",
-                    ],
-                    cwd=str(repo_dir),
-                    close_fds=True,
-                )
+            _maybe_file_bead(
+                enabled=args.file_bead,
+                state_dir=state_dir,
+                repo_dir=repo_dir,
+                beads_repo=beads_repo,
+                kind="gate_failure",
+                branch=args.branch,
+                new_head=new_head,
+                summary=summary,
+                report_path=report_path,
+            )
             return 1
 
     except HostPrereqError as exc:

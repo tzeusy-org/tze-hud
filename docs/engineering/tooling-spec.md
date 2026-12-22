@@ -23,6 +23,8 @@ Because `tools/gate` strips caller environment variables and sets `HOME` to an e
 
 CLI: `tools/gate [--no-dep-cache] [--no-reuse] [--timeout-secs N] [COMMIT]`
 
+**OS boundary:** `tools/gate` is authoritative on **Linux** (plus `x86_64-pc-windows-gnu` cross-target Clippy on `tze_hud_runtime`, `tze_hud_compositor`, and `tze_hud_config` when the rustup target is installed). Native Windows MSVC linking, Windows boot/install smoke, Windows overlay/WARP gestures, and hardware GPU scanout remain outside the Linux fast gate and run separately on Windows hosts (see [`docs/development/windows.md`](../development/windows.md)).
+
 1. **Clean committed tree only:**
    - Default `COMMIT` is `HEAD`.
    - When gating the current working tree's `HEAD` (no explicit non-HEAD commit or unless `--allow-dirty-checkout` is **never** offered), refuse if `git status --porcelain=v1 -z --untracked-files=all` is non-empty (dirty worktrees are always refused).
@@ -48,8 +50,7 @@ CLI: `tools/gate [--no-dep-cache] [--no-reuse] [--timeout-secs N] [COMMIT]`
      - Python syntax check (`py_compile`) across `tools/` and `scripts/`.
    - **Phase 2 (parallel, gated on Phase 1):**
      - Existing guards: `scripts/ci/check_untracked_evidence.sh`, `scripts/ci/check_host_identifiers.py`, `scripts/ci/check_current_references.py`, `scripts/ci/check_dev_mode_defaults.py`, `cargo machete`, `cargo deny --offline check licenses bans sources`.
-     - New guards: `tools/check-layers` (crate DAG from offline `cargo metadata`), `tools/check-docs` (links, anchors, closed fences, H1 titles), `tools/check-traceability` (`REQ-...` spec citations).
-     - Slice 4 additions: compatibility baseline replay and synthetic staging verification.
+     - Structural guards: `tools/check-layers` (crate DAG from offline `cargo metadata`), `tools/check-docs` (links, anchors, closed fences, H1 titles), `tools/check-traceability` (`REQ-...` spec citations), `tools/check-compatibility` (immutable baseline replay), and `tools/stage gate` (synthetic staging verification).
    - **Phase 3 (gated on Phase 1 & 2):**
      - Run `tools/run-tests --gate --no-build` reusing Phase-1 compiled test binaries.
      - Cross-check exit code `0` against exactly one strict summary line matching `^RUN_TESTS_SUMMARY: (\d+) suite\(s\), 0 failed, (\d+) passed, 0 skipped, 0 ignored$` with suites `>= 1` and passed `>= 1`.
@@ -87,15 +88,29 @@ launched by the source guard.
 
 ## 5. Independent Post-Landing Watcher (`tools/watch-main`)
 
-CLI: `tools/watch-main --remote <url-or-path> --state-dir <dir> [--min-free-mb N]`
+CLI: `tools/watch-main --remote <url-or-path> --state-dir <dir> [--branch main] [--min-free-mb N] [--file-bead] [--beads-repo <path>]`
+
+Scheduler helpers: `tools/watch-main --print-schedule {systemd,cron} [...]` and `tools/watch-main --install-schedule {systemd,cron} [--schedule-dir <dir>] [--interval-minutes N] [--unit-name NAME] [--apply]`
 
 - Maintains an independent, unshared clone under `<state-dir>/repo` with zero shared caches.
 - Tracks the last verified `origin/main` commit in a private ref `refs/tze-watch/last-seen`.
-- Checks host prerequisites first (free disk space, required tools, offline Cargo/Python stores, llvmpipe ICD); on host/prerequisite failure exits **`2`** without emitting a regression report and leaves the new head pending retry.
+- Checks host prerequisites first (free disk space, `git`, `--beads-repo` directory and `bd` when `--file-bead` is set, plus `tools/gate`'s required tools, offline stores, and llvmpipe ICD); on host/prerequisite failure exits **`2`** without emitting a regression report and leaves the new head pending retry.
 - Verifies strict ancestry (`git merge-base --is-ancestor <last-seen> <new-head>`); history rewrites or force-pushes are classified as repository regressions (exit **`1`**).
-- Runs the new head's own `tools/gate <new-head> --no-reuse` completely cold, writing immutable per-run logs and a structured JSON report under `<state-dir>/runs/<timestamp>-<sha>/`. Exits `0` on pass, `1` on regression, `2` on host prerequisite failure.
+- Runs the new head's own `tools/gate <new-head> --no-reuse` completely cold, writing immutable read-only per-run logs (`gate.log`) and a structured JSON report (`report.json`) under `<state-dir>/runs/<timestamp>-<sha>/`. Exits `0` on pass, `1` on regression, `2` on host prerequisite failure.
+- When `--file-bead` is enabled, files a P0 bug bead once per regressed commit across all regression kinds (`history_rewrite`, `missing_gate`, `gate_failure`), targeting `--beads-repo <path>` via `bd -C <path> create ...` so cold watchers running from isolated clones write to the authoritative Beads tracker.
+- Portable scheduler templates live under [`tools/templates/`](../../tools/templates/tze-hud-watch-main.service) (`.service`, `.timer`, `.cron`). `--install-schedule` is dry-run by default and only writes rendered files when `--apply` is passed; it never reloads `systemd` or edits the live user crontab automatically.
 
-## 6. Fast Affected Loop, 3-Layer Cache, Staging, Compatibility & Offline Packaging
+## 6. Scheduled Depth Lane (`tools/depth-lane` / `just depth-lane`)
+
+CLI: `tools/depth-lane [--profile quick|fuzz|perf|gpu|gestures|benchmark|mutation|full] [--step NAME ...] [--list] [--dry-run] [--seed HEX] [--date YYYY-MM-DD] [--proptest-cases N] [--timeout-secs N] [--output-dir DIR] [--json-report FILE] [--fail-fast]`
+
+- Orchestrates heavier non-blocking verification outside `tools/gate`:
+  - **Rotating property/fuzz campaigns (`fuzz` / `quick`):** derives a deterministic daily UTC seed (or caller-supplied `--seed` / `--date`), passes `TZE_HUD_DEPTH_SEED`, `PROPTEST_RNG_SEED` (base-10 `u64`), `PROPTEST_CASES`, and `PROPTEST_DISABLE_FAILURE_PERSISTENCE=1` (preventing tracked `.proptest-regressions` writes).
+  - **Timed latency/p99 assertions (`perf` / `quick`):** runs release-mode unit, compositor `vector_and_replay`, `vertical_slice` `budget_assertions`, and `integration` (`text_stream_portal_cadence` + `poc_acceptance`) checks with `TZE_HUD_PERF_ASSERT=1` plus `scripts/ci/run_constrained_envelope.sh`.
+  - **Strict llvmpipe GPU (`gpu`), Linux tier-L gestures (`gestures`), constrained-envelope (`benchmark`), and non-in-place `cargo-mutants` (`mutation`).**
+- Enforces per-step process-group timeouts, writes optional structured JSON reports and ephemeral artifacts under ignored `test_results/depth-lane/` (zero tracked-file pollution), and preserves exit codes `0` (pass / dry-run / list), `1` (step failure or timeout), and `2` (missing host prerequisite or invalid invocation).
+
+## 7. Fast Affected Loop, 3-Layer Cache, Staging, Compatibility & Offline Packaging
 
 - **Affected tests (`tools/affected-tests` / `just test-affected [BASE]`):** Computes impacted workspace crates strictly from offline `cargo metadata` reverse-dependency closure plus a NUL-delimited base-to-worktree diff and untracked paths. Moves include both paths. Explicit cross-package test inputs supplement Cargo edges. An invalid base fails. The planner falls back to the whole workspace on root config, lockfile, toolchain, nextest, assets, or tooling changes.
 - **3-Layer Clone-Local Reuse (`tools/_cache.py` under `<git-common-dir>/tze-cache/`):**
@@ -130,9 +145,9 @@ Every mandatory requirement below must be cited by at least one automated test (
 
 ## GitHub Ruleset Cutover
 
-To enable direct fast-forward pushes from `tools/land` on `tzeusy-org/tze-hud`, update repository ruleset **`main merge queue`** (ID `24321785`) in GitHub Settings → Rules → Rulesets:
+Completed on `tzeusy-org/tze-hud` for repository ruleset **`main merge queue`** (ID `24321785`) in GitHub Settings → Rules → Rulesets:
 
-- **Keep:** `Restrict deletions` (`deletion`) and `Block force pushes` (`non_fast_forward`).
-- **Remove:** `Require a pull request before merging` (`pull_request`), `Require merge queue` (`merge_queue`), and `Require status checks to pass` (`required_status_checks`).
+- **Preserved:** `Restrict deletions` (`deletion`) and `Block force pushes` (`non_fast_forward`).
+- **Removed:** `Require a pull request before merging` (`pull_request`), `Require merge queue` (`merge_queue`), and `Require status checks to pass` (`required_status_checks`).
 
-Until this ruleset is updated, `tools/land` will complete gating locally and surface GitHub's ruleset rejection at the fast-forward push step (step 6).
+`tools/land` fast-forward pushes directly to `main` under these rules while server-side protection continues to block branch deletion and force pushes.
