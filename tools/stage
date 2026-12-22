@@ -4,23 +4,54 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
+import http.client
 import json
+import os
 from pathlib import Path
+import queue
 import re
+import secrets
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import uuid
 
 
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+AGENT_ID_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 TIER_RANK = {"prod": 3, "uat": 2, "dev": 1}
+STAGE_EXAMPLE_NAME = "headless_stage"
+RUNTIME_TIMEOUT_SECS = 15.0
+KNOWN_RUNTIME_STEPS = frozenset(
+    {
+        "runtime_boot",
+        "admin_status",
+        "config_themes",
+        "mcp_initialize",
+        "mcp_tools_list",
+        "mcp_surfaces",
+        "zones_notification",
+        "widgets_dock",
+        "portal_transcript",
+        "owner_safe_mode",
+        "runtime_shutdown",
+    }
+)
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _parse_semver(raw: str) -> tuple[int, int, int]:
@@ -36,6 +67,106 @@ def _compatible_versions(current: str, candidate: str) -> bool:
     return c_maj == n_maj
 
 
+def _resolve_instance_dir(env_dir: Path, name: str) -> Path:
+    if not isinstance(name, str) or name in (".", "..") or not INSTANCE_NAME_RE.match(name):
+        raise ValueError(f"invalid instance name: {name!r}")
+    base = env_dir.resolve()
+    inst = (base / name).resolve()
+    if inst == base or not inst.is_relative_to(base):
+        raise ValueError(f"instance name escapes environment directory: {name!r}")
+    return inst
+
+
+def _resolve_under_root(root: Path, rel_path: str, *, field: str) -> Path:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError(f"scenario field {field!r} must be a non-empty relative path")
+    raw = Path(rel_path)
+    if raw.is_absolute():
+        raise ValueError(f"scenario field {field!r} must be relative to root: {rel_path!r}")
+    root_resolved = root.resolve()
+    resolved = (root_resolved / raw).resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"scenario field {field!r} escapes root directory: {rel_path!r}")
+    return resolved
+
+
+def _validate_config_toml(config_src: Path) -> dict:
+    cfg_data = tomllib.loads(config_src.read_text(encoding="utf-8"))
+    if (
+        not isinstance(cfg_data.get("runtime"), dict)
+        or cfg_data["runtime"].get("profile") != "full-display"
+        or "tabs" not in cfg_data
+    ):
+        raise ValueError(
+            f"config missing required [runtime].profile='full-display' or [[tabs]]: {config_src}"
+        )
+    return cfg_data
+
+
+def _write_ephemeral_agents(
+    state_dir: Path,
+    *,
+    agent_id: str = "stage-admin",
+    allow: list[str] | None = None,
+    admin: bool = True,
+) -> tuple[Path, Path, str]:
+    """Generate an ephemeral CSPRNG PSK, store only its SHA-256 in agents.toml."""
+    if not AGENT_ID_RE.match(agent_id):
+        raise ValueError(f"invalid ephemeral agent id: {agent_id!r}")
+    psk = secrets.token_hex(32)
+    digest = _sha256_text(psk)
+    grants = list(allow) if allow is not None else ["*"]
+    if admin and "admin" not in grants:
+        grants.append("admin")
+    grants_toml = ", ".join(json.dumps(g) for g in grants)
+    agents_toml = (
+        "# Ephemeral staging agents (SHA-256 digests only; never stores raw PSKs).\n"
+        f"[agents.{agent_id}]\n"
+        f'psk_sha256 = "{digest}"\n'
+        f"allow = [{grants_toml}]\n"
+    )
+    ag_dst = state_dir / "agents.toml"
+    ag_dst.write_text(agents_toml, encoding="utf-8")
+
+    # Store raw ephemeral secret separately in owner-only credentials file outside snapshots.
+    creds_path = state_dir / ".ephemeral-credentials.json"
+    creds_payload = json.dumps({"agent_id": agent_id, "psk": psk}, sort_keys=True) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(creds_path, flags, 0o600)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+            actual_mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            if actual_mode != 0o600:
+                raise PermissionError(
+                    f"failed to enforce 0600 permissions on {creds_path} (got {oct(actual_mode)})"
+                )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(creds_payload)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        creds_path.unlink(missing_ok=True)
+        raise
+    return ag_dst, creds_path, psk
+
+
+def _read_ephemeral_credentials(state_dir: Path) -> tuple[str, str]:
+    creds_path = state_dir / ".ephemeral-credentials.json"
+    if not creds_path.is_file():
+        raise FileNotFoundError(f"ephemeral staging credentials not found: {creds_path}")
+    data = json.loads(creds_path.read_text(encoding="utf-8"))
+    agent_id = data.get("agent_id")
+    psk = data.get("psk")
+    if not isinstance(agent_id, str) or not isinstance(psk, str) or not psk:
+        raise ValueError(f"malformed ephemeral credentials file: {creds_path}")
+    return agent_id, psk
+
+
 def create_instance(
     *,
     env_dir: Path,
@@ -48,26 +179,33 @@ def create_instance(
     build_revision: str = "local",
     mcp_port: int = 0,
     grpc_port: int = 0,
+    generate_ephemeral_agent: bool = False,
+    ephemeral_agent_id: str = "stage-admin",
 ) -> dict:
     """Create an isolated named instance owning 100% of its state under env_dir/name."""
     if tier not in TIER_RANK:
         raise ValueError(f"invalid tier {tier!r} (expected prod, uat, or dev)")
     _parse_semver(contract_version)
-    inst_dir = env_dir / name
+    inst_dir = _resolve_instance_dir(env_dir, name)
     if inst_dir.exists():
         raise FileExistsError(f"instance already exists: {inst_dir}")
 
-    # Validate config explicitly against real v0.1.0 schema (no ambient defaults).
-    cfg_data = tomllib.loads(config_src.read_text(encoding="utf-8"))
-    if not isinstance(cfg_data.get("runtime"), dict) or cfg_data["runtime"].get("profile") != "full-display" or "tabs" not in cfg_data:
-        raise ValueError(f"config missing required [runtime].profile='full-display' or [[tabs]]: {config_src}")
+    _validate_config_toml(config_src)
 
     state_dir = inst_dir / "state"
     state_dir.mkdir(parents=True)
     cfg_dst = state_dir / "config.toml"
+    hud_cfg_dst = state_dir / "tze_hud.toml"
     shutil.copy2(config_src, cfg_dst)
+    shutil.copy2(config_src, hud_cfg_dst)
+
     agents_sha = None
-    if agents_src is not None:
+    ephemeral_agent = None
+    if generate_ephemeral_agent:
+        ag_dst, _, _ = _write_ephemeral_agents(state_dir, agent_id=ephemeral_agent_id)
+        agents_sha = _sha256(ag_dst)
+        ephemeral_agent = ephemeral_agent_id
+    elif agents_src is not None:
         ag_data = tomllib.loads(agents_src.read_text(encoding="utf-8"))
         if not isinstance(ag_data.get("agents"), dict) or not ag_data["agents"]:
             raise ValueError(f"agents config missing [agents.<id>] table: {agents_src}")
@@ -86,10 +224,15 @@ def create_instance(
         "mcp_port": mcp_port,
         "grpc_port": grpc_port,
         "state_dir": str(state_dir),
+        "config_file": str(hud_cfg_dst),
+        "agents_file": str(state_dir / "agents.toml") if agents_sha is not None else None,
+        "ephemeral_agent_id": ephemeral_agent,
         "config_sha256": _sha256(cfg_dst),
         "agents_sha256": agents_sha,
     }
-    (inst_dir / "instance.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (inst_dir / "instance.json").write_text(
+        json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     return meta
 
 
@@ -102,7 +245,7 @@ def swap_instance(
     new_build_revision: str = "swapped",
 ) -> dict:
     """Swap one component build with startup compatibility verification (preserves state & lineage)."""
-    inst_dir = env_dir / name
+    inst_dir = _resolve_instance_dir(env_dir, name)
     meta_path = inst_dir / "instance.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"instance not found: {inst_dir}")
@@ -112,6 +255,20 @@ def swap_instance(
             f"incompatible component swap: instance contract {meta['contract_version']} "
             f"vs candidate {new_contract_version} (major version mismatch requires migration)"
         )
+    candidate_path = Path(new_binary_ref)
+    if candidate_path.is_file() and os.access(candidate_path, os.X_OK):
+        probe = subprocess.run(
+            [str(candidate_path), "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            close_fds=True,
+        )
+        if probe.returncode != 0:
+            raise ValueError(
+                f"candidate binary startup probe failed (exit {probe.returncode}): {probe.stderr.strip()}"
+            )
     meta["binary_ref"] = new_binary_ref
     meta["contract_version"] = new_contract_version
     meta["build_revision"] = new_build_revision
@@ -126,7 +283,7 @@ def reset_instance(
     snapshot_dir: Path,
 ) -> dict:
     """Restore instance state from an immutable snapshot under a NEW lineage_id (state flows down only)."""
-    inst_dir = env_dir / name
+    inst_dir = _resolve_instance_dir(env_dir, name)
     meta_path = inst_dir / "instance.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"instance not found: {inst_dir}")
@@ -151,8 +308,8 @@ def reset_instance(
 
     # Verify immutable snapshot SHA-256 digests and safe filenames before restoring.
     files = snap.get("files", {})
-    if not isinstance(files, dict) or "config.toml" not in files:
-        raise ValueError("snapshot must list non-empty files including 'config.toml'")
+    if not isinstance(files, dict) or ("config.toml" not in files and "tze_hud.toml" not in files):
+        raise ValueError("snapshot must list non-empty files including 'config.toml' or 'tze_hud.toml'")
     snap_resolved = snapshot_dir.resolve()
     for fname, expected_sha in files.items():
         if "/" in fname or "\\" in fname or fname in ("", ".", ".."):
@@ -166,47 +323,927 @@ def reset_instance(
     state_dir.mkdir(parents=True)
     for fname in files:
         shutil.copy2(snap_resolved / fname, state_dir / fname)
+    # Keep canonical tze_hud.toml and config.toml synchronized after restore.
+    if (state_dir / "config.toml").is_file() and not (state_dir / "tze_hud.toml").is_file():
+        shutil.copy2(state_dir / "config.toml", state_dir / "tze_hud.toml")
+    elif (state_dir / "tze_hud.toml").is_file() and not (state_dir / "config.toml").is_file():
+        shutil.copy2(state_dir / "tze_hud.toml", state_dir / "config.toml")
 
     old_lineage = meta["lineage_id"]
     new_lineage = str(uuid.uuid4())
-    assert new_lineage != old_lineage
+    if new_lineage == old_lineage:
+        raise RuntimeError("reset generated duplicate lineage_id")
     meta["lineage_id"] = new_lineage
     meta["restored_from_snapshot"] = snap.get("snapshot_id", snapshot_dir.name)
+    meta["config_file"] = str(state_dir / "tze_hud.toml")
+    meta["agents_file"] = str(state_dir / "agents.toml") if (state_dir / "agents.toml").is_file() else None
+    meta["ephemeral_agent_id"] = None
     meta["config_sha256"] = _sha256(state_dir / "config.toml")
     meta["agents_sha256"] = _sha256(state_dir / "agents.toml") if (state_dir / "agents.toml").is_file() else None
     meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return meta
 
 
-def _make_snapshot(snap_dir: Path, *, tier: str, config_src: Path, agents_src: Path | None) -> Path:
+def make_snapshot(
+    snap_dir: Path,
+    *,
+    tier: str,
+    config_src: Path,
+    agents_src: Path | None,
+    snapshot_id: str | None = None,
+) -> Path:
+    """Write an immutable SHA-256-pinned snapshot directory."""
+    if tier not in TIER_RANK:
+        raise ValueError(f"invalid snapshot tier: {tier!r}")
     snap_dir.mkdir(parents=True, exist_ok=True)
     files: dict[str, str] = {}
     shutil.copy2(config_src, snap_dir / "config.toml")
     files["config.toml"] = _sha256(snap_dir / "config.toml")
+    shutil.copy2(config_src, snap_dir / "tze_hud.toml")
+    files["tze_hud.toml"] = _sha256(snap_dir / "tze_hud.toml")
     if agents_src is not None:
         shutil.copy2(agents_src, snap_dir / "agents.toml")
         files["agents.toml"] = _sha256(snap_dir / "agents.toml")
     meta = {
         "schema": 1,
-        "snapshot_id": f"snap-{tier}-001",
+        "snapshot_id": snapshot_id or f"snap-{tier}-001",
         "tier": tier,
         "immutable": True,
         "files": files,
     }
-    (snap_dir / "snapshot.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (snap_dir / "snapshot.json").write_text(
+        json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     return snap_dir
 
 
-def run_scenario(root: Path, scenario_path: Path, env_dir: Path, *, record_path: Path | None = None) -> dict:
-    """Execute one-file synthetic scenario end-to-end (open -> check -> record)."""
+def _exe_name(base: str) -> str:
+    return f"{base}.exe" if os.name == "nt" else base
+
+
+def _candidate_binary_paths(root: Path) -> list[Path]:
+    exe = _exe_name(STAGE_EXAMPLE_NAME)
+    cands: list[Path] = []
+    cargo_target = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target:
+        td = Path(cargo_target)
+        cands.extend(
+            [
+                td / "debug" / "examples" / exe,
+                td / "workspace" / "debug" / "examples" / exe,
+                td / "release" / "examples" / exe,
+                td / "workspace" / "release" / "examples" / exe,
+            ]
+        )
+    cands.extend(
+        [
+            root / "target" / "debug" / "examples" / exe,
+            root / "target" / "release" / "examples" / exe,
+        ]
+    )
+    return cands
+
+
+def _build_stage_binary(root: Path, *, offline: bool = True) -> Path:
+    guard = root / "scripts/cargo_source_guard.py"
+    if os.environ.get("TZE_HUD_SHARED_TARGET_GUARD") and guard.is_file():
+        cargo_prefix = [sys.executable, str(guard), "--"]
+    else:
+        cargo_prefix = ["cargo"]
+    cmd = [*cargo_prefix, "build", "--locked"]
+    if offline:
+        cmd.append("--offline")
+    cmd.extend(["-p", "tze_hud_runtime", "--example", STAGE_EXAMPLE_NAME])
+    env = dict(os.environ)
+    cargo_target = env.get("CARGO_TARGET_DIR")
+    if cargo_target:
+        env.setdefault("CARGO_INCREMENTAL", "0")
+        td = Path(cargo_target)
+        if not (td / "debug" / "deps").is_dir() and (td / "workspace" / "debug" / "deps").is_dir():
+            env["CARGO_TARGET_DIR"] = str(td / "workspace")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(root),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        close_fds=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"failed to build headless staging binary ({' '.join(cmd)}):\n{proc.stderr[-2000:]}"
+        )
+    exe = _exe_name(STAGE_EXAMPLE_NAME)
+    target_root = Path(env["CARGO_TARGET_DIR"]) if env.get("CARGO_TARGET_DIR") else (root / "target")
+    built = target_root / "debug" / "examples" / exe
+    if not built.is_file():
+        raise RuntimeError(f"cargo build succeeded but binary not found at {built}")
+    return built
+
+
+def resolve_stage_binary(
+    root: Path,
+    *,
+    runtime_mode: str = "auto",
+    binary_override: Path | None = None,
+    build: bool = False,
+) -> Path | None:
+    """Resolve the real headless staging binary according to runtime_mode (`auto`|`real`|`synthetic`)."""
+    if runtime_mode not in ("auto", "real", "synthetic"):
+        raise ValueError(f"invalid runtime mode: {runtime_mode!r}")
+    if runtime_mode == "synthetic":
+        return None
+
+    if binary_override is not None:
+        resolved = binary_override.resolve()
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise FileNotFoundError(f"specified staging binary is not executable: {resolved}")
+        return resolved
+
+    env_bin = os.environ.get("TZE_STAGE_BINARY")
+    if env_bin:
+        resolved = Path(env_bin).resolve()
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise FileNotFoundError(f"TZE_STAGE_BINARY is not executable: {resolved}")
+        return resolved
+
+    if build:
+        return _build_stage_binary(root, offline=True).resolve()
+
+    for cand in _candidate_binary_paths(root):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+
+    if runtime_mode == "real":
+        raise FileNotFoundError(
+            f"headless staging binary '{STAGE_EXAMPLE_NAME}' not found; "
+            "pass --build, --binary <path>, or run `cargo build --locked --offline "
+            f"-p tze_hud_runtime --example {STAGE_EXAMPLE_NAME}`"
+        )
+    return None
+
+
+class _HeadlessStageProcess:
+    """Managed subprocess wrapper for `headless_stage` with clean teardown guarantees."""
+
+    def __init__(
+        self,
+        binary: Path,
+        *,
+        config_path: Path,
+        agents_path: Path,
+        sandbox_dir: Path,
+        contract_version: str,
+        build_revision: str,
+    ) -> None:
+        self.binary = binary
+        self.config_path = config_path
+        self.agents_path = agents_path
+        self.sandbox_dir = sandbox_dir
+        self.contract_version = contract_version
+        self.build_revision = build_revision
+        self.proc: subprocess.Popen[str] | None = None
+        self.ready: dict | None = None
+        self._mcp_host = "127.0.0.1"
+        self._mcp_port = 0
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_lines: deque[str] = deque(maxlen=200)
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+
+    def _drain_stdout(self, stream) -> None:
+        try:
+            for line in stream:
+                self._stdout_queue.put(line)
+        except OSError:
+            pass
+        finally:
+            self._stdout_queue.put(None)
+
+    def _drain_stderr(self, stream) -> None:
+        try:
+            for line in stream:
+                self._stderr_lines.append(line.rstrip("\r\n"))
+        except OSError:
+            pass
+
+    def start(self) -> dict:
+        if self.proc is not None:
+            raise RuntimeError("headless_stage process already started")
+        iso_home = self.sandbox_dir / "home"
+        iso_tmp = self.sandbox_dir / "tmp"
+        iso_home.mkdir(parents=True, exist_ok=True)
+        iso_tmp.mkdir(parents=True, exist_ok=True)
+
+        # Clean isolated child environment: zero ambient HOME/XDG/TZE_HUD_* pollution.
+        child_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(iso_home),
+            "TMPDIR": str(iso_tmp),
+            "LC_ALL": "C",
+            "LANG": "C",
+            "TZ": "UTC",
+            "RUST_BACKTRACE": "1",
+        }
+        cmd = [
+            str(self.binary),
+            "--config",
+            str(self.config_path),
+            "--agents",
+            str(self.agents_path),
+            "--contract-version",
+            self.contract_version,
+            "--build-revision",
+            self.build_revision,
+        ]
+        self._stdout_queue = queue.Queue()
+        self._stderr_lines.clear()
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.sandbox_dir),
+            env=child_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            close_fds=True,
+        )
+        self._stdout_thread = threading.Thread(
+            target=self._drain_stdout, args=(self.proc.stdout,), daemon=True
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(self.proc.stderr,), daemon=True
+        )
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+        msg = self._read_event(timeout=RUNTIME_TIMEOUT_SECS)
+        if msg.get("event") != "ready":
+            raise RuntimeError(f"expected 'ready' event from headless_stage, got: {msg}")
+        mcp_addr = str(msg["mcp_addr"])
+        host, port_str = mcp_addr.rsplit(":", 1)
+        self._mcp_host = host
+        self._mcp_port = int(port_str)
+        if self._mcp_port <= 0:
+            raise RuntimeError(f"headless_stage bound invalid MCP port: {mcp_addr}")
+        self.ready = msg
+        return msg
+
+    def _read_event(self, *, timeout: float = RUNTIME_TIMEOUT_SECS) -> dict:
+        if self.proc is None:
+            raise RuntimeError("headless_stage process is not running")
+        try:
+            line = self._stdout_queue.get(timeout=timeout)
+        except queue.Empty as exc:
+            stderr_tail = "\n".join(self._stderr_lines)[-1500:]
+            detail = f" (stderr: {stderr_tail})" if stderr_tail else ""
+            raise TimeoutError(
+                f"timed out after {timeout:.1f}s waiting for headless_stage event{detail}"
+            ) from exc
+        if line is None:
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=0.5)
+            stderr_tail = "\n".join(self._stderr_lines)[-1500:]
+            rc = self.proc.poll()
+            raise RuntimeError(
+                f"headless_stage exited prematurely (rc={rc}): {stderr_tail.strip()}"
+            )
+        return json.loads(line)
+
+    def command(self, text: str) -> dict:
+        if self.proc is None or self.proc.stdin is None:
+            raise RuntimeError("headless_stage stdin is not open")
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"headless_stage command must be single-line without CR/LF: {text!r}")
+        self.proc.stdin.write(text + "\n")
+        self.proc.stdin.flush()
+        return self._read_event()
+
+    def http_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        bearer: str | None = None,
+        session_id: str | None = None,
+        body: dict | None = None,
+    ) -> tuple[int, dict[str, str], str]:
+        conn = http.client.HTTPConnection(self._mcp_host, self._mcp_port, timeout=RUNTIME_TIMEOUT_SECS)
+        try:
+            headers: dict[str, str] = {"Host": f"{self._mcp_host}:{self._mcp_port}"}
+            if bearer is not None:
+                headers["Authorization"] = f"Bearer {bearer}"
+            if session_id is not None:
+                headers["Mcp-Session-Id"] = session_id
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw_body = resp.read().decode("utf-8", "replace")
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, raw_body
+        finally:
+            conn.close()
+
+    def mcp_rpc(
+        self,
+        rpc_id: int,
+        method: str,
+        params: dict,
+        *,
+        bearer: str,
+        session_id: str | None = None,
+    ) -> tuple[int, dict[str, str], dict]:
+        status, headers, raw = self.http_request(
+            "POST",
+            "/mcp",
+            bearer=bearer,
+            session_id=session_id,
+            body={"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params},
+        )
+        parsed = json.loads(raw) if raw.strip() else {}
+        return status, headers, parsed
+
+    def mcp_tool_call(
+        self,
+        rpc_id: int,
+        tool_name: str,
+        arguments: dict,
+        *,
+        bearer: str,
+        session_id: str,
+    ) -> tuple[bool, dict]:
+        status, _, rpc = self.mcp_rpc(
+            rpc_id,
+            "tools/call",
+            {"name": tool_name, "arguments": arguments},
+            bearer=bearer,
+            session_id=session_id,
+        )
+        if status != 200 or "error" in rpc:
+            raise RuntimeError(f"MCP {tool_name} transport/JSON-RPC failure (status={status}): {rpc}")
+        result = rpc.get("result", {})
+        is_error = bool(result.get("isError", False))
+        content = result.get("content", [])
+        if not content or not isinstance(content[0].get("text"), str):
+            raise RuntimeError(f"MCP {tool_name} missing text content block: {rpc}")
+        payload = json.loads(content[0]["text"])
+        return is_error, payload
+
+    def shutdown_clean(self) -> int:
+        if self.proc is None:
+            return 0
+        if self.proc.poll() is None:
+            ack = self.command("quit")
+            if ack.get("event") != "shutdown" or ack.get("ok") is not True:
+                raise RuntimeError(f"unexpected shutdown response: {ack}")
+            rc = self.proc.wait(timeout=RUNTIME_TIMEOUT_SECS)
+            self._close_pipes()
+            self.proc = None
+            return rc
+        rc = self.proc.returncode
+        self._close_pipes()
+        self.proc = None
+        return rc
+
+    def force_close(self) -> None:
+        if self.proc is None:
+            return
+        try:
+            if self.proc.poll() is None:
+                try:
+                    if self.proc.stdin is not None:
+                        self.proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=3)
+        finally:
+            self._close_pipes()
+            self.proc = None
+
+    def _close_pipes(self) -> None:
+        if self.proc is None:
+            return
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=0.5)
+        self._stdout_thread = None
+        self._stderr_thread = None
+
+
+def _require_session_id(session_id: str | None, step: str) -> str:
+    if session_id is None:
+        raise RuntimeError(f"mcp_initialize must precede {step}")
+    return session_id
+
+
+def _validate_runtime_checks_schema(runtime_checks: list[dict]) -> list[dict]:
+    """Validate declarative runtime_checks entries (used in both synthetic and real modes)."""
+    outcomes: list[dict] = []
+    for idx, entry in enumerate(runtime_checks):
+        step = entry.get("step")
+        if step not in KNOWN_RUNTIME_STEPS:
+            raise ValueError(f"unknown runtime_checks[{idx}].step: {step!r}")
+        outcomes.append({"step": step, "mode": "synthetic", "ok": True})
+    return outcomes
+
+
+def _run_real_runtime_checks(
+    *,
+    binary: Path,
+    inst_meta: dict,
+    env_dir: Path,
+    runtime_checks: list[dict],
+) -> list[dict]:
+    """Boot real headless_stage runtime and execute every declarative runtime_checks step."""
+    state_dir = Path(inst_meta["state_dir"])
+    config_path = Path(inst_meta["config_file"])
+    agents_path = Path(inst_meta["agents_file"])
+    agent_id, psk = _read_ephemeral_credentials(state_dir)
+
+    sandbox_dir = env_dir / f"{inst_meta['name']}-sandbox"
+    runner = _HeadlessStageProcess(
+        binary,
+        config_path=config_path,
+        agents_path=agents_path,
+        sandbox_dir=sandbox_dir,
+        contract_version=inst_meta["contract_version"],
+        build_revision=inst_meta["build_revision"],
+    )
+
+    rpc_id = 0
+
+    def next_id() -> int:
+        nonlocal rpc_id
+        rpc_id += 1
+        return rpc_id
+
+    outcomes: list[dict] = []
+    session_id: str | None = None
+    ready: dict | None = None
+
+    try:
+        for entry in runtime_checks:
+            step = entry["step"]
+
+            if step == "runtime_boot":
+                ready = runner.start()
+                expect_theme = entry.get("expect_theme")
+                if expect_theme and ready.get("theme") != expect_theme:
+                    raise RuntimeError(
+                        f"runtime_boot theme mismatch: expected {expect_theme!r}, got {ready.get('theme')!r}"
+                    )
+                if int(ready.get("token_count", 0)) <= 0:
+                    raise RuntimeError(f"runtime_boot resolved zero design tokens: {ready}")
+                got_zones = set(ready.get("zones", []))
+                missing_zones = [z for z in entry.get("expect_zones", []) if z not in got_zones]
+                if missing_zones:
+                    raise RuntimeError(f"runtime_boot missing expected zones: {missing_zones}")
+                got_dock = set(ready.get("dock_accepts", []))
+                missing_dock = [d for d in entry.get("expect_dock_accepts", []) if d not in got_dock]
+                if missing_dock:
+                    raise RuntimeError(f"runtime_boot missing expected dock_accepts: {missing_dock}")
+                outcomes.append(
+                    {
+                        "step": step,
+                        "mode": "real",
+                        "ok": True,
+                        "theme": ready["theme"],
+                        "token_count": ready["token_count"],
+                        "zones": len(got_zones),
+                        "dock_accepts": sorted(got_dock),
+                    }
+                )
+
+            elif step == "admin_status":
+                if entry.get("verify_unauthenticated_rejected", True):
+                    unauth_status, _, _ = runner.http_request("GET", "/admin/status?cpu=0")
+                    if unauth_status != 401:
+                        raise RuntimeError(
+                            f"unauthenticated /admin/status expected HTTP 401, got {unauth_status}"
+                        )
+                status_code, _, raw = runner.http_request(
+                    "GET", "/admin/status?cpu=0", bearer=psk
+                )
+                if status_code != 200:
+                    raise RuntimeError(f"authenticated /admin/status failed (HTTP {status_code}): {raw}")
+                if psk in raw:
+                    raise RuntimeError("/admin/status leaked raw PSK credential")
+                st = json.loads(raw)
+                expect_ver = entry.get("expect_version")
+                if expect_ver and st.get("version") != expect_ver:
+                    raise RuntimeError(
+                        f"/admin/status version mismatch: expected {expect_ver!r}, got {st.get('version')!r}"
+                    )
+                if st.get("safe_mode") is not bool(entry.get("expect_safe_mode", False)):
+                    raise RuntimeError(f"/admin/status unexpected safe_mode: {st.get('safe_mode')!r}")
+                listed_agents = {a.get("id"): a.get("admin") for a in st.get("agents", [])}
+                if listed_agents.get(agent_id) is not True:
+                    raise RuntimeError(
+                        f"/admin/status missing staged admin agent {agent_id!r}: {st.get('agents')}"
+                    )
+                outcomes.append(
+                    {
+                        "step": step,
+                        "mode": "real",
+                        "ok": True,
+                        "version": st.get("version"),
+                        "safe_mode": st.get("safe_mode"),
+                    }
+                )
+
+            elif step == "config_themes":
+                checked: dict[str, str] = {}
+                for key, expected_val in entry.get("expect_tokens", {}).items():
+                    resp = runner.command(f"token {key}")
+                    actual_val = resp.get("value")
+                    if actual_val != expected_val:
+                        raise RuntimeError(
+                            f"design token {key!r} mismatch: expected {expected_val!r}, got {actual_val!r}"
+                        )
+                    checked[key] = actual_val
+                for key in entry.get("expect_present_tokens", []):
+                    resp = runner.command(f"token {key}")
+                    actual_val = resp.get("value")
+                    if not isinstance(actual_val, str) or not actual_val.strip():
+                        raise RuntimeError(f"resolved design token {key!r} missing or empty: {resp}")
+                    checked[key] = actual_val
+                outcomes.append(
+                    {"step": step, "mode": "real", "ok": True, "tokens_verified": len(checked)}
+                )
+
+            elif step == "mcp_initialize":
+                meta_obj: dict[str, str] = {}
+                if entry.get("label"):
+                    meta_obj["tze-hud/label"] = str(entry["label"])
+                if entry.get("project"):
+                    meta_obj["tze-hud/project"] = str(entry["project"])
+                status_code, headers, rpc = runner.mcp_rpc(
+                    next_id(),
+                    "initialize",
+                    {"_meta": meta_obj} if meta_obj else {},
+                    bearer=psk,
+                )
+                if status_code != 200 or "error" in rpc:
+                    raise RuntimeError(f"MCP initialize failed (HTTP {status_code}): {rpc}")
+                sid = headers.get("mcp-session-id")
+                if not sid:
+                    raise RuntimeError(f"MCP initialize did not return Mcp-Session-Id header: {headers}")
+                session_id = sid
+                outcomes.append(
+                    {
+                        "step": step,
+                        "mode": "real",
+                        "ok": True,
+                        "protocol_version": rpc.get("result", {}).get("protocolVersion"),
+                    }
+                )
+
+            elif step == "mcp_tools_list":
+                sid = _require_session_id(session_id, step)
+                status_code, _, rpc = runner.mcp_rpc(
+                    next_id(), "tools/list", {}, bearer=psk, session_id=sid
+                )
+                if status_code != 200 or "error" in rpc:
+                    raise RuntimeError(f"MCP tools/list failed (HTTP {status_code}): {rpc}")
+                tools = [t.get("name") for t in rpc.get("result", {}).get("tools", [])]
+                expected = entry.get("expect_tools", [])
+                if set(tools) != set(expected):
+                    raise RuntimeError(
+                        f"MCP tools/list mismatch: expected {sorted(expected)}, got {sorted(tools)}"
+                    )
+                outcomes.append({"step": step, "mode": "real", "ok": True, "tools": sorted(tools)})
+
+            elif step == "mcp_surfaces":
+                sid = _require_session_id(session_id, step)
+                is_err, payload = runner.mcp_tool_call(
+                    next_id(), "hud_surfaces", {}, bearer=psk, session_id=sid
+                )
+                if is_err:
+                    raise RuntimeError(f"hud_surfaces returned error: {payload}")
+                surfaces = {s.get("s") for s in payload.get("surfaces", [])}
+                missing = [s for s in entry.get("expect_surfaces", []) if s not in surfaces]
+                if missing:
+                    raise RuntimeError(
+                        f"hud_surfaces missing expected surfaces {missing}; got {sorted(surfaces)}"
+                    )
+                outcomes.append(
+                    {"step": step, "mode": "real", "ok": True, "surface_count": len(surfaces)}
+                )
+
+            elif step == "zones_notification":
+                sid = _require_session_id(session_id, step)
+                surface = entry["surface"]
+                key = entry["key"]
+                pub_args = {
+                    "surface": surface,
+                    "key": key,
+                    "ttl_ms": int(entry["ttl_ms"]),
+                    "content": {
+                        "type": "notification",
+                        "title": entry["title"],
+                        "body": entry["body"],
+                        "actions": entry["actions"],
+                    },
+                }
+                is_err, pub_res = runner.mcp_tool_call(
+                    next_id(), "hud_publish", pub_args, bearer=psk, session_id=session_id
+                )
+                if is_err:
+                    raise RuntimeError(f"zones_notification hud_publish failed: {pub_res}")
+
+                is_err, surf_res = runner.mcp_tool_call(
+                    next_id(), "hud_surfaces", {}, bearer=psk, session_id=session_id
+                )
+                if is_err:
+                    raise RuntimeError(f"zones_notification hud_surfaces failed: {surf_res}")
+                zone_entry = next(
+                    (s for s in surf_res.get("surfaces", []) if s.get("s") == surface), None
+                )
+                if not zone_entry or zone_entry.get("held") is not True:
+                    raise RuntimeError(
+                        f"zones_notification expected {surface} held=true after publish: {zone_entry}"
+                    )
+
+                is_err, hold_res = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_hold",
+                    {"surface": surface, "ttl_ms": int(entry["hold_ttl_ms"])},
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if is_err:
+                    raise RuntimeError(f"zones_notification hud_hold failed: {hold_res}")
+
+                is_err, clear_res = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_clear",
+                    {"surface": surface, "key": key},
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if is_err:
+                    raise RuntimeError(f"zones_notification hud_clear failed: {clear_res}")
+                outcomes.append({"step": step, "mode": "real", "ok": True, "surface": surface})
+
+            elif step == "widgets_dock":
+                sid = _require_session_id(session_id, step)
+                surface = entry["surface"]
+                is_err, pub_res = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_publish",
+                    {"surface": surface, "params": entry["params"]},
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if is_err:
+                    raise RuntimeError(f"widgets_dock hud_publish failed: {pub_res}")
+
+                is_err, surf_res = runner.mcp_tool_call(
+                    next_id(), "hud_surfaces", {}, bearer=psk, session_id=session_id
+                )
+                if is_err:
+                    raise RuntimeError(f"widgets_dock hud_surfaces failed: {surf_res}")
+                dock_entry = next(
+                    (s for s in surf_res.get("surfaces", []) if s.get("s") == surface), None
+                )
+                if not dock_entry or dock_entry.get("held") is not True:
+                    raise RuntimeError(
+                        f"widgets_dock expected {surface} held=true after publish: {dock_entry}"
+                    )
+
+                # Negative check: out-of-range parameter must be rejected by real widget schema.
+                if "invalid_params" in entry:
+                    bad_err, bad_res = runner.mcp_tool_call(
+                        next_id(),
+                        "hud_publish",
+                        {"surface": surface, "params": entry["invalid_params"]},
+                        bearer=psk,
+                        session_id=session_id,
+                    )
+                    if not bad_err:
+                        raise RuntimeError(
+                            f"widgets_dock expected rejection for invalid_params, got success: {bad_res}"
+                        )
+
+                is_err, clear_res = runner.mcp_tool_call(
+                    next_id(), "hud_clear", {"surface": surface}, bearer=psk, session_id=session_id
+                )
+                if is_err:
+                    raise RuntimeError(f"widgets_dock hud_clear failed: {clear_res}")
+                outcomes.append({"step": step, "mode": "real", "ok": True, "surface": surface})
+
+            elif step == "portal_transcript":
+                sid = _require_session_id(session_id, step)
+                portal_id = entry["portal_id"]
+                surface = f"portal:{portal_id}"
+                is_err, res1 = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_publish",
+                    {
+                        "surface": surface,
+                        "content": entry["initial_content"],
+                        "expects_reply": True,
+                    },
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if is_err:
+                    raise RuntimeError(f"portal_transcript attach failed: {res1}")
+
+                is_err, res2 = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_publish",
+                    {"surface": surface, "content": entry["append_content"]},
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if is_err:
+                    raise RuntimeError(f"portal_transcript append failed: {res2}")
+
+                reply_text = entry["human_reply"]
+                reply_ack = runner.command(
+                    f"portal_reply {agent_id} {session_id} {portal_id} {reply_text}"
+                )
+                if reply_ack.get("event") != "portal_reply" or reply_ack.get("ok") is not True:
+                    raise RuntimeError(f"portal_reply submission failed: {reply_ack}")
+
+                is_err, inp_res = runner.mcp_tool_call(
+                    next_id(), "hud_input", {}, bearer=psk, session_id=session_id
+                )
+                if is_err:
+                    raise RuntimeError(f"portal_transcript hud_input failed: {inp_res}")
+                items = inp_res.get("items", [])
+                matching = [
+                    it for it in items if it.get("s") == surface and it.get("text") == reply_text
+                ]
+                if not matching:
+                    raise RuntimeError(
+                        f"portal_transcript hud_input missing expected reply {reply_text!r}: {inp_res}"
+                    )
+                item_id = matching[0]["id"]
+                is_err, ack_res = runner.mcp_tool_call(
+                    next_id(), "hud_input", {"ack": [item_id]}, bearer=psk, session_id=session_id
+                )
+                if is_err or ack_res.get("remaining") != 0:
+                    raise RuntimeError(
+                        f"portal_transcript hud_input ack did not drain backlog: {ack_res}"
+                    )
+
+                is_err, clear_res = runner.mcp_tool_call(
+                    next_id(), "hud_clear", {"surface": surface}, bearer=psk, session_id=session_id
+                )
+                if is_err:
+                    raise RuntimeError(f"portal_transcript hud_clear failed: {clear_res}")
+                outcomes.append({"step": step, "mode": "real", "ok": True, "surface": surface})
+
+            elif step == "owner_safe_mode":
+                sid = _require_session_id(session_id, step)
+                surface = entry["surface"]
+                key = entry["key"]
+
+                sm_on = runner.command("safe_mode on")
+                if sm_on.get("event") != "safe_mode" or sm_on.get("active") is not True:
+                    raise RuntimeError(f"safe_mode on failed: {sm_on}")
+
+                st_code, _, st_raw = runner.http_request("GET", "/admin/status?cpu=0", bearer=psk)
+                if st_code != 200 or json.loads(st_raw).get("safe_mode") is not True:
+                    raise RuntimeError(f"/admin/status did not reflect safe_mode=true: {st_raw}")
+
+                is_err, refused = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_publish",
+                    {
+                        "surface": surface,
+                        "key": key,
+                        "ttl_ms": 5000,
+                        "content": {"type": "notification", "body": entry["body"]},
+                    },
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if not is_err or refused.get("code") != "SAFE_MODE_ACTIVE":
+                    raise RuntimeError(
+                        f"expected SAFE_MODE_ACTIVE refusal during safe mode, got is_err={is_err}: {refused}"
+                    )
+
+                sm_off = runner.command("safe_mode off")
+                if sm_off.get("event") != "safe_mode" or sm_off.get("active") is not False:
+                    raise RuntimeError(f"safe_mode off failed: {sm_off}")
+
+                st_code, _, st_raw = runner.http_request("GET", "/admin/status?cpu=0", bearer=psk)
+                if st_code != 200 or json.loads(st_raw).get("safe_mode") is not False:
+                    raise RuntimeError(f"/admin/status did not reflect safe_mode=false: {st_raw}")
+
+                is_err, resumed = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_publish",
+                    {
+                        "surface": surface,
+                        "key": key,
+                        "ttl_ms": 5000,
+                        "content": {"type": "notification", "body": entry["body"]},
+                    },
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if is_err:
+                    raise RuntimeError(f"hud_publish failed after exiting safe mode: {resumed}")
+
+                is_err, cleared = runner.mcp_tool_call(
+                    next_id(),
+                    "hud_clear",
+                    {"surface": surface, "key": key},
+                    bearer=psk,
+                    session_id=session_id,
+                )
+                if is_err:
+                    raise RuntimeError(f"owner_safe_mode cleanup clear failed: {cleared}")
+                outcomes.append({"step": step, "mode": "real", "ok": True})
+
+            elif step == "runtime_shutdown":
+                if session_id is not None:
+                    del_status, _, _ = runner.http_request(
+                        "DELETE", "/mcp", bearer=psk, session_id=session_id
+                    )
+                    if del_status != 202:
+                        raise RuntimeError(f"DELETE /mcp expected HTTP 202, got {del_status}")
+                    session_id = None
+                rc = runner.shutdown_clean()
+                if rc != 0:
+                    raise RuntimeError(f"headless_stage exited non-zero on clean shutdown: {rc}")
+                outcomes.append({"step": step, "mode": "real", "ok": True, "exit_code": rc})
+
+            else:
+                raise ValueError(f"unknown runtime check step: {step!r}")
+    finally:
+        runner.force_close()
+
+    return outcomes
+
+
+def _verify_boot_after_reset(binary: Path, inst_meta: dict, env_dir: Path) -> None:
+    """Verify a snapshot-restored instance boots cleanly with the real headless runtime."""
+    sandbox_dir = env_dir / f"{inst_meta['name']}-reset-boot"
+    runner = _HeadlessStageProcess(
+        binary,
+        config_path=Path(inst_meta["config_file"]),
+        agents_path=Path(inst_meta["agents_file"]),
+        sandbox_dir=sandbox_dir,
+        contract_version=inst_meta["contract_version"],
+        build_revision=inst_meta["build_revision"],
+    )
+    try:
+        ready = runner.start()
+        if int(ready.get("token_count", 0)) <= 0:
+            raise RuntimeError(f"post-reset boot resolved zero tokens: {ready}")
+        rc = runner.shutdown_clean()
+        if rc != 0:
+            raise RuntimeError(f"post-reset runtime exited with code {rc}")
+    finally:
+        runner.force_close()
+
+
+def run_scenario(
+    root: Path,
+    scenario_path: Path,
+    env_dir: Path,
+    *,
+    record_path: Path | None = None,
+    runtime_mode: str = "auto",
+    binary_override: Path | None = None,
+    build_binary: bool = False,
+) -> dict:
+    """Execute one-file staging scenario end-to-end (open -> check -> record)."""
     sc = json.loads(scenario_path.read_text(encoding="utf-8"))
     if sc.get("schema") != 1:
         raise ValueError("unsupported scenario schema")
 
-    cfg_path = root / sc["config_path"]
-    agents_path = root / sc["agents_path"]
-    theme_path = root / sc["theme_path"]
-    wire_path = root / sc["wire_sample_path"]
+    cfg_path = _resolve_under_root(root, sc["config_path"], field="config_path")
+    compat_cfg_rel = sc.get("compat_config_path")
+    if compat_cfg_rel:
+        _validate_config_toml(_resolve_under_root(root, compat_cfg_rel, field="compat_config_path"))
+    agents_path = _resolve_under_root(root, sc["agents_path"], field="agents_path")
+    theme_path = _resolve_under_root(root, sc["theme_path"], field="theme_path")
+    wire_path = _resolve_under_root(root, sc["wire_sample_path"], field="wire_sample_path")
 
     # Validate canonical flat theme & MCP wire payload deterministically.
     th = tomllib.loads(theme_path.read_text(encoding="utf-8"))
@@ -221,80 +1258,156 @@ def run_scenario(root: Path, scenario_path: Path, env_dir: Path, *, record_path:
     ):
         raise ValueError("invalid wire fixture")
 
+    binary = resolve_stage_binary(
+        root,
+        runtime_mode=runtime_mode,
+        binary_override=binary_override,
+        build=build_binary,
+    )
+    effective_mode = "real" if binary is not None else "synthetic"
+
     inst_name = str(sc["instance_name"])
     outcomes: list[dict] = []
+    existing_meta_path = _resolve_instance_dir(env_dir, inst_name) / "instance.json"
+    reused_opened = existing_meta_path.is_file()
+    primary_meta: dict | None = (
+        json.loads(existing_meta_path.read_text(encoding="utf-8")) if reused_opened else None
+    )
 
-    for step in sc.get("operations", []):
-        op = step["op"]
-        if op == "create":
-            meta = create_instance(
-                env_dir=env_dir,
-                name=inst_name,
-                tier=step["tier"],
-                config_src=cfg_path,
-                agents_src=agents_path,
-                contract_version=step["contract_version"],
-            )
-            outcomes.append({"op": "create", "ok": True, "lineage_id": meta["lineage_id"]})
-        elif op == "swap":
-            expect_ok = bool(step["expect_ok"])
-            try:
-                meta = swap_instance(
-                    env_dir=env_dir,
+    with tempfile.TemporaryDirectory(prefix="tze-stage-ops-") as ops_tmp:
+        ops_env = Path(ops_tmp) / "ops" if reused_opened else env_dir
+        for step in sc.get("operations", []):
+            op = step["op"]
+            if op == "create":
+                created = create_instance(
+                    env_dir=ops_env,
                     name=inst_name,
-                    new_binary_ref="synthetic-v2",
-                    new_contract_version=step["new_contract_version"],
+                    tier=step["tier"],
+                    config_src=cfg_path,
+                    agents_src=None,
+                    contract_version=step["contract_version"],
+                    binary_ref=str(binary) if binary is not None else "synthetic-headless",
+                    generate_ephemeral_agent=True,
                 )
-                actual_ok = True
-                detail = meta["contract_version"]
-            except ValueError as exc:
-                actual_ok = False
-                detail = str(exc)
-            if actual_ok != expect_ok:
-                raise RuntimeError(f"swap {step['new_contract_version']} expected ok={expect_ok}, got {actual_ok}: {detail}")
-            outcomes.append({"op": "swap", "version": step["new_contract_version"], "ok": actual_ok})
-        elif op == "reset":
-            expect_ok = bool(step["expect_ok"])
-            target_tier = step["target_tier"]
-            snap_tier = step["snapshot_tier"]
-            # Create an isolated instance of target_tier and attempt reset from snap_tier snapshot.
-            tmp_name = f"reset-{snap_tier}-to-{target_tier}"
-            before = create_instance(
-                env_dir=env_dir,
-                name=tmp_name,
-                tier=target_tier,
-                config_src=cfg_path,
-                agents_src=agents_path,
-                contract_version=sc["contract_version"],
+                if not reused_opened:
+                    primary_meta = created
+                outcomes.append({"op": "create", "ok": True, "lineage_id": created["lineage_id"]})
+            elif op == "swap":
+                expect_ok = bool(step["expect_ok"])
+                try:
+                    meta = swap_instance(
+                        env_dir=ops_env,
+                        name=inst_name,
+                        new_binary_ref=str(binary) if binary is not None else "synthetic-v2",
+                        new_contract_version=step["new_contract_version"],
+                    )
+                    if not reused_opened:
+                        primary_meta = meta
+                    actual_ok = True
+                    detail = meta["contract_version"]
+                except ValueError as exc:
+                    actual_ok = False
+                    detail = str(exc)
+                if actual_ok != expect_ok:
+                    raise RuntimeError(
+                        f"swap {step['new_contract_version']} expected ok={expect_ok}, got {actual_ok}: {detail}"
+                    )
+                outcomes.append({"op": "swap", "version": step["new_contract_version"], "ok": actual_ok})
+            elif op == "reset":
+                expect_ok = bool(step["expect_ok"])
+                target_tier = step["target_tier"]
+                snap_tier = step["snapshot_tier"]
+                tmp_name = f"reset-{snap_tier}-to-{target_tier}"
+                before = create_instance(
+                    env_dir=ops_env,
+                    name=tmp_name,
+                    tier=target_tier,
+                    config_src=cfg_path,
+                    agents_src=agents_path,
+                    contract_version=sc["contract_version"],
+                    binary_ref=str(binary) if binary is not None else "synthetic-headless",
+                )
+                snap_dir = make_snapshot(
+                    ops_env / f"snap-{snap_tier}-{tmp_name}",
+                    tier=snap_tier,
+                    config_src=cfg_path,
+                    agents_src=agents_path,
+                )
+                after: dict | None = None
+                try:
+                    after = reset_instance(env_dir=ops_env, name=tmp_name, snapshot_dir=snap_dir)
+                    actual_ok = True
+                except ValueError:
+                    actual_ok = False
+                if actual_ok != expect_ok:
+                    raise RuntimeError(
+                        f"reset {snap_tier}->{target_tier} expected ok={expect_ok}, got {actual_ok}"
+                    )
+                if actual_ok and after is not None:
+                    if after["lineage_id"] == before["lineage_id"]:
+                        raise RuntimeError("reset did not mint a new lineage_id")
+                    if binary is not None:
+                        _verify_boot_after_reset(binary, after, ops_env)
+                outcomes.append({"op": "reset", "from": snap_tier, "to": target_tier, "ok": actual_ok})
+            else:
+                raise ValueError(f"unknown scenario op: {op!r}")
+
+        runtime_checks = sc.get("runtime_checks", [])
+        if not isinstance(runtime_checks, list) or not runtime_checks:
+            raise ValueError("scenario must define non-empty runtime_checks")
+        _validate_runtime_checks_schema(runtime_checks)
+
+        if binary is not None:
+            if primary_meta is None:
+                raise RuntimeError("scenario must create primary instance before running real runtime checks")
+            runtime_outcomes = _run_real_runtime_checks(
+                binary=binary,
+                inst_meta=primary_meta,
+                env_dir=ops_env,
+                runtime_checks=runtime_checks,
             )
-            snap_dir = _make_snapshot(env_dir / f"snap-{snap_tier}-{tmp_name}", tier=snap_tier, config_src=cfg_path, agents_src=agents_path)
-            try:
-                after = reset_instance(env_dir=env_dir, name=tmp_name, snapshot_dir=snap_dir)
-                if after["lineage_id"] == before["lineage_id"]:
-                    raise RuntimeError("reset did not mint a new lineage_id")
-                actual_ok = True
-            except ValueError:
-                actual_ok = False
-            if actual_ok != expect_ok:
-                raise RuntimeError(
-                    f"reset {snap_tier}->{target_tier} expected ok={expect_ok}, got {actual_ok}"
-                )
-            outcomes.append({"op": "reset", "from": snap_tier, "to": target_tier, "ok": actual_ok})
         else:
-            raise ValueError(f"unknown scenario op: {op!r}")
+            runtime_outcomes = _validate_runtime_checks_schema(runtime_checks)
 
     receipt = {
         "schema": 1,
         "scenario": sc["scenario_name"],
         "contract_version": sc["contract_version"],
+        "runtime_mode": effective_mode,
         "capabilities": sc["capabilities"],
         "operations_verified": len(outcomes),
+        "runtime_checks_verified": len(runtime_outcomes),
         "outcomes": outcomes,
+        "runtime_outcomes": runtime_outcomes,
     }
     if record_path is not None:
         record_path.parent.mkdir(parents=True, exist_ok=True)
         record_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return receipt
+
+
+def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--scenario", type=Path, default=Path("staging/synthetic-scenario.json"))
+    parser.add_argument("--env-dir", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--runtime",
+        choices=("auto", "real", "synthetic"),
+        default="auto",
+        help="Runtime verification mode (auto uses real headless binary when available)",
+    )
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=None,
+        help="Explicit path to prebuilt headless_stage binary",
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Build headless_stage offline via Cargo if not already present",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -307,6 +1420,8 @@ def main(argv: list[str] | None = None) -> int:
     p_create.add_argument("--tier", default="dev", choices=("prod", "uat", "dev"))
     p_create.add_argument("--config", type=Path, required=True)
     p_create.add_argument("--agents", type=Path, default=None)
+    p_create.add_argument("--generate-agent", action="store_true")
+    p_create.add_argument("--agent-id", default="stage-admin")
     p_create.add_argument("--contract-version", default="v0.1.0")
 
     p_swap = sub.add_parser("swap")
@@ -321,11 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
     p_reset.add_argument("--snapshot", type=Path, required=True)
 
     for verb in ("open", "check", "record", "gate"):
-        pv = sub.add_parser(verb)
-        pv.add_argument("--root", type=Path, default=Path.cwd())
-        pv.add_argument("--scenario", type=Path, default=Path("staging/synthetic-scenario.json"))
-        pv.add_argument("--env-dir", type=Path, default=None)
-        pv.add_argument("--output", type=Path, default=None)
+        _add_scenario_args(sub.add_parser(verb))
 
     args = parser.parse_args(argv)
     try:
@@ -337,6 +1448,8 @@ def main(argv: list[str] | None = None) -> int:
                 config_src=args.config.resolve(),
                 agents_src=args.agents.resolve() if args.agents else None,
                 contract_version=args.contract_version,
+                generate_ephemeral_agent=bool(args.generate_agent),
+                ephemeral_agent_id=args.agent_id,
             )
             print(json.dumps(meta, indent=2))
             return 0
@@ -364,12 +1477,67 @@ def main(argv: list[str] | None = None) -> int:
             with tempfile.TemporaryDirectory(prefix="tze-stage-gate-") as tmp:
                 env_dir = Path(tmp) / "env"
                 rec = Path(tmp) / "receipt.json"
-                receipt = run_scenario(root, sc_path, env_dir, record_path=rec)
-            print(f"stage: OK ({receipt['scenario']}, {receipt['operations_verified']} operations verified)")
+                receipt = run_scenario(
+                    root,
+                    sc_path,
+                    env_dir,
+                    record_path=rec,
+                    runtime_mode=args.runtime,
+                    binary_override=args.binary,
+                    build_binary=bool(args.build),
+                )
+            print(
+                f"stage: OK ({receipt['scenario']}, mode={receipt['runtime_mode']}, "
+                f"{receipt['operations_verified']} operations, "
+                f"{receipt['runtime_checks_verified']} runtime checks verified)"
+            )
             return 0
 
-        env_dir = args.env_dir.resolve() if args.env_dir else Path(tempfile.mkdtemp(prefix="tze-stage-"))
-        receipt = run_scenario(root, sc_path, env_dir, record_path=args.output)
+        if args.cmd == "open":
+            env_dir = args.env_dir.resolve() if args.env_dir else Path(tempfile.mkdtemp(prefix="tze-stage-"))
+            sc = json.loads(sc_path.read_text(encoding="utf-8"))
+            cfg_path = _resolve_under_root(root, sc["config_path"], field="config_path")
+            meta = create_instance(
+                env_dir=env_dir,
+                name=str(sc["instance_name"]),
+                tier="dev",
+                config_src=cfg_path,
+                agents_src=None,
+                contract_version=str(sc["contract_version"]),
+                generate_ephemeral_agent=True,
+            )
+            print(json.dumps(meta, indent=2))
+            return 0
+
+        if args.env_dir is not None:
+            env_dir = args.env_dir.resolve()
+            record_out = args.output
+            if args.cmd == "record" and record_out is None:
+                record_out = env_dir / "receipt.json"
+            receipt = run_scenario(
+                root,
+                sc_path,
+                env_dir,
+                record_path=record_out,
+                runtime_mode=args.runtime,
+                binary_override=args.binary,
+                build_binary=bool(args.build),
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="tze-stage-") as tmp:
+                env_dir = Path(tmp) / "env"
+                record_out = args.output
+                if args.cmd == "record" and record_out is None:
+                    raise ValueError("record requires --output or --env-dir")
+                receipt = run_scenario(
+                    root,
+                    sc_path,
+                    env_dir,
+                    record_path=record_out,
+                    runtime_mode=args.runtime,
+                    binary_override=args.binary,
+                    build_binary=bool(args.build),
+                )
         print(json.dumps(receipt, indent=2))
         return 0
     except Exception as exc:

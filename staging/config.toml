@@ -1,0 +1,21 @@
+# Deterministic local staging config for tools/stage (canonical tze_hud_config schema).
+# Explicit configuration only: ephemeral ports (0), built-in widget bundles, tonal-glass theme.
+
+[runtime]
+profile = "full-display"
+safe_mode_hotkey = "Ctrl+Shift+F12"
+panel_hotkey = "Ctrl+Shift+F11"
+pairing_hotkey = "Ctrl+Shift+F10"
+mcp_port = 0
+grpc_port = 0
+
+[design_tokens]
+theme = "tonal-glass"
+"shape.m" = "14"
+
+[[tabs]]
+name = "Main"
+default_tab = true
+
+[dock]
+accepts = ["progress-bar", "countdown"]

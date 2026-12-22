@@ -3,7 +3,8 @@
   "scenario_name": "tze-hud-local-synthetic",
   "contract_version": "v0.1.0",
   "instance_name": "stage-primary",
-  "config_path": "compatibility/v0.1.0/config.toml",
+  "config_path": "staging/config.toml",
+  "compat_config_path": "compatibility/v0.1.0/config.toml",
   "agents_path": "compatibility/v0.1.0/agents.toml",
   "theme_path": "compatibility/v0.1.0/theme.toml",
   "wire_sample_path": "compatibility/v0.1.0/mcp_publish_request.json",
@@ -13,6 +14,115 @@
     "portal.transcript",
     "owner.safe_mode",
     "config.themes"
+  ],
+  "runtime_checks": [
+    {
+      "step": "runtime_boot",
+      "expect_theme": "tonal-glass",
+      "expect_zones": [
+        "alert-banner",
+        "notification-area",
+        "pip",
+        "status-bar",
+        "subtitle"
+      ],
+      "expect_dock_accepts": [
+        "progress-bar",
+        "countdown"
+      ]
+    },
+    {
+      "step": "admin_status",
+      "expect_version": "0.1.0",
+      "expect_safe_mode": false,
+      "verify_unauthenticated_rejected": true
+    },
+    {
+      "step": "config_themes",
+      "expect_tokens": {
+        "shape.m": "14"
+      },
+      "expect_present_tokens": [
+        "color.surface",
+        "color.on_surface",
+        "color.primary",
+        "motion.enter.ms",
+        "motion.state.ms"
+      ]
+    },
+    {
+      "step": "mcp_initialize",
+      "label": "stage-primary",
+      "project": "tze-hud-stage"
+    },
+    {
+      "step": "mcp_tools_list",
+      "expect_tools": [
+        "hud_surfaces",
+        "hud_publish",
+        "hud_hold",
+        "hud_clear",
+        "hud_input"
+      ]
+    },
+    {
+      "step": "mcp_surfaces",
+      "expect_surfaces": [
+        "zone:notification-area",
+        "zone:status-bar",
+        "dock:progress-bar",
+        "dock:countdown"
+      ]
+    },
+    {
+      "step": "zones_notification",
+      "surface": "zone:notification-area",
+      "key": "stage-card-1",
+      "title": "Staging Verification",
+      "body": "One-file headless staging notification.",
+      "ttl_ms": 15000,
+      "hold_ttl_ms": 30000,
+      "actions": [
+        {
+          "label": "Confirm",
+          "callback_id": "stage:confirm"
+        },
+        {
+          "label": "Cancel",
+          "callback_id": "stage:cancel"
+        }
+      ]
+    },
+    {
+      "step": "widgets_dock",
+      "surface": "dock:progress-bar",
+      "params": {
+        "progress": 0.65,
+        "label": "Staging check",
+        "severity": "info"
+      },
+      "invalid_params": {
+        "progress": 2.5,
+        "label": "Out of range",
+        "severity": "info"
+      }
+    },
+    {
+      "step": "portal_transcript",
+      "portal_id": "stage-main",
+      "initial_content": "Staging session attached.",
+      "append_content": "Awaiting owner verification.",
+      "human_reply": "approved from staging"
+    },
+    {
+      "step": "owner_safe_mode",
+      "surface": "zone:notification-area",
+      "key": "stage-safe-mode-probe",
+      "body": "Safe mode refusal and resume check."
+    },
+    {
+      "step": "runtime_shutdown"
+    }
   ],
   "operations": [
     {

@@ -296,13 +296,22 @@ def _test_builds(
     ]
     if integration:
         commands.append(binaries("integration", "-p integration --tests" + flags))
+    stage_example = (root / "crates/tze_hud_runtime/examples/headless_stage.rs").is_file()
+    stage_build = (
+        "cargo build --locked --offline -p tze_hud_runtime --example headless_stage"
+    )
     calibration = (
         "cargo build --locked --offline -p benchmark --features headless --bin token_footprint_calibration"
     )
     if split:
-        return [step("build-tests", commands, jobs), step("build-calibration", [calibration], 3)]
+        cal_commands = [calibration]
+        if stage_example:
+            cal_commands.append(stage_build)
+        return [step("build-tests", commands, jobs), step("build-calibration", cal_commands, 3)]
     if benchmark:
         commands.append(calibration)
+    if stage_example:
+        commands.append(stage_build)
     return [step("build-tests", commands, jobs)]
 
 
@@ -901,20 +910,25 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
             if (export_dir / "tools/stage").is_file() and (export_dir / "staging/synthetic-scenario.json").is_file():
+                stage_cmd = [
+                    str(stores.python_exe),
+                    str(export_dir / "tools/stage"),
+                    "gate",
+                    "--root",
+                    str(export_dir),
+                    "--scenario",
+                    str(export_dir / "staging/synthetic-scenario.json"),
+                ]
+                stage_env = clean_env
+                if has_cargo and (export_dir / "crates/tze_hud_runtime/examples/headless_stage.rs").is_file():
+                    stage_cmd.extend(["--runtime", "real"])
+                    stage_env = dict(clean_env, CARGO_TARGET_DIR=str(target_tests))
                 p2_tasks.append(
                     (
                         "staging-replay",
-                        [
-                            str(stores.python_exe),
-                            str(export_dir / "tools/stage"),
-                            "gate",
-                            "--root",
-                            str(export_dir),
-                            "--scenario",
-                            str(export_dir / "staging/synthetic-scenario.json"),
-                        ],
+                        stage_cmd,
                         export_dir,
-                        clean_env,
+                        stage_env,
                         None,
                     )
                 )
