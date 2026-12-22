@@ -23,11 +23,16 @@ if str(_THIS_DIR) not in sys.path:
 from _common import (  # noqa: E402
     HostPrereqError,
     clean_git_env,
+    git_common_dir,
     run_git,
 )
 
 
 UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TEMPLATE_TOKEN_RE = re.compile(
+    r"@(BRANCH|ENVIRONMENT_LINES|EXEC_START|INTERVAL_MINUTES|UNIT_NAME|CRON_SCHEDULE|CRON_COMMAND)@"
+)
 
 _DEFAULT_SERVICE_TEMPLATE = """\
 [Unit]
@@ -37,7 +42,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=@EXEC_START@
+@ENVIRONMENT_LINES@ExecStart=@EXEC_START@
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
@@ -73,8 +78,13 @@ def _load_template(filename: str, fallback: str) -> str:
 
 
 def _validate_no_control_chars(label: str, value: str) -> None:
-    if any(ch in value for ch in ("\r", "\n", "\0")):
-        raise ValueError(f"{label} must not contain newline or NUL control characters")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{label} must not contain ASCII control characters")
+
+
+def _render_template(template: str, replacements: dict[str, str]) -> str:
+    """Single-pass placeholder expansion so replacement values cannot expand other tokens."""
+    return _TEMPLATE_TOKEN_RE.sub(lambda m: replacements.get(m.group(1), m.group(0)), template)
 
 
 def _systemd_escape_specifiers(text: str) -> str:
@@ -91,6 +101,75 @@ def _systemd_quote(arg: str) -> str:
     if not escaped or any(ch.isspace() or ch in "\"'\\;$`%" for ch in escaped):
         return f'"{escaped}"'
     return escaped
+
+
+def _systemd_env_line(key: str, value: str) -> str:
+    """Format one systemd Environment="KEY=VALUE" directive (%% escapes specifiers; $ is literal)."""
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("%", "%%")
+    )
+    return f'Environment="{key}={escaped}"\n'
+
+
+def _discover_schedule_env(watch_script: Path, beads_repo: Path | None = None) -> list[tuple[str, str]]:
+    """Capture host PATH and offline store env vars so systemd/cron find cargo, bd, and the Python venv."""
+    env_pairs: list[tuple[str, str]] = []
+
+    raw_path = os.environ.get("PATH", "")
+    path_entries = list(dict.fromkeys(p for p in raw_path.split(os.pathsep) if p))
+    for extra in (Path.home() / ".cargo" / "bin", Path.home() / ".local" / "bin"):
+        extra_str = str(extra)
+        if extra.is_dir() and extra_str not in path_entries:
+            path_entries.insert(0, extra_str)
+    if path_entries:
+        env_pairs.append(("PATH", os.pathsep.join(path_entries)))
+
+    offline_py = os.environ.get("TZE_OFFLINE_PYTHON")
+    if offline_py:
+        _validate_no_control_chars("env TZE_OFFLINE_PYTHON", offline_py)
+        offline_py = os.path.abspath(offline_py)
+    else:
+        venv_roots: list[Path] = [watch_script.parent.parent]
+        if beads_repo is not None:
+            venv_roots.append(beads_repo)
+        for probe in (watch_script.parent, beads_repo):
+            if probe is None:
+                continue
+            try:
+                common = git_common_dir(probe)
+                venv_roots.append(common.parent)
+            except Exception:
+                pass
+        for base in venv_roots:
+            cand = base / ".venv" / "bin" / "python3"
+            if cand.is_file():
+                # Preserve venv symlink (os.path.abspath, never .resolve()) so pyvenv.cfg/lib remain intact.
+                offline_py = os.path.abspath(cand)
+                break
+        if not offline_py:
+            offline_py = os.path.abspath(sys.executable)
+    if offline_py:
+        env_pairs.append(("TZE_OFFLINE_PYTHON", offline_py))
+
+    offline_cargo = os.environ.get("TZE_OFFLINE_CARGO_HOME") or os.environ.get("CARGO_HOME")
+    if offline_cargo:
+        _validate_no_control_chars("env TZE_OFFLINE_CARGO_HOME", offline_cargo)
+        offline_cargo = os.path.abspath(offline_cargo)
+    else:
+        default_cargo = Path.home() / ".cargo"
+        if default_cargo.is_dir():
+            offline_cargo = os.path.abspath(default_cargo)
+    if offline_cargo:
+        env_pairs.append(("TZE_OFFLINE_CARGO_HOME", offline_cargo))
+
+    rustup_home = os.environ.get("RUSTUP_HOME")
+    if rustup_home:
+        _validate_no_control_chars("env RUSTUP_HOME", rustup_home)
+        env_pairs.append(("RUSTUP_HOME", os.path.abspath(rustup_home)))
+
+    return env_pairs
 
 
 def _cron_schedule_expr(interval_minutes: int) -> str:
@@ -157,6 +236,7 @@ def render_schedule_files(
     min_free_mb: int,
     file_bead: bool,
     beads_repo: Path | None,
+    env_vars: list[tuple[str, str]] | None = None,
 ) -> dict[str, str]:
     """Render portable scheduler files without mutating host state."""
     if not UNIT_NAME_RE.match(unit_name):
@@ -170,6 +250,12 @@ def render_schedule_files(
     _validate_no_control_chars("python executable", python_exe)
     if beads_repo is not None:
         _validate_no_control_chars("--beads-repo", str(beads_repo))
+
+    resolved_env = _discover_schedule_env(watch_script, beads_repo) if env_vars is None else list(env_vars)
+    for k, v in resolved_env:
+        if not ENV_KEY_RE.match(k):
+            raise ValueError(f"invalid environment variable name {k!r}")
+        _validate_no_control_chars(f"env {k}", v)
 
     cmd = _build_watch_command(
         python_exe=python_exe,
@@ -185,16 +271,22 @@ def render_schedule_files(
     if kind == "systemd":
         exec_start = " ".join(_systemd_quote(part) for part in cmd)
         branch_escaped = _systemd_escape_specifiers(branch)
-        service = (
-            _load_template("tze-hud-watch-main.service", _DEFAULT_SERVICE_TEMPLATE)
-            .replace("@BRANCH@", branch_escaped)
-            .replace("@EXEC_START@", exec_start)
+        env_block = "".join(_systemd_env_line(k, v) for k, v in resolved_env)
+        service = _render_template(
+            _load_template("tze-hud-watch-main.service", _DEFAULT_SERVICE_TEMPLATE),
+            {
+                "BRANCH": branch_escaped,
+                "ENVIRONMENT_LINES": env_block,
+                "EXEC_START": exec_start,
+            },
         )
-        timer = (
-            _load_template("tze-hud-watch-main.timer", _DEFAULT_TIMER_TEMPLATE)
-            .replace("@BRANCH@", branch_escaped)
-            .replace("@INTERVAL_MINUTES@", str(interval_minutes))
-            .replace("@UNIT_NAME@", unit_name)
+        timer = _render_template(
+            _load_template("tze-hud-watch-main.timer", _DEFAULT_TIMER_TEMPLATE),
+            {
+                "BRANCH": branch_escaped,
+                "INTERVAL_MINUTES": str(interval_minutes),
+                "UNIT_NAME": unit_name,
+            },
         )
         return {
             f"{unit_name}.service": service,
@@ -203,12 +295,15 @@ def render_schedule_files(
 
     if kind == "cron":
         cron_sched = _cron_schedule_expr(interval_minutes)
-        cron_cmd = " ".join(shlex.quote(part) for part in cmd).replace("%", r"\%")
-        cron_body = (
-            _load_template("tze-hud-watch-main.cron", _DEFAULT_CRON_TEMPLATE)
-            .replace("@BRANCH@", branch)
-            .replace("@CRON_SCHEDULE@", cron_sched)
-            .replace("@CRON_COMMAND@", cron_cmd)
+        full_cmd = (["env", *[f"{k}={v}" for k, v in resolved_env], *cmd] if resolved_env else cmd)
+        cron_cmd = " ".join(shlex.quote(part) for part in full_cmd).replace("%", r"\%")
+        cron_body = _render_template(
+            _load_template("tze-hud-watch-main.cron", _DEFAULT_CRON_TEMPLATE),
+            {
+                "BRANCH": branch,
+                "CRON_SCHEDULE": cron_sched,
+                "CRON_COMMAND": cron_cmd,
+            },
         )
         return {
             f"{unit_name}.cron": cron_body,

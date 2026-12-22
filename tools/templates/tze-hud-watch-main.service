@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=@EXEC_START@
+@ENVIRONMENT_LINES@ExecStart=@EXEC_START@
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

@@ -48,10 +48,17 @@ class WatchMainTests(unittest.TestCase):
             close_fds=True,
         )
 
-    def _run_raw(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _run_raw(
+        self,
+        *args: str,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
         return subprocess.run(
             [sys.executable, str(WATCH_MAIN), *args],
-            env=dict(os.environ),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -289,6 +296,8 @@ class WatchMainTests(unittest.TestCase):
             self.assertIn("--beads-repo", p_sys.stdout)
             self.assertIn("my beads%%repo", p_sys.stdout)
             self.assertIn("--file-bead", p_sys.stdout)
+            self.assertIn('Environment="PATH=', p_sys.stdout)
+            self.assertIn('Environment="TZE_OFFLINE_PYTHON=', p_sys.stdout)
 
             p_cron = self._run_raw(
                 "--print-schedule",
@@ -304,6 +313,8 @@ class WatchMainTests(unittest.TestCase):
             )
             self.assertEqual(p_cron.returncode, 0, p_cron.stderr)
             self.assertIn("*/15 * * * *", p_cron.stdout)
+            self.assertRegex(p_cron.stdout, r"env (?:'PATH=|PATH=)")
+            self.assertIn("TZE_OFFLINE_PYTHON=", p_cron.stdout)
             self.assertIn(r"my beads\%repo", p_cron.stdout)
 
             # --install-schedule is dry-run by default (creates zero files).
@@ -374,6 +385,50 @@ class WatchMainTests(unittest.TestCase):
             ):
                 bad_ctrl = self._run_raw("--print-schedule", "systemd", flag, bad_val)
                 self.assertEqual(bad_ctrl.returncode, 2, f"expected exit 2 for {flag} control char")
+
+            # Special characters in captured env vars are escaped cleanly (systemd %% / \\ / \" and literal $;
+            # cron shlex quoting + \%), relative paths are absolutized, RUSTUP_HOME is preserved, and
+            # control-character injection in env vars fails closed with exit 2 on both systemd and cron.
+            env_special = {
+                "TZE_OFFLINE_PYTHON": r'/opt/py%1/$venv/a "b"\python3',
+                "TZE_OFFLINE_CARGO_HOME": "relative/cargo%2/@EXEC_START@",
+                "RUSTUP_HOME": "/opt/rustup dir",
+            }
+            p_env = self._run_raw(
+                "--print-schedule",
+                "systemd",
+                "--remote",
+                "https://example.invalid/repo.git",
+                "--state-dir",
+                str(tmp / "state"),
+                env_overrides=env_special,
+            )
+            self.assertEqual(p_env.returncode, 0, p_env.stderr)
+            self.assertIn(r'Environment="TZE_OFFLINE_PYTHON=/opt/py%%1/$venv/a \"b\"\\python3"', p_env.stdout)
+            expected_abs_cargo = os.path.abspath("relative/cargo%2/@EXEC_START@").replace("%", "%%")
+            self.assertIn(f'Environment="TZE_OFFLINE_CARGO_HOME={expected_abs_cargo}"', p_env.stdout)
+            self.assertIn('Environment="RUSTUP_HOME=/opt/rustup dir"', p_env.stdout)
+
+            p_cron_env = self._run_raw(
+                "--print-schedule",
+                "cron",
+                "--remote",
+                "https://example.invalid/repo.git",
+                "--state-dir",
+                str(tmp / "state"),
+                env_overrides=env_special,
+            )
+            self.assertEqual(p_cron_env.returncode, 0, p_cron_env.stderr)
+            self.assertIn(r"TZE_OFFLINE_PYTHON=/opt/py\%1/$venv/", p_cron_env.stdout)
+            self.assertIn("RUSTUP_HOME=/opt/rustup dir", p_cron_env.stdout)
+
+            for kind in ("systemd", "cron"):
+                p_bad_env = self._run_raw(
+                    "--print-schedule",
+                    kind,
+                    env_overrides={"TZE_OFFLINE_PYTHON": "/opt/py\nExecStart=/bin/evil"},
+                )
+                self.assertEqual(p_bad_env.returncode, 2, f"expected exit 2 for {kind} newline env")
 
 
 if __name__ == "__main__":
