@@ -161,8 +161,13 @@ text collection, not a frame or present cost.
 
 The local hermetic gate ([`tools/gate`](../tools/gate)) and direct landing script
 ([`tools/land`](../tools/land)) are the authoritative development loop; hosted
-GitHub Actions workflows are retired in favor of local gating plus independent
-post-landing verification ([`tools/watch-main`](../tools/watch-main)).
+GitHub Actions PR, merge-queue, and duplicate Linux CI workflows are retired in
+favor of local gating plus independent post-landing verification
+([`tools/watch-main`](../tools/watch-main)). The sole hosted GitHub Actions
+workflow is the on-demand Windows release and signing workflow
+([`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml)),
+which runs only on `v*` tags or manual `workflow_dispatch` on `main`/`v*` behind
+the owner-approved `windows-release` Environment and never duplicates local CI.
 See [engineering principles](engineering/principles.md),
 [landing policy](engineering/landing-policy.md),
 [test suite rules](engineering/testing-rules.md), and

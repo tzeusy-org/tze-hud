@@ -84,13 +84,17 @@ Alternatively, add Defender exclusions for those paths.
 cargo build --profile release-dev -p tze_hud_app --bin tze_hud
 ```
 
-Non-docs PR/main builds and manual Windows builds use `release-dev`: optimized
-code with thin LTO and 16 codegen units. Version tags keep `--release` with
-full LTO and one codegen unit; `perf-budget.yml` also keeps `--release`.
-The Linux timing assertions in `perf-budget.yml` keep the default test profile.
-`.cargo/config.toml` links the CRT statically for `x86_64-pc-windows-msvc`,
-so the exe needs no VC++ redistributable. A debug build
-(`cargo build -p tze_hud_app --bin tze_hud`) is fine for iteration.
+Local Windows builds use `release-dev` (thin LTO, 16 codegen units) or debug
+(`cargo build -p tze_hud_app --bin tze_hud`) for fast iteration. Public signed
+Windows releases cut via the on-demand
+[`.github/workflows/release-windows.yml`](../../.github/workflows/release-windows.yml)
+workflow (`v*` tags or manual `workflow_dispatch` on `main`/`v*` with
+`windows-release` Environment approval) build `--release` (fat LTO, one codegen
+unit) and publish `tze_hud.exe`, `.minisig`, `.sha256`, and `.pdb`.
+`.cargo/config.toml` links the CRT statically for `x86_64-pc-windows-msvc`, so
+the exe needs no VC++ redistributable. `just dev-run` builds unsigned
+`windows-gnu` binaries into an isolated WSL dev directory and never replaces an
+installed production HUD (`%LOCALAPPDATA%\Programs\tze_hud\tze_hud.exe`).
 
 ### Always pass arguments to a dev build
 
@@ -295,20 +299,17 @@ This was checked with
 Linux. That compile-only observation does not establish full-suite execution on Windows; the current Windows workflow exercises the subset below. Tests marked
 `#[cfg(unix)]` don't run on Windows. Linux CI covers them.
 
-For the non-tag Windows CI build and smoke (`windows.yml`), run the commands
-below. CI also runs the full runtime library and the app parser tests in
-`release-dev`, with a fresh `LOCALAPPDATA` directory under `RUNNER_TEMP`
-scoped to that test step. Version tags retain the remote helper subset and
-parser tests with `--release` and artifacts under `target/release`. Stop your installed HUD first. The install smoke test points
-`LOCALAPPDATA` and `APPDATA` at temp dirs, but it writes and then deletes the
-real `HKCU\...\Run\tze_hud` autostart value. Afterwards, reinstall your HUD
-(bare launch, or `--install`) to get autostart back.
+To rehearse the pre-publish Windows release build and smoke run by
+`release-windows.yml`, run the commands below (substitute `--profile release-dev`
+and `target/release-dev` for faster local iteration). Stop your installed HUD
+first. The install smoke test points `LOCALAPPDATA` and `APPDATA` at temp dirs,
+but it writes and then deletes the real `HKCU\...\Run\tze_hud` autostart value.
+Afterwards, reinstall your HUD (bare launch, or `--install`) to restore autostart.
 
 ```powershell
-cargo build --profile release-dev --locked -p tze_hud_app --bin tze_hud
-cargo build --profile release-dev --locked -p poc_demo --bin poc_demo
-python scripts/ci/windows_smoke.py --exe target/release-dev/tze_hud.exe --config app/tze_hud_app/config/production.toml
-python scripts/ci/windows_install_smoke.py --exe target/release-dev/tze_hud.exe
+cargo build --release --locked -p tze_hud_app --bin tze_hud
+python scripts/ci/windows_smoke.py --exe target/release/tze_hud.exe --config app/tze_hud_app/config/production.toml
+python scripts/ci/windows_install_smoke.py --exe target/release/tze_hud.exe
 ```
 
 The boot smoke accepts `--diagnostics <directory>`. CI uploads that directory as

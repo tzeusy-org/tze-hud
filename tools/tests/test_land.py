@@ -86,14 +86,24 @@ class LandProtocolTests(unittest.TestCase):
             self.assertNotEqual(r_missing.returncode, 0)
             self.assertIn("Review:", r_missing.stderr)
 
-            # 5. Refuses Review: none on high-risk tools/ path
-            _git(clone, "checkout", "-q", "-b", "feat/high-risk", "origin/main")
-            (clone / "tools/helper.txt").write_text("risky\n", encoding="utf-8")
-            _git(clone, "add", "tools/helper.txt")
-            _git(clone, "commit", "-q", "-m", "touch tools\n\nReview: none — trivial")
-            r_hr = _run_land(clone)
-            self.assertNotEqual(r_hr.returncode, 0)
-            self.assertIn("high-risk paths", r_hr.stderr)
+            # 5. Refuses Review: none on high-risk paths
+            for idx, hr_path in enumerate(
+                (
+                    "tools/helper.txt",
+                    ".github/workflows/release-windows.yml",
+                    "app/tze_hud_app/minisign.pub",
+                )
+            ):
+                _git(clone, "checkout", "-q", "-b", f"feat/high-risk-{idx}", "origin/main")
+                target = clone / hr_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("risky\n", encoding="utf-8")
+                _git(clone, "add", hr_path)
+                _git(clone, "commit", "-q", "-m", f"touch {hr_path}\n\nReview: none — trivial")
+                r_hr = _run_land(clone)
+                self.assertNotEqual(r_hr.returncode, 0)
+                self.assertIn("high-risk paths", r_hr.stderr)
+                self.assertIn(hr_path, r_hr.stderr)
 
             # 6. Refuses Review: none when deleting a test file
             _git(clone, "checkout", "-q", "-b", "feat/del-test", "origin/main")

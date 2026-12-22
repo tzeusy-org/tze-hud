@@ -19,7 +19,7 @@ Trailers are validated on the tip commit **before** rebasing or squashing, and r
 1. **`Review:` (always required):**
    - `Review: none — <reason>` (em-dash `—` or `--` accepted; `<reason>` must be non-empty)
    - `Review: <N> round(s) — <summary>` (positive integer `<N>`, non-empty `<summary>`)
-   - `tools/land` mechanically refuses `Review: none` whenever the diff relative to `origin/main` touches high-risk tooling paths (`tools/`, `justfile`, `.config/nextest.toml`, `scripts/ci/`, `rust-toolchain.toml`, `Cargo.toml`, `Cargo.lock`) **or** deletes, moves, or renames any test file (`tests/**`, `**/tests/**`, `**/test_*.py`, `**/*_tests.rs`).
+   - `tools/land` mechanically refuses `Review: none` whenever the diff relative to `origin/main` touches high-risk paths (`.github/`, `app/tze_hud_app/minisign.pub`, `tools/`, `justfile`, `.config/nextest.toml`, `scripts/ci/`, `rust-toolchain.toml`, `Cargo.toml`, `Cargo.lock`, `deny.toml`) **or** deletes, moves, or renames any test file (`tests/**`, `**/tests/**`, `**/test_*.py`, `**/*_tests.rs`). This `HIGH_RISK_*` list is a client-side review-discipline check, not a server-side approval gate; server-side protection for `.github/workflows/**`, `app/tze_hud_app/minisign.pub`, and the `windows-release` Environment lives on GitHub.
 2. **`Scope-Review:` (required when adding requirement IDs):**
    - Whenever the diff introduces new `REQ-<DOMAIN>-<NNN>` requirement IDs in [`docs/invariants.md`](../invariants.md) or `docs/engineering/**`, require `Scope-Review: <summary>` confirming an adversarial fresh-context check for duplication, overlap, cost/value, and spec fidelity.
 3. **`Removes-Requirements:` (required when removing requirement IDs):**
@@ -57,7 +57,7 @@ Inside the lock, `tools/land` loops up to 5 attempts:
 
 ## Tamper-Resistance Limit & Applicability
 
-- **Applicability:** Because `tze-hud` is classified **not production-sensitive** on `main` (single-owner local desktop binary; no automated production deployment or hosted customer data; signed public Windows releases separately gated under `hud-dxv01`), `tools/land` targets `main` directly.
+- **Applicability:** Because `tze-hud` is classified **not production-sensitive** on `main` (single-owner local desktop binary; no automated production deployment or hosted customer data; signed public Windows releases cut on demand via `.github/workflows/release-windows.yml` behind the owner-approved `windows-release` Environment), `tools/land` targets `main` directly.
 - **Cooperative & audit control only:** `tools/land`, `tools/gate`, client-side trailers (`Review:`, `Scope-Review:`, `Removes-Requirements:`), and high-risk path checks defend against accident, host drift, and missed checks. They are **not** adversarial cryptographic enforcement against a compromised local push credential or intentional client-side bypass.
 - **Independent second look:** Until server-side verification exists, [`tools/watch-main`](../../tools/watch-main) runs cold (`--no-reuse`) from an independent, unshared clone to detect bypassed gates, unkeyed host drift, flaky tests, and non-fast-forward history rewrites.
 

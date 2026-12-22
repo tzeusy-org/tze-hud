@@ -16,7 +16,9 @@ gotchas only.
 `just land` (`tools/land`) is the sole development path to `main`, backed by
 the local hermetic gate `just gate` (`tools/gate`) and test runner
 `tools/run-tests`. Never push directly to `main`, force-push `main`, or create
-merge commits on `main`. Hosted GitHub Actions workflows are retired.
+merge commits on `main`. Hosted PR/merge-queue/duplicate Linux CI workflows are
+retired; only on-demand `.github/workflows/release-windows.yml` runs on `v*`
+tags or manual dispatch (`main`/`v*`, owner-approved `windows-release` Environment).
 
 Run `just --list` for the current recipes and `just --show <recipe>` for exact flags.
 Start with `just bootstrap --check`. Use `just check` for quick compilation,
@@ -205,9 +207,10 @@ Leave the verified push inside `tools/land` to the tool.
 - `just build-windows` cross-builds the executable. To package and inspect a local
   bundle, run `just release-build --target windows-gnu --output-dir <dir>`
   followed by `just verify-release --release-dir <dir>`. Landing a commit
-  does not publish a signed GitHub release. Check the public release, tag
-  and uploaded executable and signature before reporting availability.
-  The retired Windows publishing workflow is tracked in `hud-dxv01`.
+  does not publish a signed GitHub release: signed public Windows MSVC releases
+  are cut on demand via `.github/workflows/release-windows.yml` (`v*` tags or
+  manual dispatch on `main`/`v*`, owner-approved `windows-release` Environment).
+  Verify the public release, tag, executable, and signature before reporting availability.
 
 - `tze_hud_protocol/build.rs` selects bundled protoc 31.1 through pinned `protoc-bin-vendored =3.2.0` and `prost-build =0.13.5`. Cargo fetches the tool; no apt/zip/choco protoc prerequisite or `PROTOC` override is needed. Native and cross-target builds choose the build-host binary, and unsupported hosts fail rather than falling back. The two retained protos regenerate into `OUT_DIR` during the ordinary build.
 - Quiescent-efficiency proof is emitted by the real constrained windowed runtime via `--quiescent-efficiency-emit`; keep its sampler deadline independent of `scheduled_main_deadline` so a normal winit resume cannot be counted as an excluded measurement wake. The canonical Windows harness is `scripts/ci/windows/run-quiescent-efficiency.ps1`: it enforces process affinity and validates an actual `overlay` artifact through `check_idle_efficiency.py` rather than accepting a host-side fixture.

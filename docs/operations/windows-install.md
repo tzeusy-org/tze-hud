@@ -1,14 +1,18 @@
 # Installing tze_hud on Windows
 
-Release builds produce `tze_hud.exe` (`x86_64-pc-windows-msvc`, static CRT, one file)
-for rolling `dev` prereleases and versioned `v*` tags (see [tooling specification](../engineering/tooling-spec.md)):
+Release builds produce `tze_hud.exe` (`x86_64-pc-windows-msvc`, `--release`
+fat LTO, static CRT, one file) via the on-demand
+[`.github/workflows/release-windows.yml`](../../.github/workflows/release-windows.yml)
+workflow (see [tooling specification](../engineering/tooling-spec.md)):
 
-- **`dev`**: a rolling prerelease published after successful non-docs pushes to
-  `main`. Docs-only main updates skip the workflow, so `dev` can lag main.
-- **`v*`**: a release after a successful tag build.
+- **`dev`**: a rolling prerelease cut on demand when the owner dispatches
+  `release-windows.yml` on `main` and approves the `windows-release` GitHub
+  Environment gate (`dev` can lag `main` between cuts).
+- **`v*`**: a tagged release published on `v*` tag push (or manual dispatch on
+  a `v*` tag) after passing the `windows-release` Environment approval gate.
 
-Each release carries `tze_hud.exe`, `tze_hud.exe.sha256`, `tze_hud.exe.minisig`,
-and `tze_hud.pdb` (symbols for WPA, PIX, and crash dumps) when emitted.
+Each release publishes four assets: `tze_hud.exe`, `tze_hud.exe.sha256`,
+`tze_hud.exe.minisig`, and `tze_hud.pdb` (symbols for WPA, PIX, and crash dumps).
 
 ## Download and verify
 
@@ -21,9 +25,11 @@ minisign -Vm tze_hud.exe -P RWTpCWtkNWD3YEwR2XCS2cwutGmd/fJCVuq9a99frgpLfTinnjWP
 ```
 
 The public key is also committed at `app/tze_hud_app/minisign.pub`. The
-signing key lives only in the `MINISIGN_SECRET_KEY` repository secret; the
-release job refuses to publish without it and checks every signature against
-the committed public key.
+signing key lives exclusively in `MINISIGN_SECRET_KEY` inside the owner-approved
+`windows-release` GitHub Environment (restricted to `main` and `v*`, with no
+repository-level secret fallback). The isolated `release` job refuses to publish
+without it and verifies every signature and trusted comment against the
+committed public key.
 
 ## Install
 

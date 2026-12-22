@@ -40,11 +40,13 @@ FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 HIGH_RISK_PREFIXES = (
+    ".github/",
     "tools/",
     "scripts/ci/",
 )
 HIGH_RISK_EXACT = frozenset(
     {
+        "app/tze_hud_app/minisign.pub",
         "justfile",
         ".config/nextest.toml",
         "rust-toolchain.toml",
