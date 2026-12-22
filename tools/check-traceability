@@ -43,7 +43,7 @@ def _is_test_source_file(rel: str) -> bool:
         return True
     if fname.startswith("test_") and fname.endswith(".py"):
         return True
-    if fname.endswith("_tests.rs"):
+    if fname.endswith("_tests.rs") or fname == "tests.rs":
         return True
     return False
 

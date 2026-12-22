@@ -1,4 +1,5 @@
 """Unit tests for `hud_admin.py cost` and `scripts/hud_cost_bench.py` (hud-ywji8.5)."""
+# test-reuse: inputs scripts/hud_cost_bench.py .claude/skills/user-test/scripts/hud_admin.py .claude/skills/user-test/scripts/hud_env.py
 
 from __future__ import annotations
 

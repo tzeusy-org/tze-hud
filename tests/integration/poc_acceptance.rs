@@ -1076,6 +1076,7 @@ async fn poc_portal_abandoned_is_reclaimed() {
     assert_eq!(poc.surface(PORTAL).await, None);
 }
 
+// Spec: REQ-INV-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poc_zone_notification_ttl_disappears_unattended() {
     let mut poc = Poc::boot().await;
@@ -1625,6 +1626,7 @@ impl Poc {
 /// mode (the hotkey bridge) refuses MCP writes while preserving the unleased
 /// publication, even with a `hud_input` long-poll parked. The owner's Clear
 /// removes the publication without waiting on the agent.
+// Spec: REQ-INV-003
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poc_override_safe_mode_wins_with_hung_grpc_agent() {
     let mut poc = Poc::boot().await;
@@ -2984,6 +2986,7 @@ async fn poc_override_notifies_the_agent() {
 /// portal's native `unread` count (owner decision 2026-11-22, see
 /// docs/invariants.md §3): output the viewer frame never reached stays
 /// unread, so the comparison leaves that one field out.
+// Spec: REQ-INV-010
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poc_agents_see_the_same_with_the_panel_open_or_content_hidden() {
     use tze_hud_compositor::PanelControl;

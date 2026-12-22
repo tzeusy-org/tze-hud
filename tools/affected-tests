@@ -34,6 +34,7 @@ WHOLE_WORKSPACE_EXACT = frozenset(
 WHOLE_WORKSPACE_PREFIXES = (
     "tools/",
     "assets/",
+    "compatibility/",
 )
 
 PYTHON_SUITES = [

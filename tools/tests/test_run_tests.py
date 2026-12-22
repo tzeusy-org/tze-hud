@@ -313,6 +313,79 @@ class RunTestsIntegrityTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("executed 0 cases", res.stderr)
 
+    def test_audits_crate_tests_python_roots_and_non_member_cargo_packages(self) -> None:
+        # 1. Commented #[path], mod-name spoofing, and nested uncompiled .rs files fail in crates/*/tests/.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_python_repo(root)
+            (root / "crates/demo/tests/it").mkdir(parents=True)
+            (root / "crates/demo/tests/nested").mkdir(parents=True)
+            (root / "crates/demo/tests/it/main.rs").write_text(
+                '#[path = "../wired.rs"]\nmod spoofed;\n// #[path = "../commented.rs"]\n// mod commented;\n',
+                encoding="utf-8",
+            )
+            (root / "crates/demo/tests/wired.rs").write_text("#[test]\nfn ok() {}\n", encoding="utf-8")
+            (root / "crates/demo/tests/spoofed.rs").write_text("#[test]\nfn spoof() {}\n", encoding="utf-8")
+            (root / "crates/demo/tests/commented.rs").write_text("#[test]\nfn comm() {}\n", encoding="utf-8")
+            (root / "crates/demo/tests/nested/hidden.rs").write_text("#[test]\nfn hide() {}\n", encoding="utf-8")
+            res = self._run(root, "--gate")
+            self.assertNotEqual(res.returncode, 0)
+            for fname in ("spoofed.rs", "commented.rs", "nested/hidden.rs"):
+                self.assertIn(fname, res.stderr)
+
+        # 2. Nested uncompiled .rs file under tests/integration/ fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_python_repo(root)
+            (root / "tests/integration/nested").mkdir(parents=True)
+            (root / "tests/integration/it.rs").write_text('#[path = "wired.rs"]\nmod wired;\n', encoding="utf-8")
+            (root / "tests/integration/wired.rs").write_text("#[test]\nfn ok() {}\n", encoding="utf-8")
+            (root / "tests/integration/nested/hidden.rs").write_text("#[test]\nfn hide() {}\n", encoding="utf-8")
+            res = self._run(root, "--gate")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("nested/hidden.rs", res.stderr)
+
+        # 3. Disabled files under tools/tests and scripts/ci plus root/broken symlinks fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_python_repo(root)
+            (root / "tools/tests").mkdir(parents=True)
+            (root / "tools/tests/test_disabled.py.bak").write_text("# hidden\n", encoding="utf-8")
+            (root / "scripts/ci").mkdir(parents=True)
+            (root / "scripts/ci/test_old.py.disabled").write_text("# hidden\n", encoding="utf-8")
+            os.symlink("/nonexistent/target", root / "scripts/tests")
+            res = self._run(root, "--gate")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("disabled/renamed file under tools/tests/", res.stderr)
+            self.assertIn("disabled/renamed file under scripts/ci/", res.stderr)
+            self.assertIn("symlink disallowed at Python test root: scripts/tests", res.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_tests = root / "real_tests"
+            real_tests.mkdir()
+            os.symlink(real_tests, root / "tests")
+            res = self._run(root, "--gate")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("symlink disallowed at test root: tests", res.stderr)
+
+        # 4. Non-member Cargo.toml outside [workspace].members fails, while glob members pass!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_python_repo(root)
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n', encoding="utf-8")
+            (root / "crates/member_a").mkdir(parents=True)
+            (root / "crates/member_a/Cargo.toml").write_text('[package]\nname = "member_a"\nversion = "0.1.0"\n', encoding="utf-8")
+            ok_glob = self._run(root, "--python-only")
+            self.assertEqual(ok_glob.returncode, 0, ok_glob.stderr)
+
+            (root / "rogue").mkdir(parents=True)
+            (root / "rogue/Cargo.toml").write_text('[package]\nname = "rogue"\nversion = "0.1.0"\n', encoding="utf-8")
+            res = self._run(root, "--gate")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("non-member Cargo package", res.stderr)
+            self.assertIn("rogue/Cargo.toml", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

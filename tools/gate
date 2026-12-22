@@ -377,17 +377,30 @@ def _check_narrowed_python_tests(
         view_dir = tmp_root / f"iso-{reuse_key[:12]}"
         materialize_isolated_view(export_dir, rel_files, view_dir)
         use_pytest = rel.startswith(("scripts/tests/", ".claude/skills/user-test/tests/"))
+        iso_env = dict(clean_env)
         if use_pytest:
+            iso_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            iso_env["PYTEST_ADDOPTS"] = ""
             iso_cmd = [
                 str(python_exe),
-                "-m",
-                "pytest",
+                "-c",
+                (
+                    "import pytest, sys\n"
+                    "class Strict:\n"
+                    "    def __init__(self): self.passed = 0; self.skipped = 0; self.failed = 0\n"
+                    "    def pytest_collectreport(self, report):\n"
+                    "        if report.skipped: self.skipped += 1\n"
+                    "    def pytest_runtest_logreport(self, report):\n"
+                    "        if report.skipped or hasattr(report, 'wasxfail'): self.skipped += 1\n"
+                    "        elif report.failed: self.failed += 1\n"
+                    "        elif report.when == 'call' and not hasattr(report, 'context'): self.passed += 1\n"
+                    "s = Strict()\n"
+                    "rc = pytest.main([sys.argv[1], '-q', '-o', 'xfail_strict=true', '-p', 'no:cacheprovider', "
+                    "f'--basetemp={sys.argv[2]}'], plugins=[s])\n"
+                    "sys.exit(0 if (rc == 0 and s.passed >= 1 and s.skipped == 0 and s.failed == 0) else 1)\n"
+                ),
                 str(view_dir / rel),
-                "-q",
-                "-o",
-                "xfail_strict=true",
-                "-o",
-                f"cache_dir={tmp_root}/iso-pytest-cache",
+                f"{tmp_root}/iso-pytest-tmp",
             ]
         else:
             iso_cmd = [
@@ -407,7 +420,7 @@ def _check_narrowed_python_tests(
             proc = subprocess.run(
                 iso_cmd,
                 cwd=str(view_dir),
-                env=clean_env,
+                env=iso_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

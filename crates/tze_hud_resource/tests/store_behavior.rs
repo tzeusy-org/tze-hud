@@ -105,6 +105,7 @@ async fn agent_texture_budget_rejects_whole_upload_and_stores_nothing() {
     assert!(stored(&store, 2, 2));
 }
 
+// Spec: REQ-INV-007
 #[tokio::test]
 async fn runtime_wide_texture_cap_is_shared_across_agents() {
     let store = ResourceStore::new(ResourceStoreConfig {

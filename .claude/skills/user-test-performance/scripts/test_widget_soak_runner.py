@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused tests for widget_soak_runner live-metrics artifact handling."""
+# test-reuse: inputs .claude/skills/user-test-performance/scripts/widget_soak_runner.py
 
 from __future__ import annotations
 

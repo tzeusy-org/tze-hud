@@ -43,7 +43,7 @@ directly without sleeping, locking scene/hub, running `WINDOW_STATE_PROBE`, spaw
 waking rendering; per-display presents count primary and secondary successes individually by stable
 `displays[].key` across disconnect/reconnect while `raw_mouse` wakes stay separate from `wakeups.main`.
 
-**Anchor:** [`poc_zone_notification_ttl_disappears_unattended`](../tests/integration/poc_acceptance.rs)
+- `REQ-INV-001`: Arrival time is not presentation time — anchor: [`poc_zone_notification_ttl_disappears_unattended`](../tests/integration/poc_acceptance.rs)
 
 ## 2. Three message classes, kept distinct
 
@@ -127,7 +127,7 @@ never moving hit geometry or reaching agents). Local pointer/command processing 
 focus ownership; portal input stays in its retained-until-ACK MCP queue, and scroll feedback and
 frame coalescing never wait on a resident input feed.
 
-**Anchor:** [`action_presses_are_delivered_until_acked`](../crates/tze_hud_mcp/src/server/tests.rs)
+- `REQ-INV-002`: Three message classes, kept distinct — anchor: [`action_presses_are_delivered_until_acked`](../crates/tze_hud_mcp/src/server/tests.rs)
 
 ## 3. The runtime owns the screen; the human override always wins
 
@@ -299,7 +299,7 @@ histories may trigger that availability limit; its frequency has not been
 measured. Unrelated pointer input continues, and this source model does not
 replace held-press/release owner proof.
 
-**Anchor:** [`poc_override_safe_mode_wins_with_hung_grpc_agent`](../tests/integration/poc_acceptance.rs)
+- `REQ-INV-003`: The runtime owns the screen; the human override always wins — anchor: [`poc_override_safe_mode_wins_with_hung_grpc_agent`](../tests/integration/poc_acceptance.rs)
 
 ## 4. Resident termination releases only its own publications
 
@@ -321,7 +321,7 @@ neither leaks stale UI nor wipes unrelated sessions sharing the pairing. Other s
 replacements, and independently leased content keep their lifetimes; reconnects open fresh origins
 via `SessionInit` and republish state. No public scene snapshot exposes an origin or scene nodes.
 
-**Anchor:** [`grpc_termination_clears_owned_publications_without_touching_peer`](../crates/tze_hud_protocol/src/session_server/tests/invariants.rs)
+- `REQ-INV-004`: Resident termination releases only its own publications — anchor: [`grpc_termination_clears_owned_publications_without_touching_peer`](../crates/tze_hud_protocol/src/session_server/tests/invariants.rs)
 
 ## 5. Leases hold time; safe mode pauses it
 
@@ -354,7 +354,7 @@ render on target displays without dimming or stealing desktop focus. When safe m
 without an open control panel (`panel_display == None`), no display is dimmed or scene-captured;
 standalone runtime system cards keep their layering above content.
 
-**Anchor:** [`test_ttl_excluded_during_suspension`](../crates/tze_hud_runtime/src/shell/safe_mode.rs)
+- `REQ-INV-005`: Leases hold time; safe mode pauses it — anchor: [`test_ttl_excluded_during_suspension`](../crates/tze_hud_runtime/src/shell/safe_mode.rs)
 
 ## 6. Degradation changes drawing, never state
 
@@ -382,7 +382,7 @@ instructions survive a transient waiter within the turn. A summary, a waiting
 row and an idle row cannot accept a line. See
 `dock_roster_row_close_release_on_origin_collapse_settle_and_summary_press`.
 
-**Anchor:** [`significant_degradation_preserves_hidden_tiles_and_opaques_visible_tiles`](../crates/tze_hud_compositor/src/renderer/tile_render.rs)
+- `REQ-INV-006`: Degradation changes drawing, never state — anchor: [`significant_degradation_preserves_hidden_tiles_and_opaques_visible_tiles`](../crates/tze_hud_compositor/src/renderer/tile_render.rs)
 
 ## 7. Agent-facing caps bound retained work
 
@@ -421,7 +421,7 @@ caches. Declarative block cards enforce hard caps (`<= 8` blocks, `<= 4,096` det
 measured bytes, `<= 1` image block, `<= 16` image-local `0..1` vector annotations, token-only
 tones). Internal scene tiles keep structural guards (1024 tiles/tab, 64 nodes/tile).
 
-**Anchor:** [`runtime_wide_texture_cap_is_shared_across_agents`](../crates/tze_hud_resource/tests/store_behavior.rs)
+- `REQ-INV-007`: Agent-facing caps bound retained work — anchor: [`runtime_wide_texture_cap_is_shared_across_agents`](../crates/tze_hud_resource/tests/store_behavior.rs)
 
 ## 8. Errors are affordances for the model
 
@@ -443,7 +443,7 @@ reject wrong types; notification TTL is top-level only. Successful replies whose
 would cut report, per cut field, how many characters are drawn so one shortened republish lands
 (replies that fit keep their bytes); refusals name the field and limit to fix, with no internal id.
 
-**Anchor:** [`test_structured_error_has_hint_field`](../crates/tze_hud_mcp/src/server/tests.rs)
+- `REQ-INV-008`: Errors are affordances for the model — anchor: [`test_structured_error_has_hint_field`](../crates/tze_hud_mcp/src/server/tests.rs)
 
 ## 9. Time is injected
 
@@ -469,7 +469,7 @@ cursor-only quiet path services ready/deferred images even if raw mouse motion f
 generations during primary or secondary presentation remain unread for the next turn,
 empty/invalidated images retire only the obligation, and unchanged content returns to quiescence.
 
-**Anchor:** [`gpu_building_an_idle_frame_leaves_the_idle_gate_inputs_unchanged`](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs)
+- `REQ-INV-009`: Time is injected — anchor: [`gpu_building_an_idle_frame_leaves_the_idle_gate_inputs_unchanged`](../crates/tze_hud_runtime/src/windowed/event_loop_harness.rs)
 
 ## 10. Owner hiding changes the view, never state
 
@@ -491,4 +491,4 @@ While anything is hidden and the panel is closed, a pill at the bottom right of 
 names what is hidden and the panel-open chord (or Tray → Open panel if both chords are refused;
 tray Hide all/Show all matches Alt+H). A word-by-word reveal hidden mid-way finishes once shown.
 
-**Anchor:** [`poc_agents_see_the_same_with_the_panel_open_or_content_hidden`](../tests/integration/poc_acceptance.rs)
+- `REQ-INV-010`: Owner hiding changes the view, never state — anchor: [`poc_agents_see_the_same_with_the_panel_open_or_content_hidden`](../tests/integration/poc_acceptance.rs)

@@ -141,6 +141,16 @@ class CheckTraceabilityTests(unittest.TestCase):
             res = self._run(root)
             self.assertEqual(res.returncode, 0, res.stderr)
 
+        # Sibling Rust `tests.rs` modules (included via #[cfg(test)] mod tests;) are scanned as test sources.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir(parents=True)
+            (root / "crates/demo/src/server").mkdir(parents=True)
+            (root / "docs/invariants.md").write_text("# Invariants\n\n- `REQ-INV-001`: Demo rule.\n", encoding="utf-8")
+            (root / "crates/demo/src/server/tests.rs").write_text("// Spec: REQ-INV-001\n#[test]\nfn ok() {}\n", encoding="utf-8")
+            res = self._run(root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
     def test_uncited_stale_and_malformed_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

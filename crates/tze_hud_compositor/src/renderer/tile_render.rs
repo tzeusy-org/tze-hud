@@ -2728,6 +2728,7 @@ mod unit_tests {
         }
     }
 
+    // Spec: REQ-INV-006
     #[test]
     fn significant_degradation_preserves_hidden_tiles_and_opaques_visible_tiles() {
         for (op, lvl, want) in [

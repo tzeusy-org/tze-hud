@@ -213,6 +213,7 @@ async fn connect_publications(
 
 /// Every resident termination releases its own retained work, while another
 /// stream, MCP replacements and independent local lease owners keep theirs.
+// Spec: REQ-INV-004
 #[tokio::test]
 async fn grpc_termination_clears_owned_publications_without_touching_peer() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

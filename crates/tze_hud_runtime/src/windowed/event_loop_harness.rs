@@ -3956,6 +3956,7 @@ mod tests {
     /// capture drain, idle ledger, submission counters and main-thread present
     /// consumer. A failed ordinary acquire exposes capture advancing the ledger
     /// even when copying the already-presented version would look harmless.
+    // Spec: REQ-INV-009
     #[tokio::test]
     async fn gpu_building_an_idle_frame_leaves_the_idle_gate_inputs_unchanged() {
         use crate::operator::screenshot::capture_channel;

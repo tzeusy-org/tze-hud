@@ -118,63 +118,320 @@ def audit_no_retries_or_ignores(root: Path) -> list[str]:
     return errors
 
 
-def audit_tests_directory(root: Path) -> list[str]:
-    """Fail if tests/ contains symlinks, disabled/renamed files, or unwired test files."""
-    tests_dir = root / "tests"
-    if not tests_dir.exists():
-        return []
-    errors: list[str] = []
+def _strip_rust_comments(text: str) -> str:
+    """Strip Rust // line comments and nested /* ... */ block comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    in_str = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
-    integration_dir = tests_dir / "integration"
-    declared_integration_mods: set[str] | None = None
-    if integration_dir.is_dir() and (integration_dir / "it.rs").is_file():
-        it_text = (integration_dir / "it.rs").read_text(encoding="utf-8")
-        declared_integration_mods = set(re.findall(r"^\s*(?:pub\s+)?mod\s+(\w+)\s*;", it_text, re.M))
 
-    for dirpath, dirnames, filenames in os.walk(tests_dir, followlinks=False):
+_RUST_MOD_TOKEN_RE = re.compile(
+    r'#\[\s*path\s*=\s*"([^"]+)"\s*\]'
+    r'|#\[[^\]]*\]'
+    r'|\b(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*([;{])'
+)
+
+
+def _collect_reachable_rust_files(root_files: list[Path], base_dir: Path) -> set[Path]:
+    """Walk transitive `mod` / `#[path = "..."]` declarations from Rust test crate roots."""
+    base_resolved = base_dir.resolve()
+    root_set = {p.resolve() for p in root_files if p.is_file() and not p.is_symlink()}
+    reachable: set[Path] = set()
+    queue: list[Path] = list(root_set)
+
+    while queue:
+        cur = queue.pop()
+        if cur in reachable or not cur.is_file() or cur.is_symlink():
+            continue
+        reachable.add(cur)
+        is_dir_root = cur in root_set or cur.name in ("main.rs", "lib.rs", "mod.rs")
+        search_dir = cur.parent if is_dir_root else (cur.parent / cur.stem)
+
+        cleaned = _strip_rust_comments(cur.read_text(encoding="utf-8", errors="replace"))
+        pending_path: str | None = None
+        for m in _RUST_MOD_TOKEN_RE.finditer(cleaned):
+            path_attr, mod_name, delim = m.group(1), m.group(2), m.group(3)
+            if path_attr is not None:
+                pending_path = path_attr
+                continue
+            if mod_name is None:
+                # Intermediate attribute (e.g. #[cfg(...)], #[macro_use]) preserves pending_path.
+                continue
+            if delim == "{":
+                # Inline `mod foo { ... }` consumes any preceding attribute without external file.
+                pending_path = None
+                continue
+            candidates: list[Path] = []
+            if pending_path is not None:
+                candidates.append((search_dir / pending_path).resolve())
+                if search_dir != cur.parent:
+                    candidates.append((cur.parent / pending_path).resolve())
+                pending_path = None
+            else:
+                candidates.append((search_dir / f"{mod_name}.rs").resolve())
+                candidates.append((search_dir / mod_name / "mod.rs").resolve())
+            for cand in candidates:
+                if cand.is_file() and not cand.is_symlink() and cand.is_relative_to(base_resolved):
+                    if cand not in reachable:
+                        queue.append(cand)
+                    break
+
+    return reachable
+
+
+def _audit_package_tests_dir(root: Path, pkg_tests: Path, errors: list[str]) -> None:
+    """Audit a Rust crate/app/example tests/ directory for symlinks, disabled, stray, or uncompiled files."""
+    if pkg_tests.is_symlink():
+        errors.append(f"symlink disallowed at package test root: {pkg_tests.relative_to(root).as_posix()}")
+        return
+    it_main = pkg_tests / "it" / "main.rs"
+    if it_main.is_file() and not it_main.is_symlink():
+        root_files = [it_main]
+        root_label = "it/main.rs"
+    else:
+        # Standard Cargo autotests roots: top-level tests/*.rs and tests/<dir>/main.rs.
+        root_files = [
+            p for p in sorted(pkg_tests.iterdir())
+            if p.is_file() and not p.is_symlink() and p.suffix == ".rs"
+        ]
+        for child in sorted(pkg_tests.iterdir()):
+            if child.is_dir() and not child.is_symlink():
+                sub_main = child / "main.rs"
+                if sub_main.is_file() and not sub_main.is_symlink():
+                    root_files.append(sub_main)
+        root_label = "Cargo test roots"
+    reachable = _collect_reachable_rust_files(root_files, pkg_tests)
+
+    for dirpath, dirnames, filenames in os.walk(pkg_tests, followlinks=False):
         cur = Path(dirpath)
-        # Check directory symlinks
         for d in list(dirnames):
             dp = cur / d
             if dp.is_symlink():
-                errors.append(f"symlink disallowed under tests/: {dp.relative_to(root)}")
-                dirnames.remove(d)
-            elif d == "__pycache__":
+                errors.append(f"symlink disallowed under {pkg_tests.relative_to(root).as_posix()}/: {dp.relative_to(root).as_posix()}")
                 dirnames.remove(d)
             elif _is_disabled_name(d):
-                errors.append(f"disabled directory under tests/: {dp.relative_to(root)}")
+                errors.append(f"disabled directory under {pkg_tests.relative_to(root).as_posix()}/: {dp.relative_to(root).as_posix()}")
 
         for fname in sorted(filenames):
             fp = cur / fname
             rel = fp.relative_to(root).as_posix()
             if fp.is_symlink():
-                errors.append(f"symlink disallowed under tests/: {rel}")
+                errors.append(f"symlink disallowed under {pkg_tests.relative_to(root).as_posix()}/: {rel}")
                 continue
             if _is_disabled_name(fname):
-                errors.append(f"disabled/renamed file under tests/: {rel}")
+                errors.append(f"disabled/renamed file under {pkg_tests.relative_to(root).as_posix()}/: {rel}")
                 continue
+            if not (fname.endswith(".rs") or fname.endswith(".proptest-regressions")):
+                errors.append(f"unrecognized file under {pkg_tests.relative_to(root).as_posix()}/: {rel}")
+                continue
+            if fname.endswith(".rs") and fp.resolve() not in reachable:
+                errors.append(
+                    f"uncompiled Rust file under {pkg_tests.relative_to(root).as_posix()}/ not declared in {root_label}: {rel}"
+                )
 
-            if cur == integration_dir:
-                if fname in ("Cargo.toml", "it.rs"):
+
+def _audit_python_test_root(root: Path, py_dir: Path, *, strict_py_only: bool, errors: list[str]) -> None:
+    """Audit a Python test directory for symlinks, disabled/renamed files, and (when strict) non-.py files."""
+    if py_dir.is_symlink():
+        errors.append(f"symlink disallowed at Python test root: {py_dir.relative_to(root).as_posix()}")
+        return
+    if not py_dir.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(py_dir, followlinks=False):
+        cur = Path(dirpath)
+        for d in list(dirnames):
+            dp = cur / d
+            if dp.is_symlink():
+                errors.append(f"symlink disallowed under {py_dir.relative_to(root).as_posix()}/: {dp.relative_to(root).as_posix()}")
+                dirnames.remove(d)
+            elif d == "__pycache__":
+                dirnames.remove(d)
+            elif _is_disabled_name(d):
+                errors.append(f"disabled directory under {py_dir.relative_to(root).as_posix()}/: {dp.relative_to(root).as_posix()}")
+        for fname in sorted(filenames):
+            fp = cur / fname
+            rel = fp.relative_to(root).as_posix()
+            if fp.is_symlink():
+                errors.append(f"symlink disallowed under {py_dir.relative_to(root).as_posix()}/: {rel}")
+                continue
+            if _is_disabled_name(fname):
+                errors.append(f"disabled/renamed file under {py_dir.relative_to(root).as_posix()}/: {rel}")
+                continue
+            if strict_py_only and not fname.endswith(".py"):
+                errors.append(f"unrecognized file under {py_dir.relative_to(root).as_posix()}/: {rel}")
+
+
+def audit_non_member_packages(root: Path) -> list[str]:
+    """Fail if any nested Cargo.toml exists outside [workspace].members (catches hidden tests)."""
+    root_manifest = root / "Cargo.toml"
+    if not root_manifest.is_file():
+        return []
+    raw_text = root_manifest.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return []
+    try:
+        parsed = tomllib.loads(raw_text)
+    except Exception as exc:
+        return [f"Cargo.toml: TOML parse error during workspace audit: {exc}"]
+    members = parsed.get("workspace", {}).get("members")
+    if not isinstance(members, list) or not members:
+        return []
+
+    member_dirs: set[str] = set()
+    for raw_pat in members:
+        pat = Path(str(raw_pat)).as_posix().rstrip("/")
+        if any(ch in pat for ch in "*?["):
+            for match in root.glob(pat):
+                if match.is_dir() and not match.is_symlink():
+                    member_dirs.add(match.relative_to(root).as_posix())
+        else:
+            member_dirs.add(pat)
+    skip_dirs = {".git", "target", ".worktrees", ".venv", ".tmp-gates", "node_modules"}
+    errors: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            dp = cur / d
+            if d in skip_dirs or dp.is_symlink():
+                continue
+            # Skip ephemeral Claude Code worktrees on developer hosts, never tracked .claude/skills/.
+            if cur == root / ".claude" and d == "worktrees":
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        if cur == root:
+            continue
+        if "Cargo.toml" in filenames:
+            rel_dir = cur.relative_to(root).as_posix()
+            if rel_dir not in member_dirs:
+                errors.append(
+                    f"non-member Cargo package could hide tests outside workspace: {rel_dir}/Cargo.toml"
+                )
+    return errors
+
+
+def audit_tests_directory(root: Path) -> list[str]:
+    """Fail if tests/ or any crate/Python test directory contains symlinks, disabled/renamed, stray, or unwired files."""
+    errors: list[str] = []
+    tests_dir = root / "tests"
+    if tests_dir.is_symlink():
+        errors.append("symlink disallowed at test root: tests")
+    elif tests_dir.exists():
+        integration_dir = tests_dir / "integration"
+        integration_it = integration_dir / "it.rs"
+        integration_reachable: set[Path] | None = None
+        if integration_dir.is_dir() and integration_it.is_file() and not integration_it.is_symlink():
+            integration_reachable = _collect_reachable_rust_files([integration_it], integration_dir)
+
+        for dirpath, dirnames, filenames in os.walk(tests_dir, followlinks=False):
+            cur = Path(dirpath)
+            # Check directory symlinks
+            for d in list(dirnames):
+                dp = cur / d
+                if dp.is_symlink():
+                    errors.append(f"symlink disallowed under tests/: {dp.relative_to(root)}")
+                    dirnames.remove(d)
+                elif d == "__pycache__":
+                    dirnames.remove(d)
+                elif _is_disabled_name(d):
+                    errors.append(f"disabled directory under tests/: {dp.relative_to(root)}")
+
+            for fname in sorted(filenames):
+                fp = cur / fname
+                rel = fp.relative_to(root).as_posix()
+                if fp.is_symlink():
+                    errors.append(f"symlink disallowed under tests/: {rel}")
                     continue
-                if fname.endswith(".rs"):
-                    stem = fp.stem
-                    if declared_integration_mods is not None and stem not in declared_integration_mods:
+                if _is_disabled_name(fname):
+                    errors.append(f"disabled/renamed file under tests/: {rel}")
+                    continue
+
+                if cur == integration_dir:
+                    if fname in ("Cargo.toml", "it.rs"):
+                        continue
+                    if fname.endswith(".rs"):
+                        if integration_reachable is not None and fp.resolve() not in integration_reachable:
+                            errors.append(
+                                f"uncompiled Rust file under tests/integration/ not declared in it.rs: {rel}"
+                            )
+                        continue
+                    errors.append(f"unrecognized file under tests/integration/: {rel}")
+                elif integration_dir in fp.parents:
+                    if not fname.endswith(".rs"):
+                        errors.append(f"unrecognized file under tests/integration/: {rel}")
+                    elif integration_reachable is not None and fp.resolve() not in integration_reachable:
                         errors.append(
                             f"uncompiled Rust file under tests/integration/ not declared in it.rs: {rel}"
                         )
-                    continue
-                errors.append(f"unrecognized file under tests/integration/: {rel}")
-            elif integration_dir in fp.parents and (integration_dir / "common") in fp.parents:
-                if not fname.endswith(".rs"):
-                    errors.append(f"unrecognized file under tests/integration/common/: {rel}")
-            elif cur == tests_dir:
-                # Top-level tests/ only permits recognized test_*.py (for synthetic repos).
-                if not (fname.startswith("test_") and fname.endswith(".py")):
-                    errors.append(f"unrecognized file under tests/: {rel}")
-            else:
-                if not (fname.endswith(".py") or fname.endswith(".rs")):
-                    errors.append(f"unrecognized file under tests/: {rel}")
+                elif cur == tests_dir:
+                    # Top-level tests/ only permits recognized test_*.py (for synthetic repos).
+                    if not (fname.startswith("test_") and fname.endswith(".py")):
+                        errors.append(f"unrecognized file under tests/: {rel}")
+                else:
+                    if not (fname.endswith(".py") or fname.endswith(".rs")):
+                        errors.append(f"unrecognized file under tests/: {rel}")
+
+    # Audit every crate/app/example tests/ directory as well.
+    for group in ("crates", "app", "examples"):
+        gdir = root / group
+        if not gdir.is_dir():
+            continue
+        for pkg_dir in sorted(gdir.iterdir()):
+            if not pkg_dir.is_dir() or pkg_dir.is_symlink():
+                continue
+            pkg_tests = pkg_dir / "tests"
+            if pkg_tests.exists() or pkg_tests.is_symlink():
+                _audit_package_tests_dir(root, pkg_tests, errors)
+
+    # Audit all Python test roots for symlinks, disabled/renamed files, and stray entries.
+    _audit_python_test_root(root, root / "tools/tests", strict_py_only=True, errors=errors)
+    _audit_python_test_root(root, root / "scripts/tests", strict_py_only=True, errors=errors)
+    _audit_python_test_root(root, root / ".claude/skills/user-test/tests", strict_py_only=True, errors=errors)
+    _audit_python_test_root(root, root / "scripts/ci", strict_py_only=False, errors=errors)
+    _audit_python_test_root(root, root / ".claude/skills/user-test-performance/scripts", strict_py_only=False, errors=errors)
 
     return errors
 
@@ -856,8 +1113,13 @@ def _run(argv: list[str] | None, leases: ExitStack) -> int:
 
     root = args.root.resolve()
 
-    # Audit tests/ for unrecognized, disabled, or symlinked files, plus zero retries / ignores.
-    audit_errors = audit_tests_directory(root) + audit_no_retries_or_ignores(root)
+    # Audit tests/ (and all crate/Python test roots) for unrecognized, disabled, symlinked, or non-member files,
+    # plus zero retries / ignores.
+    audit_errors = (
+        audit_tests_directory(root)
+        + audit_non_member_packages(root)
+        + audit_no_retries_or_ignores(root)
+    )
     if audit_errors:
         for err in audit_errors:
             print(f"run-tests: FAIL: {err}", file=sys.stderr)

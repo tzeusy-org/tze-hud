@@ -175,6 +175,89 @@ class AffectedTestsSelectionTests(unittest.TestCase):
             self.assertTrue(p3["whole_workspace"])
             self.assertEqual(p3["rust_packages"], ["app", "core", "mid", "other"])
 
+    def test_affected_tests_cross_package_inputs_are_mechanically_verified(self) -> None:
+        """Mechanically check TEST_INPUTS, literal path checks, and cross-package Rust reads."""
+        import importlib.machinery
+        import importlib.util
+        import re
+
+        src_path = REPO_ROOT / "tools/affected-tests"
+        loader = importlib.machinery.SourceFileLoader("affected_tests_mod", str(src_path))
+        spec = importlib.util.spec_from_loader("affected_tests_mod", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        meta_proc = subprocess.run(
+            ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            close_fds=True,
+        )
+        self.assertEqual(meta_proc.returncode, 0, meta_proc.stderr)
+        metadata = json.loads(meta_proc.stdout)
+        ws_pkgs = {p["name"] for p in metadata["packages"]}
+
+        # 1. Every TEST_INPUTS pattern must match at least one real file and reference real workspace packages.
+        for pattern, packages in mod.TEST_INPUTS.items():
+            matched = list(REPO_ROOT.glob(pattern))
+            self.assertTrue(matched, f"TEST_INPUTS pattern matches no repo files: {pattern}")
+            for pkg in packages:
+                self.assertIn(pkg, ws_pkgs, f"TEST_INPUTS names unknown workspace package: {pkg}")
+
+        # 2. Every hardcoded literal path in `if rel == "..."` / `elif rel == "..."` must exist in the repo.
+        src_text = src_path.read_text(encoding="utf-8")
+        for m in re.finditer(r'\b(?:if|elif)\s+rel\s*==\s*"([^"]+)"', src_text):
+            lit_path = REPO_ROOT / m.group(1)
+            self.assertTrue(lit_path.exists(), f"stale literal path in tools/affected-tests: {m.group(1)}")
+
+        # 3. Every cross-package include_str!/include_bytes! or concat!(env!("CARGO_MANIFEST_DIR"), "...")
+        #    in Rust sources must be covered by compute_affected.
+        pkg_roots: list[tuple[Path, str]] = []
+        for p in metadata["packages"]:
+            pkg_roots.append((Path(p["manifest_path"]).resolve().parent, p["name"]))
+        pkg_roots.sort(key=lambda pair: len(pair[0].as_posix()), reverse=True)
+
+        include_re = re.compile(r'include_(?:str|bytes)!\s*\(\s*"(\.\.[^"]+)"\s*,?\s*\)')
+        manifest_concat_re = re.compile(
+            r'concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"(/\.\.[^"]+)"\s*,?\s*\)'
+        )
+        missing_coverage: list[str] = []
+        for top in ("crates", "app", "examples", "tests"):
+            base = REPO_ROOT / top
+            if not base.is_dir():
+                continue
+            for rs in sorted(base.rglob("*.rs")):
+                rs_resolved = rs.resolve()
+                owner = next((name for pdir, name in pkg_roots if rs_resolved.is_relative_to(pdir)), None)
+                if owner is None:
+                    continue
+                owner_dir = next(pdir for pdir, name in pkg_roots if name == owner)
+                text = rs.read_text(encoding="utf-8", errors="replace")
+                candidates: list[Path] = []
+                for m in include_re.finditer(text):
+                    candidates.append((rs_resolved.parent / m.group(1)).resolve())
+                for m in manifest_concat_re.finditer(text):
+                    candidates.append((owner_dir / m.group(1).lstrip("/")).resolve())
+                for target in candidates:
+                    if not target.is_file() or not target.is_relative_to(REPO_ROOT.resolve()):
+                        continue
+                    if target.is_relative_to(owner_dir):
+                        continue
+                    target_rel = target.relative_to(REPO_ROOT.resolve()).as_posix()
+                    plan = mod.compute_affected([target_rel], metadata, REPO_ROOT)
+                    if not plan["whole_workspace"] and owner not in plan["rust_packages"]:
+                        missing_coverage.append(
+                            f"{rs.relative_to(REPO_ROOT).as_posix()} reads {target_rel} (owner={owner} not selected)"
+                        )
+        self.assertEqual(
+            missing_coverage,
+            [],
+            "uncovered cross-package Rust file reads:\n" + "\n".join(missing_coverage),
+        )
+
 
 class CargoRevisionTests(unittest.TestCase):
     def test_worker_build_tracks_own_commits_packed_branch_and_detached_head(self) -> None:
@@ -550,6 +633,30 @@ class TestReusePhysicalIsolationAndFlakyTests(unittest.TestCase):
             )
             self.assertEqual(r_iso.returncode, 1)
             self.assertIn("FileNotFoundError", r_iso.stderr)
+
+            # 1b. Narrowed pytest file under scripts/tests/ exercises strict pytest plugin in isolated view!
+            (repo / "tests/test_smoke.py").write_text(
+                "# Spec: REQ-SYN-001\nimport unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts/tests").mkdir(parents=True, exist_ok=True)
+            (repo / "scripts/tests/test_narrow_pytest.py").write_text(
+                "# test-reuse: inputs data/allowed.txt\n"
+                "import pathlib\n"
+                "def test_reads_allowed():\n"
+                "    assert pathlib.Path('data/allowed.txt').read_text().strip() == 'ok'\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "tests/test_smoke.py", "scripts/tests/test_narrow_pytest.py")
+            _git(repo, "commit", "-q", "-m", "add narrowed pytest\n\nReview: 1 round — test")
+            r_py_iso = subprocess.run(
+                [sys.executable, str(repo / "tools/gate"), "--repo", str(repo)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                close_fds=True,
+            )
+            self.assertEqual(r_py_iso.returncode, 0, r_py_iso.stdout + r_py_iso.stderr)
 
             # 2. Flaky test (fails first run, passes second run via external toggle) is caught as FLAKY even with --no-reuse!
             toggle = tmp / "flaky-toggle"

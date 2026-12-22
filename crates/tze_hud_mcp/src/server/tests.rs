@@ -370,6 +370,7 @@ async fn malformed_json_is_parse_error() {
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 
+// Spec: REQ-INV-008
 #[tokio::test]
 async fn test_structured_error_has_hint_field() {
     let (server, _) = server();
@@ -2228,6 +2229,7 @@ async fn widget_publish_hold_clear() {
 
 // ── Input: notification actions ──────────────────────────────────────────────
 
+// Spec: REQ-INV-002
 #[tokio::test]
 async fn action_presses_are_delivered_until_acked() {
     let (server, _) = server();

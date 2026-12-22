@@ -322,6 +322,7 @@ mod tests {
     }
 
     /// TTL pause: suspension time is excluded from TTL accounting.
+    // Spec: REQ-INV-005
     #[tokio::test]
     async fn test_ttl_excluded_during_suspension() {
         use tze_hud_scene::clock::TestClock;
