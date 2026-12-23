@@ -1,0 +1,3 @@
+# tze-hud scheduled depth-lane campaign (@PROFILE@)
+# Review paths and install into your user crontab (for example: crontab -e).
+@CRON_SCHEDULE@ @CRON_COMMAND@

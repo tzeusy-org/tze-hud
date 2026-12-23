@@ -881,23 +881,40 @@ def _pytest_shard(
         return res
 
 
-def _combine_shards(name: str, parts: list[SuiteResult]) -> SuiteResult:
+def _combine_shards(name: str, parts: list[SuiteResult], *, filtered: bool = False) -> SuiteResult:
     combined = SuiteResult(
         name, passed=sum(p.passed for p in parts), failed=sum(p.failed for p in parts),
-        skipped=sum(p.skipped for p in parts), discovered=sum(p.discovered for p in parts),
+        skipped=sum(p.skipped for p in parts), ignored=sum(p.ignored for p in parts),
+        discovered=sum(p.discovered for p in parts),
         duration_secs=max(p.duration_secs for p in parts),
         error_detail="\n".join(p.error_detail for p in parts if p.error_detail),
     )
-    if not combined.failed and any(p.collection != parts[0].collection for p in parts):
-        combined.failed = 1
-        combined.error_detail = "pytest discovery differs between shards"
+    if not combined.failed:
+        first_coll = parts[0].collection
+        if first_coll is None:
+            combined.failed = 1
+            combined.error_detail = f"{name} shard missing collection metadata"
+        elif any(p.collection != first_coll for p in parts):
+            combined.failed = 1
+            combined.error_detail = f"{name} discovery differs between shards"
+        elif not filtered and not first_coll:
+            combined.failed = 1
+            combined.error_detail = f"{name} collected zero cases across shards"
+        elif combined.discovered != len(first_coll) or combined.passed != len(first_coll):
+            combined.failed = 1
+            combined.error_detail = (
+                f"{name} shard reconciliation mismatch: collection={len(first_coll)}, "
+                f"discovered={combined.discovered}, passed={combined.passed}"
+            )
     return combined
 
 
 _UNITTEST_HARNESS = r"""
 import json, pathlib, sys, unittest
 start_dir = pathlib.Path(sys.argv[1]).resolve()
-filters = sys.argv[2:]
+shard_index = int(sys.argv[2])
+shard_count = int(sys.argv[3])
+filters = sys.argv[4:]
 loader = unittest.TestLoader()
 suite = loader.discover(start_dir=str(start_dir), pattern="test_*.py")
 
@@ -928,7 +945,7 @@ if not filters:
             seen_mods.add(parts[0])
     empty_mods = sorted(expected_mods - seen_mods)
     if empty_mods:
-        print("UNITTEST_JSON:" + json.dumps({"error": f"test file(s) executed 0 cases: {empty_mods}", "ran": 0, "failed": 1, "skipped": 0}))
+        print("UNITTEST_JSON:" + json.dumps({"error": f"test file(s) executed 0 cases: {empty_mods}", "collected": [], "expected_ids": [], "passed_ids": [], "ran": 0, "passed": 0, "failed": 1, "skipped": 0}))
         sys.exit(1)
 
 if filters:
@@ -936,42 +953,100 @@ if filters:
 
 seen = set()
 dups = []
-filtered_suite = unittest.TestSuite()
 for c in cases:
     cid = c.id()
     if cid in seen:
         dups.append(cid)
     seen.add(cid)
-    filtered_suite.addTest(c)
 
 if dups:
-    print("UNITTEST_JSON:" + json.dumps({"error": f"duplicate tests: {dups}", "ran": 0, "failed": 1, "skipped": 0}))
+    print("UNITTEST_JSON:" + json.dumps({"error": f"duplicate tests: {dups}", "collected": [], "expected_ids": [], "passed_ids": [], "ran": 0, "passed": 0, "failed": 1, "skipped": 0}))
     sys.exit(1)
 
+cases.sort(key=lambda c: c.id())
+collected = [c.id() for c in cases]
+
 if not cases:
-    print("UNITTEST_JSON:" + json.dumps({"no_match": True, "ran": 0}))
+    print("UNITTEST_JSON:" + json.dumps({"no_match": True, "collected": [], "expected_ids": [], "passed_ids": [], "expected": 0, "ran": 0, "passed": 0, "failed": 0, "skipped": 0}))
     sys.exit(0)
 
-runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=1)
+if shard_count > 1:
+    # Group by TestCase class so setUpClass/tearDownClass run once per class,
+    # and balance deterministically by (-len(group), group_key) across shards.
+    groups = {}
+    for c in cases:
+        parts = c.id().split(".")
+        key = ".".join(parts[:-1]) if len(parts) > 1 else c.id()
+        groups.setdefault(key, []).append(c)
+    ordered_groups = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    selected_cases = [c for _, grp in ordered_groups[shard_index::shard_count] for c in grp]
+else:
+    selected_cases = cases
+
+expected_ids = [c.id() for c in selected_cases]
+filtered_suite = unittest.TestSuite()
+for c in selected_cases:
+    filtered_suite.addTest(c)
+
+if not selected_cases:
+    payload = {
+        "collected": collected,
+        "expected_ids": [],
+        "passed_ids": [],
+        "expected": 0,
+        "ran": 0,
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "expected_failures": 0,
+        "unexpected_successes": 0,
+    }
+    print("UNITTEST_JSON:" + json.dumps(payload))
+    sys.exit(0)
+
+class EvidenceResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed_ids = []
+        self.subtest_failed_ids = set()
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self.subtest_failed_ids.add(test.id())
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        if test.id() not in self.subtest_failed_ids:
+            self.passed_ids.append(test.id())
+
+runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=EvidenceResult)
 result = runner.run(filtered_suite)
 failed = len(result.failures) + len(result.errors)
 skipped = len(result.skipped)
-passed = result.testsRun - failed - skipped
+expected_failures = len(result.expectedFailures)
+unexpected_successes = len(result.unexpectedSuccesses)
+passed = len(result.passed_ids)
 payload = {
+    "collected": collected,
+    "expected_ids": expected_ids,
+    "passed_ids": result.passed_ids,
+    "expected": len(selected_cases),
     "ran": result.testsRun,
     "passed": passed,
     "failed": failed,
     "skipped": skipped,
-    "expected_failures": len(result.expectedFailures),
-    "unexpected_successes": len(result.unexpectedSuccesses),
+    "expected_failures": expected_failures,
+    "unexpected_successes": unexpected_successes,
 }
 print("UNITTEST_JSON:" + json.dumps(payload))
 ok = (
     result.wasSuccessful()
-    and result.testsRun == len(cases)
+    and result.testsRun == len(selected_cases)
+    and sorted(result.passed_ids) == sorted(expected_ids)
     and skipped == 0
-    and len(result.expectedFailures) == 0
-    and len(result.unexpectedSuccesses) == 0
+    and expected_failures == 0
+    and unexpected_successes == 0
 )
 sys.exit(0 if ok else 1)
 """
@@ -987,6 +1062,8 @@ def _run_unittest_dir(
     python_exe: str,
     timeout_secs: int,
     pass_fds: tuple[int, ...],
+    index: int = 0,
+    count: int = 1,
 ) -> SuiteResult:
     start = time.monotonic()
     res = SuiteResult(name=name)
@@ -1002,15 +1079,16 @@ def _run_unittest_dir(
         res.error_detail = f"no test_*.py files found under {rel_dir}"
         return res
 
-    hygiene = check_python_test_file_hygiene(py_files, root)
-    if hygiene:
-        res.failed = 1
-        res.duration_secs = time.monotonic() - start
-        res.error_detail = "\n".join(hygiene)
-        return res
+    if index == 0:
+        hygiene = check_python_test_file_hygiene(py_files, root)
+        if hygiene:
+            res.failed = 1
+            res.duration_secs = time.monotonic() - start
+            res.error_detail = "\n".join(hygiene)
+            return res
 
     # Also verify every test_*.py file contains at least one test case.
-    cmd = [python_exe, "-c", _UNITTEST_HARNESS, str(target), *filters]
+    cmd = [python_exe, "-c", _UNITTEST_HARNESS, str(target), str(index), str(count), *filters]
     try:
         proc = _SuiteCommands(root, env, timeout_secs, pass_fds).run(cmd)
     except subprocess.TimeoutExpired:
@@ -1029,9 +1107,25 @@ def _run_unittest_dir(
         )
         return res
 
-    data = json.loads(marker_lines[0].split("UNITTEST_JSON:", 1)[1])
-    res.discovered = int(data.get("ran", 0))
-    res.passed = int(data.get("passed", 0))
+    try:
+        data = json.loads(marker_lines[0].split("UNITTEST_JSON:", 1)[1])
+        if not isinstance(data, dict):
+            raise ValueError("UNITTEST_JSON payload is not an object")
+        collected = data.get("collected")
+        expected_ids = data.get("expected_ids")
+        passed_ids = data.get("passed_ids")
+        for key, val in (("collected", collected), ("expected_ids", expected_ids), ("passed_ids", passed_ids)):
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise ValueError(f"missing or malformed {key} list")
+    except ValueError as exc:
+        res.failed = 1
+        res.error_detail = f"unittest shard {index + 1}/{count} invalid receipt: {exc}"
+        return res
+
+    res.collection = collected
+    expected = len(expected_ids)
+    res.discovered = expected
+    res.passed = len(passed_ids)
     res.failed = int(data.get("failed", 0))
     res.skipped = int(data.get("skipped", 0))
     res.ignored = int(data.get("expected_failures", 0))
@@ -1043,9 +1137,15 @@ def _run_unittest_dir(
             res.failed = 1
         detail = data.get("error") or proc.stderr[-1500:]
         res.error_detail = f"unittest failed (exit {proc.returncode}): {detail}"
-    elif res.discovered == 0:
+    elif count == 1 and res.discovered == 0:
         res.failed = 1
         res.error_detail = "unittest executed 0 cases"
+    elif int(data.get("ran", 0)) != expected or sorted(passed_ids) != sorted(expected_ids):
+        res.failed = 1
+        res.error_detail = (
+            f"unittest shard {index + 1}/{count} passed-ID reconciliation mismatch: "
+            f"expected={expected}, ran={data.get('ran', 0)}, passed={len(passed_ids)}"
+        )
     elif res.skipped > 0 or res.ignored > 0:
         res.failed = 1
         res.error_detail = f"disallowed skips/xfails: skipped={res.skipped}, xfail={res.ignored}"
@@ -1225,7 +1325,7 @@ def _run(argv: list[str] | None, leases: ExitStack) -> int:
     common = dict(env=env, timeout_secs=args.timeout_secs)
     python = dict(**common, python_exe=python_exe, pass_fds=cpu_fds)
     run_all_start = time.monotonic()
-    py_jobs = min(10, max(1, (args.jobs * 2 // 3) if has_rust else args.jobs)) if suites else 0
+    py_jobs = min(10, max(1, (args.jobs * 3 // 5) if has_rust else args.jobs)) if suites else 0
     rust_jobs = max(1, args.jobs - py_jobs)
     if has_rust:
         if lvp:
@@ -1240,19 +1340,38 @@ def _run(argv: list[str] | None, leases: ExitStack) -> int:
     results = []
     with ThreadPoolExecutor(max_workers=max(1, py_jobs)) as pool:
         def submit_python():
-            tasks = {}
-            for name, path in suites.items():
+            # Start heaviest Python suites first so short suites backfill finished slots,
+            # while preserving stable suite order in the returned dict.
+            launch_priority = {
+                "python-user-test": 0,
+                "python-tools": 1,
+                "python-scripts-tests": 2,
+            }
+            ordered_items = sorted(suites.items(), key=lambda kv: (launch_priority.get(kv[0], 10), kv[0]))
+            submitted = {}
+            for name, path in ordered_items:
+                py_file_count = len(list((root / path).rglob("test_*.py")))
                 if name in ("python-user-test", "python-scripts-tests"):
                     shards = 1
                     if name == "python-user-test" and not filters:
-                        # Leave room for the two longest independent Python suites.
-                        others = len({"python-tools", "python-scripts-tests"} & suites.keys())
-                        shards = max(1, py_jobs - min(others, py_jobs // 3))
-                    tasks[name] = [pool.submit(_pytest_shard, name, root, path, filters, i, shards, **python)
-                                   for i in range(shards)]
+                        if py_jobs >= 8:
+                            shards = min(6, py_jobs - 2)
+                        else:
+                            others = len({"python-tools", "python-scripts-tests"} & suites.keys())
+                            shards = max(1, py_jobs - min(others, py_jobs // 3))
+                    elif name == "python-scripts-tests" and not filters and py_jobs >= 6 and py_file_count >= 2:
+                        shards = 2
+                    submitted[name] = [pool.submit(_pytest_shard, name, root, path, filters, i, shards, **python)
+                                       for i in range(shards)]
                 else:
-                    tasks[name] = [pool.submit(_run_unittest_dir, name, root, path, filters, **python)]
-            return tasks
+                    shards = 1
+                    if name == "python-tools" and not filters and py_jobs >= 3 and py_file_count >= 2:
+                        shards = min(py_file_count, 3 if py_jobs >= 6 else 2)
+                    submitted[name] = [
+                        pool.submit(_run_unittest_dir, name, root, path, filters, index=i, count=shards, **python)
+                        for i in range(shards)
+                    ]
+            return {name: submitted[name] for name in suites}
 
         pending = None if has_rust and args.jobs == 1 else submit_python()
         for name, flags in rust.items():
@@ -1268,6 +1387,8 @@ def _run(argv: list[str] | None, leases: ExitStack) -> int:
                 result = SuiteResult(name, failed=1, error_detail=f"invalid nextest evidence: {exc}")
             results.append(result)
         if token:
+            # token_footprint_calibration creates a HeadlessRuntime/Compositor GPU device;
+            # keep it serialized after nextest and behind the host GPU lease on local runs.
             with exclusive("gpu") if prebuilt is None else nullcontext(()) as gpu_fds:
                 try:
                     results.append(_run_token_footprint_suite(
@@ -1281,7 +1402,7 @@ def _run(argv: list[str] | None, leases: ExitStack) -> int:
             pending = submit_python()
         for name, workers in pending.items():
             parts = [worker.result() for worker in workers]
-            results.append(_combine_shards(name, parts) if len(parts) > 1 else parts[0])
+            results.append(_combine_shards(name, parts, filtered=bool(filters)) if len(parts) > 1 else parts[0])
 
     results = [r for r in results if not r.no_match]
     if filters and not results:

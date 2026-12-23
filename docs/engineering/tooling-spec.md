@@ -39,7 +39,7 @@ CLI: `tools/gate [--no-dep-cache] [--no-reuse] [--timeout-secs N] [COMMIT]`
    - Enforce `rust-toolchain.toml` exact channel (`1.88`) and components (`rustfmt`, `clippy`).
 4. **Phased parallel execution & shared-host CPU budgeting:**
    - On Linux, [capacity admission](../../tools/_common.py) permits one full Cargo gate per home directory. Check the exact tree pass before queueing and again on admission. The landing lock remains separate and clone-local. Admission lives in the shared helper already extracted by older landing and watcher scripts.
-   - For N eligible CPUs, phase 1 requests `max(1, 3 * N // 4)` worker slots. Each Clippy build gets one quarter of the grant, rounded down with a minimum of one. Tests get the remainder with a minimum of one. Limit simultaneous commands to the grant and six at most. Phase 2 requests up to six slots. Phase 3 requests the runner default and reserves the GPU for the full test pass.
+   - For N eligible CPUs, phase 1 requests `max(1, 3 * N // 4)` worker slots. Each Clippy build gets one quarter of the grant, rounded down with a minimum of one. Tests get the remainder with a minimum of one. Limit simultaneous commands to the grant and six at most. Phase 2 requests up to six slots. Phase 3 requests `max(default_jobs(), min(16, max(1, 3 * N // 4)))` slots and reserves the GPU for the full test pass.
    - Build with `CARGO_INCREMENTAL=0` in separate disposable targets under `~/.cache/tze-hud/builds/` to avoid filling memory-backed temporary storage. Reserve each Cargo build's full job count until it finishes. Remove successful lint targets immediately unless they still need to publish dependencies. Remove those after publication. The source export and test home remain private.
    - **Phase 1 (parallel):**
      - `shellcheck` on all tracked executable shell scripts (`tools/`, `scripts/`, `.githooks/`).
@@ -82,7 +82,7 @@ POSIX, the runner stops a timed-out command's process group, including Cargo
 launched by the source guard.
 
 - Enforces zero unrecognized/disabled/symlinked files under `tests/`.
-- Runs Rust workspace tests (`cargo nextest` with `VK_ICD_FILENAMES` pinned to llvmpipe, `HEADLESS_FORCE_SOFTWARE=1`, `TZE_HUD_REQUIRE_GPU=1`), `tests/integration`, `token_footprint_calibration` determinism check, and Python suites (pytest for user-test and scripts/tests, unittest discovery for scripts/ci, tools/tests, user-test-performance scripts and any top-level Python tests). The user-test workers compare ordered collections and execute disjoint slices. Each slice reconciles passed IDs and rejects skips and expected failures, including subtest failures.
+- Runs Rust workspace tests (`cargo nextest` with `VK_ICD_FILENAMES` pinned to llvmpipe, `HEADLESS_FORCE_SOFTWARE=1`, `TZE_HUD_REQUIRE_GPU=1`), `tests/integration`, `token_footprint_calibration` determinism check, and Python suites (pytest for user-test and scripts/tests, unittest discovery for scripts/ci, tools/tests, user-test-performance scripts and any top-level Python tests). Sharded pytest and unittest workers (`python-user-test`, `python-scripts-tests`, `python-tools`) compare ordered collections and execute disjoint slices (`TestCase`-grouped for unittest so `setUpClass` runs once per class). Each slice reconciles passed IDs and rejects skips and expected failures, including subtest failures.
 - Under `--gate`: refuses `--timeout-secs` above default (`300s` per suite), reconciles discovered tests against executed tests, prints advisory warning when wall-clock time exceeds 80% of budget (`60s` default), and emits exactly one `RUN_TESTS_SUMMARY:` line.
 - With `[FILTER...]`: fails non-zero if no suite or test case matches the filter.
 
@@ -104,11 +104,14 @@ Scheduler helpers: `tools/watch-main --print-schedule {systemd,cron} [...]` and 
 
 CLI: `tools/depth-lane [--profile quick|fuzz|perf|gpu|gestures|benchmark|mutation|full] [--step NAME ...] [--list] [--dry-run] [--seed HEX] [--date YYYY-MM-DD] [--proptest-cases N] [--timeout-secs N] [--output-dir DIR] [--json-report FILE] [--fail-fast]`
 
+Scheduler helpers: `tools/depth-lane --print-schedule {systemd,cron} [...]` and `tools/depth-lane --install-schedule {systemd,cron} [--schedule-dir <dir>] [--unit-name NAME] [--on-calendar EXPR] [--cron-schedule EXPR] [--apply]`
+
 - Orchestrates heavier non-blocking verification outside `tools/gate`:
   - **Rotating property/fuzz campaigns (`fuzz` / `quick`):** derives a deterministic daily UTC seed (or caller-supplied `--seed` / `--date`), passes `TZE_HUD_DEPTH_SEED`, `PROPTEST_RNG_SEED` (base-10 `u64`), `PROPTEST_CASES`, and `PROPTEST_DISABLE_FAILURE_PERSISTENCE=1` (preventing tracked `.proptest-regressions` writes).
   - **Timed latency/p99 assertions (`perf` / `quick`):** runs release-mode unit, compositor `vector_and_replay`, `vertical_slice` `budget_assertions`, and `integration` (`text_stream_portal_cadence` + `poc_acceptance`) checks with `TZE_HUD_PERF_ASSERT=1` plus `scripts/ci/run_constrained_envelope.sh`.
   - **Strict llvmpipe GPU (`gpu`), Linux tier-L gestures (`gestures`), constrained-envelope (`benchmark`), and non-in-place `cargo-mutants` (`mutation`).**
 - Enforces per-step process-group timeouts, writes optional structured JSON reports and ephemeral artifacts under ignored `test_results/depth-lane/` (zero tracked-file pollution), and preserves exit codes `0` (pass / dry-run / list), `1` (step failure or timeout), and `2` (missing host prerequisite or invalid invocation).
+- Portable scheduler templates live under [`tools/templates/`](../../tools/templates/tze-hud-depth-lane.service) (`.service`, `.timer`, `.cron`). `--install-schedule` is dry-run by default and only writes rendered files when `--apply` is passed; it rejects fixed `--seed`/`--date` on recurring schedules and never reloads `systemd` or edits the live user crontab automatically.
 
 ## 7. Fast Affected Loop, 3-Layer Cache, Staging, Compatibility & Offline Packaging
 

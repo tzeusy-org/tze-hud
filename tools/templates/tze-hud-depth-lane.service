@@ -1,0 +1,8 @@
+[Unit]
+Description=tze-hud scheduled depth-lane campaign (@PROFILE@)
+
+[Service]
+Type=oneshot
+@ENVIRONMENT_LINES@ExecStart=@EXEC_START@
+Nice=15
+IOSchedulingClass=idle

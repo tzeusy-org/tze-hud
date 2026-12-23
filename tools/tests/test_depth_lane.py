@@ -237,6 +237,197 @@ class DepthLaneTests(unittest.TestCase):
             self.assertEqual(rc_ep, 2)
             self.assertEqual(recs_ep[0]["status"], "prereq_error")
 
+    def test_print_and_install_schedule_systemd_and_cron(self) -> None:
+        # Print systemd schedule captures PATH/CARGO_HOME and formats valid unit + timer.
+        res = self._run("--profile", "quick", "--print-schedule", "systemd")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("# --- tze-hud-depth-lane.service ---", res.stdout)
+        self.assertIn("# --- tze-hud-depth-lane.timer ---", res.stdout)
+        self.assertIn("OnCalendar=daily", res.stdout)
+        self.assertIn("--profile quick", res.stdout)
+        self.assertIn('Environment="PATH=', res.stdout)
+
+        # Print cron schedule formats 5-field cron with env wrapper and escaped % if present.
+        res_cron = self._run(
+            "--profile",
+            "perf",
+            "--cron-schedule",
+            "30 2 * * *",
+            "--print-schedule",
+            "cron",
+        )
+        self.assertEqual(res_cron.returncode, 0, res_cron.stderr)
+        self.assertIn("30 2 * * * env ", res_cron.stdout)
+        self.assertIn("--profile perf", res_cron.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            sched_dir = Path(tmp_str) / "systemd-user"
+            # Dry-run install does not create directory or write files.
+            dry = self._run(
+                "--profile",
+                "quick",
+                "--install-schedule",
+                "systemd",
+                "--schedule-dir",
+                str(sched_dir),
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("DRY-RUN install-schedule", dry.stdout)
+            self.assertFalse(sched_dir.exists())
+
+            # --apply writes both unit and timer atomically with 0644 perms and prints activation hint.
+            applied = self._run(
+                "--profile",
+                "quick",
+                "--step",
+                "fuzz-scene",
+                "--proptest-cases",
+                "512",
+                "--timeout-secs",
+                "420",
+                "--output-dir",
+                str(Path(tmp_str) / "out"),
+                "--json-report",
+                str(Path(tmp_str) / "rep.json"),
+                "--fail-fast",
+                "--install-schedule",
+                "systemd",
+                "--schedule-dir",
+                str(sched_dir),
+                "--unit-name",
+                "custom-depth",
+                "--on-calendar",
+                "*-*-* 04:00:00",
+                "--apply",
+            )
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            svc = sched_dir / "custom-depth.service"
+            tmr = sched_dir / "custom-depth.timer"
+            self.assertTrue(svc.is_file())
+            self.assertTrue(tmr.is_file())
+            self.assertEqual(svc.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(tmr.stat().st_mode & 0o777, 0o644)
+            svc_text = svc.read_text(encoding="utf-8")
+            for expected_flag in (
+                "--step fuzz-scene",
+                "--proptest-cases 512",
+                "--timeout-secs 420",
+                "--output-dir",
+                "--json-report",
+                "--fail-fast",
+            ):
+                self.assertIn(expected_flag, svc_text)
+            self.assertIn("OnCalendar=*-*-* 04:00:00", tmr.read_text(encoding="utf-8"))
+            self.assertIn("Unit=custom-depth.service", tmr.read_text(encoding="utf-8"))
+            self.assertIn("systemctl --user enable --now custom-depth.timer", applied.stdout)
+
+            # Cron install with --schedule-dir --apply writes 0644 cron file and does not touch crontab.
+            cron_dir = Path(tmp_str) / "cron-out"
+            applied_cron = self._run(
+                "--profile",
+                "quick",
+                "--install-schedule",
+                "cron",
+                "--schedule-dir",
+                str(cron_dir),
+                "--unit-name",
+                "custom-depth",
+                "--cron-schedule",
+                "15 3 * * 1-5",
+                "--apply",
+            )
+            self.assertEqual(applied_cron.returncode, 0, applied_cron.stderr)
+            cron_file = cron_dir / "custom-depth.cron"
+            self.assertTrue(cron_file.is_file())
+            self.assertEqual(cron_file.stat().st_mode & 0o777, 0o644)
+            self.assertIn("15 3 * * 1-5 env ", cron_file.read_text(encoding="utf-8"))
+
+            # Direct render_schedule_files escaping: %, $, ", \, spaces, single-pass @EXEC_START@, env validation.
+            mod = _load_depth_lane_module()
+            tricky_path = Path(tmp_str) / 'dir %h $X "q" @EXEC_START@'
+            sd = mod.render_schedule_files(
+                "systemd",
+                unit_name="esc-test",
+                on_calendar="daily",
+                cron_schedule="15 3 * * *",
+                python_exe="/usr/bin/python3",
+                depth_script=tricky_path / "depth-lane",
+                repo_root=tricky_path,
+                profile="quick",
+                steps=[],
+                proptest_cases=None,
+                timeout_secs=None,
+                output_dir=None,
+                json_report=None,
+                fail_fast=False,
+                env_vars=[("PATH", '/usr/bin:%p:"q"\\tail')],
+            )
+            self.assertIn("%%h", sd["esc-test.service"])
+            self.assertIn("$$X", sd["esc-test.service"])
+            self.assertIn('\\"q\\"', sd["esc-test.service"])
+            self.assertIn("%%p", sd["esc-test.service"])
+            self.assertEqual(sd["esc-test.service"].count("ExecStart="), 1)
+            cr = mod.render_schedule_files(
+                "cron",
+                unit_name="esc-test",
+                on_calendar="daily",
+                cron_schedule="15 3 * * *",
+                python_exe="/usr/bin/python3",
+                depth_script=tricky_path / "depth-lane",
+                repo_root=tricky_path,
+                profile="quick",
+                steps=[],
+                proptest_cases=None,
+                timeout_secs=None,
+                output_dir=None,
+                json_report=None,
+                fail_fast=False,
+                env_vars=[("PATH", "/usr/bin:%p")],
+            )
+            self.assertIn(r"\%h", cr["esc-test.cron"])
+            self.assertIn(r"\%p", cr["esc-test.cron"])
+            with self.assertRaises(ValueError):
+                mod.render_schedule_files(
+                    "systemd",
+                    unit_name="bad-env",
+                    on_calendar="daily",
+                    cron_schedule="15 3 * * *",
+                    python_exe="/usr/bin/python3",
+                    depth_script=DEPTH_LANE,
+                    repo_root=REPO_ROOT,
+                    profile="quick",
+                    steps=[],
+                    proptest_cases=None,
+                    timeout_secs=None,
+                    output_dir=None,
+                    json_report=None,
+                    fail_fast=False,
+                    env_vars=[("PATH", "/usr/bin\nExecStart=/bin/sh")],
+                )
+
+            # Cron install without --schedule-dir fails with exit 2 (never edits live crontab).
+            bad_cron = self._run("--install-schedule", "cron")
+            self.assertEqual(bad_cron.returncode, 2)
+            self.assertIn("--schedule-dir", bad_cron.stderr)
+
+            # Reject frozen --seed/--date, conflicting --dry-run/--list, invalid unit name,
+            # invalid/injected cron expr, backslash/control chars in on-calendar, and unknown steps.
+            for bad_args in (
+                ("--seed", "deadbeef", "--print-schedule", "systemd"),
+                ("--date", "2026-12-23", "--print-schedule", "systemd"),
+                ("--dry-run", "--install-schedule", "systemd", "--apply", "--schedule-dir", str(sched_dir)),
+                ("--list", "--print-schedule", "systemd"),
+                ("--unit-name", "../bad", "--print-schedule", "systemd"),
+                ("--cron-schedule", "* * *", "--print-schedule", "cron"),
+                ("--cron-schedule", "15 3 * * *%evil", "--print-schedule", "cron"),
+                ("--cron-schedule", "not a valid cron expr", "--print-schedule", "cron"),
+                ("--on-calendar", "daily\\", "--print-schedule", "systemd"),
+                ("--on-calendar", "daily\nExecStart=/bin/sh", "--print-schedule", "systemd"),
+                ("--step", "not-a-step", "--print-schedule", "systemd"),
+            ):
+                bad = self._run(*bad_args)
+                self.assertEqual(bad.returncode, 2, f"expected exit 2 for {bad_args}, got {bad.returncode}")
+
 
 if __name__ == "__main__":
     unittest.main()

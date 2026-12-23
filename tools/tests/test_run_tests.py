@@ -386,6 +386,81 @@ class RunTestsIntegrityTests(unittest.TestCase):
             self.assertIn("non-member Cargo package", res.stderr)
             self.assertIn("rogue/Cargo.toml", res.stderr)
 
+    def test_sharded_unittest_discovery_reconciles_all_classes_without_drops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = root / "setup_ledger.txt"
+            (root / "tools/tests").mkdir(parents=True)
+            for idx in range(4):
+                (root / f"tools/tests/test_mod_{idx}.py").write_text(
+                    "import os, pathlib, unittest\n"
+                    f"class Mod{idx}Tests(unittest.TestCase):\n"
+                    "    @classmethod\n"
+                    "    def setUpClass(cls):\n"
+                    f"        with open({str(ledger)!r}, 'a', encoding='utf-8') as fh:\n"
+                    "            fh.write(f'{cls.__name__}:{os.getpid()}\\n')\n"
+                    "    def test_a(self):\n"
+                    "        self.assertTrue(True)\n"
+                    "    def test_b(self):\n"
+                    "        self.assertTrue(True)\n",
+                    encoding="utf-8",
+                )
+            # With --jobs 6, python-tools runs across 3 deterministic class-grouped shards.
+            res = self._run(root, "--python-only", "--suite", "python-tools", "--jobs", "6")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("[PASS] python-tools: passed=8 failed=0 skipped=0 ignored=0", res.stdout)
+            self.assertIn("RUN_TESTS_SUMMARY: 1 suite(s), 0 failed, 8 passed, 0 skipped, 0 ignored", res.stdout)
+            entries = [line.split(":") for line in ledger.read_text(encoding="utf-8").splitlines() if line]
+            classes = [c for c, _ in entries]
+            pids = {p for _, p in entries}
+            self.assertEqual(sorted(classes), ["Mod0Tests", "Mod1Tests", "Mod2Tests", "Mod3Tests"])
+            self.assertGreaterEqual(len(pids), 2, f"expected multi-shard execution across PIDs, got {entries}")
+
+            # Sharded expectedFailure fails and preserves non-zero ignored count in summary.
+            (root / "tools/tests/test_xfail.py").write_text(
+                "import unittest\n"
+                "class XfailTests(unittest.TestCase):\n"
+                "    @unittest.expectedFailure\n"
+                "    def test_x(self):\n"
+                "        self.fail('boom')\n",
+                encoding="utf-8",
+            )
+            xfail_res = self._run(root, "--python-only", "--suite", "python-tools", "--jobs", "6")
+            self.assertNotEqual(xfail_res.returncode, 0)
+            self.assertIn("ignored=1", xfail_res.stdout)
+            (root / "tools/tests/test_xfail.py").unlink()
+
+            # Sharded subtest failure fails (does not miscount parent as passed).
+            (root / "tools/tests/test_subfail.py").write_text(
+                "import unittest\n"
+                "class SubFailTests(unittest.TestCase):\n"
+                "    def test_sub(self):\n"
+                "        with self.subTest(i=1):\n"
+                "            self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+            sub_res = self._run(root, "--python-only", "--suite", "python-tools", "--jobs", "6")
+            self.assertNotEqual(sub_res.returncode, 0)
+            (root / "tools/tests/test_subfail.py").unlink()
+
+            # Adding an empty test file still fails under sharded execution.
+            (root / "tools/tests/test_empty_sharded.py").write_text("# no tests\n", encoding="utf-8")
+            bad = self._run(root, "--python-only", "--suite", "python-tools", "--jobs", "6")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("executed 0 cases", bad.stderr)
+
+            # Multi-file python-scripts-tests shards cleanly across 2 pytest workers at --jobs 6.
+            (root / "scripts/tests").mkdir(parents=True)
+            for idx in range(2):
+                (root / f"scripts/tests/test_s_{idx}.py").write_text(
+                    f"def test_ok_{idx}_a(): assert True\n"
+                    f"def test_ok_{idx}_b(): assert True\n",
+                    encoding="utf-8",
+                )
+            ps = self._run(root, "--python-only", "--suite", "python-scripts-tests", "--jobs", "6")
+            self.assertEqual(ps.returncode, 0, ps.stderr)
+            self.assertIn("[PASS] python-scripts-tests: passed=4 failed=0 skipped=0 ignored=0", ps.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,11 @@
+[Unit]
+Description=Scheduled timer for tze-hud depth-lane campaign (@PROFILE@)
+
+[Timer]
+OnCalendar=@ON_CALENDAR@
+RandomizedDelaySec=15m
+Persistent=true
+Unit=@UNIT_NAME@.service
+
+[Install]
+WantedBy=timers.target

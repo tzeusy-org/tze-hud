@@ -630,11 +630,14 @@ def main(argv: list[str] | None = None) -> int:
             _init_ephemeral_git_index(export_dir, clean_env)
 
             # Shared-host CPU job partitioning.
-            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+            host_cpus = (
+                len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+            )
+            cpus = host_cpus
             # Leave a quarter of an idle host available for targeted edits.
             build_fds = ()
             if has_cargo:
-                grant = build_slots.enter_context(worker_slots(max(1, cpus * 3 // 4)))
+                grant = build_slots.enter_context(worker_slots(max(1, host_cpus * 3 // 4)))
                 cpus = grant.jobs
                 build_fds = grant.fds
             lint_jobs = max(1, cpus // 4)
@@ -1033,10 +1036,13 @@ def main(argv: list[str] | None = None) -> int:
                     cmd.extend(["--budget-secs", str(args.budget_secs)])
 
                 # Acquire outside the private HOME. No host state or lock
-                # paths need to enter the test environment.
+                # paths need to enter the test environment. Match Phase 1's
+                # 3/4 shared-host headroom (bounded at 16) so Rust nextest and
+                # sharded Python suites stay under the 60s advisory budget.
                 test_fds = ()
                 if has_cargo:
-                    grant = resources.enter_context(worker_slots(default_jobs()))
+                    p3_request = max(default_jobs(), min(16, max(1, host_cpus * 3 // 4)))
+                    grant = resources.enter_context(worker_slots(p3_request))
                     cmd.extend(["--jobs", str(grant.jobs)])
                     test_fds = grant.fds
                 if has_gpu_crate:

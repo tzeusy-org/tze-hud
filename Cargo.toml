@@ -179,6 +179,46 @@ all = "deny"
 # Keep useful backtrace locations without full variable/type debug information.
 debug = "line-tables-only"
 
+# Optimize pure-CPU image/SVG/text/compression dependencies in dev/test builds.
+# Workspace crates remain at opt-level = 0 for fast incremental builds and full
+# debug assertions; these external crates are dep-cacheable and dominate test CPU.
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.fdeflate]
+opt-level = 2
+[profile.dev.package.simd-adler32]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+[profile.dev.package.resvg]
+opt-level = 2
+[profile.dev.package.usvg]
+opt-level = 2
+[profile.dev.package.ab_glyph]
+opt-level = 2
+[profile.dev.package.ab_glyph_rasterizer]
+opt-level = 2
+[profile.dev.package.cosmic-text]
+opt-level = 2
+[profile.dev.package.swash]
+opt-level = 2
+[profile.dev.package.rustybuzz]
+opt-level = 2
+[profile.dev.package.ttf-parser]
+opt-level = 2
+[profile.dev.package.blake3]
+opt-level = 2
+[profile.dev.package.tiktoken-rs]
+opt-level = 2
+
 [profile.test]
 debug = "line-tables-only"
 
