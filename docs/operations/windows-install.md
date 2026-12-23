@@ -21,7 +21,7 @@ CLI:
 
 ```powershell
 gh release download dev -R tzeusy-org/tze-hud -p "tze_hud.exe*"
-minisign -Vm tze_hud.exe -P RWTpCWtkNWD3YEwR2XCS2cwutGmd/fJCVuq9a99frgpLfTinnjWPsuvE
+minisign -Vm tze_hud.exe -P RWT+2czm8ULoGBvEgF9tEMX5PKg48JW5rU/MP3NqTr8v6Q85hN236gjs
 ```
 
 The public key is also committed at `app/tze_hud_app/minisign.pub`. The
