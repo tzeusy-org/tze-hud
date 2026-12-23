@@ -67,19 +67,19 @@ The main session owns this presence. Subagents report through their parent
 unless explicitly delegated an existing element; they do not each create a
 status entry, notification stream or portal.
 
-- **Status and progress:** do not publish manual status-bar updates or brief milestone notifications — session presence, waiting, and unread marks appear automatically in the fleet roster (`working`/`blocked`/`done` marks activate with the user-scope presence hook). Limit routine publishes to **decisions** (question cards), **outcomes** (meaningful completions/blockers), and per-session dock widgets (`dock:progress-bar`, `dock:countdown`); each MCP session gets its own row automatically, released on clean exit or idle cap. Discover surfaces first; use an owner-placed `widget:` only when allocated to this work, never commandeering one.
+- **Status and progress:** do not publish manual status-bar updates or brief milestone notifications — session presence, waiting, and unread marks appear automatically in the fleet roster (`working`/`blocked`/`done` marks activate with the user-scope presence hook). Limit routine publishes to **decisions** (question cards), **outcomes** (meaningful completions/blockers), and per-session dock widgets (`dock:progress-bar`, `dock:countdown`); each MCP session gets its own row automatically, released on clean exit or idle cap. Publish fixed built-in zones directly (`ZONE_NOT_FOUND` lists known names); discover first for `widget:`, `dock:`, or custom zones, and use an owner-placed `widget:` only when allocated to this work, never commandeering one.
 - **Attention and decisions:** prefer a short notification for an actionable
   blocker, meaningful completion, or an actual owner choice. Use a concise
   question with explicit action labels, such as Yes / No / Later, within the
-  running build's supported action limit. Give callback ids a unique session
-  and question identity. A label-only action (its answer is its label) is fine
-  only with a session-unique `key` (it comes back on the item), or with an
-  armed `wait_ms` whose `ttl_ms` is at most the wait (the card leaves when the
-  wait ends); otherwise keep unique callback ids. Publish only when ready to
-  consume the answer. For a question you can leave pending, run
-  `portal_client.py ask` as a background job and read its one JSON result on
-  exit. The job owns its notification and consumes its answer within its own
-  MCP session. See [Background HUD asks](.claude/skills/hud-projection/references/background-ask.md).
+  running build's supported action limit. In scoped MCP sessions, prefer short
+  per-session `key`s and label-only actions (their answer is their label) when
+  `ttl_ms` is at most `wait_ms` (the card leaves when the wait ends) or with a
+  question-distinct `key` (it comes back on the item); otherwise — and for
+  unscoped CLI/HTTP or gRPC callers — keep unique session-prefixed keys and
+  callback ids. Publish only when ready to consume the answer. For a question
+  you can leave pending, run `portal_client.py ask` as a background job and read
+  its one JSON result on exit. The job owns its notification and consumes its
+  answer within its own MCP session. See [Background HUD asks](.claude/skills/hud-projection/references/background-ask.md).
 - **Replies:** use a session-named portal when a short typed answer or compact
   ongoing exchange is useful and its presentation is accepted. The current
   default portal is owner-rejected (2026-11-04): drag makes it transparent

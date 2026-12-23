@@ -89,8 +89,8 @@ without altering canonical flow fingerprints or per-call budgets:
 
 | Session flow | Composition (model-visible o200k tokens) | Baseline | Budget |
 |---|---|--:|--:|
-| `one_question_session` | `th-hud-publish` skill + `tools_list` + `production_discovery` + `notification_choice_wait` | 1,948 | ≤ 2,050 (target ≤ 1,750 after cheaper-ask) |
-| `twenty_turn_portal_session` | `hud-projection` skill + `tools_list` + `production_discovery` + 20× `portal.1_publish_attach` + 2× `portal.2_input_poll` + 2× `portal.3_input_ack` + `portal.4_clear` | 3,186 | ≤ 3,346 |
+| `one_question_session` | `th-hud-publish` skill + `tools_list` + `notification_choice_labels` (no `hud_surfaces` for fixed `zone:notification-area`) | 1,744 | ≤ 1,750 |
+| `twenty_turn_portal_session` | `hud-projection` skill + `tools_list` + `production_discovery` + 20× `portal.1_publish_attach` + 2× `portal.2_input_poll` + 2× `portal.3_input_ack` + `portal.4_clear` | 3,171 | ≤ 3,346 |
 
 Both session flows enforce hard ceilings (`budgets.session_flows`) and the same
 exact 5% regression rule against `session_flows` in

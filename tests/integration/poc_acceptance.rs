@@ -3827,3 +3827,135 @@ mod dock_adapter {
         assert!(cleanup.is_none(), "adapter cleanup failed: {cleanup:?}");
     }
 }
+
+/// A fresh scoped session following `th-hud-publish` asks one question on
+/// `zone:notification-area` with exactly 1 HUD call (no `hud_surfaces`),
+/// label-only actions, and a short key, dropping measured model-visible o200k
+/// tokens by at least 250 vs discover + explicit-callback ask on
+/// `production.toml`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poc_cheaper_ask_one_call_saves_250_tokens_on_production() {
+    let mut poc = Poc::boot().await;
+    let addr = poc.hud.mcp_addr();
+
+    let extract_text = |raw: &str, tool: &str| -> (Value, String) {
+        let resp: Value = serde_json::from_str(raw).expect("JSON-RPC response");
+        let res = &resp["result"];
+        let text = res["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool}: missing result text in {resp}"))
+            .to_owned();
+        assert_ne!(res["isError"], json!(true), "{tool} failed: {text}");
+        let body: Value = serde_json::from_str(&text).expect("result text is JSON");
+        (body, text)
+    };
+
+    // Baseline (discover-first): fresh scoped session calls `hud_surfaces {}`
+    // then `hud_publish` with session-prefixed key & explicit callback_ids.
+    let old_session = poc.open_session("repo-old").await;
+    let discover_args = json!({});
+    let (status, _, discover_raw) = poc
+        .exchange(
+            "POST",
+            Some(&old_session),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "hud_surfaces", "arguments": discover_args}}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (_, discover_text) = extract_text(&discover_raw, "hud_surfaces");
+    let discover_tokens = tokens(&format!("hud_surfaces{discover_args}{discover_text}"));
+
+    let old_ask_args = json!({
+        "surface": NOTIFICATION,
+        "content": {
+            "title": "Tests",
+            "body": "Run suite now?",
+            "actions": [
+                {"label": "Run", "callback_id": "repo-old:q1:run"},
+                {"label": "Skip", "callback_id": "repo-old:q1:skip"},
+            ],
+        },
+        "key": "repo-old:q1",
+        "ttl_ms": 30_000,
+        "wait_ms": 30_000,
+    });
+    let old_call = exchange(
+        addr,
+        CLAUDE_PSK,
+        "POST",
+        Some(old_session.clone()),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "hud_publish", "arguments": old_ask_args}})
+        .to_string(),
+    );
+    let mut clicked_old = false;
+    let (status, _, old_ask_raw) = poc
+        .drive("hud_publish(old)", old_call, |hud| {
+            if !clicked_old && let Some((x, y)) = hud.notification_action_center("repo-old:q1:run")
+            {
+                hud.click(x, y);
+                clicked_old = true;
+            }
+        })
+        .await;
+    poc.settle().await;
+    assert_eq!(status, 200);
+    assert!(clicked_old, "old explicit-callback button must be clicked");
+    let (old_body, old_ask_text) = extract_text(&old_ask_raw, "hud_publish(old)");
+    assert_eq!(old_body["action"], "repo-old:q1:run");
+    let old_total_tokens =
+        discover_tokens + tokens(&format!("hud_publish{old_ask_args}{old_ask_text}"));
+
+    // Move the pointer off the notification stack before the second session's
+    // card arrives so the resting-pointer fresh-card press guard does not arm.
+    poc.hud.move_pointer(0.0, 0.0);
+    poc.advance(400).await;
+
+    // Cheaper ask: fresh scoped session skips `hud_surfaces` and asks in
+    // 1 call with label-only actions, short key, and `ttl_ms <= wait_ms`.
+    let new_session = poc.open_session("repo-new").await;
+    let new_ask_args = json!({
+        "surface": NOTIFICATION,
+        "content": {
+            "title": "Tests",
+            "body": "Run suite now?",
+            "actions": [{"label": "Run"}, {"label": "Skip"}],
+        },
+        "key": "q1",
+        "ttl_ms": 30_000,
+        "wait_ms": 30_000,
+    });
+    let new_call = exchange(
+        addr,
+        CLAUDE_PSK,
+        "POST",
+        Some(new_session.clone()),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "hud_publish", "arguments": new_ask_args}})
+        .to_string(),
+    );
+    let mut clicked_new = false;
+    let (status, _, new_ask_raw) = poc
+        .drive("hud_publish(new)", new_call, |hud| {
+            if !clicked_new && let Some((x, y)) = hud.notification_action_center("Run") {
+                hud.click(x, y);
+                clicked_new = true;
+            }
+        })
+        .await;
+    poc.settle().await;
+    assert_eq!(status, 200);
+    assert!(clicked_new, "label-only Run button must be clicked");
+    let (new_body, new_ask_text) = extract_text(&new_ask_raw, "hud_publish(new)");
+    assert_eq!(new_body["action"], "Run");
+    let new_total_tokens = tokens(&format!("hud_publish{new_ask_args}{new_ask_text}"));
+
+    assert!(
+        old_total_tokens >= new_total_tokens + 250,
+        "cheaper 1-call ask must save >= 250 model-visible o200k tokens on production.toml: \
+         old={old_total_tokens} (discover={discover_tokens}), new={new_total_tokens}, \
+         saved={}",
+        old_total_tokens.saturating_sub(new_total_tokens),
+    );
+}

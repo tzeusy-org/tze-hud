@@ -365,7 +365,7 @@ def check_session_flows(measurement, baseline, report):
     )
     tools_list = _nested_get(measurement, "flows", "tools_list", "model_visible")
     ask_answer = _nested_get(
-        measurement, "flows", "notification_choice_wait", "model_visible"
+        measurement, "flows", "notification_choice_labels", "model_visible"
     )
     portal_attach = _nested_get(
         measurement, "flows", "portal", "operations", "1_publish_attach", "model_visible"
@@ -387,7 +387,7 @@ def check_session_flows(measurement, baseline, report):
         ("measurement:client_layer.skill_bodies.th-hud-publish", skill_publish),
         ("measurement:client_layer.skill_bodies.hud-projection", skill_portal),
         ("measurement:flows.tools_list.model_visible", tools_list),
-        ("measurement:flows.notification_choice_wait.model_visible", ask_answer),
+        ("measurement:flows.notification_choice_labels.model_visible", ask_answer),
         ("measurement:flows.portal.operations.1_publish_attach.model_visible", portal_attach),
         ("measurement:flows.portal.operations.2_input_poll.model_visible", portal_poll),
         ("measurement:flows.portal.operations.3_input_ack.model_visible", portal_ack),
@@ -436,7 +436,6 @@ def check_session_flows(measurement, baseline, report):
         "one_question_session": {
             "skill_body": dict(skill_publish),
             "tools_list": dict(tools_list),
-            "discovery": dict(prod_discovery),
             "ask_answer": dict(ask_answer),
         },
         "twenty_turn_portal_session": {

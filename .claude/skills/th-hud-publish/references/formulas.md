@@ -4,14 +4,14 @@
 Link first (primary: chord+Enter opens page, ends visit), label-only answers (chord+digit), review `ttl_ms`, max `wait_ms`. Expiry is not consent.
 <!-- tool: hud_publish -->
 ```json
-{"surface":"zone:notification-area","key":"<session>:review","content":{"title":"PR","body":"Diff","actions":[{"label":"Open","url":"https://example.com/1"},{"label":"Approve"},{"label":"Hold"}]},"ttl_ms":900000,"wait_ms":55000}
+{"surface":"zone:notification-area","key":"review","content":{"title":"PR","body":"Diff","actions":[{"label":"Open","url":"https://example.com/1"},{"label":"Approve"},{"label":"Hold"}]},"ttl_ms":900000,"wait_ms":55000}
 ```
 
 ## Dead-man card
 Push each progress point (no actions); shows only on stall. End via `hud_clear {surface,key}` or same-key outcome card.
 <!-- tool: hud_publish -->
 ```json
-{"surface":"zone:notification-area","key":"<session>:stall","content":{"body":"Stalled","urgency":2},"delay_ms":300000,"ttl_ms":60000}
+{"surface":"zone:notification-area","key":"stall","content":{"body":"Stalled","urgency":2},"delay_ms":300000,"ttl_ms":60000}
 ```
 
 ## Run tile

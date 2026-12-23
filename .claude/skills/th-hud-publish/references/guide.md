@@ -16,13 +16,23 @@ updates or end-to-end Windows validation.
 
 ## Choose a surface
 
-1. Call `hud_surfaces {}` for allowed zones, accepted content and typed widget
-   params. Names and available widgets are instance-specific. `held` marks your
-   holdings, including scheduled content; expiry may include presentation delay.
-   `one` marks a single occupant, `max` a stack depth, and `busy` a foreign
-   occupant on a single zone. `string<=N` is an explicit UTF-8 byte limit.
-2. Use a brief notification for a milestone or actionable question. Keep one
-   work item under a unique session/work `key`; replace it on meaningful changes.
+1. Publish directly to the six fixed built-in zones (`notification-area`,
+   `alert-banner`, `subtitle`, `status-bar`, `pip`, `ambient-background` —
+   especially `zone:notification-area`) without calling `hud_surfaces {}` first;
+   if a zone name is wrong, `ZONE_NOT_FOUND` returns the sorted known zone
+   names. Call `hud_surfaces {}` before using `widget:<name>`, `dock:<type>`
+   (to discover placed widget names, accepted dock types, and param bounds),
+   custom zones, checking `held`/`unread`, or recovering from `NOT_ALLOWED` or
+   `restarted:true`. `held` marks your holdings, including scheduled content;
+   expiry may include presentation delay. `one` marks a single occupant, `max`
+   a stack depth, and `busy` a foreign occupant on a single zone. `string<=N`
+   is an explicit UTF-8 byte limit.
+2. Use a brief notification for a milestone or actionable question. In a scoped
+   MCP session (the stdio adapter or HTTP with `Mcp-Session-Id`), keys and input
+   queues are isolated per session, so use a short work `key` (such as `"tests"`
+   or `"soak"`) and replace it on meaningful changes; unscoped callers (CLI
+   fallback, raw HTTP without `Mcp-Session-Id`, gRPC) share one agent namespace
+   and must keep caller/session-unique prefixes.
    A card carries one question and at most a couple of short lines. Put depth in
    chat or a PR and name that destination. A notification action may use an HTTPS
    `url` instead of `callback_id` to link to a PR or artifact; never supply both.
@@ -49,14 +59,14 @@ unreachable or rejects the call, continue in chat and report the limitation once
 
 <!-- tool: hud_publish -->
 ```json
-{"surface":"zone:notification-area","content":{"title":"Tests","body":"All checks passed","urgency":0},"key":"session-a:tests","ttl_ms":10000}
+{"surface":"zone:notification-area","content":{"title":"Tests","body":"All checks passed","urgency":0},"key":"tests","ttl_ms":10000}
 ```
 
 | Surface accepts | Payload |
 |---|---|
 | `text` | `"Build passed"` as `content` |
 | `notification` | `{"title":"Tests","body":"Passed","urgency":0}` as `content` |
-| Short typed answer | `{"body":"Which database?","actions":[{"label":"Other…","reply":"session-a:db:other"}]}` as `content` |
+| Short typed answer | `{"body":"Which database?","actions":[{"label":"Other…","reply":"db:other"}]}` as `content` |
 | `status_bar` | `{"entries":{"session-a":"testing"}}` as `content`, with a work `key` |
 | `solid_color` | `{"r":0.05,"g":0.1,"b":0.2,"a":1.0}` as `content` |
 | `block_card` | `{"title":"Build","blocks":[{"t":"kv","rows":[{"k":"env","v":"prod","tone":"ok"}]}]}` as `content` (also allowed as `blocks` on `zone:notification-area`; see [block cards](block-cards.md)) |
@@ -104,7 +114,7 @@ holding's expiry without resending. It has no key selector: on a notification
 zone it can affect sibling cards held by the same agent. Prefer republishing
 one key when extending only that card. Owner widget limits still apply.
 
-`hud_clear {"surface":"zone:notification-area","key":"session-a:tests"}`
+`hud_clear {"surface":"zone:notification-area","key":"tests"}`
 clears only that publisher's matching active and delayed notifications; a missing
 match succeeds. Omitted/empty keys clear **all this agent's content** in that
 zone, including pending publishes. A nonempty clear key is only supported for
@@ -113,14 +123,20 @@ notification-capable zones. Never use a broad clear on a shared pairing's zone.
 ## Questions and input ownership
 
 Offer buttons only with safe answer routing and an active consumer. Notifications
-accept at most **four** actions, including one reply action. A fixed answer
-needs nonempty `label` and `callback_id` strings. Use explicit labels such as
-Yes / No / Later. Callback ids must identify
-the session, question and fresh generation; a reusable visual key is not a nonce.
+accept at most **four** actions, including one reply action. In a scoped MCP
+session, prefer label-only actions (`{"label":"Run"}`) whose resolved callback
+ID is the label itself whenever **`ttl_ms <= wait_ms`** (the card leaves when
+the wait ends) or the card carries a **question-distinct `key`** (echoed on the
+returned `hud_input` item). Never use label-only `"dismiss"`, and ensure every
+resolved callback ID on one card is distinct (neither duplicate label-only
+labels nor a label colliding with another action's explicit `callback_id`).
+When a card can outlive its wait without a distinct `key` — and for all unscoped
+HTTP/CLI or gRPC callers (gRPC rejects label-only actions) — supply explicit
+unique `callback_id`s identifying the session, question, and generation.
 
 <!-- tool: hud_publish -->
 ```json
-{"surface":"zone:notification-area","content":{"title":"Release tests","body":"Run the soak now?","actions":[{"label":"Run","callback_id":"session-a:soak:q1:run"},{"label":"Later","callback_id":"session-a:soak:q1:later"},{"label":"Always run","callback_id":"session-a:soak:q1:always-run"}]},"key":"session-a:soak"}
+{"surface":"zone:notification-area","content":{"title":"Release tests","body":"Run the soak now?","actions":[{"label":"Run"},{"label":"Later"},{"label":"Always run"}]},"key":"soak","ttl_ms":30000,"wait_ms":30000}
 ```
 
 **Recurring question:** if you will ask the same reversible question again this
@@ -184,6 +200,9 @@ mutations; polling remains available. Do not replay uncertain publishes blindly.
 Use [scripts/publish.py](../scripts/publish.py) when native tools are unavailable;
 it reads the paired key internally and supports zones, widgets, hold, selective
 clear and explicit input ACKs. Requires Python 3.10+ and a reachable paired HUD.
+Because the CLI sends raw HTTP without `Mcp-Session-Id`, all CLI callers share
+the unscoped agent namespace: always use caller/session-unique prefixes on
+`--key` and `callback_id`, and never issue a keyless `--clear` on a shared zone.
 Run from the repo root with `HUD_HOST` set (or pass `--host`). `uv run` also
 works. See `--help` for flags and batch format.
 

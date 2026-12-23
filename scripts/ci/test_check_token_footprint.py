@@ -365,7 +365,7 @@ class CandidatePacketTests(unittest.TestCase):
         }
         measurement["client_layer"] = {
             "skill_bodies": {
-                "th-hud-publish": {"bytes": 4000, "tokens": 1000},
+                "th-hud-publish": {"bytes": 3500, "tokens": 986},
                 "hud-projection": {"bytes": 3000, "tokens": 900},
             },
             "model_turns": {
@@ -386,25 +386,40 @@ class CandidatePacketTests(unittest.TestCase):
                     with mock.patch("sys.argv", args), mock.patch("sys.stdout"):
                         self.assertEqual(checker.main(), exit_code)
                     actual = json.loads(report_path.read_text(encoding="utf-8"))
-                    # Synthetic th-hud-publish sits at the 1000-token ceiling
-                    # (+1 over baseline 999 -> warning, exit 0).
+                    # Synthetic th-hud-publish sits at the effective 986-token
+                    # session-flow ceiling (+6 over baseline 980 -> warning, exit 0).
                     self.assertEqual(actual["status"], "warning" if exit_code == 0 else "failed")
                     self.assertEqual(actual["client_layer"], {
                         "skill_body_ceiling": 1000, **measurement["client_layer"]
                     })
                     self.assertEqual(
                         actual["session_flows"]["one_question_session"]["model_visible"]["tokens"],
-                        1000 + 699 + 266 + 77,
+                        986 + 699 + 65,
                     )
                     self.assertEqual(
                         actual["session_flows"]["twenty_turn_portal_session"]["model_visible"]["tokens"],
                         900 + 699 + 266 + 20 * 58 + 2 * 43 + 2 * 20 + 16,
                     )
 
-            # A body at the ceiling passes (above); one token over fails, as
-            # does missing or malformed measurement evidence.
+            # SKILL_BODY_CEILING (1000) boundary checked independently of the
+            # tighter one_question_session <= 1750 budget (1000 passes, 1001 fails).
+            ceiling_baseline = copy.deepcopy(self.candidate)
+            ceiling_baseline["budgets"]["session_flows"]["one_question_session"] = 2000
+            ceiling_baseline_path = pathlib.Path(directory) / "ceiling_baseline.json"
+            ceiling_baseline_path.write_text(json.dumps(ceiling_baseline), encoding="utf-8")
+            ceiling_args = [str(SCRIPT), "--measurement", str(measurement_path),
+                            "--baseline", str(ceiling_baseline_path),
+                            "--output", str(report_path)]
             measurement["notification_action_limit_error"]["result_text"]["tokens"] = 60
+            measurement["client_layer"]["skill_bodies"]["th-hud-publish"]["tokens"] = 1000
+            measurement_path.write_text(json.dumps(measurement), encoding="utf-8")
+            with mock.patch("sys.argv", ceiling_args), mock.patch("sys.stdout"):
+                self.assertEqual(checker.main(), 0)
+
+            # One token over SKILL_BODY_CEILING fails, as does missing or
+            # malformed measurement evidence.
             valid = copy.deepcopy(measurement["client_layer"])
+            valid["skill_bodies"]["th-hud-publish"]["tokens"] = 986
             for mutation in ("missing", "skill", "turn", "coverage", "ceiling"):
                 with self.subTest(client_layer=mutation):
                     measurement["client_layer"] = copy.deepcopy(valid)
@@ -436,7 +451,7 @@ class CandidatePacketTests(unittest.TestCase):
             measurement = copy.deepcopy(self.candidate)
             measurement["client_layer"] = {
                 "skill_bodies": {
-                    "th-hud-publish": {"bytes": 3584, "tokens": 999},
+                    "th-hud-publish": {"bytes": 3465, "tokens": 980},
                     "hud-projection": {"bytes": 3327, "tokens": 904},
                 },
                 "model_turns": {
@@ -456,7 +471,7 @@ class CandidatePacketTests(unittest.TestCase):
                 "improvements": [],
             }
 
-        # Exact baseline match passes cleanly with expected headroom and target.
+        # Exact baseline match passes cleanly with expected headroom.
         measurement, baseline = make_pair()
         report = empty_report()
         checker.check_session_flows(measurement, baseline, report)
@@ -466,17 +481,17 @@ class CandidatePacketTests(unittest.TestCase):
         self.assertEqual(report["warnings"], [])
         self.assertEqual(
             report["session_flows"]["one_question_session"]["model_visible"],
-            {"bytes": 7741, "tokens": 2041},
+            {"bytes": 6645, "tokens": 1744},
         )
         self.assertEqual(
-            report["session_flows"]["one_question_session"]["budget"], 2050
+            report["session_flows"]["one_question_session"]["budget"], 1750
         )
         self.assertEqual(
-            report["session_flows"]["one_question_session"]["headroom_tokens"], 9
+            report["session_flows"]["one_question_session"]["headroom_tokens"], 6
         )
-        self.assertEqual(
-            report["session_flows"]["one_question_session"]["post_cheaper_ask_target"],
-            1750,
+        self.assertNotIn(
+            "post_cheaper_ask_target",
+            report["session_flows"]["one_question_session"],
         )
         self.assertEqual(
             report["session_flows"]["twenty_turn_portal_session"]["model_visible"],
@@ -492,7 +507,7 @@ class CandidatePacketTests(unittest.TestCase):
 
         # Budget violation fails closed on either session flow.
         for flow_name, skill_key, ceiling in (
-            ("one_question_session", "th-hud-publish", 2050),
+            ("one_question_session", "th-hud-publish", 1750),
             ("twenty_turn_portal_session", "hud-projection", 3346),
         ):
             with self.subTest(budget_violation=flow_name):

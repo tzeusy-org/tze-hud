@@ -7,11 +7,19 @@
     },
     {
       "intent": "publish a keyed notification with a finite TTL",
-      "marker": "\"key\":\"<session>:tests\",\"ttl_ms\":10000"
+      "marker": "\"key\":\"tests\",\"ttl_ms\":10000"
     },
     {
-      "intent": "ask with fixed answers and wait in one call",
+      "intent": "ask with label-only answers and wait in one call",
       "marker": "top-level `\"wait_ms\":30000`"
+    },
+    {
+      "intent": "skip discovery for fixed built-in zones",
+      "marker": "Publish fixed zones directly"
+    },
+    {
+      "intent": "label-only action safety bounds and unscoped guard",
+      "marker": "scoped MCP label-only actions"
     },
     {
       "intent": "short typed answer",
