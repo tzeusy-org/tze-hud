@@ -428,8 +428,12 @@ def default_jobs() -> int:
     return max(1, min(12, len(_cpus()) // 2))
 
 
-def target_lock_name(root: Path) -> str:
-    target = os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR") or "target"
+def target_lock_name(root: Path, target_dir: str | Path | None = None) -> str:
+    target = (
+        str(target_dir)
+        if target_dir is not None and str(target_dir)
+        else (os.environ.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_BUILD_TARGET_DIR") or "target")
+    )
     path = (root / target).resolve()
     return "target-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:24]
 

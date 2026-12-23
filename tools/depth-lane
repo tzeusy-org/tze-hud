@@ -15,6 +15,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -37,13 +38,49 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from _common import LVP_ICD_CANDIDATES, git_common_dir, git_repo_root  # noqa: E402
+from _common import (  # noqa: E402
+    HostPrereqError,
+    LVP_ICD_CANDIDATES,
+    default_jobs,
+    exclusive,
+    git_common_dir,
+    git_repo_root,
+    run_git,
+    target_lock_name,
+    worker_slots,
+)
 
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SEED_RE = re.compile(r"^[0-9a-fA-F]{1,32}$")
 UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+RUSTSEC_RE = re.compile(r"\bRUSTSEC-\d{4}-\d{4,}\b")
+_ADVISORY_DIAG_CODE_RE = re.compile(r"^A\d+$")
+_CARGO_DENY_NETWORK_MARKERS = (
+    "failed to fetch advisory database",
+    "failed to fetch latest changes",
+    "failed to fetch database",
+    "failed to fetch crates.io index",
+    "unable to update advisory",
+    "failed to update advisory",
+    "failed to download advisory",
+    "failed to clone",
+    "unable to access 'http://",
+    "unable to access 'https://",
+    "could not connect",
+    "could not resolve",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "connection refused",
+    "connection reset",
+    "timed out",
+    "no such host",
+    "failed to lookup address",
+    "certificate verify failed",
+    "tls handshake",
+    "ssl connect error",
+)
 _CRON_NUM_FIELD_RE = re.compile(r"^(\*|\d+(-\d+)?)(/\d+)?(,(\*|\d+(-\d+)?)(/\d+)?)*$")
 _CRON_MONTH_FIELD_RE = re.compile(
     r"^(\*|(?:[0-9]{1,2}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
@@ -66,6 +103,8 @@ _TEMPLATE_TOKEN_RE = re.compile(
 _DEFAULT_SERVICE_TEMPLATE = """\
 [Unit]
 Description=tze-hud scheduled depth-lane campaign (@PROFILE@)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -96,6 +135,7 @@ _DEFAULT_CRON_TEMPLATE = """\
 
 PROFILES: dict[str, tuple[str, ...]] = {
     "quick": ("fuzz-scene", "perf-unit"),
+    "advisories": ("cargo-deny-advisories",),
     "fuzz": ("fuzz-scene", "fuzz-input-portal"),
     "perf": (
         "perf-unit",
@@ -124,13 +164,14 @@ PROFILES: dict[str, tuple[str, ...]] = {
 
 PROFILE_DESCRIPTIONS: dict[str, str] = {
     "quick": "Fast rotating-seed property/fuzz checks plus release unit perf assertions",
+    "advisories": "Online RustSec vulnerability check via cargo-deny against deny.toml waivers",
     "fuzz": "Rotating-seed property and mutation-sequence campaigns across scene, input, and portal",
     "perf": "Hard p99/latency assertions (TZE_HUD_PERF_ASSERT=1) plus constrained-envelope benchmark",
     "gpu": "Strict llvmpipe-pinned compositor render tests and runtime pixel_readback",
     "gestures": "Linux tier-L gesture suite on private Xvfb with XTEST input",
     "benchmark": "Constrained two-CPU llvmpipe benchmark and normalized budget gate",
     "mutation": "Targeted mutation campaign via cargo-mutants (non-in-place)",
-    "full": "All non-mutation depth-lane campaigns (fuzz, perf, gpu, benchmark, gestures)",
+    "full": "All non-mutation offline depth-lane campaigns (fuzz, perf, gpu, benchmark, gestures)",
 }
 
 
@@ -144,6 +185,9 @@ class DepthStep:
     default_timeout_secs: int
     prereq_check: Callable[[], str | None] | None = None
     prereq_exit_code: int | None = None
+    result_classifier: Callable[[int, str, str], tuple[str, str, list[str]]] | None = None
+    uses_cargo_target: bool = False
+    uses_gpu: bool = False
 
 
 def proptest_rng_seed_u64(seed_hex: str) -> str:
@@ -237,6 +281,123 @@ def _check_cargo_mutants() -> str | None:
     return None
 
 
+def _check_cargo_deny() -> str | None:
+    err = _check_cargo()
+    if err:
+        return err
+    try:
+        probe = subprocess.run(
+            ["cargo", "deny", "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            close_fds=True,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"cargo-deny probe failed: {exc}"
+    if probe.returncode != 0:
+        return "cargo-deny not installed (install with `cargo install --locked cargo-deny`)"
+    return None
+
+
+def _classify_cargo_deny_advisories(
+    rc: int,
+    stdout: str,
+    stderr: str,
+) -> tuple[str, str, list[str]]:
+    """Classify `cargo deny --locked --format json check advisories` output fail-closed.
+
+    Returns `(status, detail, advisory_ids)` where status is one of:
+      - `passed`: rc == 0 with explicit clean advisories summary (`errors == 0`)
+      - `failed`: unwaived advisory error diagnostic/summary, or unexpected/config failure
+      - `prereq_error`: network/DB fetch error before any advisory summary/error diagnostic
+    """
+    summary_errors: int | None = None
+    diag_errors: list[str] = []
+    advisory_ids: set[str] = set()
+    error_logs: list[str] = []
+    warn_logs: list[str] = []
+    plain_lines: list[str] = []
+
+    for stream in (stdout, stderr):
+        for raw_line in stream.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                plain_lines.append(line)
+                continue
+            if not isinstance(obj, dict):
+                plain_lines.append(line)
+                continue
+
+            kind = obj.get("type")
+            fields = obj.get("fields")
+            if not isinstance(fields, dict):
+                continue
+
+            if kind == "summary":
+                adv = fields.get("advisories")
+                if isinstance(adv, dict):
+                    raw_errors = adv.get("errors")
+                    if isinstance(raw_errors, int) and not isinstance(raw_errors, bool):
+                        summary_errors = raw_errors
+            elif kind == "diagnostic":
+                if str(fields.get("severity", "")).lower() == "error":
+                    code = str(fields.get("code") or "").strip()
+                    msg = str(fields.get("message") or "").strip()
+                    advisory_obj = fields.get("advisory")
+                    if isinstance(advisory_obj, dict) and isinstance(advisory_obj.get("id"), str):
+                        advisory_ids.update(RUSTSEC_RE.findall(advisory_obj["id"]))
+                    elif _ADVISORY_DIAG_CODE_RE.match(code):
+                        advisory_ids.update(RUSTSEC_RE.findall(msg))
+                    label = f"{code}: {msg}" if (code and msg) else (msg or code or "advisory error")
+                    diag_errors.append(label)
+            elif kind == "log":
+                level = str(fields.get("level") or "").upper()
+                msg = str(fields.get("message") or "").strip()
+                if not msg:
+                    continue
+                if level == "ERROR":
+                    error_logs.append(msg)
+                elif level == "WARN":
+                    warn_logs.append(msg)
+
+    sorted_ids = sorted(advisory_ids)
+
+    if rc == 0:
+        if summary_errors == 0 and not diag_errors:
+            return "passed", "0 unwaived advisory errors", []
+        return (
+            "failed",
+            "cargo-deny exited 0 without a clean advisories summary (fail-closed)",
+            sorted_ids,
+        )
+
+    if diag_errors or (summary_errors is not None and summary_errors > 0):
+        if sorted_ids:
+            detail = f"unwaived advisories ({len(sorted_ids)}): {', '.join(sorted_ids)}"
+        elif diag_errors:
+            detail = "; ".join(diag_errors[:3])
+        else:
+            detail = f"cargo-deny reported {summary_errors} advisory error(s)"
+        return "failed", detail, sorted_ids
+
+    if summary_errors is None:
+        network_candidates = [*error_logs, *plain_lines]
+        for candidate in network_candidates:
+            lowered = candidate.lower()
+            if any(marker in lowered for marker in _CARGO_DENY_NETWORK_MARKERS):
+                return "prereq_error", candidate, []
+
+    fallback_lines = error_logs or plain_lines or warn_logs
+    detail = fallback_lines[-1] if fallback_lines else f"cargo-deny exited with status {rc}"
+    return "failed", detail, sorted_ids
+
+
 def build_step_catalog(
     *,
     repo_root: Path,
@@ -287,6 +448,18 @@ def build_step_catalog(
 
     steps = [
         DepthStep(
+            name="cargo-deny-advisories",
+            category="advisories",
+            description="Online RustSec vulnerability scan via cargo-deny against deny.toml waivers",
+            command=["cargo", "deny", "--locked", "--format", "json", "check", "advisories"],
+            env_overrides={},
+            default_timeout_secs=300,
+            prereq_check=_check_cargo_deny,
+            result_classifier=_classify_cargo_deny_advisories,
+            uses_cargo_target=False,
+            uses_gpu=False,
+        ),
+        DepthStep(
             name="fuzz-scene",
             category="fuzz",
             description="SceneGraph unit and integration proptest invariants, random mutation fuzzer, and 100k stress sequence",
@@ -294,6 +467,8 @@ def build_step_catalog(
             env_overrides=dict(base_fuzz_env),
             default_timeout_secs=600,
             prereq_check=_check_cargo,
+            uses_cargo_target=True,
+            uses_gpu=False,
         ),
         DepthStep(
             name="fuzz-input-portal",
@@ -303,6 +478,8 @@ def build_step_catalog(
             env_overrides=dict(base_fuzz_env),
             default_timeout_secs=600,
             prereq_check=_check_cargo,
+            uses_cargo_target=True,
+            uses_gpu=False,
         ),
         DepthStep(
             name="perf-unit",
@@ -323,6 +500,8 @@ def build_step_catalog(
             env_overrides=dict(base_perf_env),
             default_timeout_secs=900,
             prereq_check=_check_llvmpipe,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="perf-compositor-replay",
@@ -341,6 +520,8 @@ def build_step_catalog(
             env_overrides=dict(base_perf_env),
             default_timeout_secs=900,
             prereq_check=_check_llvmpipe,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="perf-vertical-slice",
@@ -350,6 +531,8 @@ def build_step_catalog(
             env_overrides=dict(base_perf_env),
             default_timeout_secs=900,
             prereq_check=_check_llvmpipe,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="perf-integration",
@@ -370,6 +553,8 @@ def build_step_catalog(
             env_overrides=dict(base_perf_env),
             default_timeout_secs=900,
             prereq_check=_check_llvmpipe,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="gpu-compositor",
@@ -379,6 +564,8 @@ def build_step_catalog(
             env_overrides=dict(gpu_env),
             default_timeout_secs=900,
             prereq_check=_check_llvmpipe,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="gpu-readback",
@@ -398,6 +585,8 @@ def build_step_catalog(
             env_overrides=dict(gpu_env),
             default_timeout_secs=900,
             prereq_check=_check_llvmpipe,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="constrained-envelope",
@@ -411,6 +600,8 @@ def build_step_catalog(
             default_timeout_secs=900,
             prereq_check=_check_constrained_envelope,
             prereq_exit_code=2,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="gestures-linux",
@@ -424,6 +615,8 @@ def build_step_catalog(
             },
             default_timeout_secs=900,
             prereq_check=_check_gestures_linux,
+            uses_cargo_target=True,
+            uses_gpu=True,
         ),
         DepthStep(
             name="mutation-check",
@@ -446,6 +639,8 @@ def build_step_catalog(
             },
             default_timeout_secs=1800,
             prereq_check=_check_cargo_mutants,
+            uses_cargo_target=True,
+            uses_gpu=False,
         ),
     ]
     return {step.name: step for step in steps}
@@ -457,6 +652,7 @@ def _run_subprocess_bounded(
     cwd: Path,
     env: dict[str, str],
     timeout_secs: int,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, bool, str, str, float]:
     """Run command in its own process group and terminate the whole group on timeout."""
     start = time.monotonic()
@@ -468,6 +664,7 @@ def _run_subprocess_bounded(
         stderr=subprocess.PIPE,
         text=True,
         close_fds=True,
+        pass_fds=pass_fds,
         start_new_session=(os.name == "posix"),
     )
     timed_out = False
@@ -496,6 +693,80 @@ def _run_subprocess_bounded(
     return rc, timed_out, stdout or "", stderr or "", elapsed
 
 
+def _default_private_cargo_target_dir() -> str:
+    return str((Path.home() / ".cache" / "tze-hud" / "builds" / "depth-lane").resolve())
+
+
+def _clamp_positive_env_int(env: dict[str, str], key: str, cap: int) -> None:
+    raw = env.get(key, "")
+    if raw.isdecimal() and 0 < int(raw) <= cap:
+        env[key] = raw
+    else:
+        env[key] = str(cap)
+
+
+def _probe_writable_dir(path: Path, *, mode: int | None = None) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if mode is not None:
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    fd, tmp_name = tempfile.mkstemp(prefix=".write-probe-", dir=str(path))
+    os.close(fd)
+    Path(tmp_name).unlink(missing_ok=True)
+
+
+def _resolve_dedup_dir(repo_root: Path, output_dir: Path, *, explicit_output_dir: bool) -> Path:
+    if not explicit_output_dir:
+        return repo_root / "test_results" / "depth-lane" / ".reported"
+    try:
+        output_dir.resolve().relative_to(repo_root.resolve())
+        return repo_root / "test_results" / "depth-lane" / ".reported"
+    except ValueError:
+        scope_key = f"{repo_root.resolve()}\0{output_dir.parent.resolve()}"
+        digest = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:24]
+        return Path.home() / ".cache" / "tze-hud" / "depth-lane-reported" / digest
+
+
+def _write_step_log(
+    output_dir: Path | None,
+    step: DepthStep,
+    *,
+    status: str,
+    exit_code: int,
+    elapsed: float,
+    detail: str,
+    stdout: str,
+    stderr: str,
+) -> str | None:
+    if output_dir is None:
+        return None
+    log_path = output_dir / f"{step.name}.log"
+    parts = [
+        f"step: {step.name}",
+        f"category: {step.category}",
+        f"status: {status}",
+        f"exit_code: {exit_code}",
+        f"duration_secs: {elapsed:.3f}",
+        f"command: {' '.join(shlex.quote(p) for p in step.command)}",
+    ]
+    if detail:
+        parts.append(f"detail: {detail}")
+    parts.append("")
+    parts.append("=== STDOUT ===")
+    parts.append(stdout.rstrip("\n"))
+    parts.append("")
+    parts.append("=== STDERR ===")
+    parts.append(stderr.rstrip("\n"))
+    parts.append("")
+    try:
+        _write_file_atomic(log_path, "\n".join(parts), mode=0o644)
+    except OSError as exc:
+        raise HostPrereqError(f"failed to write step log {log_path}: {exc}") from exc
+    return str(log_path)
+
+
 def execute_steps(
     steps: list[DepthStep],
     *,
@@ -503,6 +774,8 @@ def execute_steps(
     timeout_override: int | None,
     dry_run: bool,
     fail_fast: bool,
+    output_dir: Path | None = None,
+    use_admission: bool = True,
 ) -> tuple[int, list[dict[str, object]]]:
     """Execute (or dry-run) selected depth-lane steps and return (overall_exit, step_records)."""
     records: list[dict[str, object]] = []
@@ -532,6 +805,18 @@ def execute_steps(
                 record["status"] = "prereq_error"
                 record["exit_code"] = 2
                 record["detail"] = prereq_err
+                log_file = _write_step_log(
+                    output_dir,
+                    step,
+                    status="prereq_error",
+                    exit_code=2,
+                    elapsed=0.0,
+                    detail=prereq_err,
+                    stdout="",
+                    stderr=prereq_err,
+                )
+                if log_file is not None:
+                    record["log_file"] = log_file
                 records.append(record)
                 saw_prereq = True
                 print(f"depth-lane: PREREQ_ERROR [{step.name}]: {prereq_err}", file=sys.stderr)
@@ -541,20 +826,95 @@ def execute_steps(
 
         run_env = dict(os.environ)
         run_env.update(step.env_overrides)
-        print(f"depth-lane: RUN [{step.name}] (timeout={timeout_secs}s)")
-        rc, timed_out, stdout, stderr, elapsed = _run_subprocess_bounded(
-            step.command,
-            cwd=cwd,
-            env=run_env,
-            timeout_secs=timeout_secs,
-        )
+        if (
+            step.uses_cargo_target
+            and not run_env.get("CARGO_TARGET_DIR")
+            and not run_env.get("CARGO_BUILD_TARGET_DIR")
+        ):
+            run_env["CARGO_TARGET_DIR"] = _default_private_cargo_target_dir()
+
+        try:
+            with ExitStack() as admission_stack:
+                held_fds: list[int] = []
+                if use_admission and sys.platform == "linux":
+                    # Preserve tools/_common.py lock order: target -> workers -> GPU.
+                    grant = None
+                    if step.uses_cargo_target:
+                        target_dir = (
+                            run_env.get("CARGO_TARGET_DIR")
+                            or run_env.get("CARGO_BUILD_TARGET_DIR")
+                            or "target"
+                        )
+                        held_fds.extend(
+                            admission_stack.enter_context(
+                                exclusive(target_lock_name(cwd, target_dir=target_dir))
+                            )
+                        )
+                        requested = run_env.get("CARGO_BUILD_JOBS", "")
+                        cap = int(requested) if requested.isdecimal() and int(requested) else default_jobs()
+                        grant = admission_stack.enter_context(worker_slots(cap))
+                        held_fds.extend(grant.fds)
+                        run_env["CARGO_BUILD_JOBS"] = str(grant.jobs)
+                        _clamp_positive_env_int(run_env, "RUST_TEST_THREADS", grant.jobs)
+                    if step.uses_gpu:
+                        if grant is not None:
+                            _clamp_positive_env_int(run_env, "LP_NUM_THREADS", min(4, grant.jobs))
+                        held_fds.extend(admission_stack.enter_context(exclusive("gpu")))
+
+                print(f"depth-lane: RUN [{step.name}] (timeout={timeout_secs}s)")
+                rc, timed_out, stdout, stderr, elapsed = _run_subprocess_bounded(
+                    step.command,
+                    cwd=cwd,
+                    env=run_env,
+                    timeout_secs=timeout_secs,
+                    pass_fds=tuple(held_fds),
+                )
+        except HostPrereqError as exc:
+            record["status"] = "prereq_error"
+            record["exit_code"] = 2
+            record["detail"] = str(exc)
+            log_file = _write_step_log(
+                output_dir,
+                step,
+                status="prereq_error",
+                exit_code=2,
+                elapsed=0.0,
+                detail=str(exc),
+                stdout="",
+                stderr=str(exc),
+            )
+            if log_file is not None:
+                record["log_file"] = log_file
+            records.append(record)
+            saw_prereq = True
+            print(f"depth-lane: PREREQ_ERROR [{step.name}]: {exc}", file=sys.stderr)
+            if fail_fast:
+                break
+            continue
+
         record["duration_secs"] = elapsed
         record["exit_code"] = rc
+        advisory_ids: list[str] = []
         if timed_out:
             record["status"] = "timeout"
             record["detail"] = f"step timed out after {timeout_secs}s"
             saw_failure = True
             print(f"depth-lane: TIMEOUT [{step.name}] ({elapsed:.2f}s)", file=sys.stderr)
+        elif step.result_classifier is not None:
+            status, detail, advisory_ids = step.result_classifier(rc, stdout, stderr)
+            record["status"] = status
+            record["detail"] = detail
+            if advisory_ids:
+                record["advisory_ids"] = advisory_ids
+            if status == "passed":
+                print(f"depth-lane: PASS [{step.name}] ({elapsed:.2f}s)")
+            elif status == "prereq_error":
+                record["exit_code"] = 2
+                saw_prereq = True
+                print(f"depth-lane: PREREQ_ERROR [{step.name}]: {detail}", file=sys.stderr)
+            else:
+                saw_failure = True
+                print(f"depth-lane: FAIL [{step.name}] (exit {rc}, {elapsed:.2f}s): {detail}", file=sys.stderr)
         elif step.prereq_exit_code is not None and rc == step.prereq_exit_code:
             record["status"] = "prereq_error"
             tail = (stderr or stdout).strip().splitlines()
@@ -571,6 +931,19 @@ def execute_steps(
             record["status"] = "passed"
             print(f"depth-lane: PASS [{step.name}] ({elapsed:.2f}s)")
 
+        log_file = _write_step_log(
+            output_dir,
+            step,
+            status=str(record["status"]),
+            exit_code=int(record["exit_code"]),
+            elapsed=elapsed,
+            detail=str(record["detail"]),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        if log_file is not None:
+            record["log_file"] = log_file
+
         records.append(record)
         if fail_fast and (saw_failure or saw_prereq):
             break
@@ -584,7 +957,7 @@ def execute_steps(
     return 0, records
 
 
-def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, object], mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -592,10 +965,137 @@ def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.write("\n")
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _git_head_oid(repo_root: Path) -> str | None:
+    res = run_git(["rev-parse", "--verify", "HEAD"], cwd=repo_root, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return None
+
+
+def _maybe_file_beads(
+    *,
+    enabled: bool,
+    dedup_dir: Path,
+    repo_root: Path,
+    beads_repo: Path | None,
+    profile: str,
+    seed: str,
+    git_head: str | None,
+    step_records: list[dict[str, object]],
+    report_path: Path,
+) -> list[str]:
+    """File deduplicated bug beads for failed/timed-out steps only (never prereq_error)."""
+    if not enabled:
+        return []
+    bd_exe = shutil.which("bd")
+    if not bd_exe:
+        print("depth-lane: WARNING: --file-bead requested but `bd` not found in PATH", file=sys.stderr)
+        return []
+
+    filed_keys: list[str] = []
+    head_short = git_head[:12] if git_head else "unknown"
+    target_repo = beads_repo if beads_repo is not None else repo_root
+
+    for rec in step_records:
+        status = str(rec.get("status", ""))
+        if status not in ("failed", "timeout"):
+            continue
+        step_name = str(rec.get("name", "unknown"))
+        category = str(rec.get("category", ""))
+        detail = str(rec.get("detail", ""))
+        log_file = rec.get("log_file")
+        advisory_ids = [str(x) for x in (rec.get("advisory_ids") or [])]
+
+        if category == "advisories" and advisory_ids:
+            dedup_key = f"advisories:{','.join(sorted(advisory_ids))}"
+            priority = "1"
+            ids_label = ", ".join(advisory_ids[:4])
+            if len(advisory_ids) > 4:
+                ids_label += f" (+{len(advisory_ids) - 4} more)"
+            title = f"RustSec advisory failure: {ids_label}"
+        else:
+            dedup_key = f"step:{step_name}:{git_head or 'unknown'}:{status}"
+            priority = "1" if category == "advisories" else "2"
+            title = f"Depth-lane {step_name} {status} ({head_short})"
+
+        marker_name = hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()[:32]
+        reported_marker = dedup_dir / marker_name
+        if reported_marker.exists():
+            continue
+
+        desc_lines = [
+            f"Step: {step_name} (profile={profile}, status={status}, exit={rec.get('exit_code')})",
+            f"Commit: {git_head or 'unknown'}",
+            f"Seed: {seed}",
+            f"Detail: {detail or 'no detail'}",
+        ]
+        if advisory_ids:
+            desc_lines.append(f"Advisories: {', '.join(advisory_ids)}")
+        desc_lines.append(f"Report: {report_path}")
+        if log_file:
+            desc_lines.append(f"Log: {log_file}")
+
+        cmd = [
+            bd_exe,
+            "-C",
+            str(target_repo),
+            "create",
+            "--type",
+            "bug",
+            "--priority",
+            priority,
+            "--title",
+            title,
+            "--description",
+            "\n".join(desc_lines),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(target_repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                close_fds=True,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(
+                f"depth-lane: WARNING: failed to invoke `bd` for [{step_name}]: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if proc.returncode != 0:
+            print(
+                f"depth-lane: WARNING: failed to file bead for [{step_name}] (exit {proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()}",
+                file=sys.stderr,
+            )
+            continue
+
+        marker_body = (
+            f"key={dedup_key}\nreport={report_path}\nstep={step_name}\n"
+            f"{(proc.stdout or '').strip()}\n"
+        )
+        try:
+            _write_file_atomic(reported_marker, marker_body, mode=0o644)
+        except OSError as exc:
+            print(
+                f"depth-lane: WARNING: bead created for [{step_name}] but failed to persist dedup marker "
+                f"{reported_marker}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        filed_keys.append(dedup_key)
+
+    return filed_keys
 
 
 def _write_file_atomic(target: Path, content: str, mode: int = 0o644) -> None:
@@ -747,6 +1247,8 @@ def render_schedule_files(
     output_dir: Path | None,
     json_report: Path | None,
     fail_fast: bool,
+    file_bead: bool = False,
+    beads_repo: Path | None = None,
     env_vars: list[tuple[str, str]] | None = None,
 ) -> dict[str, str]:
     """Render portable scheduler files for tools/depth-lane without mutating host state."""
@@ -764,6 +1266,8 @@ def render_schedule_files(
         _validate_no_control_chars("--output-dir", str(output_dir))
     if json_report is not None:
         _validate_no_control_chars("--json-report", str(json_report))
+    if beads_repo is not None:
+        _validate_no_control_chars("--beads-repo", str(beads_repo))
 
     resolved_env = _discover_schedule_env() if env_vars is None else list(env_vars)
     for k, v in resolved_env:
@@ -792,6 +1296,10 @@ def render_schedule_files(
         cmd.extend(["--json-report", str(json_report)])
     if fail_fast:
         cmd.append("--fail-fast")
+    if file_bead:
+        cmd.append("--file-bead")
+    if beads_repo is not None:
+        cmd.extend(["--beads-repo", str(beads_repo)])
 
     label = ",".join(steps) if steps else profile
     if kind == "systemd":
@@ -866,6 +1374,7 @@ def _handle_schedule_mode(args: argparse.Namespace, repo_root: Path, valid_steps
     python_exe = _resolve_schedule_python(depth_script, repo_root)
     output_dir = args.output_dir.resolve() if args.output_dir is not None else None
     json_report = args.json_report.resolve() if args.json_report is not None else None
+    beads_repo = args.beads_repo.resolve() if args.beads_repo is not None else None
 
     try:
         rendered = render_schedule_files(
@@ -883,6 +1392,8 @@ def _handle_schedule_mode(args: argparse.Namespace, repo_root: Path, valid_steps
             output_dir=output_dir,
             json_report=json_report,
             fail_fast=bool(args.fail_fast),
+            file_bead=bool(args.file_bead),
+            beads_repo=beads_repo,
         )
     except ValueError as exc:
         print(f"depth-lane: invalid schedule configuration: {exc}", file=sys.stderr)
@@ -989,6 +1500,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional path to write structured JSON summary report",
     )
     parser.add_argument("--fail-fast", action="store_true", help="Stop after the first failing or prereq-error step")
+    parser.add_argument(
+        "--file-bead",
+        action="store_true",
+        help="File a deduplicated bug bead on step failure/timeout (never on prereq_error or --dry-run)",
+    )
+    parser.add_argument(
+        "--beads-repo",
+        type=Path,
+        default=None,
+        help="Repository holding the Beads tracker (passed to `bd -C <path>`; defaults to --repo)",
+    )
     parser.add_argument("--repo", type=Path, default=None, help="Repository root (default: auto-detected)")
     sched_group = parser.add_mutually_exclusive_group()
     sched_group.add_argument(
@@ -1068,11 +1590,16 @@ def main(argv: list[str] | None = None) -> int:
         else (1024 if args.profile in ("fuzz", "full") else 256)
     )
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output_dir = (
-        args.output_dir.resolve()
-        if args.output_dir is not None
-        else (repo_root / "test_results" / "depth-lane" / f"{stamp}-{seed[:8]}")
-    )
+    explicit_output_dir = args.output_dir is not None
+    if explicit_output_dir:
+        output_dir = args.output_dir.resolve()
+    else:
+        default_base = repo_root / "test_results" / "depth-lane"
+        output_dir = default_base / f"{stamp}-{seed[:8]}-{os.getpid()}"
+        seq = 1
+        while output_dir.exists():
+            output_dir = default_base / f"{stamp}-{seed[:8]}-{os.getpid()}-{seq}"
+            seq += 1
     catalog = build_step_catalog(
         repo_root=repo_root,
         seed=seed,
@@ -1101,6 +1628,34 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     selected_steps = [catalog[name] for name in selected_names]
+    beads_repo = args.beads_repo.resolve() if args.beads_repo is not None else None
+    dedup_dir = _resolve_dedup_dir(repo_root, output_dir, explicit_output_dir=explicit_output_dir)
+
+    if not args.dry_run:
+        if beads_repo is not None and not beads_repo.is_dir():
+            print(
+                f"depth-lane: --beads-repo does not exist or is not a directory: {beads_repo}",
+                file=sys.stderr,
+            )
+            return 2
+        if args.file_bead and not shutil.which("bd"):
+            print("depth-lane: --file-bead requested but `bd` binary not found in PATH", file=sys.stderr)
+            return 2
+        try:
+            _probe_writable_dir(output_dir)
+        except OSError as exc:
+            print(f"depth-lane: output directory {output_dir} is not writable: {exc}", file=sys.stderr)
+            return 2
+        if args.file_bead:
+            try:
+                _probe_writable_dir(dedup_dir, mode=0o700)
+            except OSError as exc:
+                print(
+                    f"depth-lane: bead deduplication directory {dedup_dir} is not writable: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+
     if args.dry_run:
         print(
             f"depth-lane: DRY-RUN profile={args.profile} seed={seed} ({seed_source}) "
@@ -1111,17 +1666,24 @@ def main(argv: list[str] | None = None) -> int:
             env_desc = " ".join(f"{k}={v}" for k, v in sorted(step.env_overrides.items()))
             print(f"  [{step.name}] (timeout={t}s) {env_desc} {' '.join(step.command)}")
 
-    exit_code, step_records = execute_steps(
-        selected_steps,
-        cwd=repo_root,
-        timeout_override=args.timeout_secs,
-        dry_run=args.dry_run,
-        fail_fast=args.fail_fast,
-    )
+    try:
+        exit_code, step_records = execute_steps(
+            selected_steps,
+            cwd=repo_root,
+            timeout_override=args.timeout_secs,
+            dry_run=args.dry_run,
+            fail_fast=args.fail_fast,
+            output_dir=None if args.dry_run else output_dir,
+        )
+    except HostPrereqError as exc:
+        print(f"depth-lane: HOST_PREREQ_ERROR: {exc}", file=sys.stderr)
+        return 2
 
+    git_head = _git_head_oid(repo_root)
     report: dict[str, object] = {
         "schema": 1,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_head": git_head,
         "profile": args.profile,
         "seed": seed,
         "proptest_rng_seed": proptest_rng_seed_u64(seed),
@@ -1132,20 +1694,46 @@ def main(argv: list[str] | None = None) -> int:
         "exit_code": exit_code,
         "steps": step_records,
     }
-    if args.json_report is not None:
+
+    persistent_report_path: Path | None = None
+    if not args.dry_run:
+        persistent_report_path = output_dir / "report.json"
         try:
-            _write_json_atomic(args.json_report.resolve(), report)
+            _write_json_atomic(persistent_report_path, report, mode=0o444)
         except OSError as exc:
-            print(f"depth-lane: failed to write --json-report {args.json_report}: {exc}", file=sys.stderr)
+            print(f"depth-lane: failed to write persistent report {persistent_report_path}: {exc}", file=sys.stderr)
             return 2
+
+    if args.json_report is not None:
+        resolved_json_report = args.json_report.resolve()
+        if resolved_json_report != persistent_report_path:
+            try:
+                _write_json_atomic(resolved_json_report, report)
+            except OSError as exc:
+                print(f"depth-lane: failed to write --json-report {args.json_report}: {exc}", file=sys.stderr)
+                return 2
+
+    if not args.dry_run and exit_code == 1 and persistent_report_path is not None:
+        _maybe_file_beads(
+            enabled=bool(args.file_bead),
+            dedup_dir=dedup_dir,
+            repo_root=repo_root,
+            beads_repo=beads_repo,
+            profile=args.profile,
+            seed=seed,
+            git_head=git_head,
+            step_records=step_records,
+            report_path=persistent_report_path,
+        )
 
     status_label = {0: "PASS" if not args.dry_run else "DRY_RUN", 1: "FAIL", 2: "PREREQ_ERROR"}[exit_code]
     passed = sum(1 for s in step_records if s["status"] == "passed")
     failed = sum(1 for s in step_records if s["status"] in ("failed", "timeout"))
     prereq = sum(1 for s in step_records if s["status"] == "prereq_error")
+    report_suffix = f" report={persistent_report_path}" if persistent_report_path is not None else ""
     print(
         f"depth-lane: {status_label} profile={args.profile} seed={seed} "
-        f"({len(step_records)} step(s), {passed} passed, {failed} failed, {prereq} prereq_error)"
+        f"({len(step_records)} step(s), {passed} passed, {failed} failed, {prereq} prereq_error){report_suffix}"
     )
     return exit_code
 

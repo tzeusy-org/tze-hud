@@ -1,5 +1,7 @@
 [Unit]
 Description=tze-hud scheduled depth-lane campaign (@PROFILE@)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot

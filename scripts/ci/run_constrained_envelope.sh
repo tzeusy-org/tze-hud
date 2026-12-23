@@ -21,13 +21,14 @@ cpu_pair="$(python3 "$repo_root/scripts/ci/select_constrained_cpu_pair.py" "$all
 
 mkdir -p "$output_dir"
 cargo build --release -p benchmark --features headless
+target_dir="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 
 # The benchmark records /proc/self/status and the selected wgpu adapter in its
 # own artifact. The checker rejects the artifact if taskset did not reduce the
 # actual affinity to exactly two CPUs or if llvmpipe was not selected.
 benchmark_status=0
 HEADLESS_FORCE_SOFTWARE=1 taskset --cpu-list "$cpu_pair" \
-  "$repo_root/target/release/benchmark" \
+  "$target_dir/release/benchmark" \
   --constrained-envelope \
   --emit "$output_dir/benchmark.json" \
   --frames "$frames" || benchmark_status=$?
