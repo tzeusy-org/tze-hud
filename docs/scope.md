@@ -49,10 +49,10 @@ on the first flake (`hud-ljhku.16`). Other scenarios are informational.
 ### Windows experience
 
 T14 requires owner sign-off on each feature spec before implementation.
-Land agent-visible API changes sequentially. Remaining work spans `hud-66nb0`
-and consolidated T14 owner-check checklist `hud-voaz1` (migrated from closed
-epics `hud-ljhku`, `hud-ohgc9`, `hud-rf026.2`, `hud-rf026.3`, `hud-ljhku.10`
-and `hud-ljhku.12`).
+Land agent-visible API changes sequentially. Remaining T14 checks live on
+the consolidated owner-check checklist `hud-voaz1` (migrated from closed
+epics `hud-ljhku`, `hud-ohgc9`, `hud-rf026.2`, `hud-rf026.3`, `hud-ljhku.10`,
+`hud-ljhku.12` and `hud-66nb0`).
 
 - [Questions](api/publish.md) support scoped answers, short replies, links,
   copy, progress and non-default receipts. The owner accepted 77/90 tokens
